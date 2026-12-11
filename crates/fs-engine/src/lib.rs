@@ -5,13 +5,21 @@
 //!
 //! Backends:
 //! - [`StdLister`]: portable baseline using `std::fs::read_dir`. Done.
-//! - `FindFirstLister`: `FindFirstFileExW` + `FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`. Phase 1 TODO.
+//! - [`FindFirstLister`] (Windows): `FindFirstFileExW` + `FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`.
 //! - `NtQueryLister`: `NtQueryDirectoryFile` with a 64 KB+ buffer. Phase 1 TODO.
 
 use std::ffi::OsString;
 use std::io;
 use std::path::Path;
 use std::time::SystemTime;
+
+#[cfg(windows)]
+mod find_first;
+#[cfg(windows)]
+mod win;
+
+#[cfg(windows)]
+pub use find_first::FindFirstLister;
 
 /// One directory entry, with all the metadata the details view needs.
 ///
@@ -95,8 +103,13 @@ fn is_hidden(name: &std::ffi::OsStr, _meta: &std::fs::Metadata) -> bool {
 
 /// All backends available on this platform, fastest-first once Phase 1 is done.
 pub fn listers() -> Vec<Box<dyn Lister>> {
-    // Phase 1: push FindFirstLister and NtQueryLister here under #[cfg(windows)].
-    vec![Box::new(StdLister)]
+    // Std stays first for now: the tests use the first backend as the reference.
+    // Phase 1c reorders this list by benchmark results.
+    vec![
+        Box::new(StdLister),
+        #[cfg(windows)]
+        Box::new(FindFirstLister),
+    ]
 }
 
 #[cfg(test)]
@@ -115,6 +128,7 @@ mod tests {
     fn every_backend_sees_the_same_entries() {
         let dir = temp_dir("same");
         fs::write(dir.join("a.txt"), b"hello").unwrap();
+        fs::write(dir.join("ünïcødé ✓ 日本.txt"), b"x").unwrap();
         fs::create_dir(dir.join("sub")).unwrap();
         for i in 0..1500 {
             fs::write(dir.join(format!("f{i}.bin")), b"").unwrap();
@@ -124,17 +138,66 @@ mod tests {
         for lister in listers() {
             let mut got = lister.list_all(&dir).unwrap();
             got.sort_by(|a, b| a.name.cmp(&b.name));
-            assert_eq!(got.len(), 1502, "{}", lister.name());
+            assert_eq!(got.len(), 1503, "{}", lister.name());
             let a = got.iter().find(|e| e.name == "a.txt").unwrap();
             assert_eq!(a.size, 5);
             assert!(got.iter().find(|e| e.name == "sub").unwrap().is_dir);
             match &reference {
                 None => reference = Some(got),
-                Some(r) => {
-                    let names = |v: &[Entry]| v.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
-                    assert_eq!(names(r), names(&got), "{} differs", lister.name());
-                }
+                // Every field must match, not just the names.
+                Some(r) => assert_eq!(r, &got, "{} differs from the reference", lister.name()),
             }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn missing_folder_is_an_error() {
+        let dir = temp_dir("missing").join("does-not-exist");
+        for lister in listers() {
+            assert!(lister.list_all(&dir).is_err(), "{}", lister.name());
+        }
+    }
+
+    #[test]
+    fn long_paths_work() {
+        // Well past the 260-character MAX_PATH limit.
+        let mut dir = temp_dir("long");
+        let root = dir.clone();
+        for i in 0..6 {
+            dir.push(format!("{i}-{}", "x".repeat(60)));
+        }
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("deep.txt"), b"abc").unwrap();
+        assert!(dir.as_os_str().len() > 300);
+        for lister in listers() {
+            let got = lister.list_all(&dir).unwrap();
+            assert_eq!(got.len(), 1, "{}", lister.name());
+            assert_eq!(got[0].name, "deep.txt");
+            assert_eq!(got[0].size, 3);
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hidden_flag_comes_from_attributes() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
+
+        let dir = temp_dir("hidden");
+        let file = dir.join("secret.txt");
+        fs::write(&file, b"").unwrap();
+        fs::write(dir.join("plain.txt"), b"").unwrap();
+        let wide: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: `wide` is a NUL-terminated path that outlives the call.
+        unsafe { SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_ATTRIBUTE_HIDDEN) }.unwrap();
+        for lister in listers() {
+            let got = lister.list_all(&dir).unwrap();
+            let hidden = |n: &str| got.iter().find(|e| e.name == n).unwrap().hidden;
+            assert!(hidden("secret.txt"), "{}", lister.name());
+            assert!(!hidden("plain.txt"), "{}", lister.name());
         }
         fs::remove_dir_all(&dir).unwrap();
     }

@@ -1,23 +1,33 @@
-//! Filesystem engine: fast directory listing.
+//! Filesystem engine: fast directory listing, background streaming and folder sizes.
 //!
 //! Every backend implements [`Lister`] and returns the same [`Entry`] type, so the
 //! benchmark can compare them fairly and the UI never cares which one is in use.
 //!
-//! Backends:
-//! - [`StdLister`]: portable baseline using `std::fs::read_dir`. Done.
-//! - [`FindFirstLister`] (Windows): `FindFirstFileExW` + `FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`.
-//! - [`NtQueryLister`] (Windows): `NtQueryDirectoryFile` + `FileDirectoryInformation`
-//!   into a buffer of a chosen size.
+//! Backends (fastest first; see docs/BENCHMARKS.md):
+//! - [`NtQueryLister`] (Windows): `NtQueryDirectoryFile` + `FileFullDirectoryInformation`
+//!   into a buffer of a chosen size. The default, with a 64 KB buffer.
+//! - [`FindFirstLister`] (Windows): `FindFirstFileExW` + `FindExInfoBasic` +
+//!   `FIND_FIRST_EX_LARGE_FETCH`.
+//! - [`StdLister`]: portable baseline using `std::fs::read_dir`.
+//!
+//! On top of any backend:
+//! - [`list_in_background`]: lists on its own thread and streams batches over a
+//!   channel, cancelled when the [`Listing`] is dropped.
+//! - [`folder_size`]: parallel, work-stealing recursive size of a folder tree.
 
 use std::ffi::OsString;
 use std::io;
 use std::path::Path;
 use std::time::SystemTime;
 
+pub use std::ops::ControlFlow;
+
 #[cfg(windows)]
 mod find_first;
 #[cfg(windows)]
 mod ntquery;
+mod stream;
+mod walk;
 #[cfg(windows)]
 mod win;
 
@@ -25,6 +35,8 @@ mod win;
 pub use find_first::FindFirstLister;
 #[cfg(windows)]
 pub use ntquery::NtQueryLister;
+pub use stream::{list_in_background, ListEvent, Listing};
+pub use walk::{folder_size, FolderSize};
 
 /// One directory entry, with all the metadata the details view needs.
 ///
@@ -33,33 +45,78 @@ pub use ntquery::NtQueryLister;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub name: OsString,
+    /// True for folders, including links to folders (as Explorer shows them).
     pub is_dir: bool,
-    /// Size in bytes. Zero for directories (folder sizes come from the index later).
+    /// Size in bytes. Zero for directories (folder sizes come from [`folder_size`]).
     pub size: u64,
     pub modified: Option<SystemTime>,
     pub hidden: bool,
+    /// A symlink, junction or other link to somewhere else. Walkers must not
+    /// descend into it: a junction can point at its own parent and loop forever.
+    pub link: bool,
 }
 
+/// What a backend hands each batch to. Return [`ControlFlow::Break`] to stop the
+/// listing early (the user navigated away); the backend then returns `Ok(())`.
+pub type Sink<'a> = dyn FnMut(Vec<Entry>) -> ControlFlow<()> + 'a;
+
 /// A directory listing backend.
-pub trait Lister {
+pub trait Lister: Send + Sync {
     /// Short name used in benchmark output.
     fn name(&self) -> &str;
 
-    /// List `dir`, calling `sink` with batches of entries as they arrive.
+    /// List `dir`, handing batches of at most [`BATCH_SIZE`] entries to `sink` as
+    /// they arrive. `.` and `..` are never included.
     ///
     /// Streaming in batches lets the UI show the first rows within milliseconds.
-    fn list(&self, dir: &Path, sink: &mut dyn FnMut(&[Entry])) -> io::Result<()>;
+    fn list(&self, dir: &Path, sink: &mut Sink<'_>) -> io::Result<()>;
 
     /// Convenience: collect the whole listing.
     fn list_all(&self, dir: &Path) -> io::Result<Vec<Entry>> {
         let mut out = Vec::new();
-        self.list(dir, &mut |batch| out.extend_from_slice(batch))?;
+        self.list(dir, &mut |batch| {
+            out.extend(batch);
+            ControlFlow::Continue(())
+        })?;
         Ok(out)
     }
 }
 
 /// How many entries a backend should hand over per batch.
 pub const BATCH_SIZE: usize = 512;
+
+/// Groups entries into batches of [`BATCH_SIZE`] for a sink. Every backend uses it,
+/// so batching and early stop behave the same everywhere.
+pub(crate) struct Batcher<'a, 's> {
+    batch: Vec<Entry>,
+    sink: &'a mut Sink<'s>,
+}
+
+impl<'a, 's> Batcher<'a, 's> {
+    pub(crate) fn new(sink: &'a mut Sink<'s>) -> Self {
+        Self {
+            batch: Vec::with_capacity(BATCH_SIZE),
+            sink,
+        }
+    }
+
+    /// Adds one entry; hands over a full batch. `Break` means stop listing.
+    pub(crate) fn push(&mut self, entry: Entry) -> ControlFlow<()> {
+        self.batch.push(entry);
+        if self.batch.len() < BATCH_SIZE {
+            return ControlFlow::Continue(());
+        }
+        let full = std::mem::replace(&mut self.batch, Vec::with_capacity(BATCH_SIZE));
+        (self.sink)(full)
+    }
+
+    /// Hands over the last, partial batch.
+    pub(crate) fn finish(mut self) {
+        if !self.batch.is_empty() {
+            let _ = (self.sink)(std::mem::take(&mut self.batch));
+        }
+    }
+}
 
 /// Portable baseline. Note: `DirEntry::metadata()` costs an extra syscall per file
 /// on some platforms, which is exactly what the Windows backends avoid.
@@ -70,40 +127,56 @@ impl Lister for StdLister {
         "std::fs::read_dir"
     }
 
-    fn list(&self, dir: &Path, sink: &mut dyn FnMut(&[Entry])) -> io::Result<()> {
-        let mut batch = Vec::with_capacity(BATCH_SIZE);
+    fn list(&self, dir: &Path, sink: &mut Sink<'_>) -> io::Result<()> {
+        let mut batcher = Batcher::new(sink);
         for item in std::fs::read_dir(dir)? {
             let item = item?;
+            let name = item.file_name();
+            // On Windows this comes from the directory listing itself, no extra syscall.
             let meta = item.metadata()?;
-            batch.push(Entry {
-                name: item.file_name(),
-                is_dir: meta.is_dir(),
-                size: if meta.is_dir() { 0 } else { meta.len() },
+            let flags = std_flags(&name, &meta);
+            let entry = Entry {
+                name,
+                is_dir: flags.is_dir,
+                size: if flags.is_dir { 0 } else { meta.len() },
                 modified: meta.modified().ok(),
-                hidden: is_hidden(&item.file_name(), &meta),
-            });
-            if batch.len() == BATCH_SIZE {
-                sink(&batch);
-                batch.clear();
+                hidden: flags.hidden,
+                link: meta.file_type().is_symlink(),
+            };
+            if batcher.push(entry).is_break() {
+                return Ok(());
             }
         }
-        if !batch.is_empty() {
-            sink(&batch);
-        }
+        batcher.finish();
         Ok(())
     }
 }
 
+struct StdFlags {
+    is_dir: bool,
+    hidden: bool,
+}
+
+/// On Windows, read the attributes like the native backends do, so a junction
+/// counts as a directory there too (`Metadata::is_dir` says false for links).
 #[cfg(windows)]
-fn is_hidden(_name: &std::ffi::OsStr, meta: &std::fs::Metadata) -> bool {
+fn std_flags(_name: &std::ffi::OsStr, meta: &std::fs::Metadata) -> StdFlags {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
-    meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    let attrs = meta.file_attributes();
+    StdFlags {
+        is_dir: attrs & FILE_ATTRIBUTE_DIRECTORY != 0,
+        hidden: attrs & FILE_ATTRIBUTE_HIDDEN != 0,
+    }
 }
 
 #[cfg(not(windows))]
-fn is_hidden(name: &std::ffi::OsStr, _meta: &std::fs::Metadata) -> bool {
-    name.to_string_lossy().starts_with('.')
+fn std_flags(name: &std::ffi::OsStr, meta: &std::fs::Metadata) -> StdFlags {
+    StdFlags {
+        is_dir: meta.is_dir(),
+        hidden: name.as_encoded_bytes().starts_with(b"."),
+    }
 }
 
 /// All backends available on this platform. The first one is the default.
@@ -125,10 +198,31 @@ pub fn listers() -> Vec<Box<dyn Lister>> {
     ]
 }
 
+/// The default backend for this platform (the first of [`listers`]).
+pub fn default_lister() -> Box<dyn Lister> {
+    #[cfg(windows)]
+    return Box::new(NtQueryLister::new(64 * 1024));
+    #[cfg(not(windows))]
+    return Box::new(StdLister);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    /// Creates a directory junction (no admin rights needed, unlike symlinks).
+    #[cfg(windows)]
+    pub(crate) fn make_junction(link: &Path, target: &Path) {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+    }
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("crowbar-test-{tag}-{}", std::process::id()));
@@ -143,6 +237,8 @@ mod tests {
         fs::write(dir.join("a.txt"), b"hello").unwrap();
         fs::write(dir.join("ünïcødé ✓ 日本.txt"), b"x").unwrap();
         fs::create_dir(dir.join("sub")).unwrap();
+        #[cfg(windows)]
+        make_junction(&dir.join("junction"), &dir.join("sub"));
         for i in 0..1500 {
             fs::write(dir.join(format!("f{i}.bin")), b"").unwrap();
         }
@@ -151,7 +247,14 @@ mod tests {
         for lister in listers() {
             let mut got = lister.list_all(&dir).unwrap();
             got.sort_by(|a, b| a.name.cmp(&b.name));
-            assert_eq!(got.len(), 1503, "{}", lister.name());
+            let expected = if cfg!(windows) { 1504 } else { 1503 };
+            assert_eq!(got.len(), expected, "{}", lister.name());
+            assert!(!got.iter().find(|e| e.name == "sub").unwrap().link);
+            #[cfg(windows)]
+            {
+                let j = got.iter().find(|e| e.name == "junction").unwrap();
+                assert!(j.is_dir && j.link, "{}: {j:?}", lister.name());
+            }
             let a = got.iter().find(|e| e.name == "a.txt").unwrap();
             assert_eq!(a.size, 5);
             assert!(got.iter().find(|e| e.name == "sub").unwrap().is_dir);
@@ -252,7 +355,12 @@ mod tests {
         }
         for lister in listers() {
             let mut sizes = Vec::new();
-            lister.list(&dir, &mut |b| sizes.push(b.len())).unwrap();
+            lister
+                .list(&dir, &mut |b| {
+                    sizes.push(b.len());
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
             assert!(
                 sizes.iter().all(|&s| s > 0 && s <= BATCH_SIZE),
                 "{}",

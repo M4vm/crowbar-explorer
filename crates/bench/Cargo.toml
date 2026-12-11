@@ -8,3 +8,4 @@ publish.workspace = true
 
 [dependencies]
 crowbar-fs-engine.workspace = true
+rayon = "1.12.0"

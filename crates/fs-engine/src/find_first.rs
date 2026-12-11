@@ -4,7 +4,7 @@
 //! asks the kernel for a larger buffer, so each syscall returns many entries.
 //! Every `Entry` field comes from `WIN32_FIND_DATAW`: no per-file metadata calls.
 
-use crate::{win, Entry, Lister, BATCH_SIZE};
+use crate::{win, Batcher, Entry, Lister, Sink};
 use std::ffi::OsString;
 use std::io;
 use std::os::windows::ffi::OsStringExt;
@@ -27,28 +27,24 @@ impl Lister for FindFirstLister {
         "FindFirstFileExW"
     }
 
-    fn list(&self, dir: &Path, sink: &mut dyn FnMut(&[Entry])) -> io::Result<()> {
+    fn list(&self, dir: &Path, sink: &mut Sink<'_>) -> io::Result<()> {
         let pattern = win::search_pattern(dir)?;
         let mut data = WIN32_FIND_DATAW::default();
         let Some(handle) = FindHandle::open(&pattern, &mut data)? else {
             return Ok(());
         };
-        let mut batch = Vec::with_capacity(BATCH_SIZE);
+        let mut batcher = Batcher::new(sink);
         loop {
             if let Some(entry) = entry_from(&data) {
-                batch.push(entry);
-                if batch.len() == BATCH_SIZE {
-                    sink(&batch);
-                    batch.clear();
+                if batcher.push(entry).is_break() {
+                    return Ok(());
                 }
             }
             if !handle.next(&mut data)? {
                 break;
             }
         }
-        if !batch.is_empty() {
-            sink(&batch);
-        }
+        batcher.finish();
         Ok(())
     }
 }
@@ -126,5 +122,7 @@ fn entry_from(data: &WIN32_FIND_DATAW) -> Option<Entry> {
         size: if is_dir { 0 } else { size },
         modified: win::filetime_to_system_time(ticks),
         hidden: attrs & FILE_ATTRIBUTE_HIDDEN.0 != 0,
+        // dwReserved0 holds the reparse tag when FILE_ATTRIBUTE_REPARSE_POINT is set.
+        link: win::is_link(attrs, data.dwReserved0),
     })
 }

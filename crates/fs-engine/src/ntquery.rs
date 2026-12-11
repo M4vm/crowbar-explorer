@@ -1,16 +1,17 @@
 //! `NtQueryDirectoryFile` backend.
 //!
 //! Opens the folder once with `CreateFileW` and asks the kernel to fill a large,
-//! reused buffer with `FILE_DIRECTORY_INFORMATION` records, so one syscall returns
+//! reused buffer with `FILE_FULL_DIR_INFORMATION` records, so one syscall returns
 //! hundreds or thousands of entries.
 //!
-//! Why `FileDirectoryInformation` and not `FileIdBothDirectoryInformation`: it has
-//! every field `Entry` needs (name, size, attributes, write time) and the smallest
-//! record (64 bytes + name), so more entries fit in each buffer. The Id-Both class
-//! adds a 24-byte 8.3 short name, an EA size and a file ID, none of which we use;
-//! the index (Phase 4) gets file IDs from the MFT instead.
+//! Why `FileFullDirectoryInformation`: it has every field `Entry` needs, and for a
+//! reparse point its `EaSize` field holds the reparse tag, which tells a junction or
+//! symlink (`Entry::link`) from a OneDrive placeholder. That costs 4 bytes per record
+//! over `FileDirectoryInformation` (68 vs 64 + name), which has no tag (phase 1b used
+//! it). `FileIdBothDirectoryInformation` would add a 24-byte 8.3 short name and a file
+//! ID we don't use; the index (Phase 4) gets file IDs from the MFT instead.
 
-use crate::{win, Entry, Lister, BATCH_SIZE};
+use crate::{win, Batcher, ControlFlow, Entry, Lister, Sink};
 use std::ffi::OsString;
 use std::io;
 use std::mem::offset_of;
@@ -18,8 +19,8 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
 use windows::core::PCWSTR;
 use windows::Wdk::Storage::FileSystem::{
-    FileDirectoryInformation, NtQueryDirectoryFile, RtlNtStatusToDosErrorNoTeb,
-    FILE_DIRECTORY_INFORMATION,
+    FileFullDirectoryInformation, NtQueryDirectoryFile, RtlNtStatusToDosErrorNoTeb,
+    FILE_FULL_DIR_INFORMATION,
 };
 use windows::Win32::Foundation::{
     CloseHandle, HANDLE, NTSTATUS, STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE, STATUS_SUCCESS,
@@ -30,7 +31,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::IO::IO_STATUS_BLOCK;
 
-/// Lists with `NtQueryDirectoryFile` + `FileDirectoryInformation` into a buffer of
+/// Lists with `NtQueryDirectoryFile` + `FileFullDirectoryInformation` into a buffer of
 /// a chosen size.
 ///
 /// Like [`crate::FindFirstLister`], a directory symlink or junction counts as a
@@ -71,27 +72,22 @@ impl Lister for NtQueryLister {
         &self.name
     }
 
-    fn list(&self, dir: &Path, sink: &mut dyn FnMut(&[Entry])) -> io::Result<()> {
+    fn list(&self, dir: &Path, sink: &mut Sink<'_>) -> io::Result<()> {
         let mut path = win::verbatim_path(dir)?;
         path.push(0);
         let handle = DirHandle::open(&path)?;
         let mut buf = AlignedBuf::new(self.buffer_size);
         let mut scratch = Vec::new();
-        let mut batch = Vec::with_capacity(BATCH_SIZE);
+        let mut batcher = Batcher::new(sink);
         let mut first = true;
         while let Some(len) = handle.query(&mut buf, first)? {
             first = false;
-            parse_records(buf.bytes(len), &mut scratch, |entry| {
-                batch.push(entry);
-                if batch.len() == BATCH_SIZE {
-                    sink(&batch);
-                    batch.clear();
-                }
-            })?;
+            let flow = parse_records(buf.bytes(len), &mut scratch, |e| batcher.push(e))?;
+            if flow.is_break() {
+                return Ok(());
+            }
         }
-        if !batch.is_empty() {
-            sink(&batch);
-        }
+        batcher.finish();
         Ok(())
     }
 }
@@ -180,7 +176,7 @@ impl DirHandle {
                 &mut iosb,
                 buf.as_mut_ptr(),
                 len,
-                FileDirectoryInformation,
+                FileFullDirectoryInformation,
                 0, // ReturnSingleEntry: no
                 None,
                 0, // RestartScan: no, a fresh handle starts at the beginning
@@ -213,12 +209,13 @@ fn nt_error(status: NTSTATUS) -> io::Error {
     io::Error::from_raw_os_error(code as i32)
 }
 
-type Info = FILE_DIRECTORY_INFORMATION;
+type Info = FILE_FULL_DIR_INFORMATION;
 const NEXT_ENTRY: usize = offset_of!(Info, NextEntryOffset);
 const LAST_WRITE: usize = offset_of!(Info, LastWriteTime);
 const END_OF_FILE: usize = offset_of!(Info, EndOfFile);
 const ATTRIBUTES: usize = offset_of!(Info, FileAttributes);
 const NAME_LENGTH: usize = offset_of!(Info, FileNameLength);
+const EA_SIZE: usize = offset_of!(Info, EaSize);
 const NAME: usize = offset_of!(Info, FileName);
 
 fn read_u32(b: &[u8], at: usize) -> Option<u32> {
@@ -229,16 +226,17 @@ fn read_u64(b: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?))
 }
 
-/// Walks the `FILE_DIRECTORY_INFORMATION` chain in `buf` (only the bytes the
-/// kernel wrote) and calls `push` for each entry except `.` and `..`.
+/// Walks the `FILE_FULL_DIR_INFORMATION` chain in `buf` (only the bytes the
+/// kernel wrote) and calls `push` for each entry except `.` and `..`, stopping
+/// early if `push` returns `Break`.
 ///
 /// Bounds-checked throughout, with no unsafe: a malformed buffer is an
 /// `InvalidData` error, never a read past the end. `scratch` is reused for names.
 fn parse_records(
     buf: &[u8],
     scratch: &mut Vec<u16>,
-    mut push: impl FnMut(Entry),
-) -> io::Result<()> {
+    mut push: impl FnMut(Entry) -> ControlFlow<()>,
+) -> io::Result<ControlFlow<()>> {
     const DOT: u16 = b'.' as u16;
     let bad = || io::Error::new(io::ErrorKind::InvalidData, "malformed directory record");
     let mut offset = 0usize;
@@ -259,16 +257,22 @@ fn parse_records(
             let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
             let size = read_u64(rec, END_OF_FILE).ok_or_else(bad)?;
             let write = read_u64(rec, LAST_WRITE).ok_or_else(bad)?;
-            push(Entry {
+            // For a reparse point, EaSize holds the reparse tag instead.
+            let tag = read_u32(rec, EA_SIZE).ok_or_else(bad)?;
+            let flow = push(Entry {
                 name: OsString::from_wide(scratch),
                 is_dir,
                 size: if is_dir { 0 } else { size },
                 modified: win::filetime_to_system_time(write),
                 hidden: attrs & FILE_ATTRIBUTE_HIDDEN.0 != 0,
+                link: win::is_link(attrs, tag),
             });
+            if flow.is_break() {
+                return Ok(ControlFlow::Break(()));
+            }
         }
         if next == 0 {
-            return Ok(());
+            return Ok(ControlFlow::Continue(()));
         }
         offset = offset.checked_add(next).ok_or_else(bad)?;
     }
@@ -312,7 +316,12 @@ mod tests {
             ("dir", 0x10, 4096),
         ]);
         let mut got = Vec::new();
-        parse_records(&buf, &mut Vec::new(), |e| got.push(e)).unwrap();
+        let flow = parse_records(&buf, &mut Vec::new(), |e| {
+            got.push(e);
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert!(flow.is_continue());
         assert_eq!(got.len(), 2);
         assert_eq!(
             (got[0].name.as_os_str(), got[0].size, got[0].is_dir),
@@ -326,18 +335,53 @@ mod tests {
     }
 
     #[test]
+    fn reparse_tag_marks_links_and_break_stops() {
+        const REPARSE_DIR: u32 = 0x410;
+        let mut junction = record("junction", REPARSE_DIR, 0, 0);
+        junction[EA_SIZE..EA_SIZE + 4].copy_from_slice(&0xA000_0003u32.to_le_bytes());
+        let mut cloud = record("OneDrive", REPARSE_DIR, 0, 0);
+        cloud[EA_SIZE..EA_SIZE + 4].copy_from_slice(&0x9000_001Au32.to_le_bytes());
+        let first_len = junction.len() as u32;
+        junction[NEXT_ENTRY..NEXT_ENTRY + 4].copy_from_slice(&first_len.to_le_bytes());
+        let buf = [junction, cloud].concat();
+
+        let mut got = Vec::new();
+        let flow = parse_records(&buf, &mut Vec::new(), |e| {
+            got.push(e);
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert!(flow.is_continue());
+        assert_eq!(
+            got.iter().map(|e| e.link).collect::<Vec<_>>(),
+            [true, false]
+        );
+
+        // Break after the first entry: the second is never parsed.
+        let mut seen = 0;
+        let flow = parse_records(&buf, &mut Vec::new(), |_| {
+            seen += 1;
+            ControlFlow::Break(())
+        })
+        .unwrap();
+        assert!(flow.is_break());
+        assert_eq!(seen, 1);
+    }
+
+    #[test]
     fn malformed_buffers_are_errors_not_panics() {
         let good = chain(&[("a.txt", 0x20, 1), ("b.txt", 0x20, 2)]);
         let first = record("a.txt", 0x20, 1, 0).len();
         // Truncated inside the 1st header, the 1st name, the 2nd header, the 2nd name.
         // (Trailing padding after the last record is not part of any record.)
         for cut in [10, NAME + 3, first + 10, first + NAME + 3] {
-            let err = parse_records(&good[..cut], &mut Vec::new(), |_| {}).unwrap_err();
+            let err = parse_records(&good[..cut], &mut Vec::new(), |_| ControlFlow::Continue(()))
+                .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData, "cut at {cut}");
         }
         // NextEntryOffset pointing past the end.
         let bad = record("x", 0x20, 0, 10_000);
-        assert!(parse_records(&bad, &mut Vec::new(), |_| {}).is_err());
+        assert!(parse_records(&bad, &mut Vec::new(), |_| ControlFlow::Continue(())).is_err());
     }
 
     #[test]

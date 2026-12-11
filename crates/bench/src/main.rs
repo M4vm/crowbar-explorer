@@ -1,21 +1,27 @@
-//! Listing benchmark.
+//! Listing and folder-size benchmarks.
 //!
 //! Usage:
 //!   crowbar-bench <folder> [--runs N]           compare every backend on <folder>
+//!   crowbar-bench --walk <folder> [--runs N]    folder_size on 1, 2, 4, 8, all threads
 //!   crowbar-bench --make-fixture <folder> <N>   create N empty files to test with
 //!
 //! Reports time to first batch (what the user feels) and total time, per backend.
 //! Run each folder twice: the first pass is "cold-ish", later ones hit the OS cache.
 
-use crowbar_fs_engine::{listers, Lister};
+use crowbar_fs_engine::{default_lister, folder_size, listers, ControlFlow, Lister};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("--make-fixture") => make_fixture(&args[1..]),
+        Some("--walk") => match args.get(1) {
+            Some(folder) => walk(Path::new(folder), parse_runs(&args[2..]).unwrap_or(3)),
+            None => Err(usage()),
+        },
         Some(folder) if !folder.starts_with("--") => {
             let runs = parse_runs(&args[1..]).unwrap_or(5);
             run(Path::new(folder), runs)
@@ -32,7 +38,8 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> String {
-    "usage:\n  crowbar-bench <folder> [--runs N]\n  crowbar-bench --make-fixture <folder> <count>"
+    "usage:\n  crowbar-bench <folder> [--runs N]\n  crowbar-bench --walk <folder> [--runs N]\n  \
+     crowbar-bench --make-fixture <folder> <count>"
         .into()
 }
 
@@ -55,6 +62,7 @@ fn measure(lister: &dyn Lister, dir: &Path) -> Result<Sample, String> {
         .list(dir, &mut |batch| {
             first.get_or_insert_with(|| start.elapsed());
             entries += batch.len();
+            ControlFlow::Continue(())
         })
         .map_err(|e| format!("{}: {e}", lister.name()))?;
     let total = start.elapsed();
@@ -102,6 +110,69 @@ fn run(dir: &Path, runs: usize) -> Result<(), String> {
         );
     }
     println!("\n(medians; times include building Entry values)");
+    Ok(())
+}
+
+/// Times `folder_size` on thread pools of growing size. One untimed warm-up walk
+/// first, so every pool sees the same (warm) cache.
+fn walk(dir: &Path, runs: usize) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err(format!("not a folder: {}", dir.display()));
+    }
+    let runs = runs.max(1);
+    let lister = default_lister();
+    let never = AtomicBool::new(false);
+    let all = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut counts: Vec<usize> = [1, 2, 4, 8, all]
+        .into_iter()
+        .filter(|&n| n <= all)
+        .collect();
+    counts.dedup();
+
+    let warm = folder_size(lister.as_ref(), dir, &never).map_err(|e| e.to_string())?;
+    println!(
+        "folder: {}   lister: {}   runs per thread count: {runs}",
+        dir.display(),
+        lister.name()
+    );
+    println!(
+        "tree: {} files, {} folders, {:.2} GB, {} folders unreadable\n",
+        warm.files,
+        warm.dirs,
+        warm.bytes as f64 / 1e9,
+        warm.errors
+    );
+    println!(
+        "{:>8} {:>12} {:>14} {:>9}",
+        "threads", "time", "files/s", "speed-up"
+    );
+    let mut base: Option<Duration> = None;
+    for n in counts {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .build()
+            .map_err(|e| e.to_string())?;
+        let mut times = Vec::with_capacity(runs);
+        let mut files = 0;
+        for _ in 0..runs {
+            let start = Instant::now();
+            let size = pool
+                .install(|| folder_size(lister.as_ref(), dir, &never))
+                .map_err(|e| e.to_string())?;
+            times.push(start.elapsed());
+            files = size.files;
+        }
+        let t = median(times);
+        let base = *base.get_or_insert(t);
+        println!(
+            "{:>8} {:>9.1} ms {:>14.0} {:>8.2}x",
+            n,
+            t.as_secs_f64() * 1e3,
+            files as f64 / t.as_secs_f64().max(1e-9),
+            base.as_secs_f64() / t.as_secs_f64().max(1e-9)
+        );
+    }
+    println!("\n(medians; warm cache)");
     Ok(())
 }
 

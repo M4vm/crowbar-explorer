@@ -6,7 +6,8 @@
 //! Backends:
 //! - [`StdLister`]: portable baseline using `std::fs::read_dir`. Done.
 //! - [`FindFirstLister`] (Windows): `FindFirstFileExW` + `FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`.
-//! - `NtQueryLister`: `NtQueryDirectoryFile` with a 64 KB+ buffer. Phase 1 TODO.
+//! - [`NtQueryLister`] (Windows): `NtQueryDirectoryFile` + `FileDirectoryInformation`
+//!   into a buffer of a chosen size.
 
 use std::ffi::OsString;
 use std::io;
@@ -16,10 +17,14 @@ use std::time::SystemTime;
 #[cfg(windows)]
 mod find_first;
 #[cfg(windows)]
+mod ntquery;
+#[cfg(windows)]
 mod win;
 
 #[cfg(windows)]
 pub use find_first::FindFirstLister;
+#[cfg(windows)]
+pub use ntquery::NtQueryLister;
 
 /// One directory entry, with all the metadata the details view needs.
 ///
@@ -38,7 +43,7 @@ pub struct Entry {
 /// A directory listing backend.
 pub trait Lister {
     /// Short name used in benchmark output.
-    fn name(&self) -> &'static str;
+    fn name(&self) -> &str;
 
     /// List `dir`, calling `sink` with batches of entries as they arrive.
     ///
@@ -61,7 +66,7 @@ pub const BATCH_SIZE: usize = 512;
 pub struct StdLister;
 
 impl Lister for StdLister {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "std::fs::read_dir"
     }
 
@@ -109,6 +114,12 @@ pub fn listers() -> Vec<Box<dyn Lister>> {
         Box::new(StdLister),
         #[cfg(windows)]
         Box::new(FindFirstLister),
+        #[cfg(windows)]
+        Box::new(NtQueryLister::new(64 * 1024)),
+        #[cfg(windows)]
+        Box::new(NtQueryLister::new(256 * 1024)),
+        #[cfg(windows)]
+        Box::new(NtQueryLister::new(1024 * 1024)),
     ]
 }
 
@@ -177,6 +188,25 @@ mod tests {
             assert_eq!(got[0].size, 3);
         }
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The smallest buffer forces many syscalls per listing, with records split
+    /// across them; the result must still match the reference exactly.
+    #[cfg(windows)]
+    #[test]
+    fn small_ntquery_buffer_matches_std() {
+        let dir = temp_dir("smallbuf");
+        for i in 0..800 {
+            fs::write(dir.join(format!("{i:04}-{}", "n".repeat(i % 200))), b"ab").unwrap();
+        }
+        let sorted = |l: &dyn Lister| {
+            let mut v = l.list_all(&dir).unwrap();
+            v.sort_by(|a, b| a.name.cmp(&b.name));
+            v
+        };
+        let small = NtQueryLister::new(NtQueryLister::MIN_BUFFER);
+        assert_eq!(sorted(&small), sorted(&StdLister));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(windows)]

@@ -3,6 +3,7 @@
 
 use crate::folder::{FolderModel, LoadState};
 use crate::nav::History;
+use crate::perf::{BenchStep, FrameTimes, ScrollBench, Summary};
 use crate::selection::{Mods, Selection, TypeAhead};
 use crate::sort::{SortKey, SortWorker};
 use crate::ui;
@@ -30,6 +31,13 @@ pub struct CrowbarApp {
     scroll: Scroll,
     /// The table's viewport as last drawn.
     viewport: Option<ui::table::Viewport>,
+    times: FrameTimes,
+    /// Our own logic + ui time for the last frame, in ms.
+    last_app_ms: Option<f32>,
+    /// F12 frame-time overlay.
+    overlay: bool,
+    /// `--scroll-bench`: scroll the folder, print frame times, quit.
+    bench: Option<ScrollBench>,
 }
 
 impl CrowbarApp {
@@ -37,6 +45,7 @@ impl CrowbarApp {
         cc: &eframe::CreationContext<'_>,
         start: PathBuf,
         ui_font: Option<Vec<u8>>,
+        scroll_bench: bool,
     ) -> std::io::Result<Self> {
         install_fonts(&cc.egui_ctx, ui_font);
         let lister: Arc<dyn Lister> = Arc::from(default_lister());
@@ -55,6 +64,10 @@ impl CrowbarApp {
             page_rows: 1,
             scroll: Scroll::Top,
             viewport: None,
+            times: FrameTimes::new(),
+            last_app_ms: None,
+            overlay: false,
+            bench: scroll_bench.then(ScrollBench::new),
         })
     }
 
@@ -118,6 +131,9 @@ impl CrowbarApp {
             Some(NavCommand::Forward)
         } else if pressed(ui, Modifiers::ALT, Key::ArrowUp) {
             Some(NavCommand::Up)
+        } else if pressed(ui, Modifiers::NONE, Key::F12) {
+            self.overlay = !self.overlay;
+            None
         } else if pressed(ui, Modifiers::NONE, Key::F5) {
             Some(NavCommand::Refresh)
         } else if pressed(ui, Modifiers::NONE, Key::Enter) {
@@ -195,7 +211,9 @@ impl CrowbarApp {
 }
 
 impl eframe::App for CrowbarApp {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let previous_frame = frame.info().cpu_usage;
+        self.times.begin(previous_frame);
         self.folder.poll();
         if let Some(result) = self.sort.try_result() {
             self.folder.apply_sort(result);
@@ -206,6 +224,7 @@ impl eframe::App for CrowbarApp {
         } else if let Some(due) = self.folder.sort_due_in(now) {
             ctx.request_repaint_after(due);
         }
+        self.bench_step(ctx, previous_frame);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -256,6 +275,69 @@ impl eframe::App for CrowbarApp {
         if let Some(command) = command {
             self.run(&ctx, command);
         }
+        if self.overlay {
+            self.show_overlay(&ctx);
+        }
+        self.last_app_ms = self.times.end().map(|d| d.as_secs_f32() * 1e3);
+    }
+}
+
+impl CrowbarApp {
+    /// One frame of `--scroll-bench`.
+    fn bench_step(&mut self, ctx: &egui::Context, previous_frame: Option<f32>) {
+        let Some(bench) = &mut self.bench else {
+            return;
+        };
+        if let LoadState::Failed(err) = self.folder.state() {
+            eprintln!("scroll-bench: cannot list the folder: {err}");
+            self.bench = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        let ready = *self.folder.state() == LoadState::Done
+            && self.folder.fully_sorted()
+            && self.viewport.is_some();
+        let (rows, page) = (self.folder.len(), self.page_rows);
+        match bench.step(
+            ready,
+            rows,
+            page,
+            previous_frame.map(|s| s * 1e3),
+            self.last_app_ms,
+        ) {
+            BenchStep::Wait => {}
+            BenchStep::ScrollTo(row) => self.scroll = Scroll::Row(row),
+            BenchStep::Done => {
+                println!("{}", bench.report(rows, page));
+                self.bench = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        // Draw continuously while benchmarking.
+        ctx.request_repaint();
+    }
+
+    /// F12: frame times over the last frames drawn (the UI only redraws when
+    /// something changes, so idle time is not counted).
+    fn show_overlay(&self, ctx: &egui::Context) {
+        let line = |name: &str, s: Option<Summary>| match s {
+            Some(s) => format!(
+                "{name}  p50 {:.2}  p99 {:.2}  max {:.2} ms",
+                s.p50, s.p99, s.max
+            ),
+            None => format!("{name}  -"),
+        };
+        egui::Area::new(egui::Id::unique("perf-overlay"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, [-12.0, -36.0])
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.style_mut().override_text_style = Some(TextStyle::Monospace);
+                    ui.label(format!("last {} frames (F12)", FrameTimes::WINDOW));
+                    ui.label(line("frame", self.times.frame.summary()));
+                    ui.label(line("app  ", self.times.app.summary()));
+                });
+            });
     }
 }
 

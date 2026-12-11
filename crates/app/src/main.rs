@@ -1,6 +1,10 @@
 //! Crowbar Explorer: a GPU-rendered file explorer.
 //!
-//! Usage: `crowbar [folder] [--no-vsync]`
+//! Usage: `crowbar [folder] [--no-vsync] [--scroll-bench]`
+//!
+//! `--scroll-bench` lists and sorts the folder, scrolls it from top to bottom
+//! one page per frame in a fixed-size window, prints frame-time percentiles and
+//! exits. Use it with `--no-vsync` so frames are not paced by the display.
 //!
 //! The UI thread only reads snapshots and channels; every filesystem call runs on
 //! an engine thread (`crates/app/clippy.toml` enforces this).
@@ -9,6 +13,7 @@ mod app;
 mod folder;
 mod format;
 mod nav;
+mod perf;
 mod selection;
 mod sort;
 mod ui;
@@ -21,17 +26,18 @@ use std::path::PathBuf;
 struct Args {
     start: PathBuf,
     no_vsync: bool,
+    scroll_bench: bool,
 }
 
 fn main() -> anyhow::Result<()> {
     let args = parse_args(std::env::args_os().skip(1))?;
     let ui_font = load_ui_font();
     let options = native_options(&args);
-    let start = args.start;
+    let (start, bench) = (args.start, args.scroll_bench);
     eframe::run_native(
         "Crowbar Explorer",
         options,
-        Box::new(move |cc| Ok(Box::new(app::CrowbarApp::new(cc, start, ui_font)?))),
+        Box::new(move |cc| Ok(Box::new(app::CrowbarApp::new(cc, start, ui_font, bench)?))),
     )
     .map_err(|e| anyhow::anyhow!("cannot open the window: {e}"))
 }
@@ -39,10 +45,14 @@ fn main() -> anyhow::Result<()> {
 fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
     let mut start = None;
     let mut no_vsync = false;
+    let mut scroll_bench = false;
     for arg in args {
         match arg.to_str() {
             Some("--no-vsync") => no_vsync = true,
-            Some("--help" | "-h") => bail!("usage: crowbar [folder] [--no-vsync]"),
+            Some("--scroll-bench") => scroll_bench = true,
+            Some("--help" | "-h") => {
+                bail!("usage: crowbar [folder] [--no-vsync] [--scroll-bench]")
+            }
             Some(flag) if flag.starts_with("--") => bail!("unknown option {flag}"),
             _ if start.is_none() => start = Some(PathBuf::from(arg)),
             _ => bail!("only one folder can be given"),
@@ -58,14 +68,23 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
     // String-only on Windows (GetFullPathNameW): no disk access.
     let start =
         std::path::absolute(&start).with_context(|| format!("bad path {}", start.display()))?;
-    Ok(Args { start, no_vsync })
+    Ok(Args {
+        start,
+        no_vsync,
+        scroll_bench,
+    })
 }
 
 fn native_options(args: &Args) -> eframe::NativeOptions {
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Crowbar Explorer")
-            .with_inner_size([1100.0, 720.0])
+            // The benchmark uses a fixed size so runs are comparable.
+            .with_inner_size(if args.scroll_bench {
+                [1280.0, 800.0]
+            } else {
+                [1100.0, 720.0]
+            })
             .with_min_inner_size([480.0, 320.0]),
         ..Default::default()
     };
@@ -111,6 +130,8 @@ mod tests {
     fn args() {
         let a = parse(&["some/dir", "--no-vsync"]).unwrap();
         assert!(a.no_vsync);
+        assert!(!a.scroll_bench);
+        assert!(parse(&["--scroll-bench", "x"]).unwrap().scroll_bench);
         assert!(a.start.is_absolute());
         assert!(a.start.ends_with("some/dir") || a.start.ends_with(r"some\dir"));
         assert!(parse(&["--bogus"]).is_err());

@@ -40,7 +40,7 @@ After v1: v1.1 GPU fuzzy search, command palette, instant folder sizes, saved se
 v1.2 copy queue, "who's locking this file?" (Restart Manager), batch rename, archives as
 folders · v1.3 tabs + split panes, GPU semantic search.
 
-**Current phase: 2.** Update this line when a phase is done. (Phase 1 results: docs/BENCHMARKS.md.)
+**Current phase: 3.** Update this line when a phase is done. (Phase 1 and 2 results: docs/BENCHMARKS.md.)
 
 ## Commands
 

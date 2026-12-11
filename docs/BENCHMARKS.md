@@ -20,6 +20,8 @@ fallback and `std::fs::read_dir` as the portable baseline.
 | RAM | 16 GB |
 | OS | Windows 11, build 26200 |
 | Disks | C: SSD (NTFS), E: HDD (NTFS, holds the fixture) |
+| GPU | NVIDIA GeForce GTX 1660 SUPER, DirectX 12 (wgpu) |
+| Display | 1920×1080 at 143 Hz, 132% scaling |
 | Build | `cargo build --release` (thin LTO, codegen-units 1), rustc 1.100.1 |
 
 All runs are warm-cache: the OS already had the folder metadata in memory, so these
@@ -119,8 +121,60 @@ Notes:
   `C:\Windows` looks bigger than it is on disk because WinSxS hard-links many files.
 - No folder was unreadable in either tree on this machine.
 
+## Scrolling the details view (2e)
+
+**Goal met: frame time p99 is 2.4–2.7 ms against a 7 ms budget (144 Hz)**, scrolling
+100,000 rows in the worst case.
+
+`crowbar <folder> --scroll-bench --no-vsync` waits until the folder is listed and
+sorted, warms up for 30 frames, then scrolls from the first row to the last **one
+full page per frame** (23 rows in the fixed 1280×800 window). Every visible row is
+new in every frame, so nothing is reused from the frame before: no cached text
+layout, no cached date strings. Real scrolling moves a few rows per frame and is
+cheaper. Two numbers per frame:
+
+- **frame**: eframe's `cpu_usage`, the whole frame on the CPU: our UI code, egui
+  tessellation and wgpu rendering and submit, minus the vsync wait.
+- **app**: our own `logic` + `ui` only (polling channels, building the visible rows).
+
+### `fixtures\100k`: 100,000 rows, vsync off, 6 runs of 4,349 frames
+
+| | p50 | p95 | p99 | max |
+|---|---|---|---|---|
+| frame | 1.66–1.69 ms | 1.98–2.30 ms | **2.38–2.70 ms** | 6.85–7.97 ms |
+| app | 0.74–0.75 ms | 0.88–1.09 ms | 1.16–1.28 ms | 5.90–6.83 ms |
+
+Each run took 9.6–10.0 s, about 2.2 ms per frame of wall time (≈450 frames/s).
+
+### Other runs (1 run each)
+
+| Run | frame p50 | frame p99 | frame max | app p99 |
+|---|---|---|---|---|
+| `C:\Windows\System32` (5,140 rows, 225 frames), vsync off | 1.99 ms | 2.90 ms | 3.65 ms | 1.51 ms |
+| `fixtures\100k`, **vsync on** | 1.90 ms | 3.63 ms | 10.94 ms | 1.54 ms |
+
+With vsync on, the run took 30.3 s for 4,349 frames, 6.97 ms per frame: the display's
+143 Hz paces it and no frame was dropped for lack of CPU time. Frame times are a little
+higher with vsync on (p99 3.6 vs 2.4 ms), likely because the CPU idles between frames
+and clocks down.
+
+### Notes
+
+- **Our code is under half of each frame.** App p50 is 0.75 ms of a 1.7 ms frame; the
+  rest is egui tessellation and wgpu. There is no need to optimize the row building yet.
+- **System32 costs more per frame than the fixture** (p99 2.9 vs 2.4 ms) because its
+  rows have different names, types and sizes in every row, so more distinct glyph runs.
+- **One slow frame per 100k run, always frame 2,494** (rows ≈57,400), about 6 ms of it
+  in our code. It is deterministic, not noise. egui's per-widget memory stays at 4–6
+  entries, so it is not that. A container doubling is the likely cause (2,494 × 23
+  rows × 2 ≈ 114,700, just past 7/8 of 131,072), but which container is not known
+  yet. See the open questions.
+
 ## Open questions
 
+- **The slow frame at row ≈57,400 in the scroll benchmark** (see above): find what
+  grows with the number of distinct rows drawn. If it is per-row state that is never
+  freed, it also grows memory while browsing.
 - **First batch on big real folders.** `std` delivers its first 512 entries 2 ms
   sooner on WinSxS (4.5 vs 6.5 ms), consistently, because it does not ask for a large
   first fetch. A small first query followed by 64 KB ones could give both.
@@ -139,4 +193,8 @@ cargo run --release -p crowbar-bench -- --make-fixture fixtures\100k 100000
 cargo run --release -p crowbar-bench -- fixtures\100k --runs 21
 cargo run --release -p crowbar-bench -- C:\Windows\System32 --runs 21
 cargo run --release -p crowbar-bench -- --walk "C:\Program Files" --runs 5
+cargo run --release -p crowbar-app -- fixtures\100k --scroll-bench --no-vsync
+cargo run --release -p crowbar-app -- C:\Windows\System32 --scroll-bench --no-vsync
 ```
+
+In the app, F12 shows the same two numbers for the last 300 frames drawn.

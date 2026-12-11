@@ -1,0 +1,97 @@
+# Crowbar Explorer: plan
+
+## Goal
+
+A Windows file explorer that feels instant: folders open in milliseconds, search across
+every drive is immediate, and the UI never stutters, even with 500k files in one folder.
+
+## Where the speed comes from
+
+| Technique | What it gives |
+|---|---|
+| `NtQueryDirectoryFile` / `FindFirstFileExW` with large buffers | Hundreds of entries per syscall, no per-file metadata calls |
+| Streaming results in batches | First rows on screen within milliseconds |
+| Parallel work-stealing walker | Fast recursive folder sizes |
+| MFT read via `FSCTL_ENUM_USN_DATA` | Index millions of files in seconds (needs admin) |
+| USN change journal | Keep the index current without rescanning |
+| IoRing (Win 11) / IOCP | Batched async reads for previews and hashing |
+| Cached listings validated by the USN journal | Instant back-navigation |
+
+## Where the GPU helps
+
+- **Rendering** (wgpu on DirectX 12): virtualized list, cost independent of file count.
+- **Thumbnails**: GPU image decode and downscale, video frames via Media Foundation,
+  BC7-compressed texture cache.
+- **Search (after v1)**: fuzzy scoring of millions of names per keystroke in a compute
+  shader; semantic search with a local embedding model for contents and images.
+- **Not** for loading files or building the index: those are disk- and syscall-bound.
+
+## Architecture
+
+```
+            +------------------------------+
+            |  app (GPU UI thread)         |  wgpu + egui, reads snapshots only
+            +------------------------------+
+               ^ listings    ^ textures     ^ search hits (named pipe)
+   +-------------+   +-------------+   +------------------------------+
+   | fs-engine   |   | thumbs      |   | helper (elevated service)    |
+   | listing,    |   | GPU decode, |   |  index: MFT + USN journal    |
+   | watching,   |   | BC7 cache   |   |  fallback: "Run as admin"    |
+   | file ops    |   |             |   |                              |
+   +-------------+   +-------------+   +------------------------------+
+               \           |              /
+                +----------------------+
+                |  NTFS volume (disk)  |
+                +----------------------+
+```
+
+The helper keeps the main window unelevated, so drag and drop from other apps keeps
+working (Windows blocks drag and drop from normal apps into elevated windows).
+
+## Roadmap (estimate)
+
+| Phase | Weeks | Content |
+|---|---|---|
+| 1 Listing benchmark | 1–2 | Compare listing APIs on 100k files, pick the fastest |
+| 2 GPU UI | 3–4 | Window, virtualized list, streamed loading, sorting |
+| 3 File operations | 5–6 | Recycle Bin, drag and drop, context menus (COM, often runs over) |
+| 4 Index + search | 7–9 | MFT index, elevated helper, admin mode, live search |
+| 5 GPU thumbnails | 10–12 | GPU decode, BC7 cache, preview pane |
+
+After v1, in order:
+
+- **v1.1 search wins**: GPU fuzzy name search, command palette (Ctrl+P), instant folder
+  sizes, saved searches as folders
+- **v1.2 file handling**: better copy queue (pause/resume/verify), "who's locking this
+  file?" (Restart Manager API), batch rename with regex, archives as folders
+- **v1.3**: tabs + split panes, GPU semantic search
+
+## UI
+
+Default layout "Familiar+" (Windows 10, modernized): tabs in the title bar, slim
+Home/Share/View command bar, breadcrumb address bar with per-segment dropdowns,
+instant search with grouped results, nav pane (Quick access, drives with usage bars,
+Saved searches, Recent changes), details view with folder-size bars, preview pane,
+copy queue docked at the bottom, status bar with index status.
+
+Dual-pane mode (F3): two tabbed panes, F5 copy / F6 move to the other pane, expanded
+copy queue, F-key bar.
+
+Follows Windows light/dark mode and accent colour. Segoe UI. Smooth Ctrl+scroll
+thumbnail zoom.
+
+## Pitfalls to remember
+
+- MFT access needs admin: the helper service handles it.
+- Network drives and OneDrive placeholders: timeouts everywhere; never read cloud-only
+  files.
+- Long paths and Unicode: `\\?\` prefixes, keep paths as UTF-16 internally.
+- Shell integration (icons, context menus, "Open with") is COM-heavy and takes longer
+  than the fast parts.
+
+## Name
+
+Working name **Crowbar Explorer**. `crowbar` on crates.io is taken (AWS credentials tool),
+and a Half-Life modding tool is also called Crowbar, so use the full name and
+`crowbar-explorer` for packages. Run a trademark search (EUIPO, USPTO) before a public
+release.

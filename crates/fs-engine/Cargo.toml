@@ -1,0 +1,12 @@
+[package]
+name = "crowbar-fs-engine"
+description = "Directory listing, watching and file operations for Crowbar Explorer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Phase 1 adds here, for example:
+# [target.'cfg(windows)'.dependencies]
+# windows = { version = "...", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }

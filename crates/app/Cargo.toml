@@ -1,0 +1,15 @@
+[package]
+name = "crowbar-app"
+description = "Crowbar Explorer GPU UI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "crowbar"
+path = "src/main.rs"
+
+[dependencies]
+crowbar-fs-engine.workspace = true
+# Phase 2 adds: eframe/egui (wgpu backend), crossbeam-channel or flume

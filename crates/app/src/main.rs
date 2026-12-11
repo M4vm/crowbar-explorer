@@ -1,28 +1,116 @@
-//! Crowbar Explorer UI. Placeholder until Phase 2.
+//! Crowbar Explorer: a GPU-rendered file explorer.
 //!
-//! For now it lists a folder in the terminal through the engine, so the
-//! app -> engine wiring exists from day one. Phase 2 replaces this with a
-//! wgpu/egui window that receives entries over a channel.
+//! Usage: `crowbar [folder] [--no-vsync]`
+//!
+//! The UI thread only reads snapshots and channels; every filesystem call runs on
+//! an engine thread (`crates/app/clippy.toml` enforces this).
 
-use crowbar_fs_engine::{Lister, StdLister};
+mod app;
+mod folder;
+mod format;
+mod ui;
+
+use anyhow::{bail, Context as _};
+use eframe::egui_wgpu::wgpu;
+use std::ffi::OsString;
 use std::path::PathBuf;
 
-fn main() {
-    let dir = std::env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    match StdLister.list_all(&dir) {
-        Ok(mut entries) => {
-            entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
-            for e in entries.iter().take(50) {
-                let kind = if e.is_dir { "<DIR>" } else { "" };
-                println!("{:>6} {:>12} {}", kind, e.size, e.name.to_string_lossy());
-            }
-            if entries.len() > 50 {
-                println!("... and {} more", entries.len() - 50);
-            }
+struct Args {
+    start: PathBuf,
+    no_vsync: bool,
+}
+
+fn main() -> anyhow::Result<()> {
+    let args = parse_args(std::env::args_os().skip(1))?;
+    let ui_font = load_ui_font();
+    let options = native_options(&args);
+    let start = args.start;
+    eframe::run_native(
+        "Crowbar Explorer",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::CrowbarApp::new(cc, start, ui_font)))),
+    )
+    .map_err(|e| anyhow::anyhow!("cannot open the window: {e}"))
+}
+
+fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
+    let mut start = None;
+    let mut no_vsync = false;
+    for arg in args {
+        match arg.to_str() {
+            Some("--no-vsync") => no_vsync = true,
+            Some("--help" | "-h") => bail!("usage: crowbar [folder] [--no-vsync]"),
+            Some(flag) if flag.starts_with("--") => bail!("unknown option {flag}"),
+            _ if start.is_none() => start = Some(PathBuf::from(arg)),
+            _ => bail!("only one folder can be given"),
         }
-        Err(e) => eprintln!("cannot list {}: {e}", dir.display()),
+    }
+    let start = match start {
+        Some(path) => path,
+        None => std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+            .context("no folder given and no home folder known")?,
+    };
+    // String-only on Windows (GetFullPathNameW): no disk access.
+    let start =
+        std::path::absolute(&start).with_context(|| format!("bad path {}", start.display()))?;
+    Ok(Args { start, no_vsync })
+}
+
+fn native_options(args: &Args) -> eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Crowbar Explorer")
+            .with_inner_size([1100.0, 720.0])
+            .with_min_inner_size([480.0, 320.0]),
+        ..Default::default()
+    };
+    options.wgpu_options.surface.present_mode = if args.no_vsync {
+        wgpu::PresentMode::AutoNoVsync
+    } else {
+        wgpu::PresentMode::AutoVsync
+    };
+    // DirectX 12 on Windows (WGPU_BACKEND=vulkan etc. still overrides it).
+    #[cfg(windows)]
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        setup.instance_descriptor.backends =
+            wgpu::Backends::from_env().unwrap_or(wgpu::Backends::DX12);
+    }
+    options
+}
+
+/// Reads Segoe UI from the Windows fonts folder (not bundled: it is a system font).
+///
+/// The one filesystem read in this crate: it runs once in `main`, before the
+/// event loop and the first frame, so it never stalls a frame.
+#[cfg(windows)]
+#[allow(clippy::disallowed_methods)]
+fn load_ui_font() -> Option<Vec<u8>> {
+    let windir = std::env::var_os("WINDIR")?;
+    std::fs::read(PathBuf::from(windir).join("Fonts").join("segoeui.ttf")).ok()
+}
+
+#[cfg(not(windows))]
+fn load_ui_font() -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> anyhow::Result<Args> {
+        parse_args(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn args() {
+        let a = parse(&["some/dir", "--no-vsync"]).unwrap();
+        assert!(a.no_vsync);
+        assert!(a.start.is_absolute());
+        assert!(a.start.ends_with("some/dir") || a.start.ends_with(r"some\dir"));
+        assert!(parse(&["--bogus"]).is_err());
+        assert!(parse(&["a", "b"]).is_err());
     }
 }

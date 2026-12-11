@@ -1,7 +1,8 @@
 //! Listing on a background thread, streamed to the UI over a channel.
 //!
 //! The UI thread calls [`list_in_background`], keeps the returned [`Listing`],
-//! and drains [`Listing::events`] once per frame with `try_recv`. Navigating away
+//! and drains [`Listing::events`] with `try_recv` when the `notify` callback has
+//! woken it (for egui: `ctx.request_repaint()`). Navigating away
 //! is just dropping the `Listing`: the backend stops at its next batch.
 
 use crate::{ControlFlow, Entry, Lister};
@@ -55,9 +56,16 @@ impl Drop for Listing {
 
 /// Lists `dir` with `lister` on a new thread and streams the results.
 ///
+/// `notify` runs on the listing thread right after each message is sent, so the UI
+/// can sleep until there is something to read. Keep it cheap and non-blocking.
+///
 /// Errors only if the thread cannot be spawned; listing errors arrive as
 /// [`ListEvent::Done`]`(Err(..))`.
-pub fn list_in_background(lister: Arc<dyn Lister>, dir: PathBuf) -> io::Result<Listing> {
+pub fn list_in_background(
+    lister: Arc<dyn Lister>,
+    dir: PathBuf,
+    notify: impl Fn() + Send + 'static,
+) -> io::Result<Listing> {
     // Unbounded: the UI keeps every entry anyway, so a bound would only make the
     // backend wait on the UI. Memory is bounded by the folder size.
     let (tx, rx) = crossbeam_channel::unbounded();
@@ -65,11 +73,17 @@ pub fn list_in_background(lister: Arc<dyn Lister>, dir: PathBuf) -> io::Result<L
     let flag = Arc::clone(&cancel);
     thread::Builder::new()
         .name("crowbar-list".into())
-        .spawn(move || run(lister.as_ref(), &dir, &tx, &flag))?;
+        .spawn(move || run(lister.as_ref(), &dir, &tx, &flag, &notify))?;
     Ok(Listing { events: rx, cancel })
 }
 
-fn run(lister: &dyn Lister, dir: &Path, tx: &Sender<ListEvent>, cancel: &AtomicBool) {
+fn run(
+    lister: &dyn Lister,
+    dir: &Path,
+    tx: &Sender<ListEvent>,
+    cancel: &AtomicBool,
+    notify: &dyn Fn(),
+) {
     // Relaxed is enough: the flag carries no data, it only says "stop".
     let cancelled = || cancel.load(Ordering::Relaxed);
     if cancelled() {
@@ -78,13 +92,13 @@ fn run(lister: &dyn Lister, dir: &Path, tx: &Sender<ListEvent>, cancel: &AtomicB
     let result = lister.list(dir, &mut |batch| {
         // A send error means the Listing (and its receiver) is gone: stop too.
         if cancelled() || tx.send(ListEvent::Batch(batch)).is_err() {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
+            return ControlFlow::Break(());
         }
+        notify();
+        ControlFlow::Continue(())
     });
-    if !cancelled() {
-        let _ = tx.send(ListEvent::Done(result));
+    if !cancelled() && tx.send(ListEvent::Done(result)).is_ok() {
+        notify();
     }
 }
 
@@ -93,6 +107,7 @@ mod tests {
     use super::*;
     use crate::{default_lister, Sink};
     use crossbeam_channel::RecvTimeoutError;
+    use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
 
     const TIMEOUT: Duration = Duration::from_secs(5);
@@ -144,8 +159,15 @@ mod tests {
         for i in 0..1500 {
             std::fs::write(dir.join(format!("f{i}")), b"").unwrap();
         }
-        let listing = list_in_background(Arc::from(default_lister()), dir.clone()).unwrap();
+        let wakeups = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&wakeups);
+        let listing = list_in_background(Arc::from(default_lister()), dir.clone(), move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        })
+        .unwrap();
         let events = drain_until_disconnected(listing.events());
+        // One wake-up per message, the last one after Done.
+        assert_eq!(wakeups.load(Ordering::Relaxed), events.len());
         let (last, batches) = events.split_last().unwrap();
         assert!(matches!(last, ListEvent::Done(Ok(()))), "{last:?}");
         let total: usize = batches
@@ -162,7 +184,7 @@ mod tests {
     #[test]
     fn errors_arrive_as_done() {
         let dir = std::env::temp_dir().join("crowbar-stream-does-not-exist");
-        let listing = list_in_background(Arc::from(default_lister()), dir).unwrap();
+        let listing = list_in_background(Arc::from(default_lister()), dir, || {}).unwrap();
         let events = drain_until_disconnected(listing.events());
         assert!(
             matches!(events.as_slice(), [ListEvent::Done(Err(_))]),
@@ -172,7 +194,7 @@ mod tests {
 
     #[test]
     fn cancel_stops_the_backend_without_done() {
-        let listing = list_in_background(Arc::new(Endless), PathBuf::new()).unwrap();
+        let listing = list_in_background(Arc::new(Endless), PathBuf::new(), || {}).unwrap();
         assert!(matches!(
             listing.events().recv_timeout(TIMEOUT),
             Ok(ListEvent::Batch(_))
@@ -184,7 +206,7 @@ mod tests {
 
     #[test]
     fn dropping_the_listing_cancels_it() {
-        let listing = list_in_background(Arc::new(Endless), PathBuf::new()).unwrap();
+        let listing = list_in_background(Arc::new(Endless), PathBuf::new(), || {}).unwrap();
         let rx = listing.events().clone();
         assert!(matches!(rx.recv_timeout(TIMEOUT), Ok(ListEvent::Batch(_))));
         drop(listing);

@@ -1,0 +1,228 @@
+//! Display strings for the details view. Pure functions: no disk access.
+
+use crowbar_fs_engine::Entry;
+use std::path::Path;
+use std::time::SystemTime;
+
+/// Size as Explorer's details view shows it: always KB, rounded up, with
+/// thousands separators ("1 KB" for 1 byte, "0 KB" for an empty file).
+/// Folders show nothing.
+pub fn size(entry: &Entry) -> String {
+    if entry.is_dir {
+        return String::new();
+    }
+    format!("{} KB", thousands(entry.size.div_ceil(1024)))
+}
+
+/// `1234567` -> `"1,234,567"`.
+pub fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Type column: "File folder", "PNG File", or "File" when there is no extension.
+/// (Explorer's own type names come from the registry through the shell: Phase 3.)
+pub fn type_name(entry: &Entry) -> String {
+    if entry.is_dir {
+        return "File folder".into();
+    }
+    match Path::new(&entry.name).extension() {
+        Some(ext) if !ext.is_empty() => {
+            format!("{} File", ext.to_string_lossy().to_uppercase())
+        }
+        _ => "File".into(),
+    }
+}
+
+/// Date modified in local time, in the user's short date and time format.
+pub fn modified(entry: &Entry) -> String {
+    entry.modified.map(local_date_time).unwrap_or_default()
+}
+
+#[cfg(windows)]
+fn local_date_time(t: SystemTime) -> String {
+    win::local_date_time(t).unwrap_or_else(|| utc_date_time(t))
+}
+
+#[cfg(not(windows))]
+fn local_date_time(t: SystemTime) -> String {
+    utc_date_time(t)
+}
+
+/// Fallback: `2026-12-11 14:03 UTC`.
+fn utc_date_time(t: SystemTime) -> String {
+    let secs = match t.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(e) => -(e.duration().as_secs() as i64),
+    };
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
+        rem / 3600,
+        rem % 3600 / 60
+    )
+}
+
+/// Days since 1970-01-01 to (year, month, day), proleptic Gregorian.
+/// Howard Hinnant's `civil_from_days`.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m, d)
+}
+
+#[cfg(windows)]
+mod win {
+    use std::time::SystemTime;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::Globalization::{
+        GetDateFormatEx, GetTimeFormatEx, DATE_SHORTDATE, TIME_NOSECONDS,
+    };
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+
+    /// Ticks from 1601-01-01 to 1970-01-01, in 100 ns units.
+    const UNIX_EPOCH_TICKS: i128 = 116_444_736_000_000_000;
+
+    pub fn local_date_time(t: SystemTime) -> Option<String> {
+        let nanos = match t.duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(d) => d.as_nanos() as i128,
+            Err(e) => -(e.duration().as_nanos() as i128),
+        };
+        let ticks = u64::try_from(UNIX_EPOCH_TICKS + nanos / 100).ok()?;
+        let ft = FILETIME {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        let mut utc = SYSTEMTIME::default();
+        let mut local = SYSTEMTIME::default();
+        // SAFETY: both pointers refer to live, properly typed locals for the
+        // duration of the calls. A null time zone means the active one.
+        unsafe {
+            FileTimeToSystemTime(&ft, &mut utc).ok()?;
+            SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+        }
+        let mut date = [0u16; 64];
+        let mut time = [0u16; 64];
+        // SAFETY: `local` is a valid SYSTEMTIME; the output slices are writable
+        // and their lengths are passed with them. Null locale = user default.
+        let (date_len, time_len) = unsafe {
+            (
+                GetDateFormatEx(
+                    PCWSTR::null(),
+                    DATE_SHORTDATE,
+                    Some(&local),
+                    PCWSTR::null(),
+                    Some(&mut date),
+                    PCWSTR::null(),
+                ),
+                GetTimeFormatEx(
+                    PCWSTR::null(),
+                    TIME_NOSECONDS,
+                    Some(&local),
+                    PCWSTR::null(),
+                    Some(&mut time),
+                ),
+            )
+        };
+        // The returned lengths include the terminating NUL; 0 means failure.
+        let text = |buf: &[u16], len: i32| {
+            let len = usize::try_from(len).ok()?.checked_sub(1)?;
+            Some(String::from_utf16_lossy(buf.get(..len)?))
+        };
+        Some(format!(
+            "{} {}",
+            text(&date, date_len)?,
+            text(&time, time_len)?
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn file(name: &str, size: u64) -> Entry {
+        Entry {
+            name: name.into(),
+            is_dir: false,
+            size,
+            modified: None,
+            hidden: false,
+            link: false,
+        }
+    }
+
+    #[test]
+    fn sizes_round_up_to_kb() {
+        assert_eq!(size(&file("a", 0)), "0 KB");
+        assert_eq!(size(&file("a", 1)), "1 KB");
+        assert_eq!(size(&file("a", 1024)), "1 KB");
+        assert_eq!(size(&file("a", 1025)), "2 KB");
+        assert_eq!(size(&file("a", 5_000_000_000)), "4,882,813 KB");
+        let dir = Entry {
+            is_dir: true,
+            ..file("d", 4096)
+        };
+        assert_eq!(size(&dir), "");
+    }
+
+    #[test]
+    fn thousands_separators() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1000), "1,000");
+        assert_eq!(thousands(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn types_from_extension() {
+        assert_eq!(type_name(&file("photo.png", 1)), "PNG File");
+        assert_eq!(type_name(&file("archive.tar.gz", 1)), "GZ File");
+        assert_eq!(type_name(&file("Makefile", 1)), "File");
+        assert_eq!(type_name(&file(".gitignore", 1)), "File");
+        let dir = Entry {
+            is_dir: true,
+            ..file("src.d", 0)
+        };
+        assert_eq!(type_name(&dir), "File folder");
+    }
+
+    #[test]
+    fn utc_fallback_dates() {
+        assert_eq!(
+            utc_date_time(SystemTime::UNIX_EPOCH),
+            "1970-01-01 00:00 UTC"
+        );
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_998_980); // 2026-12-11 14:23
+        assert_eq!(utc_date_time(t), "2026-12-11 14:23 UTC");
+        let before = SystemTime::UNIX_EPOCH - Duration::from_secs(86_400);
+        assert_eq!(utc_date_time(before), "1969-12-31 00:00 UTC");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_dates_format_on_windows() {
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_998_980);
+        let s = win::local_date_time(t).unwrap();
+        // Locale-dependent, but it always contains the year and a time.
+        assert!(s.contains("2026"), "{s}");
+        assert!(s.contains(':') || s.contains('.'), "{s}");
+    }
+}

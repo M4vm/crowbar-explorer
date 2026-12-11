@@ -1,4 +1,5 @@
-//! Filesystem engine: fast directory listing, background streaming and folder sizes.
+//! Filesystem engine: fast directory listing, background streaming, folder sizes
+//! and file operations.
 //!
 //! Every backend implements [`Lister`] and returns the same [`Entry`] type, so the
 //! benchmark can compare them fairly and the UI never cares which one is in use.
@@ -14,6 +15,9 @@
 //! - [`list_in_background`]: lists on its own thread and streams batches over a
 //!   channel, cancelled when the [`Listing`] is dropped.
 //! - [`folder_size`]: parallel, work-stealing recursive size of a folder tree.
+//!
+//! [`FileOps`] runs copy, move, delete (Recycle Bin or permanent), rename, new
+//! folder and open on its own thread, through the Windows shell.
 
 use std::ffi::OsString;
 use std::io;
@@ -26,6 +30,7 @@ pub use std::ops::ControlFlow;
 mod find_first;
 #[cfg(windows)]
 mod ntquery;
+mod ops;
 mod stream;
 mod walk;
 #[cfg(windows)]
@@ -35,6 +40,7 @@ mod win;
 pub use find_first::FindFirstLister;
 #[cfg(windows)]
 pub use ntquery::NtQueryLister;
+pub use ops::{FileOps, Op, OpEvent, OpId, OpsOptions};
 pub use stream::{list_in_background, ListEvent, Listing};
 pub use walk::{folder_size, FolderSize};
 

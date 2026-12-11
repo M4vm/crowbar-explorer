@@ -14,20 +14,34 @@ const COLUMNS: [(sort::Column, &str); 4] = [
     (sort::Column::Size, "Size"),
 ];
 
+/// What the user did in the table this frame.
+#[derive(Default)]
+pub struct TableOutput {
+    /// A header was clicked.
+    pub sort_clicked: Option<sort::Column>,
+    /// A row was double-clicked: its flat entry index.
+    pub activated: Option<usize>,
+}
+
 /// Draws the table for `folder`. `selected` holds a flat entry index.
-/// Returns the column whose header was clicked, if any.
+/// `scroll_to_top` resets the scroll position (a new folder was opened).
 pub fn show(
     ui: &mut Ui,
     folder: &FolderModel,
     selected: &mut Option<usize>,
-) -> Option<sort::Column> {
+    scroll_to_top: bool,
+) -> TableOutput {
     let row_height = ui.text_style_height(&egui::TextStyle::Body) + 8.0;
     let icon_color = ui.visuals().widgets.inactive.fg_stroke.color;
     let key = folder.sort_key();
-    let mut clicked = None;
+    let mut out = TableOutput::default();
     // Selectable labels would swallow clicks meant for rows and headers.
     ui.style_mut().interaction.selectable_labels = false;
-    TableBuilder::new(ui)
+    let mut table = TableBuilder::new(ui);
+    if scroll_to_top {
+        table = table.vertical_scroll_offset(0.0);
+    }
+    table
         .id_salt("details")
         .striped(true)
         .resizable(true)
@@ -41,7 +55,7 @@ pub fn show(
             for (column, title) in COLUMNS {
                 let (_, response) = header.col(|ui| header_cell(ui, column, title, key));
                 if response.clicked() {
-                    clicked = Some(column);
+                    out.sort_clicked = Some(column);
                 }
             }
         })
@@ -63,12 +77,17 @@ pub fn show(
                         ui.label(format::size(entry));
                     });
                 });
-                if row.response().clicked() {
+                let response = row.response();
+                if response.clicked() {
                     *selected = Some(flat);
+                }
+                if response.double_clicked() {
+                    *selected = Some(flat);
+                    out.activated = Some(flat);
                 }
             });
         });
-    clicked
+    out
 }
 
 /// Header title, right-aligned for Size, with an arrow on the sorted column.

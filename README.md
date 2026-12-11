@@ -1,7 +1,7 @@
 # Crowbar Explorer
 
 A fast, GPU-rendered file explorer for Windows, written in Rust.
-Status: Phase 1 (listing benchmark). See docs/PLAN.md.
+Status: Phase 2 (minimal GPU UI). Phase 1 results: docs/BENCHMARKS.md. See docs/PLAN.md.
 
 ## One-time setup (Windows)
 

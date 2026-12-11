@@ -1,94 +1,135 @@
-# Listing benchmarks (Phase 1c)
+# Benchmarks
 
-**Decision: `NtQueryDirectoryFile` with a 64 KB buffer is the default backend.**
-`FindFirstFileExW` stays as the fallback; `std::fs::read_dir` stays as the portable
-baseline. Both Windows backends are 1.2–1.8× faster than `std`; between the two the
-margin is small (3–9%), but 64 KB won every round on every folder.
+**Decision (1c, unchanged after the 1d re-run): `NtQueryDirectoryFile` with a 64 KB
+buffer is the default lister.** `FindFirstFileExW` stays as the documented Win32
+fallback and `std::fs::read_dir` as the portable baseline.
+
+> **Correction (1d).** The 1c tables overstated how slow `std` is. The old
+> `StdLister` called `DirEntry::file_name()` twice per entry, which allocates and
+> converts the name twice. With that fixed, `std` ties the native backends on the
+> 100k-empty-file fixture and is 1.1–1.35× slower on real Windows folders, not the
+> 1.3–1.8× reported in 1c. The tables below are the corrected numbers; the 1c
+> numbers are in git history (commit `6d36ed5`).
 
 ## Setup
 
 | | |
 |---|---|
 | Date | 2026-12-11 |
-| CPU | Intel Core i5-10400 (6 cores, 2.9 GHz) |
+| CPU | Intel Core i5-10400 (6 cores / 12 threads, 2.9 GHz) |
 | RAM | 16 GB |
 | OS | Windows 11, build 26200 |
 | Disks | C: SSD (NTFS), E: HDD (NTFS, holds the fixture) |
 | Build | `cargo build --release` (thin LTO, codegen-units 1), rustc 1.100.1 |
-| Command | `crowbar-bench <folder> --runs 21`, repeated 3 times per folder |
 
-Each cell is the median of the three rounds' medians (63 listings per cell); the range
-is the lowest and highest round median. **First batch** is the time until the first
-512 entries reach the caller, which is what the user sees. **Total** is the whole
-listing, including building every `Entry`.
-
-All runs are warm-cache: the OS already had the folder's metadata in memory, so these
+All runs are warm-cache: the OS already had the folder metadata in memory, so these
 numbers measure syscall and parsing cost, not the disk. Cold-cache runs need the
 standby list flushed (admin, e.g. RAMMap) and are not measured yet.
 
-## Results
+## Listing one folder
+
+`crowbar-bench <folder> --runs 21`, repeated 3 times per folder. Each cell is the
+median of the three rounds' medians (63 listings per cell); the range is the lowest
+and highest round median. **First batch** is the time until the first 512 entries
+reach the caller, which is what the user sees. **Total** includes building every
+`Entry`. The Nt backend uses `FileFullDirectoryInformation` (since 1d, for the
+reparse tag; 1c used `FileDirectoryInformation`, 4 bytes less per record).
 
 ### `fixtures\100k`: 100,000 empty files
 
-Made with `crowbar-bench --make-fixture fixtures\100k 100000`.
-
 | Backend | First batch | Total | Range (total) | vs std |
 |---|---:|---:|---:|---:|
-| `std::fs::read_dir` | 0.44 ms | 59.25 ms | 59.2–59.9 | 1.00× |
-| `FindFirstFileExW` | 0.46 ms | 48.85 ms | 47.4–49.2 | 1.21× |
-| **`NtQueryDirectoryFile` 64 KB** | **0.46 ms** | **44.56 ms** | 44.0–45.0 | **1.33×** |
-| `NtQueryDirectoryFile` 256 KB | 1.07 ms | 43.15 ms | 41.9–48.0 | 1.37× |
-| `NtQueryDirectoryFile` 1 MB | 3.33 ms | 42.69 ms | 41.9–43.2 | 1.39× |
+| `std::fs::read_dir` | 0.37 ms | 41.16 ms | 41.1–41.5 | 1.00× |
+| `FindFirstFileExW` | 0.43 ms | 43.40 ms | 43.0–43.5 | 0.95× |
+| **`NtQueryDirectoryFile` 64 KB** | **0.41 ms** | **40.48 ms** | 40.4–40.7 | **1.02×** |
+| `NtQueryDirectoryFile` 256 KB | 0.88 ms | 41.60 ms | 40.2–45.3 | 0.99× |
+| `NtQueryDirectoryFile` 1 MB | 2.84 ms | 39.00 ms | 38.7–39.8 | 1.06× |
 
 ### `C:\Windows\System32`: 5,140 entries, mixed files and folders
 
 | Backend | First batch | Total | Range (total) | vs std |
 |---|---:|---:|---:|---:|
-| `std::fs::read_dir` | 0.46 ms | 4.31 ms | 3.9–4.4 | 1.00× |
-| `FindFirstFileExW` | 0.33 ms | 2.58 ms | 2.6–3.3 | 1.67× |
-| **`NtQueryDirectoryFile` 64 KB** | **0.30 ms** | **2.43 ms** | 2.2–2.4 | **1.77×** |
-| `NtQueryDirectoryFile` 256 KB | 0.33 ms | 2.49 ms | 2.4–2.7 | 1.73× |
-| `NtQueryDirectoryFile` 1 MB | 0.54 ms | 2.95 ms | 2.7–3.2 | 1.46× |
+| `std::fs::read_dir` | 0.37 ms | 3.18 ms | 3.16–3.19 | 1.00× |
+| `FindFirstFileExW` | 0.29 ms | 2.44 ms | 2.43–2.46 | 1.30× |
+| **`NtQueryDirectoryFile` 64 KB** | **0.27 ms** | **2.35 ms** | 2.32–2.37 | **1.35×** |
+| `NtQueryDirectoryFile` 256 KB | 0.28 ms | 2.33 ms | 2.32–2.38 | 1.36× |
+| `NtQueryDirectoryFile` 1 MB | 0.42 ms | 2.61 ms | 2.59–2.65 | 1.22× |
 
-### `C:\Windows\WinSxS`: 29,419 folders with long names (extra)
+### `C:\Windows\WinSxS`: 29,419 folders with long names
 
 | Backend | First batch | Total | Range (total) | vs std |
 |---|---:|---:|---:|---:|
-| `std::fs::read_dir` | 5.23 ms | 72.92 ms | 72.5–73.4 | 1.00× |
-| `FindFirstFileExW` | 7.47 ms | 53.75 ms | 52.5–55.3 | 1.36× |
-| **`NtQueryDirectoryFile` 64 KB** | 7.33 ms | **51.88 ms** | 51.4–54.7 | **1.41×** |
-| `NtQueryDirectoryFile` 256 KB | 7.70 ms | 52.33 ms | 50.6–55.4 | 1.39× |
-| `NtQueryDirectoryFile` 1 MB | 7.67 ms | 52.88 ms | 50.9–54.6 | 1.38× |
+| `std::fs::read_dir` | 4.52 ms | 53.29 ms | 52.6–53.9 | 1.00× |
+| `FindFirstFileExW` | 6.68 ms | 48.36 ms | 47.3–49.7 | 1.10× |
+| **`NtQueryDirectoryFile` 64 KB** | 6.59 ms | **49.20 ms** | 48.7–54.3 | **1.08×** |
+| `NtQueryDirectoryFile` 256 KB | 6.51 ms | 46.67 ms | 46.0–46.8 | 1.14× |
+| `NtQueryDirectoryFile` 1 MB | 6.48 ms | 46.83 ms | 46.0–47.1 | 1.14× |
 
-## Why 64 KB
+### Why 64 KB is still the default
 
-- **Best total on System32 and WinSxS, within 4% of the best on 100k files.** It
-  beats `FindFirstFileExW` in every round: by 9% on 100k files, 6% on System32 and
-  3.5% on WinSxS (that last one is inside the noise). Its spread between rounds is
-  the tightest of the Windows backends on 100k files and System32.
-- **First rows arrive as early as with any backend** (0.3–0.5 ms). The kernel fills
-  the whole buffer before the call returns, so bigger buffers delay the first batch:
-  1 MB takes 3.3 ms on 100k files, 7× longer, to save 4% of the total. For a UI that
-  streams rows in, that is the wrong trade.
-- **Same behaviour on network shares.** SMB servers cap a directory query at 64 KB,
-  so a larger buffer would not help there anyway.
-- 256 KB is no better: its 100k total is close to 64 KB but its spread is the widest
-  (41.9–48.0 ms), and its first batch is twice as slow.
+- **No native backend leads everywhere.** 1 MB leads on 100k files, 256 KB on System32
+  and WinSxS. 64 KB is within 4% of the leader on 100k files and System32, and 5% on
+  WinSxS. That is too close to call on warm-cache numbers, so the other reasons decide.
+- **Early first rows.** On 100k files the first batch takes 0.41 ms with 64 KB,
+  0.88 ms with 256 KB and 2.84 ms with 1 MB: the kernel fills the whole buffer
+  before the call returns.
+- **Same behaviour on network shares.** SMB servers cap a directory query at 64 KB.
+- **Against `std`:** a tie on the synthetic fixture, 1.35× on System32 and 1.08× on
+  WinSxS. The native backend also gives the reparse tag (junction vs OneDrive
+  placeholder, see `Entry::link`) and room for later tuning.
 
-Why keep `FindFirstFileExW`: it is the documented Win32 path and works on every
-filesystem driver and redirector. `NtQueryDirectoryFile` is a native API; if a driver
-ever rejects `FileDirectoryInformation`, listing should fall back to it. That fallback
-is not implemented yet.
+256 KB is a reasonable alternative: it led on two of three folders and was within 7%
+of the leader on the third, at the cost of a slower first batch on huge folders
+(0.88 vs 0.41 ms, both well under a frame). Revisit with cold-cache numbers.
+
+## Folder sizes (parallel walker, 1d)
+
+`crowbar-bench --walk <folder> --runs N`: `folder_size` with the default lister on
+rayon pools of 1, 2, 4, 8 and 12 threads, after one untimed warm-up walk. One rayon
+task per subfolder; idle threads steal queued subfolders. Links are not followed.
+
+### `C:\Program Files`: 265,151 files, 33,865 folders, 62.5 GB (`--runs 5`)
+
+| Threads | Time | Files/s | Speed-up |
+|---:|---:|---:|---:|
+| 1 | 2,862 ms | 92,659 | 1.00× |
+| 2 | 1,672 ms | 158,606 | 1.71× |
+| 4 | 1,415 ms | 187,351 | 2.02× |
+| 8 | 948 ms | 279,737 | 3.02× |
+| 12 | 736 ms | 360,381 | 3.89× |
+
+### `C:\Windows`: 219,096 files, 66,331 folders, 58.3 GB (`--runs 3`)
+
+| Threads | Time | Files/s | Speed-up |
+|---:|---:|---:|---:|
+| 1 | 6,340 ms | 34,559 | 1.00× |
+| 2 | 3,494 ms | 62,699 | 1.81× |
+| 4 | 2,075 ms | 105,589 | 3.06× |
+| 8 | 1,398 ms | 156,720 | 4.53× |
+| 12 | 1,231 ms | 177,924 | 5.15× |
+
+Notes:
+
+- **The cost is per folder, not per file.** One thread spends about 85–95 µs per
+  folder (open, query, close), so the tree with more folders is slower despite having
+  fewer files. That is why the parallel walk pays off: the opens overlap.
+- **12 threads on 6 cores still helps** (3.9–5.2× in total), because threads spend
+  much of their time waiting in the kernel, not computing.
+- Sizes are logical sizes with each hard link counted separately, as Explorer does;
+  `C:\Windows` looks bigger than it is on disk because WinSxS hard-links many files.
+- No folder was unreadable in either tree on this machine.
 
 ## Open questions
 
-- **WinSxS first batch.** `std` delivers its first 512 entries about 2 ms earlier
-  than every Windows backend (5.2 vs 7.3–7.7 ms), consistently. `std` does not ask
-  for a large fetch, so its first syscall returns sooner. Worth a look in 1d: a small
-  first query followed by large ones could give both early rows and a fast total.
-- **Cold cache** and **network drives** are not measured yet.
-- The fixture holds empty files with short names; real folders have longer names and
-  fewer entries per buffer (see WinSxS).
+- **First batch on big real folders.** `std` delivers its first 512 entries 2 ms
+  sooner on WinSxS (4.5 vs 6.5 ms), consistently, because it does not ask for a large
+  first fetch. A small first query followed by 64 KB ones could give both.
+- **Walker per-folder cost.** Each folder allocates a fresh 64 KB buffer and opens a
+  handle. A per-thread reused buffer is an easy experiment; the open is probably the
+  bigger share (antivirus filters see every open).
+- **Cold cache** and **network drives** are not measured yet. Listing on a network
+  share also needs a timeout (CLAUDE.md), which cancellation alone does not give: a
+  syscall already waiting is not interrupted.
 
 ## Reproduce
 
@@ -97,4 +138,5 @@ cargo build --release -p crowbar-bench
 cargo run --release -p crowbar-bench -- --make-fixture fixtures\100k 100000
 cargo run --release -p crowbar-bench -- fixtures\100k --runs 21
 cargo run --release -p crowbar-bench -- C:\Windows\System32 --runs 21
+cargo run --release -p crowbar-bench -- --walk "C:\Program Files" --runs 5
 ```

@@ -8,6 +8,7 @@
 mod app;
 mod folder;
 mod format;
+mod sort;
 mod ui;
 
 use anyhow::{bail, Context as _};
@@ -28,7 +29,7 @@ fn main() -> anyhow::Result<()> {
     eframe::run_native(
         "Crowbar Explorer",
         options,
-        Box::new(move |cc| Ok(Box::new(app::CrowbarApp::new(cc, start, ui_font)))),
+        Box::new(move |cc| Ok(Box::new(app::CrowbarApp::new(cc, start, ui_font)?))),
     )
     .map_err(|e| anyhow::anyhow!("cannot open the window: {e}"))
 }

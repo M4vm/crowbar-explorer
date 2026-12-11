@@ -28,6 +28,17 @@ pub fn show(ui: &mut Ui, folder: &FolderModel, selected: Option<usize>) {
                 {
                     ui.weak(format!("listed in {} (first rows {})", ms(done), ms(first)));
                 }
+                match folder.sort_took() {
+                    Some(took) if folder.fully_sorted() => {
+                        ui.separator();
+                        ui.weak(format!("sorted in {}", ms(took)));
+                    }
+                    _ if folder.len() > 0 => {
+                        ui.separator();
+                        ui.weak("Sorting");
+                    }
+                    _ => {}
+                }
             }
             LoadState::Failed(err) => {
                 ui.colored_label(ui.visuals().error_fg_color, err);

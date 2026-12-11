@@ -735,10 +735,12 @@ name = "crowbar-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "crossbeam-channel",
  "crowbar-fs-engine",
  "eframe",
  "egui",
  "egui_extras",
+ "rayon",
  "windows 0.101.0",
 ]
 

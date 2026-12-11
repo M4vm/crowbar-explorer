@@ -1,13 +1,22 @@
-//! One open folder: its entries as they stream in, and its load state.
+//! One open folder: its entries as they stream in, its load state and its sort.
 //!
 //! Entries are kept as append-only chunks (one per batch from the engine), so a
-//! snapshot for the sort worker (step 2b) is a few `Arc` clones, and an entry's
-//! flat index never changes once it has arrived.
+//! snapshot for the sort worker is a few `Arc` clones, and an entry's flat index
+//! never changes once it has arrived. Selection is kept as flat indices.
+//!
+//! Display order: the latest sorted permutation (which covers the first
+//! `order.len()` entries), then the entries that arrived after it, in arrival
+//! order. While loading, a re-sort is requested at most every [`RESORT_EVERY`].
 
+use crate::sort::{SortKey, SortRequest, SortResult};
 use crowbar_fs_engine::{list_in_background, Entry, ListEvent, Lister, Listing};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// How often the list is re-sorted while entries are still arriving.
+pub const RESORT_EVERY: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadState {
@@ -18,6 +27,8 @@ pub enum LoadState {
 }
 
 pub struct FolderModel {
+    /// Unique per model, so results for a folder we left are ignored.
+    id: u64,
     path: PathBuf,
     chunks: Vec<Arc<[Entry]>>,
     /// Flat index of the first entry of each chunk, for lookups by flat index.
@@ -29,6 +40,20 @@ pub struct FolderModel {
     started: Instant,
     first_rows_after: Option<Duration>,
     done_after: Option<Duration>,
+    sort: SortState,
+}
+
+struct SortState {
+    key: SortKey,
+    /// Flat indices of the first `order.len()` entries, in display order.
+    order: Arc<[u32]>,
+    /// Generation of the last request sent.
+    generation: u64,
+    in_flight: bool,
+    /// The shown order is out of date (new entries, or a new key).
+    dirty: bool,
+    last_request: Option<Instant>,
+    took: Option<Duration>,
 }
 
 impl FolderModel {
@@ -36,11 +61,23 @@ impl FolderModel {
     /// every batch. Returns at once: nothing here touches the disk.
     pub fn open(
         path: PathBuf,
+        key: SortKey,
         lister: Arc<dyn Lister>,
         notify: impl Fn() + Send + 'static,
     ) -> Self {
-        let mut model = Self {
-            path: path.clone(),
+        let mut model = Self::empty(path.clone(), key);
+        match list_in_background(lister, path, notify) {
+            Ok(listing) => model.listing = Some(listing),
+            Err(e) => model.state = LoadState::Failed(format!("cannot start listing: {e}")),
+        }
+        model
+    }
+
+    fn empty(path: PathBuf, key: SortKey) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            path,
             chunks: Vec::new(),
             starts: Vec::new(),
             len: 0,
@@ -49,29 +86,27 @@ impl FolderModel {
             started: Instant::now(),
             first_rows_after: None,
             done_after: None,
-        };
-        match list_in_background(lister, path, notify) {
-            Ok(listing) => model.listing = Some(listing),
-            Err(e) => model.state = LoadState::Failed(format!("cannot start listing: {e}")),
+            sort: SortState {
+                key,
+                order: Arc::new([]),
+                generation: 0,
+                in_flight: false,
+                dirty: false,
+                last_request: None,
+                took: None,
+            },
         }
-        model
     }
 
     /// Takes everything the listing thread has sent so far. Never blocks.
-    /// Returns true if anything changed.
-    pub fn poll(&mut self) -> bool {
+    pub fn poll(&mut self) {
         let Some(listing) = &self.listing else {
-            return false;
+            return;
         };
-        let mut events = Vec::new();
-        while let Ok(event) = listing.events().try_recv() {
-            events.push(event);
-        }
-        let changed = !events.is_empty();
+        let events: Vec<ListEvent> = listing.events().try_iter().collect();
         for event in events {
             self.apply(event);
         }
-        changed
     }
 
     fn apply(&mut self, event: ListEvent) {
@@ -83,6 +118,7 @@ impl FolderModel {
                 self.starts.push(self.len);
                 self.len += batch.len();
                 self.chunks.push(batch.into());
+                self.sort.dirty = true;
             }
             ListEvent::Done(result) => {
                 self.done_after = Some(self.started.elapsed());
@@ -94,6 +130,85 @@ impl FolderModel {
                 self.listing = None;
             }
         }
+    }
+
+    pub fn sort_key(&self) -> SortKey {
+        self.sort.key
+    }
+
+    /// Changes the sort; the new order arrives from the worker a frame or two later.
+    pub fn set_sort_key(&mut self, key: SortKey) {
+        if key != self.sort.key {
+            self.sort.key = key;
+            self.sort.dirty = true;
+            // A key change should not wait for the streaming throttle.
+            self.sort.last_request = None;
+        }
+    }
+
+    /// A request for the sort worker, if one is due: the order is out of date,
+    /// no request is in flight, and (while loading) the last one was at least
+    /// [`RESORT_EVERY`] ago.
+    pub fn take_sort_request(&mut self, now: Instant) -> Option<SortRequest> {
+        let s = &mut self.sort;
+        if !s.dirty || s.in_flight || self.len == 0 {
+            return None;
+        }
+        let throttled = self.state == LoadState::Loading
+            && s.last_request
+                .is_some_and(|t| now.duration_since(t) < RESORT_EVERY);
+        if throttled {
+            return None;
+        }
+        s.generation += 1;
+        s.in_flight = true;
+        s.dirty = false;
+        s.last_request = Some(now);
+        Some(SortRequest {
+            folder_id: self.id,
+            generation: s.generation,
+            chunks: self.chunks.clone(),
+            key: s.key,
+        })
+    }
+
+    /// How long until a throttled re-sort is due, so the UI can wake up for it.
+    pub fn sort_due_in(&self, now: Instant) -> Option<Duration> {
+        let s = &self.sort;
+        if !s.dirty || s.in_flight {
+            return None;
+        }
+        let since = now.duration_since(s.last_request?);
+        Some(RESORT_EVERY.saturating_sub(since))
+    }
+
+    /// Applies a worker result if it is the answer to this model's latest request.
+    pub fn apply_sort(&mut self, result: SortResult) {
+        let s = &mut self.sort;
+        if result.folder_id != self.id || result.generation != s.generation {
+            return;
+        }
+        s.order = result.order;
+        s.in_flight = false;
+        s.took = Some(result.took);
+    }
+
+    /// True once every entry that has arrived is in the sorted order.
+    pub fn fully_sorted(&self) -> bool {
+        self.sort.order.len() == self.len
+    }
+
+    pub fn sort_took(&self) -> Option<Duration> {
+        self.sort.took
+    }
+
+    /// The flat index and entry shown at display row `row`.
+    pub fn row(&self, row: usize) -> Option<(usize, &Entry)> {
+        let order = &self.sort.order;
+        // Entries after the sorted prefix are shown in arrival order, and their
+        // flat indices are exactly order.len()..len.
+        let flat = order.get(row).map_or(row, |&i| i as usize);
+        Some((flat, self.get(flat)?))
     }
 
     pub fn path(&self) -> &Path {
@@ -129,6 +244,7 @@ impl FolderModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sort::Column;
 
     fn entry(name: &str) -> Entry {
         Entry {
@@ -142,17 +258,22 @@ mod tests {
     }
 
     fn model() -> FolderModel {
-        FolderModel {
-            path: PathBuf::from("x"),
-            chunks: Vec::new(),
-            starts: Vec::new(),
-            len: 0,
-            state: LoadState::Loading,
-            listing: None,
-            started: Instant::now(),
-            first_rows_after: None,
-            done_after: None,
+        FolderModel::empty(PathBuf::from("x"), SortKey::default())
+    }
+
+    fn result(m: &FolderModel, generation: u64, order: &[u32]) -> SortResult {
+        SortResult {
+            folder_id: m.id,
+            generation,
+            order: order.into(),
+            took: Duration::ZERO,
         }
+    }
+
+    fn shown(m: &FolderModel) -> Vec<String> {
+        (0..m.len())
+            .map(|r| m.row(r).unwrap().1.name.to_string_lossy().into_owned())
+            .collect()
     }
 
     #[test]
@@ -181,5 +302,69 @@ mod tests {
         m.apply(ListEvent::Done(Ok(())));
         assert_eq!(m.state(), &LoadState::Done);
         assert!(m.done_after().is_some());
+    }
+
+    #[test]
+    fn sorted_prefix_then_arrival_order_tail() {
+        let mut m = model();
+        m.apply(ListEvent::Batch(vec![entry("c"), entry("a"), entry("b")]));
+        let t0 = Instant::now();
+        let req = m.take_sort_request(t0).unwrap();
+        assert_eq!(req.chunks.len(), 1);
+        // More entries arrive while the sort runs.
+        m.apply(ListEvent::Batch(vec![entry("z"), entry("y")]));
+        m.apply_sort(result(&m, req.generation, &[1, 2, 0]));
+        assert_eq!(shown(&m), ["a", "b", "c", "z", "y"]);
+        assert!(!m.fully_sorted());
+        // The selection is a flat index, so it still points at "z".
+        assert_eq!(m.row(3).unwrap().0, 3);
+    }
+
+    #[test]
+    fn requests_are_throttled_while_loading_and_one_at_a_time() {
+        let mut m = model();
+        let t0 = Instant::now();
+        assert!(m.take_sort_request(t0).is_none(), "nothing to sort yet");
+        m.apply(ListEvent::Batch(vec![entry("a")]));
+        let first = m.take_sort_request(t0).unwrap();
+        m.apply(ListEvent::Batch(vec![entry("b")]));
+        assert!(m.take_sort_request(t0).is_none(), "one in flight");
+        m.apply_sort(result(&m, first.generation, &[0]));
+        assert!(
+            m.take_sort_request(t0 + Duration::from_millis(10))
+                .is_none(),
+            "throttled"
+        );
+        assert_eq!(
+            m.sort_due_in(t0 + Duration::from_millis(10)),
+            Some(Duration::from_millis(90))
+        );
+        assert!(m.take_sort_request(t0 + RESORT_EVERY).is_some());
+
+        // Once loaded, no throttle; a key change also skips it.
+        let mut m = model();
+        m.apply(ListEvent::Batch(vec![entry("a")]));
+        let r = m.take_sort_request(t0).unwrap();
+        m.apply_sort(result(&m, r.generation, &[0]));
+        m.set_sort_key(SortKey::default().clicked(Column::Size));
+        assert!(m.take_sort_request(t0).is_some());
+    }
+
+    #[test]
+    fn stale_and_foreign_results_are_ignored() {
+        let mut m = model();
+        m.apply(ListEvent::Batch(vec![entry("b"), entry("a")]));
+        let r = m.take_sort_request(Instant::now()).unwrap();
+        m.apply_sort(result(&m, r.generation - 1, &[1, 0]));
+        assert_eq!(shown(&m), ["b", "a"], "old generation ignored");
+        let other = model();
+        m.apply_sort(SortResult {
+            folder_id: other.id,
+            ..result(&m, r.generation, &[1, 0])
+        });
+        assert_eq!(shown(&m), ["b", "a"], "another folder's result ignored");
+        m.apply_sort(result(&m, r.generation, &[1, 0]));
+        assert_eq!(shown(&m), ["a", "b"]);
+        assert!(m.fully_sorted());
     }
 }

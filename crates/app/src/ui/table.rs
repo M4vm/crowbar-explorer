@@ -2,14 +2,31 @@
 
 use crate::folder::FolderModel;
 use crate::format;
+use crate::sort::{self, SortKey};
 use crowbar_fs_engine::Entry;
 use egui::{Align, Color32, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use egui_extras::{Column, TableBuilder};
 
+const COLUMNS: [(sort::Column, &str); 4] = [
+    (sort::Column::Name, "Name"),
+    (sort::Column::Modified, "Date modified"),
+    (sort::Column::Type, "Type"),
+    (sort::Column::Size, "Size"),
+];
+
 /// Draws the table for `folder`. `selected` holds a flat entry index.
-pub fn show(ui: &mut Ui, folder: &FolderModel, selected: &mut Option<usize>) {
+/// Returns the column whose header was clicked, if any.
+pub fn show(
+    ui: &mut Ui,
+    folder: &FolderModel,
+    selected: &mut Option<usize>,
+) -> Option<sort::Column> {
     let row_height = ui.text_style_height(&egui::TextStyle::Body) + 8.0;
     let icon_color = ui.visuals().widgets.inactive.fg_stroke.color;
+    let key = folder.sort_key();
+    let mut clicked = None;
+    // Selectable labels would swallow clicks meant for rows and headers.
+    ui.style_mut().interaction.selectable_labels = false;
     TableBuilder::new(ui)
         .id_salt("details")
         .striped(true)
@@ -21,24 +38,19 @@ pub fn show(ui: &mut Ui, folder: &FolderModel, selected: &mut Option<usize>) {
         .column(Column::initial(130.0).at_least(60.0).clip(true))
         .column(Column::remainder().at_least(70.0))
         .header(row_height, |mut header| {
-            for title in ["Name", "Date modified", "Type"] {
-                header.col(|ui| {
-                    ui.strong(title);
-                });
+            for (column, title) in COLUMNS {
+                let (_, response) = header.col(|ui| header_cell(ui, column, title, key));
+                if response.clicked() {
+                    clicked = Some(column);
+                }
             }
-            header.col(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.strong("Size");
-                });
-            });
         })
         .body(|body| {
             body.rows(row_height, folder.len(), |mut row| {
-                let i = row.index();
-                let Some(entry) = folder.get(i) else {
+                let Some((flat, entry)) = folder.row(row.index()) else {
                     return;
                 };
-                row.set_selected(*selected == Some(i));
+                row.set_selected(*selected == Some(flat));
                 row.col(|ui| name_cell(ui, entry, icon_color));
                 row.col(|ui| {
                     ui.label(format::modified(entry));
@@ -52,10 +64,50 @@ pub fn show(ui: &mut Ui, folder: &FolderModel, selected: &mut Option<usize>) {
                     });
                 });
                 if row.response().clicked() {
-                    *selected = Some(i);
+                    *selected = Some(flat);
                 }
             });
         });
+    clicked
+}
+
+/// Header title, right-aligned for Size, with an arrow on the sorted column.
+fn header_cell(ui: &mut Ui, column: sort::Column, title: &str, key: SortKey) {
+    let layout = if column == sort::Column::Size {
+        Layout::right_to_left(Align::Center)
+    } else {
+        Layout::left_to_right(Align::Center)
+    };
+    ui.with_layout(layout, |ui| {
+        ui.strong(title);
+        if key.column == column {
+            let size = Vec2::new(10.0, ui.text_style_height(&egui::TextStyle::Body));
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            paint_arrow(ui, rect, key.ascending);
+        }
+    });
+}
+
+/// A small filled triangle: up for ascending, down for descending.
+fn paint_arrow(ui: &Ui, rect: Rect, ascending: bool) {
+    let c = rect.center();
+    let (w, h) = (4.0, 3.0);
+    let points = if ascending {
+        vec![
+            Pos2::new(c.x - w, c.y + h),
+            Pos2::new(c.x + w, c.y + h),
+            Pos2::new(c.x, c.y - h),
+        ]
+    } else {
+        vec![
+            Pos2::new(c.x - w, c.y - h),
+            Pos2::new(c.x + w, c.y - h),
+            Pos2::new(c.x, c.y + h),
+        ]
+    };
+    let color = ui.visuals().strong_text_color();
+    ui.painter()
+        .add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
 }
 
 fn name_cell(ui: &mut Ui, entry: &Entry, color: Color32) {

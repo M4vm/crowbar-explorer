@@ -1,45 +1,64 @@
 //! The eframe application: owns the open folder and draws the window.
 
 use crate::folder::FolderModel;
+use crate::sort::{SortKey, SortWorker};
 use crate::ui;
 use crowbar_fs_engine::{default_lister, Lister};
 use egui::{FontData, FontDefinitions, FontFamily, FontId, TextStyle};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 pub struct CrowbarApp {
     lister: Arc<dyn Lister>,
     folder: FolderModel,
+    sort: SortWorker,
     /// Flat index of the selected entry in `folder`.
     selected: Option<usize>,
 }
 
 impl CrowbarApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, start: PathBuf, ui_font: Option<Vec<u8>>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        start: PathBuf,
+        ui_font: Option<Vec<u8>>,
+    ) -> std::io::Result<Self> {
         install_fonts(&cc.egui_ctx, ui_font);
         let lister: Arc<dyn Lister> = Arc::from(default_lister());
-        let folder = open_folder(&cc.egui_ctx, &lister, start);
+        let ctx = cc.egui_ctx.clone();
+        let sort = SortWorker::spawn(move || ctx.request_repaint())?;
+        let folder = open_folder(&cc.egui_ctx, &lister, start, SortKey::default());
         set_title(&cc.egui_ctx, &folder);
-        Self {
+        Ok(Self {
             lister,
             folder,
+            sort,
             selected: None,
-        }
+        })
     }
 
     /// Replaces the open folder. The old listing is cancelled when its model drops.
     /// (Navigation in step 2c builds on this.)
     #[allow(dead_code)]
     pub fn open(&mut self, ctx: &egui::Context, path: PathBuf) {
-        self.folder = open_folder(ctx, &self.lister, path);
+        self.folder = open_folder(ctx, &self.lister, path, self.folder.sort_key());
         self.selected = None;
         set_title(ctx, &self.folder);
     }
 }
 
 impl eframe::App for CrowbarApp {
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.folder.poll();
+        if let Some(result) = self.sort.try_result() {
+            self.folder.apply_sort(result);
+        }
+        let now = Instant::now();
+        if let Some(request) = self.folder.take_sort_request(now) {
+            self.sort.request(request);
+        } else if let Some(due) = self.folder.sort_due_in(now) {
+            ctx.request_repaint_after(due);
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -53,14 +72,24 @@ impl eframe::App for CrowbarApp {
             ui::status::show(ui, &self.folder, self.selected);
         });
         egui::CentralPanel::default().show(ui, |ui| {
-            ui::table::show(ui, &self.folder, &mut self.selected);
+            if let Some(column) = ui::table::show(ui, &self.folder, &mut self.selected) {
+                let key = self.folder.sort_key().clicked(column);
+                self.folder.set_sort_key(key);
+                // Send the request from `logic` on the next frame.
+                ui.ctx().request_repaint();
+            }
         });
     }
 }
 
-fn open_folder(ctx: &egui::Context, lister: &Arc<dyn Lister>, path: PathBuf) -> FolderModel {
+fn open_folder(
+    ctx: &egui::Context,
+    lister: &Arc<dyn Lister>,
+    path: PathBuf,
+    key: SortKey,
+) -> FolderModel {
     let ctx = ctx.clone();
-    FolderModel::open(path, Arc::clone(lister), move || ctx.request_repaint())
+    FolderModel::open(path, key, Arc::clone(lister), move || ctx.request_repaint())
 }
 
 fn set_title(ctx: &egui::Context, folder: &FolderModel) {

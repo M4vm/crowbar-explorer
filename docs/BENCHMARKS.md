@@ -164,17 +164,39 @@ and clocks down.
   rest is egui tessellation and wgpu. There is no need to optimize the row building yet.
 - **System32 costs more per frame than the fixture** (p99 2.9 vs 2.4 ms) because its
   rows have different names, types and sizes in every row, so more distinct glyph runs.
-- **One slow frame per 100k run, always frame 2,494** (rows ≈57,400), about 6 ms of it
-  in our code. It is deterministic, not noise. egui's per-widget memory stays at 4–6
-  entries, so it is not that. A container doubling is the likely cause (2,494 × 23
-  rows × 2 ≈ 114,700, just past 7/8 of 131,072), but which container is not known
-  yet. See the open questions.
+- **The slow frame at row ≈57,400 was an egui focus cache, now fixed.** Before the
+  fix, every 100k run had one slow frame at frame 2,494 (about 6 ms in our code) and a
+  smaller one at frame 1,248 (3–5 ms). The max values in the table above come from it.
+  - **Cause.** The table used `Sense::click()`, which is `CLICK | FOCUSABLE`. egui
+    records the Id of every focusable widget in `Focus::focus_widgets_cache` (in
+    `egui::memory`). Only arrow-key focus moves (`find_widget_in_direction`) prune
+    that cache, so it is never pruned here. Each table cell is its own focusable
+    widget, so the cache grew by 4 entries per row ever drawn: 388,000 entries
+    (458,752 slots, about 11 MB) after one pass over 100k rows, never freed.
+  - **Evidence.** A patched copy of egui printed the cache size every frame. It
+    resized from 114,688 to 229,376 slots at row 28,635 (frame 1,248) and from
+    229,376 to 458,752 at row 57,293 (frame 2,494). Rehashing a few hundred thousand
+    entries is the slow frame.
+  - **Fix.** The table now uses `Sense::CLICK`: clicks without focus. Keyboard
+    selection is our own (`selection_keys`), so nothing used egui focus on rows. The
+    cache now stays at 11 entries for the whole run. Side effects: Tab no longer
+    stops on every table cell, and cells get no AccessKit node.
+  - **Before / after**, `fixtures\100k`, 4 alternating runs each. These are app
+    times (logic + ui) at the two frames:
+
+    | | frame 1,248 | frame 2,494 | app p99 |
+    |---|---|---|---|
+    | before | 3.37–5.14 ms | 5.84–6.20 ms | 1.52–1.76 ms |
+    | after | 0.63–0.75 ms | 0.63–0.81 ms | 1.31–1.82 ms |
+
+    p99 does not change beyond run-to-run noise. The max is now set by noise on a
+    busy machine: different frames in every run, 2.7 ms in the quietest run.
+  - **Rule for later widgets:** use `Sense::CLICK`, not `Sense::click()`, for
+    anything drawn once per row or item. The same applies to the copy queue and
+    search results.
 
 ## Open questions
 
-- **The slow frame at row ≈57,400 in the scroll benchmark** (see above): find what
-  grows with the number of distinct rows drawn. If it is per-row state that is never
-  freed, it also grows memory while browsing.
 - **First batch on big real folders.** `std` delivers its first 512 entries 2 ms
   sooner on WinSxS (4.5 vs 6.5 ms), consistently, because it does not ask for a large
   first fetch. A small first query followed by 64 KB ones could give both.

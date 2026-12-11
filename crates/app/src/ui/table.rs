@@ -132,7 +132,12 @@ pub fn show(
         .id_salt("details")
         .striped(true)
         .resizable(true)
-        .sense(Sense::click())
+        // Clicks only, not FOCUSABLE (which Sense::click() adds): egui keeps
+        // every focusable widget's Id in a cache that only arrow-key focus
+        // moves prune, so focusable cells grew it by 4 entries per row ever
+        // drawn (memory, and a multi-ms frame at each rehash). Keyboard
+        // selection is ours (`selection_keys`), not egui focus.
+        .sense(Sense::CLICK)
         .cell_layout(Layout::left_to_right(Align::Center))
         .column(Column::initial(380.0).at_least(140.0).clip(true))
         .column(Column::initial(150.0).at_least(80.0).clip(true))

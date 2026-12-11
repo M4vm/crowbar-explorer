@@ -106,20 +106,22 @@ fn is_hidden(name: &std::ffi::OsStr, _meta: &std::fs::Metadata) -> bool {
     name.to_string_lossy().starts_with('.')
 }
 
-/// All backends available on this platform, fastest-first once Phase 1 is done.
+/// All backends available on this platform. The first one is the default.
+///
+/// Order, from docs/BENCHMARKS.md: `NtQueryDirectoryFile` 64 KB (fastest overall with
+/// early first rows), `FindFirstFileExW` (documented Win32 fallback), the larger
+/// `NtQueryDirectoryFile` buffers (kept for benchmarking), then `std` (portable baseline).
 pub fn listers() -> Vec<Box<dyn Lister>> {
-    // Std stays first for now: the tests use the first backend as the reference.
-    // Phase 1c reorders this list by benchmark results.
     vec![
-        Box::new(StdLister),
-        #[cfg(windows)]
-        Box::new(FindFirstLister),
         #[cfg(windows)]
         Box::new(NtQueryLister::new(64 * 1024)),
+        #[cfg(windows)]
+        Box::new(FindFirstLister),
         #[cfg(windows)]
         Box::new(NtQueryLister::new(256 * 1024)),
         #[cfg(windows)]
         Box::new(NtQueryLister::new(1024 * 1024)),
+        Box::new(StdLister),
     ]
 }
 
@@ -160,6 +162,16 @@ mod tests {
             }
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn default_backend_is_the_benchmark_winner() {
+        let expected = if cfg!(windows) {
+            "NtQueryDirectoryFile 64 KB"
+        } else {
+            "std::fs::read_dir"
+        };
+        assert_eq!(listers()[0].name(), expected);
     }
 
     #[test]

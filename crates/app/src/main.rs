@@ -9,6 +9,7 @@ mod app;
 mod folder;
 mod format;
 mod nav;
+mod selection;
 mod sort;
 mod ui;
 

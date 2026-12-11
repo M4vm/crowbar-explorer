@@ -75,7 +75,19 @@ pub struct SortResult {
     /// Flat entry indices in display order. Covers exactly the entries in the
     /// request's chunks, which are always the first `order.len()` entries.
     pub order: Arc<[u32]>,
+    /// The inverse of `order`: the display row of each flat index.
+    pub rows: Arc<[u32]>,
     pub took: Duration,
+}
+
+/// The inverse permutation: `rows[order[r]] == r`.
+pub fn invert(order: &[u32]) -> Arc<[u32]> {
+    let mut rows = vec![0u32; order.len()];
+    for (row, &flat) in order.iter().enumerate() {
+        // Both fit in u32: a folder has fewer than 2^32 entries.
+        rows[flat as usize] = row as u32;
+    }
+    rows.into()
 }
 
 /// The sort thread. Dropping it ends the thread once its current sort is done.
@@ -101,10 +113,12 @@ impl SortWorker {
                     }
                     let start = Instant::now();
                     let order = sort_order(&req.chunks, req.key, req.folder_id, &mut cache);
+                    let rows = invert(&order);
                     let result = SortResult {
                         folder_id: req.folder_id,
                         generation: req.generation,
                         order: order.into(),
+                        rows,
                         took: start.elapsed(),
                     };
                     if res_tx.send(result).is_err() {

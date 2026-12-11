@@ -2,6 +2,7 @@
 
 use crate::folder::FolderModel;
 use crate::format;
+use crate::selection::{Mods, Selection};
 use crate::sort::{self, SortKey};
 use crowbar_fs_engine::Entry;
 use egui::{Align, Color32, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
@@ -19,27 +20,113 @@ const COLUMNS: [(sort::Column, &str); 4] = [
 pub struct TableOutput {
     /// A header was clicked.
     pub sort_clicked: Option<sort::Column>,
+    /// A row was clicked: its display row and the modifiers held.
+    pub clicked: Option<(usize, Mods)>,
     /// A row was double-clicked: its flat entry index.
     pub activated: Option<usize>,
+    /// How many rows fit in the visible area (for PgUp/PgDn).
+    pub page_rows: usize,
+    /// Where the rows were drawn this frame, measured from the rows themselves.
+    pub viewport: Option<Viewport>,
 }
 
-/// Draws the table for `folder`. `selected` holds a flat entry index.
-/// `scroll_to_top` resets the scroll position (a new folder was opened).
+/// The body's scroll position, as drawn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Viewport {
+    /// Scroll offset of the body, in points.
+    pub offset: f32,
+    /// Visible height of the body, in points.
+    pub height: f32,
+    /// Distance between the tops of two rows, in points.
+    pub stride: f32,
+}
+
+impl Viewport {
+    /// The offset that shows `row` while scrolling as little as possible, or
+    /// `None` if it is already fully visible.
+    pub fn offset_to_show(&self, row: usize) -> Option<f32> {
+        let top = row as f32 * self.stride;
+        let bottom = top + self.stride;
+        if top < self.offset {
+            Some(top)
+        } else if bottom > self.offset + self.height {
+            Some(bottom - self.height)
+        } else {
+            None
+        }
+    }
+}
+
+/// Where the table should scroll this frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Scroll {
+    Keep,
+    /// A new folder was opened.
+    Top,
+    /// Just enough to show this display row (the keyboard moved the focus).
+    Row(usize),
+}
+
+/// Draws the table for `folder` with `selection` highlighted. `last` is the
+/// viewport the previous frame measured, used to scroll to a row.
 pub fn show(
     ui: &mut Ui,
     folder: &FolderModel,
-    selected: &mut Option<usize>,
-    scroll_to_top: bool,
+    selection: &Selection,
+    scroll: Scroll,
+    last: Option<Viewport>,
 ) -> TableOutput {
     let row_height = ui.text_style_height(&egui::TextStyle::Body) + 8.0;
     let icon_color = ui.visuals().widgets.inactive.fg_stroke.color;
     let key = folder.sort_key();
     let mut out = TableOutput::default();
+    // The modifiers held at the click itself, not at the end of the frame: a
+    // quick Shift-click can press and release Shift within one frame.
+    let modifiers = ui.input(|i| {
+        i.events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                    ..
+                } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or(i.modifiers)
+    });
+    let mods = Mods {
+        ctrl: modifiers.command,
+        shift: modifiers.shift,
+    };
+    let focus = selection.focus();
+    let focus_stroke = Stroke::new(1.0, ui.visuals().selection.stroke.color);
+    out.page_rows = match last {
+        Some(v) => (v.height / v.stride) as usize,
+        // Not drawn yet: estimate, leaving out the header row.
+        None => ((ui.available_height() / row_height) as usize).saturating_sub(2),
+    }
+    .max(1);
     // Selectable labels would swallow clicks meant for rows and headers.
     ui.style_mut().interaction.selectable_labels = false;
+    // Stripes separate the rows; without lines a row's stride is its height.
+    ui.visuals_mut().table.row_stroke = Stroke::NONE;
     let mut table = TableBuilder::new(ui);
-    if scroll_to_top {
-        table = table.vertical_scroll_offset(0.0);
+    match scroll {
+        Scroll::Keep => {}
+        Scroll::Top => table = table.vertical_scroll_offset(0.0),
+        // Set the offset directly. egui's animated scroll_to_row overshoots
+        // when asked again before its animation ends (key repeat, typing).
+        Scroll::Row(row) => match last {
+            Some(v) => {
+                if let Some(offset) = v.offset_to_show(row) {
+                    table = table.vertical_scroll_offset(offset);
+                }
+            }
+            None => table = table.scroll_to_row(row, None),
+        },
     }
     table
         .id_salt("details")
@@ -61,33 +148,75 @@ pub fn show(
         })
         .body(|body| {
             body.rows(row_height, folder.len(), |mut row| {
-                let Some((flat, entry)) = folder.row(row.index()) else {
+                let index = row.index();
+                let Some((flat, entry)) = folder.row(index) else {
                     return;
                 };
-                row.set_selected(*selected == Some(flat));
-                row.col(|ui| name_cell(ui, entry, icon_color));
+                row.set_selected(selection.contains(flat));
+                let edges = |ui: &Ui, first: bool, last: bool| {
+                    if focus == Some(flat) {
+                        paint_focus_edges(ui, focus_stroke, first, last);
+                    }
+                };
                 row.col(|ui| {
+                    edges(ui, true, false);
+                    name_cell(ui, entry, icon_color);
+                });
+                row.col(|ui| {
+                    edges(ui, false, false);
                     ui.label(format::modified(entry));
                 });
                 row.col(|ui| {
+                    edges(ui, false, false);
                     ui.label(format::type_name(entry));
                 });
+                // The last column is not clipped to its cell: its clip is the body's.
+                let mut body_clip = Rect::NOTHING;
                 row.col(|ui| {
+                    body_clip = ui.clip_rect();
+                    edges(ui, false, true);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(format::size(entry));
                     });
                 });
                 let response = row.response();
+                // The first row actually laid out tells where the body is.
+                let rect = response.rect;
+                if out.viewport.is_none() && rect.is_finite() {
+                    let clip = body_clip;
+                    out.viewport = Some(Viewport {
+                        offset: index as f32 * rect.height() + (clip.top() - rect.top()),
+                        height: clip.height(),
+                        stride: rect.height(),
+                    });
+                }
                 if response.clicked() {
-                    *selected = Some(flat);
+                    out.clicked = Some((index, mods));
                 }
                 if response.double_clicked() {
-                    *selected = Some(flat);
                     out.activated = Some(flat);
                 }
             });
         });
     out
+}
+
+/// The focused row's outline, drawn one cell at a time so each piece is
+/// clipped like its cell: top and bottom everywhere, left and right at the ends.
+fn paint_focus_edges(ui: &Ui, stroke: Stroke, first: bool, last: bool) {
+    let rect = ui
+        .max_rect()
+        .expand2(Vec2::new(ui.spacing().item_spacing.x / 2.0, 0.0));
+    let r = rect.shrink(0.5);
+    let p = ui.painter();
+    p.hline(rect.x_range(), r.top(), stroke);
+    p.hline(rect.x_range(), r.bottom(), stroke);
+    if first {
+        p.vline(r.left(), rect.y_range(), stroke);
+    }
+    if last {
+        p.vline(r.right(), rect.y_range(), stroke);
+    }
 }
 
 /// Header title, right-aligned for Size, with an arrow on the sorted column.

@@ -3,9 +3,11 @@
 
 use crate::folder::{FolderModel, LoadState};
 use crate::nav::History;
+use crate::selection::{Mods, Selection, TypeAhead};
 use crate::sort::{SortKey, SortWorker};
 use crate::ui;
 use crate::ui::address::{AddressBar, NavCommand, NavState};
+use crate::ui::table::Scroll;
 use crowbar_fs_engine::{default_lister, Lister};
 use egui::{
     FontData, FontDefinitions, FontFamily, FontId, Key, Modifiers, PointerButton, TextStyle,
@@ -20,10 +22,14 @@ pub struct CrowbarApp {
     history: History,
     address: AddressBar,
     sort: SortWorker,
-    /// Flat index of the selected entry in `folder`.
-    selected: Option<usize>,
-    /// The table has not been drawn for this folder yet: start at the top.
-    fresh_folder: bool,
+    selection: Selection,
+    type_ahead: TypeAhead,
+    /// Rows per page in the table, from the last frame (for PgUp/PgDn).
+    page_rows: usize,
+    /// Where the table should scroll on the next frame.
+    scroll: Scroll,
+    /// The table's viewport as last drawn.
+    viewport: Option<ui::table::Viewport>,
 }
 
 impl CrowbarApp {
@@ -44,8 +50,11 @@ impl CrowbarApp {
             history: History::new(start),
             address: AddressBar::default(),
             sort,
-            selected: None,
-            fresh_folder: true,
+            selection: Selection::default(),
+            type_ahead: TypeAhead::default(),
+            page_rows: 1,
+            scroll: Scroll::Top,
+            viewport: None,
         })
     }
 
@@ -72,8 +81,9 @@ impl CrowbarApp {
     /// Replaces the open folder. The old listing is cancelled when its model drops.
     fn show_folder(&mut self, ctx: &egui::Context, path: PathBuf) {
         self.folder = open_folder(ctx, &self.lister, path, self.folder.sort_key());
-        self.selected = None;
-        self.fresh_folder = true;
+        self.selection = Selection::default();
+        self.type_ahead.reset();
+        self.scroll = Scroll::Top;
         set_title(ctx, &self.folder);
     }
 
@@ -111,9 +121,75 @@ impl CrowbarApp {
         } else if pressed(ui, Modifiers::NONE, Key::F5) {
             Some(NavCommand::Refresh)
         } else if pressed(ui, Modifiers::NONE, Key::Enter) {
-            self.selected.and_then(|flat| self.activate(flat))
+            let focus = self.selection.focus();
+            focus
+                .filter(|&flat| self.selection.contains(flat))
+                .and_then(|flat| self.activate(flat))
         } else {
             None
+        }
+    }
+
+    /// Arrows, PgUp/PgDn, Home/End (with Shift and Ctrl), Ctrl+A, Ctrl+Space,
+    /// Esc, and type-to-select.
+    fn selection_keys(&mut self, ui: &egui::Ui) {
+        if self.address.is_editing() {
+            return;
+        }
+        let events = ui.input(|i| i.events.clone());
+        let now = Instant::now();
+        for event in events {
+            let rows = &self.folder;
+            let n = rows.len();
+            let focus = self.selection.focus_row(rows);
+            match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !modifiers.alt => {
+                    let mods = Mods {
+                        ctrl: modifiers.command,
+                        shift: modifiers.shift,
+                    };
+                    let page = self.page_rows;
+                    let target = match key {
+                        Key::ArrowDown => Some(focus.map_or(0, |r| r + 1)),
+                        Key::ArrowUp => Some(focus.map_or(0, |r| r.saturating_sub(1))),
+                        Key::PageDown => Some(focus.map_or(0, |r| r + page)),
+                        Key::PageUp => Some(focus.map_or(0, |r| r.saturating_sub(page))),
+                        Key::Home => Some(0),
+                        Key::End => Some(n.saturating_sub(1)),
+                        Key::A if mods.ctrl => {
+                            self.selection.select_all(n);
+                            None
+                        }
+                        Key::Space if mods.ctrl => {
+                            self.selection.toggle_focus();
+                            None
+                        }
+                        Key::Escape => {
+                            self.selection.clear();
+                            self.type_ahead.reset();
+                            None
+                        }
+                        _ => None,
+                    };
+                    if let (Some(row), Some(last)) = (target, n.checked_sub(1)) {
+                        self.selection.move_to(rows, row, mods);
+                        self.scroll = Scroll::Row(row.min(last));
+                        self.type_ahead.reset();
+                    }
+                }
+                egui::Event::Text(text) => {
+                    if let Some(row) = self.type_ahead.type_text(&text, now, rows, focus) {
+                        self.selection.move_to(rows, row, Mods::default());
+                        self.scroll = Scroll::Row(row);
+                    }
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -135,6 +211,7 @@ impl eframe::App for CrowbarApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let mut command = self.shortcut(ui);
+        self.selection_keys(ui);
         egui::Panel::top("address").show(ui, |ui| {
             ui.add_space(4.0);
             let state = NavState {
@@ -148,7 +225,7 @@ impl eframe::App for CrowbarApp {
             ui.add_space(4.0);
         });
         egui::Panel::bottom("status").show(ui, |ui| {
-            ui::status::show(ui, &self.folder, self.selected);
+            ui::status::show(ui, &self.folder, self.selection.count());
         });
         egui::CentralPanel::default().show(ui, |ui| {
             // Nothing listed at all: say why in the list area, not just the status bar.
@@ -158,8 +235,14 @@ impl eframe::App for CrowbarApp {
                 });
                 return;
             }
-            let fresh = std::mem::take(&mut self.fresh_folder);
-            let out = ui::table::show(ui, &self.folder, &mut self.selected, fresh);
+            let scroll = std::mem::replace(&mut self.scroll, Scroll::Keep);
+            let out = ui::table::show(ui, &self.folder, &self.selection, scroll, self.viewport);
+            self.page_rows = out.page_rows;
+            self.viewport = out.viewport;
+            if let Some((row, mods)) = out.clicked {
+                self.selection.click(&self.folder, row, mods);
+                self.type_ahead.reset();
+            }
             if let Some(column) = out.sort_clicked {
                 let key = self.folder.sort_key().clicked(column);
                 self.folder.set_sort_key(key);

@@ -5,7 +5,7 @@ use crate::format::thousands;
 use egui::Ui;
 use std::time::Duration;
 
-pub fn show(ui: &mut Ui, folder: &FolderModel, selected: Option<usize>) {
+pub fn show(ui: &mut Ui, folder: &FolderModel, selected: usize) {
     ui.horizontal(|ui| {
         let n = folder.len();
         ui.label(format!(
@@ -13,9 +13,13 @@ pub fn show(ui: &mut Ui, folder: &FolderModel, selected: Option<usize>) {
             thousands(n as u64),
             if n == 1 { "item" } else { "items" }
         ));
-        if selected.is_some() {
+        if selected > 0 {
             ui.separator();
-            ui.label("1 item selected");
+            ui.label(format!(
+                "{} {} selected",
+                thousands(selected as u64),
+                if selected == 1 { "item" } else { "items" }
+            ));
         }
         ui.separator();
         match folder.state() {

@@ -8,8 +8,10 @@
 //! `order.len()` entries), then the entries that arrived after it, in arrival
 //! order. While loading, a re-sort is requested at most every [`RESORT_EVERY`].
 
+use crate::selection::Rows;
 use crate::sort::{SortKey, SortRequest, SortResult};
 use crowbar_fs_engine::{list_in_background, Entry, ListEvent, Lister, Listing};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -47,6 +49,8 @@ struct SortState {
     key: SortKey,
     /// Flat indices of the first `order.len()` entries, in display order.
     order: Arc<[u32]>,
+    /// Display row of each of those entries (the inverse of `order`).
+    rows: Arc<[u32]>,
     /// Generation of the last request sent.
     generation: u64,
     in_flight: bool,
@@ -89,6 +93,7 @@ impl FolderModel {
             sort: SortState {
                 key,
                 order: Arc::new([]),
+                rows: Arc::new([]),
                 generation: 0,
                 in_flight: false,
                 dirty: false,
@@ -189,6 +194,7 @@ impl FolderModel {
             return;
         }
         s.order = result.order;
+        s.rows = result.rows;
         s.in_flight = false;
         s.took = Some(result.took);
     }
@@ -241,6 +247,25 @@ impl FolderModel {
     }
 }
 
+impl Rows for FolderModel {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn flat(&self, row: usize) -> usize {
+        self.sort.order.get(row).map_or(row, |&i| i as usize)
+    }
+
+    fn row_of(&self, flat: usize) -> usize {
+        // The unsorted tail is shown in arrival order: row == flat.
+        self.sort.rows.get(flat).map_or(flat, |&r| r as usize)
+    }
+
+    fn name(&self, row: usize) -> Option<&OsStr> {
+        self.row(row).map(|(_, entry)| entry.name.as_os_str())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,6 +291,7 @@ mod tests {
             folder_id: m.id,
             generation,
             order: order.into(),
+            rows: crate::sort::invert(order),
             took: Duration::ZERO,
         }
     }
@@ -318,6 +344,11 @@ mod tests {
         assert!(!m.fully_sorted());
         // The selection is a flat index, so it still points at "z".
         assert_eq!(m.row(3).unwrap().0, 3);
+        // Row <-> flat mapping covers the sorted prefix and the tail.
+        for row in 0..m.len() {
+            assert_eq!(m.row_of(m.flat(row)), row);
+        }
+        assert_eq!(m.name(0), Some(OsStr::new("a")));
     }
 
     #[test]

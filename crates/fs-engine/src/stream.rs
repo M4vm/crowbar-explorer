@@ -10,8 +10,9 @@ use crossbeam_channel::{Receiver, Sender};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
+use std::time::Instant;
 
 /// A message from a background listing.
 #[derive(Debug)]
@@ -28,6 +29,17 @@ pub enum ListEvent {
 pub struct Listing {
     events: Receiver<ListEvent>,
     cancel: Arc<AtomicBool>,
+    started: Instant,
+    stamps: Arc<Stamps>,
+}
+
+/// When the listing thread sent its first batch and its `Done`. Set before the
+/// send, so they are known by the time the event is received, however late
+/// the UI gets to it (the first frame waits for the window to open).
+#[derive(Default)]
+struct Stamps {
+    first_batch: OnceLock<Instant>,
+    done: OnceLock<Instant>,
 }
 
 impl Listing {
@@ -44,6 +56,18 @@ impl Listing {
     /// interrupted; the thread exits once it returns.
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// Time from the start to the first batch being sent, once it was.
+    pub fn first_batch_after(&self) -> Option<std::time::Duration> {
+        let at = self.stamps.first_batch.get()?;
+        Some(at.duration_since(self.started))
+    }
+
+    /// Time from the start to `Done` being sent, once it was.
+    pub fn done_after(&self) -> Option<std::time::Duration> {
+        let at = self.stamps.done.get()?;
+        Some(at.duration_since(self.started))
     }
 }
 
@@ -71,10 +95,18 @@ pub fn list_in_background(
     let (tx, rx) = crossbeam_channel::unbounded();
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&cancel);
+    let stamps = Arc::new(Stamps::default());
+    let thread_stamps = Arc::clone(&stamps);
+    let started = Instant::now();
     thread::Builder::new()
         .name("crowbar-list".into())
-        .spawn(move || run(lister.as_ref(), &dir, &tx, &flag, &notify))?;
-    Ok(Listing { events: rx, cancel })
+        .spawn(move || run(lister.as_ref(), &dir, &tx, &flag, &thread_stamps, &notify))?;
+    Ok(Listing {
+        events: rx,
+        cancel,
+        started,
+        stamps,
+    })
 }
 
 fn run(
@@ -82,6 +114,7 @@ fn run(
     dir: &Path,
     tx: &Sender<ListEvent>,
     cancel: &AtomicBool,
+    stamps: &Stamps,
     notify: &dyn Fn(),
 ) {
     // Relaxed is enough: the flag carries no data, it only says "stop".
@@ -90,14 +123,22 @@ fn run(
         return;
     }
     let result = lister.list(dir, &mut |batch| {
+        if cancelled() {
+            return ControlFlow::Break(());
+        }
+        stamps.first_batch.get_or_init(Instant::now);
         // A send error means the Listing (and its receiver) is gone: stop too.
-        if cancelled() || tx.send(ListEvent::Batch(batch)).is_err() {
+        if tx.send(ListEvent::Batch(batch)).is_err() {
             return ControlFlow::Break(());
         }
         notify();
         ControlFlow::Continue(())
     });
-    if !cancelled() && tx.send(ListEvent::Done(result)).is_ok() {
+    if cancelled() {
+        return;
+    }
+    stamps.done.get_or_init(Instant::now);
+    if tx.send(ListEvent::Done(result)).is_ok() {
         notify();
     }
 }
@@ -178,6 +219,10 @@ mod tests {
             })
             .sum();
         assert_eq!(total, 1500);
+        // Stamped by the thread, independent of when we read the events.
+        let first = listing.first_batch_after().expect("first batch stamped");
+        let done = listing.done_after().expect("done stamped");
+        assert!(first <= done);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

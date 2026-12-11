@@ -39,7 +39,10 @@ pub struct FolderModel {
     state: LoadState,
     /// Dropping it cancels the listing, so it lives exactly as long as the model.
     listing: Option<Listing>,
+    /// When the model was made; a fallback when the listing has no stamp.
     started: Instant,
+    /// Measured by the listing thread (see `Listing::first_batch_after`), so
+    /// the window opening at startup is not counted.
     first_rows_after: Option<Duration>,
     done_after: Option<Duration>,
     sort: SortState,
@@ -118,15 +121,16 @@ impl FolderModel {
         match event {
             ListEvent::Batch(batch) if batch.is_empty() => {}
             ListEvent::Batch(batch) => {
-                self.first_rows_after
-                    .get_or_insert_with(|| self.started.elapsed());
+                if self.first_rows_after.is_none() {
+                    self.first_rows_after = Some(self.stamp(Listing::first_batch_after));
+                }
                 self.starts.push(self.len);
                 self.len += batch.len();
                 self.chunks.push(batch.into());
                 self.sort.dirty = true;
             }
             ListEvent::Done(result) => {
-                self.done_after = Some(self.started.elapsed());
+                self.done_after = Some(self.stamp(Listing::done_after));
                 self.state = match result {
                     Ok(()) => LoadState::Done,
                     Err(e) => LoadState::Failed(e.to_string()),
@@ -135,6 +139,14 @@ impl FolderModel {
                 self.listing = None;
             }
         }
+    }
+
+    /// A time the listing thread stamped, or the time since the model was made.
+    fn stamp(&self, of: fn(&Listing) -> Option<Duration>) -> Duration {
+        self.listing
+            .as_ref()
+            .and_then(of)
+            .unwrap_or_else(|| self.started.elapsed())
     }
 
     pub fn sort_key(&self) -> SortKey {

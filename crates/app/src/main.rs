@@ -66,8 +66,8 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
             .context("no folder given and no home folder known")?,
     };
     // String-only on Windows (GetFullPathNameW): no disk access.
-    let start =
-        std::path::absolute(&start).with_context(|| format!("bad path {}", start.display()))?;
+    let start = std::path::absolute(nav::drive_root_if_bare(&start))
+        .with_context(|| format!("bad path {}", start.display()))?;
     Ok(Args {
         start,
         no_vsync,

@@ -254,8 +254,21 @@ impl eframe::App for CrowbarApp {
                 });
                 return;
             }
+            // Under the table: rows, headers and the scroll bar sit on top and
+            // take their own clicks, so this only sees clicks on empty space.
+            let background = ui.interact(
+                ui.max_rect(),
+                ui.scope_id().with("table-background"),
+                egui::Sense::CLICK,
+            );
             let scroll = std::mem::replace(&mut self.scroll, Scroll::Keep);
             let out = ui::table::show(ui, &self.folder, &self.selection, scroll, self.viewport);
+            // Explorer: a plain click on empty space clears the selection.
+            let plain = ui.input(|i| !i.modifiers.command && !i.modifiers.shift);
+            if background.clicked() && out.clicked.is_none() && plain {
+                self.selection.clear();
+                self.type_ahead.reset();
+            }
             self.page_rows = out.page_rows;
             self.viewport = out.viewport;
             if let Some((row, mods)) = out.clicked {
@@ -294,9 +307,15 @@ impl CrowbarApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        let ready = *self.folder.state() == LoadState::Done
-            && self.folder.fully_sorted()
-            && self.viewport.is_some();
+        let listed = *self.folder.state() == LoadState::Done;
+        if listed && self.folder.len() == 0 {
+            // No rows means no viewport, so it would wait forever.
+            eprintln!("scroll-bench: the folder is empty, nothing to scroll");
+            self.bench = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        let ready = listed && self.folder.fully_sorted() && self.viewport.is_some();
         let (rows, page) = (self.folder.len(), self.page_rows);
         match bench.step(
             ready,

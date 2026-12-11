@@ -289,28 +289,43 @@ mod win {
         if name.is_empty() {
             return Some(Box::new([]));
         }
-        let flags = LCMAP_SORTKEY | NORM_IGNORECASE.0 | SORT_DIGITSASNUMBERS.0;
-        // With LCMAP_SORTKEY the destination length is in bytes. The binding
-        // takes a u16 slice and passes its element count, so it under-reports
-        // the room by half, which is safe; 512 u16 fits any 255-char name.
+        // Most names fit here; long ones (a 255-character name can need well
+        // over 512 bytes) ask for the size and use the heap.
         let mut buf = [0u16; 512];
+        if let Some(key) = map(name, Some(&mut buf)) {
+            return Some(key);
+        }
+        let needed = usize::try_from(map_len(name, None))
+            .ok()
+            .filter(|&n| n > 0)?;
+        // One u16 per byte needed: the binding reports `needed` bytes of room
+        // (see `map_len`) while the buffer holds twice that.
+        let mut heap = vec![0u16; needed];
+        map(name, Some(&mut heap))
+    }
+
+    /// The sort key written into `buf`, or `None` if it does not fit.
+    fn map(name: &[u16], buf: Option<&mut [u16]>) -> Option<Box<[u8]>> {
+        let buf = buf?;
+        let len = usize::try_from(map_len(name, Some(buf)))
+            .ok()
+            .filter(|&n| n > 0)?;
+        let bytes: Vec<u8> = buf.iter().flat_map(|c| c.to_ne_bytes()).take(len).collect();
+        Some(bytes.into_boxed_slice())
+    }
+
+    /// `LCMapStringEx` with `LCMAP_SORTKEY`: bytes written into `buf`, or the
+    /// bytes needed when `buf` is `None`; 0 on failure (including "too small").
+    ///
+    /// With LCMAP_SORTKEY the destination length is in bytes, but the binding
+    /// takes a u16 slice and passes its element count, so it reports half the
+    /// real room. That is safe: the API never writes more than it was told.
+    fn map_len(name: &[u16], buf: Option<&mut [u16]>) -> i32 {
+        let flags = LCMAP_SORTKEY | NORM_IGNORECASE.0 | SORT_DIGITSASNUMBERS.0;
         // SAFETY: `name` and `buf` are valid slices whose lengths the binding
         // passes along; a null locale means the user's default; no version info,
         // reserved pointer or sort handle is used.
-        let written = unsafe {
-            LCMapStringEx(
-                PCWSTR::null(),
-                flags,
-                name,
-                Some(&mut buf),
-                None,
-                None,
-                LPARAM(0),
-            )
-        };
-        let len = usize::try_from(written).ok().filter(|&n| n > 0)?;
-        let bytes: Vec<u8> = buf.iter().flat_map(|c| c.to_ne_bytes()).take(len).collect();
-        Some(bytes.into_boxed_slice())
+        unsafe { LCMapStringEx(PCWSTR::null(), flags, name, buf, None, None, LPARAM(0)) }
     }
 }
 
@@ -506,6 +521,15 @@ mod tests {
         ]
         .iter()
         .map(|s| s.to_string())
+        .chain([
+            // Names near NTFS's 255-character limit need long sort keys.
+            format!("{}2", "x".repeat(250)),
+            format!("{}10", "x".repeat(250)),
+            format!("{}1", "É".repeat(254)),
+            "é".repeat(255),
+            "日本".repeat(127),
+            format!("{} 7", "Ñandu ".repeat(41)),
+        ])
         .collect();
         let wide: Vec<Vec<u16>> = names
             .iter()

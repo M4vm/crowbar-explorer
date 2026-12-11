@@ -19,12 +19,13 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("--make-fixture") => make_fixture(&args[1..]),
         Some("--walk") => match args.get(1) {
-            Some(folder) => walk(Path::new(folder), parse_runs(&args[2..]).unwrap_or(3)),
+            Some(folder) => {
+                parse_runs(&args[2..], 3).and_then(|runs| walk(Path::new(folder), runs))
+            }
             None => Err(usage()),
         },
         Some(folder) if !folder.starts_with("--") => {
-            let runs = parse_runs(&args[1..]).unwrap_or(5);
-            run(Path::new(folder), runs)
+            parse_runs(&args[1..], 5).and_then(|runs| run(Path::new(folder), runs))
         }
         _ => Err(usage()),
     };
@@ -43,9 +44,17 @@ fn usage() -> String {
         .into()
 }
 
-fn parse_runs(rest: &[String]) -> Option<usize> {
-    let i = rest.iter().position(|a| a == "--runs")?;
-    rest.get(i + 1)?.parse().ok()
+/// `--runs N` from the arguments after the folder, or `default` without it.
+/// Anything else there is an error, not silently ignored.
+fn parse_runs(rest: &[String], default: usize) -> Result<usize, String> {
+    match rest {
+        [] => Ok(default),
+        [flag, n] if flag == "--runs" => match n.parse() {
+            Ok(runs) if runs > 0 => Ok(runs),
+            _ => Err(format!("--runs needs a number above 0, not {n:?}")),
+        },
+        _ => Err(format!("unexpected arguments {rest:?}\n{}", usage())),
+    }
 }
 
 struct Sample {
@@ -82,7 +91,6 @@ fn run(dir: &Path, runs: usize) -> Result<(), String> {
     if !dir.is_dir() {
         return Err(format!("not a folder: {}", dir.display()));
     }
-    let runs = runs.max(1);
     println!("folder: {}   runs per backend: {runs}\n", dir.display());
     println!(
         "{:<28} {:>10} {:>14} {:>12} {:>14}",
@@ -119,7 +127,6 @@ fn walk(dir: &Path, runs: usize) -> Result<(), String> {
     if !dir.is_dir() {
         return Err(format!("not a folder: {}", dir.display()));
     }
-    let runs = runs.max(1);
     let lister = default_lister();
     let never = AtomicBool::new(false);
     let all = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -186,4 +193,23 @@ fn make_fixture(rest: &[String]) -> Result<(), String> {
     }
     println!("created {count} files in {}", folder.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn runs_are_checked() {
+        assert_eq!(parse_runs(&args(&[]), 5), Ok(5));
+        assert_eq!(parse_runs(&args(&["--runs", "21"]), 5), Ok(21));
+        assert!(parse_runs(&args(&["--runs", "abc"]), 5).is_err());
+        assert!(parse_runs(&args(&["--runs", "0"]), 5).is_err());
+        assert!(parse_runs(&args(&["--runs"]), 5).is_err());
+        assert!(parse_runs(&args(&["--rusn", "3"]), 5).is_err());
+    }
 }

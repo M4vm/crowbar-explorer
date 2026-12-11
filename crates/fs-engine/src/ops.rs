@@ -349,8 +349,11 @@ mod shell {
         };
         // SAFETY: `info` and the strings it points to outlive the call, and
         // SEE_MASK_NOASYNC keeps the shell from using them after it returns.
-        unsafe { ShellExecuteExW(&mut info) }?;
-        Ok(())
+        match unsafe { ShellExecuteExW(&mut info) } {
+            // The user closed the "Open with" dialog or a UAC prompt.
+            Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => Err(cancelled()),
+            result => Ok(result?),
+        }
     }
 
     /// The shell item for `path`.

@@ -1,7 +1,7 @@
 # Crowbar Explorer
 
 A fast, GPU-rendered file explorer for Windows, written in Rust.
-Status: Phase 3 (file operations) is next. Phase 1 (listing) and Phase 2 (GPU UI,
+Status: Phase 3 (file operations) in progress. Phase 1 (listing) and Phase 2 (GPU UI,
 p99 frame time 2.4–2.7 ms scrolling 100k rows) results: docs/BENCHMARKS.md. See docs/PLAN.md.
 
 ## One-time setup (Windows)
@@ -37,7 +37,7 @@ In Claude Code, follow docs/PROMPTS.md, starting with prompt 0.
 CLAUDE.md          project guide Claude Code reads every session
 docs/PLAN.md       architecture, roadmap, UI, pitfalls
 docs/PROMPTS.md    prompts to paste into Claude Code, phase by phase
-crates/fs-engine   listing backends behind one Lister trait
+crates/fs-engine   listing backends, background streaming, folder sizes, file operations
 crates/bench       benchmark CLI
-crates/app         UI (terminal placeholder until Phase 2)
+crates/app         GPU UI (eframe/egui on wgpu, DirectX 12)
 ```

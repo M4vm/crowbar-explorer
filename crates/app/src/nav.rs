@@ -146,7 +146,23 @@ pub fn parse_typed_path(input: &str, current: &Path) -> Option<PathBuf> {
         path
     };
     // String-only on Windows (GetFullPathNameW); no disk access.
-    std::path::absolute(&joined).ok()
+    std::path::absolute(drive_root_if_bare(&joined)).ok()
+}
+
+/// `C:` alone means the root of C: here, as in Explorer. Left alone, Windows
+/// resolves it to the process's current folder on that drive.
+pub fn drive_root_if_bare(path: &Path) -> std::borrow::Cow<'_, Path> {
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(Component::Prefix(p)), None)
+            if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) =>
+        {
+            let mut root = path.as_os_str().to_owned();
+            root.push(std::path::MAIN_SEPARATOR_STR);
+            std::borrow::Cow::Owned(PathBuf::from(root))
+        }
+        _ => std::borrow::Cow::Borrowed(path),
+    }
 }
 
 fn has_prefix(path: &Path) -> bool {
@@ -259,5 +275,16 @@ mod tests {
             parse_typed_path(r"D:\x\..\y", Path::new(r"C:\cur")),
             Some(p(r"D:\y"))
         );
+        // A bare drive is its root, not the process's folder on that drive.
+        assert_eq!(
+            parse_typed_path("C:", Path::new(r"E:\cur")),
+            Some(p(r"C:\"))
+        );
+        assert_eq!(
+            parse_typed_path(" d: ", Path::new(r"E:\cur")),
+            Some(p(r"d:\"))
+        );
+        assert_eq!(drive_root_if_bare(Path::new("C:x")), Path::new("C:x"));
+        assert_eq!(drive_root_if_bare(Path::new(r"C:\")), Path::new(r"C:\"));
     }
 }

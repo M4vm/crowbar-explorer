@@ -3,7 +3,9 @@
 
 use crate::nav::{crumbs, parse_typed_path};
 use egui::text::{CCursor, CCursorRange};
-use egui::{Button, Key, Sense, Stroke, TextEdit, Ui, Vec2};
+use egui::{
+    Button, Key, RichText, Sense, Stroke, TextEdit, TextStyle, TextWrapMode, Ui, Vec2, WidgetText,
+};
 use std::path::{Path, PathBuf};
 
 /// What the user asked for in the toolbar or address bar.
@@ -27,6 +29,8 @@ pub struct NavState {
 pub struct AddressBar {
     editing: bool,
     text: String,
+    /// The text editing started with, to tell whether the user changed it.
+    original: String,
     /// Focus the text field (and select all) on the next frame.
     focus_next: bool,
 }
@@ -37,6 +41,7 @@ impl AddressBar {
         self.editing = true;
         // Display text; on Enter it is parsed back into a path.
         self.text = current.display().to_string();
+        self.original = self.text.clone();
         self.focus_next = true;
     }
 
@@ -129,7 +134,7 @@ impl AddressBar {
             self.editing = false;
             let entered = ui.input(|i| i.key_pressed(Key::Enter));
             if entered {
-                return parse_typed_path(&self.text, current).map(NavCommand::Go);
+                return typed_target(&self.text, &self.original, current);
             }
         } else if !response.has_focus() {
             // Focus went elsewhere without a lost_focus event (e.g. first frame).
@@ -139,24 +144,118 @@ impl AddressBar {
     }
 }
 
-/// One frameless button per segment, separated by chevrons.
+/// Where Enter in the edit field goes. Unchanged text means the current
+/// folder itself: the text is only a display form of the path (lossy for
+/// names that are not valid Unicode), so it is not parsed back.
+fn typed_target(text: &str, original: &str, current: &Path) -> Option<NavCommand> {
+    if text == original {
+        return Some(NavCommand::Go(current.to_path_buf()));
+    }
+    parse_typed_path(text, current).map(NavCommand::Go)
+}
+
+const CHEVRON: &str = "\u{203A}";
+
+/// One frameless button per segment, separated by chevrons. When the path is
+/// too long for the bar, the first segments give way to a "«" button (one level
+/// above the first segment shown), so the current folder always stays visible.
 fn breadcrumbs(ui: &mut Ui, current: &Path) -> Option<NavCommand> {
     let mut command = None;
     ui.spacing_mut().item_spacing.x = 2.0;
     let segments = crumbs(current);
-    let last = segments.len().saturating_sub(1);
-    for (i, crumb) in segments.into_iter().enumerate() {
-        if i > 0 {
-            ui.weak("\u{203A}");
+    let last = segments.len().checked_sub(1)?;
+    let texts: Vec<RichText> = segments
+        .iter()
+        .enumerate()
+        .map(|(i, crumb)| {
+            let text = RichText::new(&crumb.label);
+            if i == last {
+                text.strong()
+            } else {
+                text
+            }
+        })
+        .collect();
+    let first = first_visible_crumb(ui, &texts);
+    if first > 0 {
+        let more = ui
+            .add(Button::new("\u{00AB}").frame(false))
+            .on_hover_text(segments[first - 1].label.as_str());
+        if more.clicked() {
+            command = Some(NavCommand::Go(segments[first - 1].target.clone()));
         }
-        let text = if i == last {
-            egui::RichText::new(&crumb.label).strong()
-        } else {
-            egui::RichText::new(&crumb.label)
-        };
+    }
+    for (i, (crumb, text)) in segments.into_iter().zip(texts).enumerate().skip(first) {
+        if i > 0 {
+            ui.weak(CHEVRON);
+        }
         if ui.add(Button::new(text).frame(false)).clicked() {
             command = Some(NavCommand::Go(crumb.target));
         }
     }
     command
+}
+
+/// The first segment to draw so the rest (plus the "«" button) fit the width.
+/// Never past the last segment, which is shown even if it is clipped.
+fn first_visible_crumb(ui: &Ui, texts: &[RichText]) -> usize {
+    let measure = |text: WidgetText, style: TextStyle| {
+        text.into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, style)
+            .size()
+            .x
+    };
+    let spacing = ui.spacing();
+    let (pad, gap) = (2.0 * spacing.button_padding.x, spacing.item_spacing.x);
+    let button = |text: &RichText| measure(text.clone().into(), TextStyle::Button) + pad + gap;
+    let chevron = measure(CHEVRON.into(), TextStyle::Body) + gap;
+    let more = button(&RichText::new("\u{00AB}"));
+    let widths: Vec<f32> = texts.iter().map(button).collect();
+    let available = ui.available_width();
+    let needed = |first: usize| {
+        let crumbs: f32 = widths[first..].iter().sum();
+        let chevrons = chevron * (widths.len() - first - 1) as f32;
+        let hidden = if first > 0 { more + chevron } else { 0.0 };
+        crumbs + chevrons + hidden
+    };
+    let last = texts.len().saturating_sub(1);
+    let mut first = 0;
+    while first < last && needed(first) > available {
+        first += 1;
+    }
+    first
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_text_goes_to_the_exact_current_path() {
+        let current = std::path::absolute("here").unwrap();
+        let shown = current.display().to_string();
+        assert_eq!(
+            typed_target(&shown, &shown, &current),
+            Some(NavCommand::Go(current.clone()))
+        );
+        assert_eq!(
+            typed_target("sub", &shown, &current),
+            Some(NavCommand::Go(current.join("sub")))
+        );
+    }
+
+    /// A name with an unpaired surrogate has no exact display form; Enter on
+    /// the unchanged text must still go to the real folder.
+    #[cfg(windows)]
+    #[test]
+    fn non_unicode_names_survive_enter() {
+        use std::os::windows::ffi::OsStringExt;
+        let mut wide: Vec<u16> = r"C:\bad".encode_utf16().collect();
+        wide.push(0xD800);
+        let current = std::path::PathBuf::from(std::ffi::OsString::from_wide(&wide));
+        let shown = current.display().to_string();
+        assert_eq!(
+            typed_target(&shown, &shown, &current),
+            Some(NavCommand::Go(current.clone()))
+        );
+    }
 }

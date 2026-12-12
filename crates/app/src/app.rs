@@ -20,7 +20,7 @@ use crate::ui;
 use crate::ui::address::{AddressBar, NavCommand, NavState};
 use crate::ui::rename::Rename;
 use crate::ui::table::{Marks, Scroll};
-use commands::{CutMarks, WantSelect};
+use commands::{CutMarks, MenuAsk, WantSelect};
 use crowbar_fs_engine::{default_lister, watch_folder, FileOps, Lister, OpId, WatchEvent, Watcher};
 use egui::{
     FontData, FontDefinitions, FontFamily, FontId, Key, Modifiers, PointerButton, TextStyle,
@@ -79,6 +79,16 @@ pub struct CrowbarApp {
     paste_move: Option<(OpId, u32)>,
     /// The last command's error, until the next command.
     message: Option<String>,
+    /// A right-click menu to show next frame.
+    menu: Option<MenuAsk>,
+    /// How long the last menu took to build (F12 overlay).
+    menu_build: Option<std::time::Duration>,
+    /// The shell extensions were loaded in the background.
+    menu_warmed: bool,
+    /// The focused row and the list's top-left corner as last drawn (window
+    /// points), where a keyboard-opened menu appears.
+    focus_rect: Option<egui::Rect>,
+    list_origin: Option<egui::Pos2>,
 }
 
 impl CrowbarApp {
@@ -125,6 +135,11 @@ impl CrowbarApp {
             want: None,
             paste_move: None,
             message: None,
+            menu: None,
+            menu_build: None,
+            menu_warmed: false,
+            focus_rect: None,
+            list_origin: None,
         })
     }
 
@@ -353,6 +368,8 @@ impl eframe::App for CrowbarApp {
         if let Some(pending) = &mut self.pending {
             pending.poll();
         }
+        self.show_menu(ctx, now);
+        self.warm_up_menu();
         self.poll_watcher(now);
         self.poll_ops(now);
         for result in self.sort.try_results() {
@@ -442,8 +459,16 @@ impl eframe::App for CrowbarApp {
                 self.selection.clear();
                 self.type_ahead.reset();
             }
+            let shift = ui.input(|i| i.modifiers.shift);
+            if let Some(row) = out.menu_on {
+                self.row_menu(&ctx, row, shift);
+            } else if background.secondary_clicked() && self.rename.is_none() {
+                self.background_menu(&ctx, shift);
+            }
             self.page_rows = out.page_rows;
             self.viewport = out.viewport;
+            self.focus_rect = out.focus_rect;
+            self.list_origin = Some(ui.max_rect().min);
             if let Some((row, mods)) = out.clicked {
                 self.selection.click(&self.folder, row, mods);
                 self.type_ahead.reset();
@@ -531,6 +556,12 @@ impl CrowbarApp {
                     ui.label(format!("last {} frames (F12)", FrameTimes::WINDOW));
                     ui.label(line("frame", self.times.frame.summary()));
                     ui.label(line("app  ", self.times.app.summary()));
+                    if let Some(build) = self.menu_build {
+                        ui.label(format!(
+                            "menu   built in {:.1} ms",
+                            build.as_secs_f64() * 1e3
+                        ));
+                    }
                 });
             });
     }

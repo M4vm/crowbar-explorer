@@ -67,6 +67,10 @@ pub struct FrameTimes {
     pub frame: Ring,
     pub app: Ring,
     app_start: Option<Instant>,
+    /// This frame waits on the user (a modal menu): leave it out.
+    skip_this: bool,
+    /// The frame eframe reports at the next `begin` was skipped.
+    skip_previous: bool,
 }
 
 impl FrameTimes {
@@ -78,12 +82,15 @@ impl FrameTimes {
             frame: Ring::new(Self::WINDOW),
             app: Ring::new(Self::WINDOW),
             app_start: None,
+            skip_this: false,
+            skip_previous: false,
         }
     }
 
     /// Call first thing in `logic`, with eframe's figure for the previous frame.
     pub fn begin(&mut self, previous_frame_secs: Option<f32>) {
-        if let Some(secs) = previous_frame_secs {
+        let skipped = std::mem::take(&mut self.skip_previous);
+        if let (Some(secs), false) = (previous_frame_secs, skipped) {
             self.frame.push(secs * 1e3);
         }
         self.app_start = Some(Instant::now());
@@ -92,8 +99,17 @@ impl FrameTimes {
     /// Call last thing in `ui`. Returns this frame's app time.
     pub fn end(&mut self) -> Option<Duration> {
         let took = self.app_start.take()?.elapsed();
-        self.app.push(took.as_secs_f32() * 1e3);
+        if std::mem::take(&mut self.skip_this) {
+            self.skip_previous = true;
+        } else {
+            self.app.push(took.as_secs_f32() * 1e3);
+        }
         Some(took)
+    }
+
+    /// Leaves the current frame out of both rings: it included a modal wait.
+    pub fn skip_frame(&mut self) {
+        self.skip_this = true;
     }
 }
 
@@ -235,6 +251,21 @@ mod tests {
         // Order of input does not matter.
         let s = Summary::of([5.0, 1.0, 3.0, 2.0, 4.0]).unwrap();
         assert_eq!((s.p50, s.max), (3.0, 5.0));
+    }
+
+    #[test]
+    fn a_skipped_frame_is_left_out_of_both_rings() {
+        let mut t = FrameTimes::new();
+        t.begin(None);
+        t.skip_frame();
+        t.end();
+        // eframe reports the skipped frame's time at the next begin.
+        t.begin(Some(5.0));
+        t.end();
+        t.begin(Some(0.002));
+        assert_eq!(t.app.summary().unwrap().n, 1, "only the second frame");
+        assert_eq!(t.frame.summary().unwrap().n, 1);
+        assert_eq!(t.frame.summary().unwrap().max, 2.0);
     }
 
     #[test]

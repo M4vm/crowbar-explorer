@@ -7,8 +7,9 @@
 //! created is selected once a refresh shows it.
 
 use super::CrowbarApp;
-use crate::selection::{find_flat, Rows, Selection};
+use crate::selection::{find_flat, Mods, Rows, Selection};
 use crate::shell::clipboard::{self, Effect, Files};
+use crate::shell::context_menu::{self, Choice, Request, Target};
 use crate::ui::address::NavCommand;
 use crate::ui::rename::{validate, Rename, RenameEnd};
 use crate::ui::table::Scroll;
@@ -36,6 +37,19 @@ pub(super) struct WantSelect {
     rename: bool,
     /// Set when the operation ends: stop waiting after this.
     until: Option<Instant>,
+}
+
+/// A right-click menu to show at the start of the next frame, once the
+/// selection it is for has been drawn.
+pub(super) struct MenuAsk {
+    /// Screen pixels.
+    at: (i32, i32),
+    /// For the selection; otherwise for the folder background.
+    items: bool,
+    extended: bool,
+    /// Frames to wait first: a click is handled after the table is drawn,
+    /// so only the next frame shows the new selection.
+    wait: u8,
 }
 
 /// Items that were cut: dimmed until pasted, or until something else
@@ -75,8 +89,142 @@ impl CrowbarApp {
             self.paste();
         } else if pressed(Modifiers::NONE, Key::Enter) {
             return self.open_selection();
+        } else if pressed(Modifiers::SHIFT, Key::F10) || pressed(Modifiers::NONE, Key::Menu) {
+            self.keyboard_menu(ui.ctx());
         }
         None
+    }
+
+    /// Right-click on display row `row`: an unselected row becomes the
+    /// selection; the menu is for the selection, focused on that row.
+    pub(super) fn row_menu(&mut self, ctx: &egui::Context, row: usize, extended: bool) {
+        let flat = self.folder.flat(row);
+        let mods = if self.selection.contains(flat) {
+            Mods {
+                ctrl: true,
+                shift: false,
+            } // focus only
+        } else {
+            Mods::default()
+        };
+        self.selection.move_to(&self.folder, row, mods);
+        self.type_ahead.reset();
+        let at = context_menu::cursor_pos();
+        self.ask_menu(
+            ctx,
+            MenuAsk {
+                at,
+                items: true,
+                extended,
+                wait: 1,
+            },
+        );
+    }
+
+    /// Right-click on empty space: the folder's own menu.
+    pub(super) fn background_menu(&mut self, ctx: &egui::Context, extended: bool) {
+        self.selection.clear();
+        self.type_ahead.reset();
+        let at = context_menu::cursor_pos();
+        self.ask_menu(
+            ctx,
+            MenuAsk {
+                at,
+                items: false,
+                extended,
+                wait: 1,
+            },
+        );
+    }
+
+    /// Shift+F10 or the menu key: at the focused row for a selection, else at
+    /// the top of the list for the folder.
+    fn keyboard_menu(&mut self, ctx: &egui::Context) {
+        let items = self.selection.count() > 0;
+        let point = match (items, self.focus_rect) {
+            (true, Some(rect)) => rect.left_bottom() + egui::vec2(24.0, 0.0),
+            _ => self.list_origin.unwrap_or_default() + egui::vec2(8.0, 8.0),
+        };
+        let ppp = ctx.pixels_per_point();
+        let at = context_menu::client_to_screen(
+            self.hwnd,
+            (point.x * ppp) as i32,
+            (point.y * ppp) as i32,
+        );
+        // Handled before the table is drawn, so this frame already shows it.
+        self.ask_menu(
+            ctx,
+            MenuAsk {
+                at,
+                items,
+                extended: false,
+                wait: 0,
+            },
+        );
+    }
+
+    fn ask_menu(&mut self, ctx: &egui::Context, ask: MenuAsk) {
+        self.menu = Some(ask);
+        ctx.request_repaint();
+    }
+
+    /// Shows an asked-for menu (from `logic`, once a frame with the new
+    /// selection is on screen) and carries out the choice.
+    pub(super) fn show_menu(&mut self, ctx: &egui::Context, now: Instant) {
+        let Some(mut ask) = self.menu.take() else {
+            return;
+        };
+        if ask.wait > 0 {
+            ask.wait -= 1;
+            self.menu = Some(ask);
+            ctx.request_repaint();
+            return;
+        }
+        let names: Vec<OsString> = if ask.items {
+            self.selection
+                .flats()
+                .filter_map(|flat| self.folder.get(flat))
+                .map(|entry| entry.name.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if ask.items && names.is_empty() {
+            return;
+        }
+        let target = if ask.items {
+            Target::Items(&names)
+        } else {
+            Target::Background
+        };
+        let request = Request {
+            owner: self.hwnd,
+            folder: self.folder.path(),
+            target,
+            at: ask.at,
+            extended: ask.extended,
+            can_paste: clipboard::has_files(),
+        };
+        // The menu waits for the user inside this frame.
+        self.times.skip_frame();
+        self.message = None;
+        match context_menu::show(&request) {
+            Ok(outcome) => {
+                self.menu_build = Some(outcome.build);
+                match outcome.choice {
+                    Choice::Nothing => {}
+                    Choice::Rename => self.start_rename(),
+                    Choice::Copy => self.put_on_clipboard(Effect::Copy),
+                    Choice::Cut => self.put_on_clipboard(Effect::Move),
+                    Choice::Paste => self.paste(),
+                    Choice::Refresh => self.refresh.now(now),
+                    // The shell did it (delete, new, send to...): a folder
+                    // that is not watched shows the result too.
+                    Choice::Ran(_) => self.refresh.changed(now),
+                }
+            }
+            Err(e) => self.message = Some(format!("Cannot show the menu: {e}")),
+        }
     }
 
     /// Double-click: a folder opens in place, a file with its program.
@@ -363,8 +511,26 @@ impl CrowbarApp {
         }
     }
 
+    /// Once per run, after the first listing: load the shell extensions in
+    /// the background with one file's menu, one folder's and the background's.
+    pub(super) fn warm_up_menu(&mut self) {
+        if self.menu_warmed || *self.folder.state() != crate::folder::LoadState::Done {
+            return;
+        }
+        self.menu_warmed = true;
+        let first = |dirs: bool| {
+            (0..self.folder.len())
+                .filter_map(|flat| self.folder.get(flat))
+                .find(|entry| entry.is_dir == dirs)
+                .map(|entry| entry.name.clone())
+        };
+        let names = [first(false), first(true)].into_iter().flatten().collect();
+        context_menu::warm_up(self.folder.path().to_path_buf(), names);
+    }
+
     /// Navigating away: what belonged to the old folder goes.
     pub(super) fn reset_commands(&mut self) {
+        self.menu = None;
         self.rename = None;
         self.cut = None;
         self.want = None;

@@ -25,6 +25,10 @@ pub struct TableOutput {
     pub clicked: Option<(usize, Mods)>,
     /// A row was double-clicked: its flat entry index.
     pub activated: Option<usize>,
+    /// A row was right-clicked: its display row.
+    pub menu_on: Option<usize>,
+    /// Where the focused row was drawn (window points), for a keyboard menu.
+    pub focus_rect: Option<Rect>,
     /// How many rows fit in the visible area (for PgUp/PgDn).
     pub page_rows: usize,
     /// Where the rows were drawn this frame, measured from the rows themselves.
@@ -227,6 +231,12 @@ pub fn show(
                 }
                 if response.double_clicked() && renaming.is_none() {
                     out.activated = Some(flat);
+                }
+                if response.secondary_clicked() && renaming.is_none() {
+                    out.menu_on = Some(index);
+                }
+                if focus == Some(flat) && rect.is_finite() {
+                    out.focus_rect = Some(rect);
                 }
             });
         });

@@ -50,7 +50,7 @@ fn hdrop_bytes(paths: &[Vec<u16>]) -> Vec<u8> {
 }
 
 #[cfg(windows)]
-pub use imp::{clear_if_unchanged, files, put_files, sequence, text};
+pub use imp::{clear_if_unchanged, files, has_files, put_files, sequence, text};
 
 #[cfg(not(windows))]
 mod portable {
@@ -81,11 +81,15 @@ mod portable {
         0
     }
 
+    pub fn has_files() -> bool {
+        false
+    }
+
     pub fn clear_if_unchanged(_owner: isize, _sequence: u32) {}
 }
 
 #[cfg(not(windows))]
-pub use portable::{clear_if_unchanged, files, put_files, sequence, text};
+pub use portable::{clear_if_unchanged, files, has_files, put_files, sequence, text};
 
 #[cfg(windows)]
 mod imp {
@@ -288,6 +292,12 @@ mod imp {
             .take_while(|&u| u != 0)
             .collect();
         Some(String::from_utf16_lossy(&units))
+    }
+
+    /// Whether the clipboard holds files, without opening it.
+    pub fn has_files() -> bool {
+        // SAFETY: no pointers; works without opening the clipboard.
+        unsafe { IsClipboardFormatAvailable(u32::from(CF_HDROP.0)) }.is_ok()
     }
 
     /// Changes every time anything is put on the clipboard.

@@ -1,0 +1,412 @@
+//! Keeping an index current from the volume's change journal.
+//!
+//! [`follow`] moves the index behind a lock and starts a thread that waits on
+//! `FSCTL_READ_USN_JOURNAL` (overlapped, so dropping the [`Follower`] stops it
+//! at once) and applies every batch of records under a short write lock.
+//! Searches take the read lock.
+//!
+//! If the journal no longer reaches back to the index (it wrapped while the
+//! index was not followed, or was deleted and recreated), the thread reads the
+//! volume again and swaps the new index in; the old one answers until then.
+
+use crate::record::Records;
+use crate::store::{Change, JournalPos, VolumeIndex};
+use crossbeam_channel::{Receiver, Sender};
+use std::io;
+#[cfg(windows)]
+use std::sync::RwLockWriteGuard;
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
+use std::time::Duration;
+
+/// An index shared between the follower thread and searches.
+pub type Shared = Arc<RwLock<VolumeIndex>>;
+
+#[derive(Debug)]
+pub enum FollowEvent {
+    /// A batch of records changed `changes` files or folders.
+    Applied { changes: usize },
+    /// The journal no longer reaches back to the index, for this reason: the
+    /// volume is being read again, and the old index answers meanwhile.
+    Rebuilding(String),
+    /// The new index is in place.
+    Rebuilt { took: Duration },
+    /// Following ended for good (the journal was turned off, the volume went
+    /// away). The index stays as it was. Always the last event.
+    Stopped(io::Error),
+}
+
+type Notify = Arc<dyn Fn() + Send + Sync>;
+
+/// An index kept current. Dropping it stops the thread without waiting.
+pub struct Follower {
+    index: Shared,
+    events: Receiver<FollowEvent>,
+    #[cfg(windows)]
+    stop: Arc<crate::win::Event>,
+}
+
+impl Follower {
+    pub fn index(&self) -> &Shared {
+        &self.index
+    }
+
+    /// Reads the index (a short read lock; the follower waits meanwhile).
+    pub fn read(&self) -> RwLockReadGuard<'_, VolumeIndex> {
+        read(&self.index)
+    }
+
+    /// The events, read with `try_recv`/`recv_timeout` after `notify` ran.
+    pub fn events(&self) -> &Receiver<FollowEvent> {
+        &self.events
+    }
+}
+
+impl Drop for Follower {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        self.stop.set();
+    }
+}
+
+/// Starts following the journal from where `index` was read or last saved.
+/// `notify` runs after each event is sent. Errors only if the thread or its
+/// stop event cannot be created; everything else arrives as
+/// [`FollowEvent::Stopped`].
+pub fn follow(
+    index: VolumeIndex,
+    notify: impl Fn() + Send + Sync + 'static,
+) -> io::Result<Follower> {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let notify: Notify = Arc::new(notify);
+    let index: Shared = Arc::new(RwLock::new(index));
+    #[cfg(windows)]
+    {
+        let stop = Arc::new(crate::win::Event::new()?);
+        let (thread_stop, thread_index) = (Arc::clone(&stop), Arc::clone(&index));
+        std::thread::Builder::new()
+            .name("crowbar-journal".into())
+            .spawn(move || {
+                let send = |event| send(&tx, &notify, event);
+                if let Err(e) = imp::run(&thread_index, &thread_stop, &send) {
+                    send(FollowEvent::Stopped(e));
+                }
+            })?;
+        Ok(Follower {
+            index,
+            events: rx,
+            stop,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let stopped = io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the change journal needs Windows",
+        );
+        send(&tx, &notify, FollowEvent::Stopped(stopped));
+        Ok(Follower { index, events: rx })
+    }
+}
+
+/// Sends `event`; false once the `Follower` (and its receiver) is gone.
+fn send(tx: &Sender<FollowEvent>, notify: &Notify, event: FollowEvent) -> bool {
+    let sent = tx.send(event).is_ok();
+    if sent {
+        notify();
+    }
+    sent
+}
+
+/// Applies one `FSCTL_READ_USN_JOURNAL` result (the next USN, then records)
+/// and moves the index's journal position past it. Returns how many records
+/// changed the index. On an error the position stays, so the same records are
+/// read again (applying a record twice is harmless).
+pub fn apply_journal_buffer(ix: &mut VolumeIndex, buf: &[u8]) -> io::Result<usize> {
+    let next = buf
+        .get(..8)
+        .and_then(|b| b.try_into().ok())
+        .map(i64::from_le_bytes)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "journal buffer too short"))?;
+    let mut changes = 0;
+    for record in Records::new(&buf[8..]) {
+        if ix.apply(&record?)? != Change::None {
+            changes += 1;
+        }
+    }
+    let id = ix.journal().id;
+    ix.set_journal(JournalPos { id, next_usn: next });
+    Ok(changes)
+}
+
+/// The read lock; a panic elsewhere while writing does not lose the index.
+pub(crate) fn read(index: &Shared) -> RwLockReadGuard<'_, VolumeIndex> {
+    index.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(windows)]
+pub(crate) fn write(index: &Shared) -> RwLockWriteGuard<'_, VolumeIndex> {
+    index.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(windows)]
+mod imp {
+    use super::{apply_journal_buffer, read, write, FollowEvent, Shared};
+    use crate::mft::{read_volume, DEFAULT_BUFFER};
+    use crate::win::{as_bytes, open_volume, query_journal, win_err, Event, Owned};
+    use std::ffi::c_void;
+    use std::io;
+    use std::time::Instant;
+    use windows::Win32::Foundation::{WAIT_EVENT, WAIT_OBJECT_0};
+    use windows::Win32::System::Ioctl::{FSCTL_READ_USN_JOURNAL, READ_USN_JOURNAL_DATA_V1};
+    use windows::Win32::System::Threading::{WaitForMultipleObjects, INFINITE};
+    use windows::Win32::System::IO::{
+        CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED,
+    };
+
+    /// Bytes of records per read.
+    const BUFFER: usize = 64 << 10;
+    const ERROR_IO_PENDING: i32 = 997;
+    const ERROR_JOURNAL_DELETE_IN_PROGRESS: i32 = 1178;
+    const ERROR_JOURNAL_NOT_ACTIVE: i32 = 1179;
+    const ERROR_JOURNAL_ENTRY_DELETED: i32 = 1181;
+
+    enum Outcome {
+        Stopped,
+        Rebuild(String),
+    }
+
+    /// Follows until stopped (`Ok`) or following fails (`Err`).
+    pub fn run(index: &Shared, stop: &Event, send: &dyn Fn(FollowEvent) -> bool) -> io::Result<()> {
+        let root = read(index).root().to_owned();
+        loop {
+            match follow_journal(&root, index, stop, send)? {
+                Outcome::Stopped => return Ok(()),
+                Outcome::Rebuild(why) => {
+                    if !send(FollowEvent::Rebuilding(why)) {
+                        return Ok(());
+                    }
+                    let start = Instant::now();
+                    let fresh = read_volume(&root, DEFAULT_BUFFER)?;
+                    *write(index) = fresh;
+                    if !send(FollowEvent::Rebuilt {
+                        took: start.elapsed(),
+                    }) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    fn follow_journal(
+        root: &str,
+        index: &Shared,
+        stop: &Event,
+        send: &dyn Fn(FollowEvent) -> bool,
+    ) -> io::Result<Outcome> {
+        let pos = read(index).journal();
+        let journal = query_journal(&open_volume(root, false)?)?;
+        if journal.UsnJournalID != pos.id {
+            return Ok(Outcome::Rebuild("the change journal was recreated".into()));
+        }
+        if pos.next_usn < journal.FirstUsn {
+            return Ok(Outcome::Rebuild(gone()));
+        }
+        let volume = open_volume(root, true)?;
+        let done = Event::new()?;
+        let mut buf = vec![0u64; BUFFER / 8];
+        loop {
+            let input = READ_USN_JOURNAL_DATA_V1 {
+                StartUsn: read(index).journal().next_usn,
+                ReasonMask: u32::MAX,
+                ReturnOnlyOnClose: 0,
+                Timeout: 0,
+                // Wait until there is at least one record.
+                BytesToWaitFor: 1,
+                UsnJournalID: pos.id,
+                MinMajorVersion: 2,
+                MaxMajorVersion: 3,
+            };
+            done.reset()?;
+            let n = match read_once(&volume, &done, stop, &input, &mut buf) {
+                Ok(Some(n)) => n,
+                Ok(None) => return Ok(Outcome::Stopped),
+                Err(e) if is_gone(&e) => return Ok(Outcome::Rebuild(gone())),
+                Err(e) => return Err(e),
+            };
+            let bytes = &as_bytes(&buf)[..n.min(BUFFER)];
+            let changes = apply_journal_buffer(&mut write(index), bytes)?;
+            if changes > 0 && !send(FollowEvent::Applied { changes }) {
+                return Ok(Outcome::Stopped);
+            }
+        }
+    }
+
+    fn gone() -> String {
+        "the change journal no longer reaches back to the index".into()
+    }
+
+    fn is_gone(e: &io::Error) -> bool {
+        matches!(
+            e.raw_os_error(),
+            Some(
+                ERROR_JOURNAL_ENTRY_DELETED
+                    | ERROR_JOURNAL_DELETE_IN_PROGRESS
+                    | ERROR_JOURNAL_NOT_ACTIVE
+            )
+        )
+    }
+
+    /// Issues one journal read and waits for it or for `stop`: the bytes read,
+    /// or `None` on stop. The request never outlives this call: on stop it is
+    /// cancelled and its completion awaited, so `input`, `buf` and the
+    /// OVERLAPPED stay valid for as long as the kernel may use them.
+    fn read_once(
+        volume: &Owned,
+        done: &Event,
+        stop: &Event,
+        input: &READ_USN_JOURNAL_DATA_V1,
+        buf: &mut [u64],
+    ) -> io::Result<Option<usize>> {
+        let mut overlapped = OVERLAPPED {
+            hEvent: done.handle(),
+            ..Default::default()
+        };
+        let size = u32::try_from(size_of_val(buf)).unwrap_or(!7);
+        // SAFETY: `volume` was opened with FILE_FLAG_OVERLAPPED. `input`, `buf`
+        // (8-byte aligned, `size` bytes) and `overlapped` live until the request
+        // has completed: every path below sees it complete or cancels it and
+        // waits for completion.
+        let started = unsafe {
+            DeviceIoControl(
+                volume.0,
+                FSCTL_READ_USN_JOURNAL,
+                Some(input as *const _ as *const c_void),
+                size_of::<READ_USN_JOURNAL_DATA_V1>() as u32,
+                Some(buf.as_mut_ptr() as *mut c_void),
+                size,
+                None,
+                Some(&mut overlapped),
+            )
+        };
+        if let Err(e) = started.map_err(win_err) {
+            if e.raw_os_error() != Some(ERROR_IO_PENDING) {
+                return Err(e);
+            }
+        }
+        // SAFETY: both handles are live events owned by the caller.
+        let woke: WAIT_EVENT =
+            unsafe { WaitForMultipleObjects(&[done.handle(), stop.handle()], false, INFINITE) };
+        let mut bytes = 0u32;
+        if woke == WAIT_OBJECT_0 {
+            // SAFETY: the request completed (its event is set); this only reads
+            // its status from `overlapped`.
+            unsafe { GetOverlappedResult(volume.0, &overlapped, &mut bytes, false) }
+                .map_err(win_err)?;
+            return Ok(Some(bytes as usize));
+        }
+        // SAFETY: cancels only this request on our own handle, then blocks until
+        // it has completed (cancelled or not).
+        unsafe {
+            let _ = CancelIoEx(volume.0, Some(&overlapped));
+            let _ = GetOverlappedResult(volume.0, &overlapped, &mut bytes, true);
+        }
+        if woke == WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
+            Ok(None)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::record::build::v2;
+    use crate::store::Builder;
+
+    #[test]
+    fn a_journal_buffer_is_applied_and_moves_the_position() {
+        let mut b = Builder::new(r"C:\");
+        b.add(20 | 1 << 48, 5, 0x10, "Docs".encode_utf16()).unwrap();
+        let mut ix = b.finish(JournalPos {
+            id: 7,
+            next_usn: 100,
+        });
+        let mut buf = 250i64.to_le_bytes().to_vec();
+        buf.extend(v2(30 | 1 << 48, 20 | 1 << 48, 100, 0x100, 0, "new.txt"));
+        buf.extend(v2(
+            30 | 1 << 48,
+            20 | 1 << 48,
+            150,
+            0x8000_0100,
+            0,
+            "new.txt",
+        ));
+        buf.extend(v2(20 | 1 << 48, 5, 200, 0x2000, 0x10, "Renamed"));
+        assert_eq!(apply_journal_buffer(&mut ix, &buf).unwrap(), 2);
+        assert_eq!(
+            ix.journal(),
+            JournalPos {
+                id: 7,
+                next_usn: 250
+            }
+        );
+        let new = ix.slot_of(30 | 1 << 48).unwrap();
+        assert_eq!(ix.path_wtf8(new).unwrap(), br"C:\Renamed\new.txt");
+    }
+
+    #[test]
+    fn a_damaged_buffer_keeps_the_position() {
+        let mut ix = Builder::new(r"C:\").finish(JournalPos {
+            id: 7,
+            next_usn: 100,
+        });
+        let mut buf = 250i64.to_le_bytes().to_vec();
+        buf.extend([1, 2, 3]);
+        assert!(apply_journal_buffer(&mut ix, &buf).is_err());
+        assert_eq!(ix.journal().next_usn, 100);
+        assert!(apply_journal_buffer(&mut ix, &[0; 4]).is_err());
+    }
+
+    /// Reads the system drive and follows it: opt-in, like
+    /// `mft::tests::reads_the_system_drive`.
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "reads the whole system drive"]
+    fn follows_a_new_file_and_stops_on_drop() {
+        let dir = std::env::temp_dir().join(format!("crowbar-journal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = format!("{}\\", &dir.to_str().unwrap()[..2]);
+        let ix = match crate::read_volume(&root, crate::DEFAULT_BUFFER) {
+            Ok(ix) => ix,
+            Err(e) => {
+                assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+                return;
+            }
+        };
+        let follower = follow(ix, || {}).unwrap();
+        let file = dir.join("followed.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let frn = crate::file_reference(&file).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while read(follower.index()).slot_of(frn).is_none() {
+            assert!(std::time::Instant::now() < deadline, "not seen");
+            let _ = follower.events().recv_timeout(Duration::from_millis(100));
+        }
+        let slot = read(follower.index()).slot_of(frn).unwrap();
+        assert_eq!(read(follower.index()).path(slot), Some(file.clone()));
+        let events = follower.events().clone();
+        drop(follower);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match events.recv_deadline(deadline) {
+                Ok(FollowEvent::Stopped(e)) => panic!("stop is not an error: {e}"),
+                Ok(_) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                Err(e) => panic!("follower thread did not exit: {e}"),
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

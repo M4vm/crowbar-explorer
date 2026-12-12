@@ -7,6 +7,8 @@
 //!                                               event and to a re-list that shows it
 //!   crowbar-bench --index [drive] [--runs N]    read a drive's MFT into the index (admin);
 //!                                               every fixed NTFS drive without one
+//!   crowbar-bench --journal <folder> [--runs N] time from create/rename/delete in <folder>
+//!                                               to the change being in the index (admin)
 //!   crowbar-bench --make-fixture <folder> <N>   create N empty files to test with
 //!
 //! Reports time to first batch (what the user feels) and total time, per backend.
@@ -37,6 +39,12 @@ fn main() -> ExitCode {
             None => parse_runs(&args[1..], 3)
                 .and_then(|runs| index(&crowbar_index::fixed_ntfs_volumes(), runs)),
         },
+        Some("--journal") => match args.get(1) {
+            Some(folder) => {
+                parse_runs(&args[2..], 21).and_then(|runs| journal(Path::new(folder), runs))
+            }
+            None => Err(usage()),
+        },
         Some("--watch") => match args.get(1) {
             Some(folder) => {
                 parse_runs(&args[2..], 21).and_then(|runs| watch(Path::new(folder), runs))
@@ -60,6 +68,7 @@ fn main() -> ExitCode {
 fn usage() -> String {
     "usage:\n  crowbar-bench <folder> [--runs N]\n  crowbar-bench --walk <folder> [--runs N]\n  \
      crowbar-bench --watch <folder> [--runs N]\n  crowbar-bench --index [drive] [--runs N]\n  \
+     crowbar-bench --journal <folder> [--runs N]\n  \
      crowbar-bench --make-fixture <folder> <count>"
         .into()
 }
@@ -102,9 +111,10 @@ fn measure(lister: &dyn Lister, dir: &Path) -> Result<Sample, String> {
     })
 }
 
+/// The middle value; zero for no values.
 fn median(mut v: Vec<Duration>) -> Duration {
     v.sort();
-    v[v.len() / 2]
+    v.get(v.len() / 2).copied().unwrap_or_default()
 }
 
 fn run(dir: &Path, runs: usize) -> Result<(), String> {
@@ -406,6 +416,103 @@ fn index_report(ix: &crowbar_index::VolumeIndex) {
         "journal: id {:#x}, next USN {}\n",
         journal.id, journal.next_usn
     );
+}
+
+/// Reads the drive holding `dir`, follows its journal, then times a probe
+/// file's create, rename and delete in `dir` until the index shows each one.
+fn journal(dir: &Path, runs: usize) -> Result<(), String> {
+    use crowbar_index::{file_reference, follow, FollowEvent};
+    if !dir.is_dir() {
+        return Err(format!("not a folder: {}", dir.display()));
+    }
+    let abs = std::path::absolute(dir).map_err(|e| e.to_string())?;
+    let root = match abs.to_str().map(str::as_bytes) {
+        Some([l, b':', ..]) if l.is_ascii_alphabetic() => format!("{}:\\", *l as char),
+        _ => return Err(format!("not on a drive letter: {}", abs.display())),
+    };
+    let start = Instant::now();
+    let ix = crowbar_index::read_volume(&root, crowbar_index::DEFAULT_BUFFER)
+        .map_err(|e| format!("{root}: {e}"))?;
+    println!(
+        "folder: {}   drive {root}: {} records read in {:.1} s   runs: {runs}\n",
+        abs.display(),
+        ix.len(),
+        start.elapsed().as_secs_f64()
+    );
+    let follower = follow(ix, || {}).map_err(|e| e.to_string())?;
+    let read = || follower.read();
+    // Waits until `done` holds, checking after every batch the follower applies.
+    let wait = |since: Instant, done: &dyn Fn() -> bool| -> Result<Duration, String> {
+        let deadline = since + WATCH_TIMEOUT;
+        loop {
+            if done() {
+                return Ok(since.elapsed());
+            }
+            match follower.events().recv_deadline(deadline) {
+                Ok(FollowEvent::Stopped(e)) => return Err(format!("following stopped: {e}")),
+                Ok(_) => {}
+                Err(_) => return Err(format!("not in the index within {WATCH_TIMEOUT:?}")),
+            }
+        }
+    };
+    let (mut creates, mut renames, mut deletes) = (Vec::new(), Vec::new(), Vec::new());
+    for run in 0..runs {
+        let name = format!("crowbar-journal-probe-{}-{run}.tmp", std::process::id());
+        let renamed = format!(
+            "crowbar-journal-probe-{}-{run}-renamed.tmp",
+            std::process::id()
+        );
+        let (probe, moved) = (abs.join(&name), abs.join(&renamed));
+        let t = Instant::now();
+        std::fs::write(&probe, b"").map_err(|e| format!("{}: {e}", probe.display()))?;
+        let frn = file_reference(&probe).map_err(|e| e.to_string())?;
+        let result = (|| {
+            creates.push(wait(t, &|| read().slot_of(frn).is_some())?);
+            let t = Instant::now();
+            std::fs::rename(&probe, &moved).map_err(|e| e.to_string())?;
+            renames.push(wait(t, &|| {
+                let ix = read();
+                ix.slot_of(frn)
+                    .and_then(|s| ix.name(s))
+                    .is_some_and(|n| n == renamed.as_bytes())
+            })?);
+            let t = Instant::now();
+            std::fs::remove_file(&moved).map_err(|e| e.to_string())?;
+            deletes.push(wait(t, &|| read().slot_of(frn).is_none())?);
+            Ok::<(), String>(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&probe);
+            let _ = std::fs::remove_file(&moved);
+        }
+        result?;
+    }
+    // The first create also waits for the changes made while the drive was read.
+    let first = creates.remove(0);
+    println!(
+        "first create, after catching up on changes made during the read: {:.2} ms\n",
+        first.as_secs_f64() * 1e3
+    );
+    println!("{:<30} {:>10} {:>10}", "", "median", "max");
+    for (label, v) in [
+        ("create -> in the index (rest)", creates),
+        ("rename -> new name in index", renames),
+        ("delete -> gone from index", deletes),
+    ] {
+        let max = v.iter().max().copied().unwrap_or_default();
+        println!(
+            "{label:<30} {:>7.2} ms {:>7.2} ms",
+            median(v).as_secs_f64() * 1e3,
+            max.as_secs_f64() * 1e3
+        );
+    }
+    let ix = read();
+    println!(
+        "\nafterwards: {} records, {:.1} KB of old names waiting for compaction",
+        ix.len(),
+        ix.garbage_bytes() as f64 / 1e3
+    );
+    Ok(())
 }
 
 fn make_fixture(rest: &[String]) -> Result<(), String> {

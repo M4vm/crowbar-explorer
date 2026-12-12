@@ -10,16 +10,63 @@
 //! case-folded copy for matching, and parents as slot numbers, so a full path is
 //! built only when one is shown.
 //!
+//! [`follow`] keeps an index current from the volume's change journal.
+//!
 //! The index holds no sizes or dates: the records do not carry them.
 
+use std::io;
+use std::path::Path;
+
+mod journal;
 mod mft;
 mod record;
 mod store;
 mod volumes;
+#[cfg(windows)]
+mod win;
 mod wtf8;
 
+pub use journal::{apply_journal_buffer, follow, FollowEvent, Follower, Shared};
 pub use mft::{read_volume, DEFAULT_BUFFER};
 pub use record::{enum_buffer, Records, UsnRecord};
-pub use store::{Builder, JournalPos, Slot, VolumeIndex, ROOT_RECORD};
+pub use store::{Builder, Change, JournalPos, Slot, VolumeIndex, ROOT_RECORD};
 pub use volumes::fixed_ntfs_volumes;
 pub use wtf8::{fold_str, push_folded_utf16, push_utf16, to_utf16};
+
+/// The file reference number of `path` (MFT record and sequence number), the
+/// key [`VolumeIndex::slot_of`] takes. Reads metadata only: a cloud-only file
+/// stays online-only, and a link is not followed.
+pub fn file_reference(path: &Path) -> io::Result<u64> {
+    #[cfg(windows)]
+    {
+        win::file_reference(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "file reference numbers need Windows",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[cfg(windows)]
+    fn file_references_tell_files_apart_and_survive_a_rename() {
+        let dir = std::env::temp_dir().join(format!("crowbar-frn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let fa = super::file_reference(&a).unwrap();
+        assert_ne!(fa, super::file_reference(&b).unwrap());
+        let moved = dir.join("moved.txt");
+        std::fs::rename(&a, &moved).unwrap();
+        assert_eq!(super::file_reference(&moved).unwrap(), fa);
+        assert!(super::file_reference(&a).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

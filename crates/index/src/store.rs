@@ -1,5 +1,11 @@
 //! The in-memory index of one volume.
+//!
+//! Slots are never reused: a deleted file's node is marked dead and its name
+//! bytes stay in the buffers until the index is compacted (when it is saved).
+//! So a child whose parent was deleted without its own delete record (a missed
+//! change) points at a dead node and has no path, rather than a wrong one.
 
+use crate::record::UsnRecord;
 use crate::wtf8;
 use std::io;
 use std::path::PathBuf;
@@ -15,6 +21,10 @@ const FIRST_USER_RECORD: u64 = 16;
 /// (it would take 4 bytes per possible record). 268M files on one volume.
 const MAX_RECORD: u64 = 1 << 28;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+const USN_REASON_FILE_DELETE: u32 = 0x200;
+const USN_REASON_RENAME_OLD_NAME: u32 = 0x1000;
+const USN_REASON_RENAME_NEW_NAME: u32 = 0x2000;
+const USN_REASON_HARD_LINK_CHANGE: u32 = 0x1_0000;
 /// No path has more levels: NTFS paths stop at 32,767 UTF-16 units, at least
 /// 2 per level. Stops path building on a parent loop in damaged data.
 const MAX_DEPTH: usize = 16_384;
@@ -33,7 +43,8 @@ struct Span {
 #[derive(Clone, Debug)]
 struct Node {
     /// File reference number. A sequence number of 0 means "any" (the root, when
-    /// the volume did not report it and it was added here).
+    /// the volume did not report it and it was added here). 0 marks a dead node
+    /// (record 0 is `$MFT`, which is never stored).
     frn: u64,
     parent: Slot,
     attributes: u32,
@@ -47,6 +58,18 @@ struct Node {
 pub struct JournalPos {
     pub id: u64,
     pub next_usn: i64,
+}
+
+/// What [`VolumeIndex::apply`] did with a record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    Added,
+    /// Renamed, moved or new attributes.
+    Updated,
+    Removed,
+    /// Nothing to do: already up to date, NTFS metadata, or a record kind the
+    /// index does not follow.
+    None,
 }
 
 /// Every file and folder of one volume: names, parents and attributes.
@@ -63,9 +86,27 @@ pub struct VolumeIndex {
     folded: Vec<u8>,
     root_slot: Slot,
     journal: JournalPos,
+    /// Live nodes, the root included.
+    live: usize,
+    /// Name bytes (both buffers) that belong to dead nodes or old names.
+    garbage: usize,
 }
 
 impl VolumeIndex {
+    fn empty(root: String) -> Self {
+        Self {
+            root,
+            nodes: Vec::new(),
+            by_record: Vec::new(),
+            names: Vec::new(),
+            folded: Vec::new(),
+            root_slot: NONE,
+            journal: JournalPos::default(),
+            live: 0,
+            garbage: 0,
+        }
+    }
+
     /// The volume's root, `C:\`.
     pub fn root(&self) -> &str {
         &self.root
@@ -73,21 +114,152 @@ impl VolumeIndex {
 
     /// Files and folders, not counting the root.
     pub fn len(&self) -> usize {
-        self.nodes.len() - 1
+        self.live.saturating_sub(1)
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Every slot except the root's.
+    /// Every live slot except the root's.
     pub fn slots(&self) -> impl Iterator<Item = Slot> + '_ {
         let root = self.root_slot;
-        (0..self.nodes.len() as Slot).filter(move |&s| s != root)
+        (0..self.nodes.len() as Slot).filter(move |&s| s != root && self.node(s).is_some())
     }
 
     pub fn journal(&self) -> JournalPos {
         self.journal
+    }
+
+    /// Records that changes up to `pos.next_usn` are applied.
+    pub fn set_journal(&mut self, pos: JournalPos) {
+        self.journal = pos;
+    }
+
+    /// Name bytes no live node uses any more (freed when compacted).
+    pub fn garbage_bytes(&self) -> usize {
+        self.garbage
+    }
+
+    /// The slot of the file with reference number `frn`: same MFT record, and
+    /// the same sequence number unless either is 0.
+    pub fn slot_of(&self, frn: u64) -> Option<Slot> {
+        let slot = *self.by_record.get((frn & RECORD_MASK) as usize)?;
+        let node = self.node(slot)?;
+        let (want, have) = (frn >> 48, node.frn >> 48);
+        (want == 0 || have == 0 || want == have).then_some(slot)
+    }
+
+    /// Applies one change-journal record: a delete removes the file, anything
+    /// else adds it or brings its name, parent and attributes up to date.
+    /// Applying a record twice, or one the index already reflects, changes
+    /// nothing, so records from while the volume was being read are safe.
+    pub fn apply(&mut self, r: &UsnRecord<'_>) -> io::Result<Change> {
+        let record = r.frn & RECORD_MASK;
+        if record < FIRST_USER_RECORD {
+            return Ok(Change::None);
+        }
+        if r.reason & USN_REASON_FILE_DELETE != 0 {
+            return Ok(match self.slot_of(r.frn) {
+                Some(slot) => {
+                    self.kill(slot);
+                    Change::Removed
+                }
+                None => Change::None,
+            });
+        }
+        // The old-name record carries the name being left; the new-name record
+        // that follows carries the one to keep.
+        let old_name_only = r.reason & (USN_REASON_RENAME_OLD_NAME | USN_REASON_RENAME_NEW_NAME)
+            == USN_REASON_RENAME_OLD_NAME;
+        if old_name_only {
+            return Ok(Change::None);
+        }
+        let parent = self.slot_of(r.parent).unwrap_or(NONE);
+        let Some(slot) = self.slot_of(r.frn) else {
+            // A node left for this record number belongs to a deleted file
+            // whose delete was missed (its sequence number differs).
+            if let Some(&stale) = self.by_record.get(record as usize) {
+                if stale != NONE {
+                    self.kill(stale);
+                }
+            }
+            self.insert(r.frn, parent, r.attributes, r.name_units())?;
+            return Ok(Change::Added);
+        };
+        // A hard link added or removed names a link, not the file's own name.
+        if r.reason & USN_REASON_HARD_LINK_CHANGE != 0 {
+            return Ok(Change::None);
+        }
+        let mut name = Vec::new();
+        wtf8::push_utf16(&mut name, r.name_units());
+        let node = &self.nodes[slot as usize];
+        let same_name = self.bytes(&self.names, node.name) == name.as_slice();
+        if same_name && node.parent == parent && node.attributes == r.attributes {
+            return Ok(Change::None);
+        }
+        if !same_name {
+            let (old_name, old_folded) = (node.name, node.folded);
+            let name = push_span(&mut self.names, |buf| buf.extend_from_slice(&name))?;
+            let folded = push_span(&mut self.folded, |buf| {
+                wtf8::push_folded_utf16(buf, r.name_units())
+            })?;
+            self.garbage += (old_name.len + old_folded.len) as usize;
+            let node = &mut self.nodes[slot as usize];
+            node.name = name;
+            node.folded = folded;
+        }
+        let node = &mut self.nodes[slot as usize];
+        node.parent = parent;
+        node.attributes = r.attributes;
+        Ok(Change::Updated)
+    }
+
+    /// Adds a live node (the record number must be free) and returns its slot.
+    fn insert<I>(&mut self, frn: u64, parent: Slot, attributes: u32, name: I) -> io::Result<Slot>
+    where
+        I: IntoIterator<Item = u16>,
+        I::IntoIter: Clone,
+    {
+        let record = frn & RECORD_MASK;
+        if record >= MAX_RECORD {
+            return Err(too_big(format!("MFT record {record}")));
+        }
+        let slot = Slot::try_from(self.nodes.len())
+            .ok()
+            .filter(|&s| s != NONE)
+            .ok_or_else(|| too_big("more than 4 billion records".into()))?;
+        let units = name.into_iter();
+        let name = push_span(&mut self.names, |buf| wtf8::push_utf16(buf, units.clone()))?;
+        let folded = push_span(&mut self.folded, |buf| wtf8::push_folded_utf16(buf, units))?;
+        let record = record as usize;
+        if self.by_record.len() <= record {
+            self.by_record.resize(record + 1, NONE);
+        }
+        self.nodes.push(Node {
+            frn,
+            parent,
+            attributes,
+            name,
+            folded,
+        });
+        self.by_record[record] = slot;
+        self.live += 1;
+        Ok(slot)
+    }
+
+    /// Marks a live node dead and frees its record number.
+    fn kill(&mut self, slot: Slot) {
+        let Some(node) = self.nodes.get_mut(slot as usize).filter(|n| n.frn != 0) else {
+            return;
+        };
+        let record = (node.frn & RECORD_MASK) as usize;
+        node.frn = 0;
+        self.garbage += (node.name.len + node.folded.len) as usize;
+        self.live -= 1;
+        if self.by_record.get(record) == Some(&slot) {
+            self.by_record[record] = NONE;
+        }
     }
 
     /// The name as WTF-8 (see [`crate::to_utf16`]).
@@ -174,8 +346,9 @@ impl VolumeIndex {
         ]
     }
 
+    /// The live node at `slot`.
     fn node(&self, slot: Slot) -> Option<&Node> {
-        self.nodes.get(slot as usize)
+        self.nodes.get(slot as usize).filter(|n| n.frn != 0)
     }
 
     fn bytes<'a>(&self, buf: &'a [u8], span: Span) -> &'a [u8] {
@@ -196,15 +369,7 @@ impl Builder {
     /// `root` is the volume's root path, `C:\`.
     pub fn new(root: impl Into<String>) -> Self {
         Self {
-            index: VolumeIndex {
-                root: root.into(),
-                nodes: Vec::new(),
-                by_record: Vec::new(),
-                names: Vec::new(),
-                folded: Vec::new(),
-                root_slot: NONE,
-                journal: JournalPos::default(),
-            },
+            index: VolumeIndex::empty(root.into()),
             parents: Vec::new(),
         }
     }
@@ -220,50 +385,32 @@ impl Builder {
         if record < FIRST_USER_RECORD && record != ROOT_RECORD {
             return Ok(());
         }
-        if record >= MAX_RECORD {
-            return Err(too_big(format!("MFT record {record}")));
+        let taken = self
+            .index
+            .by_record
+            .get(record as usize)
+            .is_some_and(|&s| s != NONE);
+        if !taken {
+            self.index.insert(frn, NONE, attributes, name)?;
+            self.parents.push(parent);
         }
-        let index = &mut self.index;
-        let record = record as usize;
-        if index.by_record.len() <= record {
-            index.by_record.resize(record + 1, NONE);
-        }
-        if index.by_record[record] != NONE {
-            return Ok(());
-        }
-        let slot = Slot::try_from(index.nodes.len())
-            .ok()
-            .filter(|&s| s != NONE)
-            .ok_or_else(|| too_big("more than 4 billion records".into()))?;
-        let units = name.into_iter();
-        let name = push_span(&mut index.names, |buf| wtf8::push_utf16(buf, units.clone()))?;
-        let folded = push_span(&mut index.folded, |buf| wtf8::push_folded_utf16(buf, units))?;
-        index.nodes.push(Node {
-            frn,
-            parent: NONE,
-            attributes,
-            name,
-            folded,
-        });
-        index.by_record[record] = slot;
-        self.parents.push(parent);
         Ok(())
     }
 
     /// Links every node to its parent and returns the index. A root folder is
     /// added if the volume did not report one.
     pub fn finish(mut self, journal: JournalPos) -> VolumeIndex {
-        if self.find(ROOT_RECORD).is_none() {
+        if self.index.slot_of(ROOT_RECORD).is_none() {
             // Cannot fail: record 5 is below MAX_RECORD and its name is empty.
             let _ = self.add(ROOT_RECORD, 0, FILE_ATTRIBUTE_DIRECTORY, []);
         }
-        let root_slot = self.find(ROOT_RECORD).unwrap_or(NONE);
+        let root_slot = self.index.slot_of(ROOT_RECORD).unwrap_or(NONE);
         let parents = std::mem::take(&mut self.parents);
         for (slot, parent) in parents.into_iter().enumerate() {
             let link = if slot as Slot == root_slot {
                 NONE
             } else {
-                self.find(parent).unwrap_or(NONE)
+                self.index.slot_of(parent).unwrap_or(NONE)
             };
             self.index.nodes[slot].parent = link;
         }
@@ -273,16 +420,6 @@ impl Builder {
         self.index.names.shrink_to_fit();
         self.index.folded.shrink_to_fit();
         self.index
-    }
-
-    /// The slot holding `frn`: same record number, and the same sequence number
-    /// unless either is 0.
-    fn find(&self, frn: u64) -> Option<Slot> {
-        let index = &self.index;
-        let slot = *index.by_record.get((frn & RECORD_MASK) as usize)?;
-        let node = index.nodes.get(slot as usize)?;
-        let (want, have) = (frn >> 48, node.frn >> 48);
-        (want == 0 || have == 0 || want == have).then_some(slot)
     }
 }
 
@@ -421,6 +558,225 @@ mod tests {
         assert!(
             b.index.by_record.len() < 1024,
             "nothing was allocated for it"
+        );
+    }
+
+    /// A small built index: C:\Users (20) \Docs (30) \a.txt (40).
+    fn tree() -> VolumeIndex {
+        let mut b = Builder::new(r"C:\");
+        add(&mut b, frn(20, 1), frn(5, 5), DIR, "Users");
+        add(&mut b, frn(30, 1), frn(20, 1), DIR, "Docs");
+        add(&mut b, frn(40, 1), frn(30, 1), 0, "a.txt");
+        b.finish(JournalPos::default())
+    }
+
+    /// Applies a version 2 journal record.
+    fn apply(
+        ix: &mut VolumeIndex,
+        frn: u64,
+        parent: u64,
+        reason: u32,
+        attrs: u32,
+        name: &str,
+    ) -> Change {
+        let buf = crate::record::build::v2(frn, parent, 0, reason, attrs, name);
+        let record = crate::record::Records::new(&buf).next().unwrap().unwrap();
+        ix.apply(&record).unwrap()
+    }
+
+    const CREATE: u32 = 0x100;
+    const CLOSE: u32 = 0x8000_0000;
+
+    #[test]
+    fn created_files_appear_once() {
+        let mut ix = tree();
+        assert_eq!(
+            apply(&mut ix, frn(50, 1), frn(30, 1), CREATE, 0, "b.txt"),
+            Change::Added
+        );
+        // The same file's later records (more reasons, then close) change nothing.
+        assert_eq!(
+            apply(&mut ix, frn(50, 1), frn(30, 1), CREATE | 0x2, 0, "b.txt"),
+            Change::None
+        );
+        assert_eq!(
+            apply(&mut ix, frn(50, 1), frn(30, 1), CREATE | CLOSE, 0, "b.txt"),
+            Change::None
+        );
+        let b = ix.slot_of(frn(50, 1)).unwrap();
+        assert_eq!(path(&ix, b).as_deref(), Some(r"C:\Users\Docs\b.txt"));
+        assert_eq!(ix.len(), 4);
+    }
+
+    #[test]
+    fn deletes_remove_and_repeat_safely() {
+        let mut ix = tree();
+        assert_eq!(
+            apply(
+                &mut ix,
+                frn(40, 1),
+                frn(30, 1),
+                USN_REASON_FILE_DELETE | CLOSE,
+                0,
+                "a.txt"
+            ),
+            Change::Removed
+        );
+        assert_eq!(
+            apply(
+                &mut ix,
+                frn(40, 1),
+                frn(30, 1),
+                USN_REASON_FILE_DELETE | CLOSE,
+                0,
+                "a.txt"
+            ),
+            Change::None
+        );
+        assert_eq!(ix.slot_of(frn(40, 1)), None);
+        assert_eq!(ix.len(), 2);
+        assert!(ix.slots().all(|s| ix.name(s) != Some(&b"a.txt"[..])));
+        assert_eq!(ix.garbage_bytes(), 10);
+    }
+
+    #[test]
+    fn renames_and_moves_follow_the_new_name() {
+        let mut ix = tree();
+        // Rename a.txt -> B.TXT in place: old-name record, then new-name record.
+        assert_eq!(
+            apply(
+                &mut ix,
+                frn(40, 1),
+                frn(30, 1),
+                USN_REASON_RENAME_OLD_NAME,
+                0,
+                "a.txt"
+            ),
+            Change::None
+        );
+        assert_eq!(
+            apply(
+                &mut ix,
+                frn(40, 1),
+                frn(30, 1),
+                USN_REASON_RENAME_NEW_NAME,
+                0,
+                "B.TXT"
+            ),
+            Change::Updated
+        );
+        let a = ix.slot_of(frn(40, 1)).unwrap();
+        assert_eq!(path(&ix, a).as_deref(), Some(r"C:\Users\Docs\B.TXT"));
+        assert_eq!(ix.folded(a), Some(&b"b.txt"[..]));
+        // Move Docs up to the root: its child follows without a record of its own.
+        apply(
+            &mut ix,
+            frn(30, 1),
+            frn(20, 1),
+            USN_REASON_RENAME_OLD_NAME,
+            DIR,
+            "Docs",
+        );
+        assert_eq!(
+            apply(
+                &mut ix,
+                frn(30, 1),
+                frn(5, 5),
+                USN_REASON_RENAME_NEW_NAME,
+                DIR,
+                "Docs"
+            ),
+            Change::Updated
+        );
+        assert_eq!(path(&ix, a).as_deref(), Some(r"C:\Docs\B.TXT"));
+        // An attribute change (hidden) updates the node.
+        assert_eq!(
+            apply(&mut ix, frn(40, 1), frn(30, 1), 0x8000, 0x2, "B.TXT"),
+            Change::Updated
+        );
+        assert_eq!(ix.attributes(a), Some(0x2));
+    }
+
+    #[test]
+    fn a_folder_deleted_with_its_children_leaves_no_wrong_paths() {
+        let mut ix = tree();
+        // Children first, as NTFS reports them...
+        apply(
+            &mut ix,
+            frn(40, 1),
+            frn(30, 1),
+            USN_REASON_FILE_DELETE,
+            0,
+            "a.txt",
+        );
+        apply(
+            &mut ix,
+            frn(30, 1),
+            frn(20, 1),
+            USN_REASON_FILE_DELETE,
+            DIR,
+            "Docs",
+        );
+        assert_eq!(ix.len(), 1);
+        // ...and if a child's delete was missed, it has no path rather than a wrong one.
+        let mut ix = tree();
+        apply(
+            &mut ix,
+            frn(30, 1),
+            frn(20, 1),
+            USN_REASON_FILE_DELETE,
+            DIR,
+            "Docs",
+        );
+        let a = ix.slot_of(frn(40, 1)).unwrap();
+        assert_eq!(path(&ix, a), None);
+    }
+
+    #[test]
+    fn a_reused_record_replaces_the_stale_file() {
+        let mut ix = tree();
+        // Record 40 now holds a new file (sequence 2); the old delete was missed.
+        assert_eq!(
+            apply(&mut ix, frn(40, 2), frn(20, 1), CREATE, 0, "new.txt"),
+            Change::Added
+        );
+        assert_eq!(ix.slot_of(frn(40, 1)), None);
+        let n = ix.slot_of(frn(40, 2)).unwrap();
+        assert_eq!(path(&ix, n).as_deref(), Some(r"C:\Users\new.txt"));
+        assert_eq!(ix.len(), 3);
+    }
+
+    #[test]
+    fn hard_link_changes_keep_the_files_name() {
+        let mut ix = tree();
+        assert_eq!(
+            apply(
+                &mut ix,
+                frn(40, 1),
+                frn(20, 1),
+                USN_REASON_HARD_LINK_CHANGE,
+                0,
+                "link.txt"
+            ),
+            Change::None
+        );
+        let a = ix.slot_of(frn(40, 1)).unwrap();
+        assert_eq!(path(&ix, a).as_deref(), Some(r"C:\Users\Docs\a.txt"));
+        // Metadata records and the root are never touched.
+        assert_eq!(
+            apply(
+                &mut ix,
+                frn(5, 5),
+                frn(5, 5),
+                USN_REASON_FILE_DELETE,
+                DIR,
+                "."
+            ),
+            Change::None
+        );
+        assert_eq!(
+            apply(&mut ix, frn(9, 9), frn(5, 5), CREATE, 0, "$Secure"),
+            Change::None
         );
     }
 

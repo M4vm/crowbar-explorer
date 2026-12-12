@@ -19,6 +19,9 @@ egui = "0.38.0"
 egui_extras = "0.38.0"
 rayon = "1.12.0"
 
+[build-dependencies]
+winresource = "0.1.34"
+
 [target."cfg(windows)".dependencies]
 raw-window-handle = "0.6.2"
 windows = { version = "0.101.0", features = [
@@ -27,9 +30,11 @@ windows = { version = "0.101.0", features = [
     "Win32_Graphics_Gdi",
     "Win32_System_Com",
     "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_System_Time",
+    "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",

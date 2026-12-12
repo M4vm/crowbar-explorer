@@ -106,6 +106,7 @@ impl CrowbarApp {
         set_title(&cc.egui_ctx, &folder);
         let (watcher, watch) = start_watch(&cc.egui_ctx, &start);
         let hwnd = window_handle(cc);
+        crate::window_icon::use_exe_icon(hwnd);
         let ops = commands::spawn_ops(&cc.egui_ctx, hwnd)?;
         Ok(Self {
             lister,

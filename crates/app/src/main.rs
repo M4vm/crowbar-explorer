@@ -19,6 +19,7 @@ mod selection;
 mod shell;
 mod sort;
 mod ui;
+mod window_icon;
 
 use anyhow::{bail, Context as _};
 use eframe::egui_wgpu::wgpu;
@@ -78,16 +79,20 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
 }
 
 fn native_options(args: &Args) -> eframe::NativeOptions {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Crowbar Explorer")
+        // The benchmark uses a fixed size so runs are comparable.
+        .with_inner_size(if args.scroll_bench {
+            [1280.0, 800.0]
+        } else {
+            [1100.0, 720.0]
+        })
+        .with_min_inner_size([480.0, 320.0]);
+    if let Some(icon) = window_icon::icon_data() {
+        viewport = viewport.with_icon(icon);
+    }
     let mut options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Crowbar Explorer")
-            // The benchmark uses a fixed size so runs are comparable.
-            .with_inner_size(if args.scroll_bench {
-                [1280.0, 800.0]
-            } else {
-                [1100.0, 720.0]
-            })
-            .with_min_inner_size([480.0, 320.0]),
+        viewport,
         ..Default::default()
     };
     // egui's clipboard shortcuts turn Shift+Del into Cut and skip a clipboard

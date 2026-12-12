@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="16" height="16">
+  <!-- Crowbar Explorer app icon, 16-24 px: the same picture with thicker lines and no fine detail. -->
+  <path d="M6 26 H40 L48 34 H94 V92 H6 Z" fill="#C9862A"/>
+  <path d="M8 38 H92 V54 L8 62 Z" fill="#3A2A10"/>
+  <path d="M6 92 L12 60 L98 50 L94 92 Z" fill="#F2B84B" stroke="#111111" stroke-width="4" stroke-linejoin="round"/>
+  <path d="M14 90 C22 89 25 86 27 82 L66 30 C71 20 82 15 88 22 C91 26 91 30 89 36" fill="none" stroke="#111111" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M14 90 C22 89 25 86 27 82 L66 30 C71 20 82 15 88 22 C91 26 91 30 89 36" fill="none" stroke="#C0262A" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

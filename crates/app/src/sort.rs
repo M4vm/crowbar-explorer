@@ -1,9 +1,11 @@
 //! Sorting off the UI thread.
 //!
 //! The UI sends a [`SortRequest`] (a snapshot of the folder's chunks, which costs a
-//! few `Arc` clones) to one long-lived worker thread. The worker keeps only the
-//! newest request, computes a permutation with rayon, and sends it back tagged
-//! with the request's generation, so the UI can ignore results that are stale.
+//! few `Arc` clones) to one long-lived worker thread. Several folder models can
+//! have a request queued at once (the shown folder and its background refresh).
+//! The worker keeps the newest request per model, skips models that were
+//! dropped, computes a permutation with rayon, and sends it back tagged with the
+//! request's generation, so the UI can ignore results that are stale.
 //!
 //! Name order matches Explorer: on Windows, sort keys come from `LCMapStringEx`
 //! with `SORT_DIGITSASNUMBERS | NORM_IGNORECASE` (the user's locale, digits as
@@ -16,7 +18,7 @@ use crowbar_fs_engine::Entry;
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -67,6 +69,8 @@ pub struct SortRequest {
     pub generation: u64,
     pub chunks: Vec<Arc<[Entry]>>,
     pub key: SortKey,
+    /// Dead once the model that asked is dropped: then the sort is skipped.
+    pub alive: Weak<()>,
 }
 
 pub struct SortResult {
@@ -106,25 +110,25 @@ impl SortWorker {
             .spawn(move || {
                 let mut cache = NameKeyCache::default();
                 // Ends when the SortWorker (the sender) is dropped.
-                while let Ok(mut req) = req_rx.recv() {
-                    // Only the newest request matters.
-                    while let Ok(newer) = req_rx.try_recv() {
-                        req = newer;
+                while let Ok(first) = req_rx.recv() {
+                    let mut queue = vec![first];
+                    queue.extend(req_rx.try_iter());
+                    for req in newest_per_folder(queue) {
+                        let start = Instant::now();
+                        let order = sort_order(&req.chunks, req.key, req.folder_id, &mut cache);
+                        let rows = invert(&order);
+                        let result = SortResult {
+                            folder_id: req.folder_id,
+                            generation: req.generation,
+                            order: order.into(),
+                            rows,
+                            took: start.elapsed(),
+                        };
+                        if res_tx.send(result).is_err() {
+                            return;
+                        }
+                        notify();
                     }
-                    let start = Instant::now();
-                    let order = sort_order(&req.chunks, req.key, req.folder_id, &mut cache);
-                    let rows = invert(&order);
-                    let result = SortResult {
-                        folder_id: req.folder_id,
-                        generation: req.generation,
-                        order: order.into(),
-                        rows,
-                        took: start.elapsed(),
-                    };
-                    if res_tx.send(result).is_err() {
-                        return;
-                    }
-                    notify();
                 }
             })?;
         Ok(Self {
@@ -138,10 +142,26 @@ impl SortWorker {
         let _ = self.requests.send(req);
     }
 
-    /// The newest finished result, if any. Never blocks.
-    pub fn try_result(&self) -> Option<SortResult> {
-        self.results.try_iter().last()
+    /// Every finished result since the last call (for any model). Never blocks.
+    pub fn try_results(&self) -> impl Iterator<Item = SortResult> + '_ {
+        self.results.try_iter()
     }
+}
+
+/// The requests worth doing, in arrival order: the newest per folder model,
+/// and none for models that no longer exist.
+fn newest_per_folder(queue: Vec<SortRequest>) -> Vec<SortRequest> {
+    let mut keep: Vec<SortRequest> = Vec::with_capacity(queue.len());
+    for req in queue {
+        if req.alive.strong_count() == 0 {
+            continue;
+        }
+        match keep.iter_mut().find(|k| k.folder_id == req.folder_id) {
+            Some(older) => *older = req,
+            None => keep.push(req),
+        }
+    }
+    keep
 }
 
 /// Name sort keys for one folder, computed once per entry: entries are
@@ -430,24 +450,55 @@ mod tests {
     fn worker_returns_the_newest_request() {
         let worker = SortWorker::spawn(|| {}).unwrap();
         let chunks: Vec<Arc<[Entry]>> = vec![sample().into()];
+        let alive = Arc::new(());
         for generation in 1..=3 {
             worker.request(SortRequest {
                 folder_id: 1,
                 generation,
                 chunks: chunks.clone(),
                 key: SortKey::default(),
+                alive: Arc::downgrade(&alive),
             });
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut last = 0;
         while last != 3 {
             assert!(Instant::now() < deadline, "no result for generation 3");
-            if let Some(r) = worker.try_result() {
+            for r in worker.try_results() {
                 assert_eq!(r.order.len(), 5);
                 last = r.generation;
             }
             thread::yield_now();
         }
+    }
+
+    /// Two models with requests queued together both get their answer (a
+    /// refresh sorting in the background must not starve the shown folder),
+    /// and a dropped model's request is skipped.
+    #[test]
+    fn queued_requests_keep_one_per_live_folder() {
+        let chunks: Vec<Arc<[Entry]>> = vec![sample().into()];
+        let (a, b) = (Arc::new(()), Arc::new(()));
+        let gone = Arc::new(());
+        let req = |folder_id, generation, alive: &Arc<()>| SortRequest {
+            folder_id,
+            generation,
+            chunks: chunks.clone(),
+            key: SortKey::default(),
+            alive: Arc::downgrade(alive),
+        };
+        let queue = vec![
+            req(1, 1, &a),
+            req(2, 1, &b),
+            req(3, 1, &gone),
+            req(1, 2, &a),
+        ];
+        drop(gone);
+        let kept: Vec<(u64, u64)> = newest_per_folder(queue)
+            .iter()
+            .map(|r| (r.folder_id, r.generation))
+            .collect();
+        assert_eq!(kept, [(1, 2), (2, 1)]);
     }
 
     /// The Windows sort keys must order names exactly like Explorer does.

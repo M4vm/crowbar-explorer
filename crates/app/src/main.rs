@@ -14,6 +14,7 @@ mod folder;
 mod format;
 mod nav;
 mod perf;
+mod refresh;
 mod selection;
 mod sort;
 mod ui;

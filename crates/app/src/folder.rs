@@ -45,7 +45,12 @@ pub struct FolderModel {
     /// the window opening at startup is not counted.
     first_rows_after: Option<Duration>,
     done_after: Option<Duration>,
+    /// When the listing ended (stamped by its thread when there is one).
+    listed_at: Option<Instant>,
     sort: SortState,
+    /// Its sort requests hold a weak reference, so the worker skips them once
+    /// this model is gone.
+    alive: Arc<()>,
 }
 
 struct SortState {
@@ -93,6 +98,7 @@ impl FolderModel {
             started: Instant::now(),
             first_rows_after: None,
             done_after: None,
+            listed_at: None,
             sort: SortState {
                 key,
                 order: Arc::new([]),
@@ -103,6 +109,7 @@ impl FolderModel {
                 last_request: None,
                 took: None,
             },
+            alive: Arc::new(()),
         }
     }
 
@@ -131,6 +138,12 @@ impl FolderModel {
             }
             ListEvent::Done(result) => {
                 self.done_after = Some(self.stamp(Listing::done_after));
+                self.listed_at = Some(
+                    self.listing
+                        .as_ref()
+                        .and_then(Listing::done_at)
+                        .unwrap_or_else(Instant::now),
+                );
                 self.state = match result {
                     Ok(()) => LoadState::Done,
                     Err(e) => LoadState::Failed(e.to_string()),
@@ -186,6 +199,7 @@ impl FolderModel {
             generation: s.generation,
             chunks: self.chunks.clone(),
             key: s.key,
+            alive: Arc::downgrade(&self.alive),
         })
     }
 
@@ -233,6 +247,21 @@ impl FolderModel {
         &self.path
     }
 
+    /// Unique per model; sort results carry it.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// When the listing ended, if it has.
+    pub fn listed_at(&self) -> Option<Instant> {
+        self.listed_at
+    }
+
+    /// Listed (or failed) and fully sorted: ready to replace the shown list.
+    pub fn is_settled(&self) -> bool {
+        self.state != LoadState::Loading && self.fully_sorted()
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
@@ -275,6 +304,10 @@ impl Rows for FolderModel {
 
     fn name(&self, row: usize) -> Option<&OsStr> {
         self.row(row).map(|(_, entry)| entry.name.as_os_str())
+    }
+
+    fn flat_name(&self, flat: usize) -> Option<&OsStr> {
+        self.get(flat).map(|entry| entry.name.as_os_str())
     }
 }
 

@@ -17,6 +17,8 @@ pub trait Rows {
     fn row_of(&self, flat: usize) -> usize;
     /// The name shown at display row `row`, for type-to-select.
     fn name(&self, row: usize) -> Option<&OsStr>;
+    /// The name of flat index `flat`, to find the same item in a new listing.
+    fn flat_name(&self, flat: usize) -> Option<&OsStr>;
 }
 
 /// Modifier keys that change what a click or a move does.
@@ -110,6 +112,69 @@ impl Selection {
             .map(|flat| rows.row_of(flat))
     }
 
+    /// The same selection in a re-listed copy of the folder (`old` -> `new`),
+    /// matching items by name since flat indices differ between listings.
+    /// Selected items that are gone are dropped. If the focused item is gone,
+    /// the focus stays on the same display row (clamped), without selecting it.
+    ///
+    /// Runs on the UI thread, so it avoids hashing every name: a re-listing
+    /// returns the surviving entries in the same relative order (NTFS lists in
+    /// name order; other file systems keep their order too), shifted by what
+    /// was added or removed. Each item is looked for near its old index plus
+    /// the shift seen so far; only items not found there get a full search.
+    pub fn carry_over(&self, old: &dyn Rows, new: &dyn Rows) -> Selection {
+        let mut wanted: Vec<usize> = self.flats().collect();
+        wanted.extend(self.focus);
+        wanted.extend(self.anchor);
+        wanted.sort_unstable();
+        wanted.dedup();
+        let mut found: Vec<(usize, usize)> = Vec::with_capacity(wanted.len());
+        let mut missing: Vec<(usize, &OsStr)> = Vec::new();
+        let mut shift = 0isize;
+        for &flat in &wanted {
+            let Some(name) = old.flat_name(flat) else {
+                continue;
+            };
+            match find_near(new, name, flat as isize + shift) {
+                Some(at) => {
+                    shift = at as isize - flat as isize;
+                    found.push((flat, at));
+                }
+                None => missing.push((flat, name)),
+            }
+        }
+        found.extend(find_everywhere(new, &missing));
+
+        let mut out = Selection::default();
+        for &(flat, at) in &found {
+            if self.contains(flat) {
+                out.set(at, true);
+            }
+            if self.focus == Some(flat) {
+                out.focus = Some(at);
+            }
+            if self.anchor == Some(flat) {
+                out.anchor = Some(at);
+            }
+        }
+        if out.focus.is_none() {
+            let row = self.focus_row(old);
+            if let (Some(row), Some(last)) = (row, new.len().checked_sub(1)) {
+                out.focus = Some(new.flat(row.min(last)));
+            }
+        }
+        out
+    }
+
+    /// The selected flat indices, in increasing order.
+    fn flats(&self) -> impl Iterator<Item = usize> + '_ {
+        self.bits.iter().enumerate().flat_map(|(w, &word)| {
+            (0..64)
+                .filter(move |bit| word & (1 << bit) != 0)
+                .map(move |bit| w * 64 + bit)
+        })
+    }
+
     /// Ctrl+Space: toggles the focused item.
     pub fn toggle_focus(&mut self) {
         if let Some(flat) = self.focus {
@@ -159,6 +224,48 @@ impl Selection {
             self.count -= 1;
         }
     }
+}
+
+/// How far from its predicted index an item is looked for before a full search.
+const NEAR: isize = 32;
+
+/// The flat index of `name` in `rows` within [`NEAR`] of `guess`, closest first.
+fn find_near(rows: &dyn Rows, name: &OsStr, guess: isize) -> Option<usize> {
+    let len = rows.len() as isize;
+    (0..=NEAR)
+        .flat_map(|d| [guess + d, guess - d])
+        .filter(|&i| (0..len).contains(&i))
+        .map(|i| i as usize)
+        .find(|&i| rows.flat_name(i) == Some(name))
+}
+
+/// The flat index of `name` in `rows`, looked for near `guess` first.
+pub fn find_flat(rows: &dyn Rows, name: &OsStr, guess: usize) -> Option<usize> {
+    find_near(rows, name, guess as isize)
+        .or_else(|| (0..rows.len()).find(|&i| rows.flat_name(i) == Some(name)))
+}
+
+/// Finds each `(old flat, name)` anywhere in `rows`: a scan per name when there
+/// are few, one hashed pass when there are many. Names not found are gone.
+fn find_everywhere(rows: &dyn Rows, missing: &[(usize, &OsStr)]) -> Vec<(usize, usize)> {
+    if missing.len() <= 8 {
+        return missing
+            .iter()
+            .filter_map(|&(flat, name)| {
+                (0..rows.len())
+                    .find(|&i| rows.flat_name(i) == Some(name))
+                    .map(|at| (flat, at))
+            })
+            .collect();
+    }
+    let by_name: std::collections::HashMap<&OsStr, usize> =
+        missing.iter().map(|&(flat, name)| (name, flat)).collect();
+    (0..rows.len())
+        .filter_map(|i| {
+            let flat = *by_name.get(rows.flat_name(i)?)?;
+            Some((flat, i))
+        })
+        .collect()
 }
 
 /// Typing a name's first letters jumps to it, like Explorer. Keys typed more
@@ -260,6 +367,71 @@ mod tests {
         fn name(&self, row: usize) -> Option<&OsStr> {
             Some(&self.names[self.order[row]])
         }
+        fn flat_name(&self, flat: usize) -> Option<&OsStr> {
+            self.names.get(flat).map(OsString::as_os_str)
+        }
+    }
+
+    #[test]
+    fn selection_carries_over_to_a_new_listing_by_name() {
+        // Old listing: a b c d e, shown in that order.
+        let old = Table::new(&["a", "b", "c", "d", "e"], &[0, 1, 2, 3, 4]);
+        let mut s = Selection::default();
+        s.click(&old, 1, PLAIN); // b
+        s.click(&old, 3, CTRL); // d (focus and anchor)
+                                // New listing: c is gone, x arrived, and the arrival order changed;
+                                // shown sorted by name: a b d e x.
+        let new = Table::new(&["x", "e", "d", "b", "a"], &[4, 3, 2, 1, 0]);
+        let c = s.carry_over(&old, &new);
+        assert_eq!(
+            selected(&c, 5),
+            [2, 3],
+            "d and b, by their new flat indices"
+        );
+        assert_eq!(c.count(), 2);
+        assert_eq!(c.focus(), Some(2), "focus follows d");
+        // Shift-click then ranges from the carried anchor (d, row 2).
+        let mut c2 = c.clone();
+        c2.click(&new, 4, SHIFT);
+        assert_eq!(selected(&c2, 5), [0, 1, 2], "rows 2..=4: d e x");
+    }
+
+    /// Far more insertions than the near search covers, and more misses than
+    /// the per-name scan handles: the full search still finds every survivor.
+    #[test]
+    fn carry_over_survives_big_shifts_and_many_deletions() {
+        let names: Vec<String> = (0..200).map(|i| format!("f{i:03}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let order: Vec<usize> = (0..200).collect();
+        let old = Table::new(&refs, &order);
+        let mut s = Selection::default();
+        s.select_all(200);
+        // 100 new names before everything, and every odd name deleted.
+        let fresh: Vec<String> = (0..100).map(|i| format!("a{i:03}")).collect();
+        let mut new_names: Vec<&str> = fresh.iter().map(String::as_str).collect();
+        new_names.extend(refs.iter().step_by(2));
+        let new_order: Vec<usize> = (0..new_names.len()).collect();
+        let new = Table::new(&new_names, &new_order);
+        let c = s.carry_over(&old, &new);
+        assert_eq!(c.count(), 100, "the 100 even names survive");
+        assert!(
+            (0..100).all(|i| !c.contains(i)),
+            "new names are not selected"
+        );
+        assert!((100..200).all(|i| c.contains(i)));
+    }
+
+    #[test]
+    fn a_vanished_focus_stays_on_its_row() {
+        let old = Table::new(&["a", "b", "c"], &[0, 1, 2]);
+        let mut s = Selection::default();
+        s.click(&old, 2, PLAIN); // c, the last row
+        let new = Table::new(&["a", "b"], &[0, 1]);
+        let c = s.carry_over(&old, &new);
+        assert_eq!(c.count(), 0, "c is gone");
+        assert_eq!(c.focus(), Some(1), "focus clamps to the new last row");
+        let empty = Table::new(&[], &[]);
+        assert_eq!(s.carry_over(&old, &empty).focus(), None);
     }
 
     const PLAIN: Mods = Mods {

@@ -58,11 +58,13 @@ impl Viewport {
 }
 
 /// Where the table should scroll this frame.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum Scroll {
     Keep,
     /// A new folder was opened.
     Top,
+    /// This exact offset, in points (a refresh keeps the same rows in view).
+    Offset(f32),
     /// Just enough to show this display row (the keyboard moved the focus).
     Row(usize),
 }
@@ -117,6 +119,7 @@ pub fn show(
     match scroll {
         Scroll::Keep => {}
         Scroll::Top => table = table.vertical_scroll_offset(0.0),
+        Scroll::Offset(offset) => table = table.vertical_scroll_offset(offset),
         // Set the offset directly. egui's animated scroll_to_row overshoots
         // when asked again before its animation ends (key repeat, typing).
         Scroll::Row(row) => match last {

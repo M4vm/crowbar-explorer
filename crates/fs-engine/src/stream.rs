@@ -64,6 +64,11 @@ impl Listing {
         Some(at.duration_since(self.started))
     }
 
+    /// When `Done` was sent, once it was.
+    pub fn done_at(&self) -> Option<Instant> {
+        self.stamps.done.get().copied()
+    }
+
     /// Time from the start to `Done` being sent, once it was.
     pub fn done_after(&self) -> Option<std::time::Duration> {
         let at = self.stamps.done.get()?;

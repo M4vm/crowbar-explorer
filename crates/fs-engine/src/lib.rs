@@ -16,6 +16,8 @@
 //!   channel, cancelled when the [`Listing`] is dropped.
 //! - [`folder_size`]: parallel, work-stealing recursive size of a folder tree.
 //!
+//! [`watch_folder`] reports when a folder changes, so a UI can re-list it.
+//!
 //! [`FileOps`] runs copy, move, delete (Recycle Bin or permanent), rename, new
 //! folder and open on its own thread, through the Windows shell.
 
@@ -33,6 +35,7 @@ mod ntquery;
 mod ops;
 mod stream;
 mod walk;
+mod watch;
 #[cfg(windows)]
 mod win;
 
@@ -43,6 +46,7 @@ pub use ntquery::NtQueryLister;
 pub use ops::{FileOps, Op, OpEvent, OpId, OpsOptions};
 pub use stream::{list_in_background, ListEvent, Listing};
 pub use walk::{folder_size, FolderSize};
+pub use watch::{watch_folder, WatchEvent, Watcher};
 
 /// One directory entry, with all the metadata the details view needs.
 ///

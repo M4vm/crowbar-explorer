@@ -1,15 +1,21 @@
 //! The eframe application: owns the open folder and its history, and draws
 //! the window.
+//!
+//! The open folder is watched. A change re-lists it in the background (see
+//! [`RefreshTimer`]) into a second model, which replaces the shown one once it
+//! is listed and sorted, carrying the selection over by name. The scroll
+//! position is egui's and simply stays.
 
 use crate::folder::{FolderModel, LoadState};
 use crate::nav::History;
 use crate::perf::{BenchStep, FrameTimes, ScrollBench, Summary};
-use crate::selection::{Mods, Selection, TypeAhead};
+use crate::refresh::RefreshTimer;
+use crate::selection::{find_flat, Mods, Rows, Selection, TypeAhead};
 use crate::sort::{SortKey, SortWorker};
 use crate::ui;
 use crate::ui::address::{AddressBar, NavCommand, NavState};
 use crate::ui::table::Scroll;
-use crowbar_fs_engine::{default_lister, Lister};
+use crowbar_fs_engine::{default_lister, watch_folder, Lister, WatchEvent, Watcher};
 use egui::{
     FontData, FontDefinitions, FontFamily, FontId, Key, Modifiers, PointerButton, TextStyle,
 };
@@ -17,9 +23,25 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// Whether the open folder updates by itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchStatus {
+    Starting,
+    Watching,
+    /// Not watching, and why (F5 still refreshes).
+    Off(String),
+}
+
 pub struct CrowbarApp {
     lister: Arc<dyn Lister>,
     folder: FolderModel,
+    /// A fresh listing of the same folder, swapped in once it is settled.
+    pending: Option<FolderModel>,
+    watcher: Option<Watcher>,
+    watch: WatchStatus,
+    refresh: RefreshTimer,
+    /// Whether the first listing was compared with the watcher's start yet.
+    gap_checked: bool,
     history: History,
     address: AddressBar,
     sort: SortWorker,
@@ -53,9 +75,15 @@ impl CrowbarApp {
         let sort = SortWorker::spawn(move || ctx.request_repaint())?;
         let folder = open_folder(&cc.egui_ctx, &lister, start.clone(), SortKey::default());
         set_title(&cc.egui_ctx, &folder);
+        let (watcher, watch) = start_watch(&cc.egui_ctx, &start);
         Ok(Self {
             lister,
             folder,
+            pending: None,
+            watcher,
+            watch,
+            refresh: RefreshTimer::default(),
+            gap_checked: false,
             history: History::new(start),
             address: AddressBar::default(),
             sort,
@@ -79,10 +107,12 @@ impl CrowbarApp {
                 .history
                 .parent()
                 .filter(|parent| self.history.navigate(parent.clone())),
-            NavCommand::Refresh => Some(self.history.current().to_path_buf()),
+            NavCommand::Refresh => return self.refresh_now(ctx),
             // Going to the folder you are in refreshes it, like Explorer.
             NavCommand::Go(path) => {
-                self.history.navigate(path);
+                if !self.history.navigate(path) {
+                    return self.refresh_now(ctx);
+                }
                 Some(self.history.current().to_path_buf())
             }
         };
@@ -91,13 +121,98 @@ impl CrowbarApp {
         }
     }
 
-    /// Replaces the open folder. The old listing is cancelled when its model drops.
+    /// Replaces the open folder. The old listing and watcher stop when dropped.
     fn show_folder(&mut self, ctx: &egui::Context, path: PathBuf) {
-        self.folder = open_folder(ctx, &self.lister, path, self.folder.sort_key());
+        self.folder = open_folder(ctx, &self.lister, path.clone(), self.folder.sort_key());
+        self.pending = None;
+        (self.watcher, self.watch) = start_watch(ctx, &path);
+        self.refresh = RefreshTimer::default();
+        self.gap_checked = false;
         self.selection = Selection::default();
         self.type_ahead.reset();
         self.scroll = Scroll::Top;
         set_title(ctx, &self.folder);
+    }
+
+    /// F5: re-list the folder now, keeping the selection; restarts a watcher
+    /// that had stopped.
+    fn refresh_now(&mut self, ctx: &egui::Context) {
+        if self.watcher.is_none() {
+            (self.watcher, self.watch) = start_watch(ctx, self.folder.path());
+        }
+        self.gap_checked = true;
+        self.refresh.now(Instant::now());
+        ctx.request_repaint();
+    }
+
+    /// Reads the watcher's events into the refresh timer.
+    fn poll_watcher(&mut self, now: Instant) {
+        let Some(watcher) = &self.watcher else {
+            return;
+        };
+        let events: Vec<WatchEvent> = watcher.events().try_iter().collect();
+        for event in events {
+            match event {
+                WatchEvent::Started => self.watch = WatchStatus::Watching,
+                WatchEvent::Changed => self.refresh.changed(now),
+                WatchEvent::Stopped(e) => {
+                    self.watch = WatchStatus::Off(e.to_string());
+                    self.watcher = None;
+                    // The folder may be gone: a re-list shows what is there.
+                    self.refresh.changed(now);
+                }
+            }
+        }
+        // The listing and the watcher start together. If the listing ended
+        // before the watcher was armed, a change in between was missed.
+        if !self.gap_checked {
+            let armed = self.watcher.as_ref().and_then(Watcher::armed_at);
+            if let (Some(listed), Some(armed)) = (self.folder.listed_at(), armed) {
+                self.gap_checked = true;
+                if listed < armed {
+                    self.refresh.now(now);
+                }
+            }
+        }
+    }
+
+    /// The scroll offset that keeps the first visible item where it is when
+    /// `new` replaces the shown list, so items added or removed above the
+    /// view do not shift it. `None` keeps the offset: at the very top (new
+    /// items there should show), or when that item is gone.
+    fn anchored_offset(&self, new: &FolderModel) -> Option<f32> {
+        let view = self.viewport.filter(|v| v.offset > 0.0 && v.stride > 0.0)?;
+        let row = (view.offset / view.stride) as usize;
+        let within = view.offset - row as f32 * view.stride;
+        let flat = (row < self.folder.len()).then(|| self.folder.flat(row))?;
+        let name = self.folder.flat_name(flat)?;
+        let new_row = new.row_of(find_flat(new, name, flat)?);
+        (new_row != row).then_some(new_row as f32 * view.stride + within)
+    }
+
+    /// Starts a due refresh, and swaps a settled one in.
+    fn step_refresh(&mut self, ctx: &egui::Context, now: Instant) {
+        if self.refresh.take_due(now, self.pending.is_some()) {
+            let path = self.folder.path().to_path_buf();
+            let key = self.folder.sort_key();
+            self.pending = Some(open_folder(ctx, &self.lister, path, key));
+        }
+        if self.pending.as_ref().is_some_and(FolderModel::is_settled) {
+            if let Some(new) = self.pending.take() {
+                if let Some(offset) = self.anchored_offset(&new) {
+                    self.scroll = Scroll::Offset(offset);
+                }
+                self.selection = self.selection.carry_over(&self.folder, &new);
+                self.folder = new;
+                self.type_ahead.reset();
+            }
+        }
+        // A pending listing wakes the UI itself; otherwise wake for the timer.
+        if self.pending.is_none() {
+            if let Some(due) = self.refresh.due_in(now) {
+                ctx.request_repaint_after(due);
+            }
+        }
     }
 
     /// The command for `flat` if it is a folder (files open in Phase 3).
@@ -214,16 +329,26 @@ impl eframe::App for CrowbarApp {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let previous_frame = frame.info().cpu_usage;
         self.times.begin(previous_frame);
-        self.folder.poll();
-        if let Some(result) = self.sort.try_result() {
-            self.folder.apply_sort(result);
-        }
         let now = Instant::now();
-        if let Some(request) = self.folder.take_sort_request(now) {
-            self.sort.request(request);
-        } else if let Some(due) = self.folder.sort_due_in(now) {
-            ctx.request_repaint_after(due);
+        self.folder.poll();
+        if let Some(pending) = &mut self.pending {
+            pending.poll();
         }
+        self.poll_watcher(now);
+        for result in self.sort.try_results() {
+            match &mut self.pending {
+                Some(pending) if pending.id() == result.folder_id => pending.apply_sort(result),
+                _ => self.folder.apply_sort(result),
+            }
+        }
+        for model in std::iter::once(&mut self.folder).chain(self.pending.as_mut()) {
+            if let Some(request) = model.take_sort_request(now) {
+                self.sort.request(request);
+            } else if let Some(due) = model.sort_due_in(now) {
+                ctx.request_repaint_after(due);
+            }
+        }
+        self.step_refresh(ctx, now);
         self.bench_step(ctx, previous_frame);
     }
 
@@ -244,7 +369,7 @@ impl eframe::App for CrowbarApp {
             ui.add_space(4.0);
         });
         egui::Panel::bottom("status").show(ui, |ui| {
-            ui::status::show(ui, &self.folder, self.selection.count());
+            ui::status::show(ui, &self.folder, self.selection.count(), &self.watch);
         });
         egui::CentralPanel::default().show(ui, |ui| {
             // Nothing listed at all: say why in the list area, not just the status bar.
@@ -278,6 +403,9 @@ impl eframe::App for CrowbarApp {
             if let Some(column) = out.sort_clicked {
                 let key = self.folder.sort_key().clicked(column);
                 self.folder.set_sort_key(key);
+                if let Some(pending) = &mut self.pending {
+                    pending.set_sort_key(key);
+                }
                 // Send the request from `logic` on the next frame.
                 ui.ctx().request_repaint();
             }
@@ -368,6 +496,15 @@ fn open_folder(
 ) -> FolderModel {
     let ctx = ctx.clone();
     FolderModel::open(path, key, Arc::clone(lister), move || ctx.request_repaint())
+}
+
+/// Starts watching `path`; a watcher that cannot even start is reported as off.
+fn start_watch(ctx: &egui::Context, path: &std::path::Path) -> (Option<Watcher>, WatchStatus) {
+    let ctx = ctx.clone();
+    match watch_folder(path.to_path_buf(), move || ctx.request_repaint()) {
+        Ok(watcher) => (Some(watcher), WatchStatus::Starting),
+        Err(e) => (None, WatchStatus::Off(e.to_string())),
+    }
 }
 
 fn set_title(ctx: &egui::Context, folder: &FolderModel) {

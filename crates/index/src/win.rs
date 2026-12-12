@@ -18,6 +18,15 @@ use windows::Win32::System::IO::DeviceIoControl;
 /// An owned handle, closed on drop.
 pub struct Owned(pub HANDLE);
 
+impl Owned {
+    /// Gives up ownership: the caller closes the handle.
+    pub fn into_raw(self) -> HANDLE {
+        let handle = self.0;
+        std::mem::forget(self);
+        handle
+    }
+}
+
 impl Drop for Owned {
     fn drop(&mut self) {
         // SAFETY: the handle came from a successful Create* call and is closed

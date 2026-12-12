@@ -19,10 +19,16 @@
 use std::io;
 use std::path::Path;
 
+mod engine;
 mod journal;
 mod mft;
 mod persist;
+#[cfg(windows)]
+pub mod pipe;
+pub mod proto;
 mod record;
+#[cfg(windows)]
+pub mod remote;
 mod search;
 mod store;
 mod volumes;
@@ -30,6 +36,7 @@ mod volumes;
 mod win;
 mod wtf8;
 
+pub use engine::{Engine, SAVE_EVERY};
 pub use journal::{apply_journal_buffer, follow, FollowEvent, Follower, Shared};
 pub use mft::{read_volume, DEFAULT_BUFFER};
 pub use persist::{index_file, load, save};

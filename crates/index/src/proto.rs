@@ -1,0 +1,555 @@
+//! Messages between the app and the index helper, and how they are framed.
+//!
+//! A frame is a little-endian `u32` length and that many payload bytes; a
+//! payload is a tag byte and the message's fields. Hand-written rather than
+//! derived, so the code the SYSTEM helper runs on untrusted input is small
+//! and every length is checked: requests over [`MAX_REQUEST`] bytes, strings
+//! or lists longer than what is left, unknown tags and trailing bytes are all
+//! errors. Responses come from the helper and get a larger cap.
+
+use std::io::{self, Read, Write};
+
+/// Bumped when a message changes; the app offers to update the helper when
+/// the versions differ.
+pub const PROTOCOL_VERSION: u32 = 1;
+/// The largest request the helper reads.
+pub const MAX_REQUEST: usize = 64 * 1024;
+/// The largest response the app reads.
+pub const MAX_RESPONSE: usize = 16 * 1024 * 1024;
+/// Results per search the helper sends at most.
+pub const MAX_LIMIT: u32 = 100_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+    /// The first message on a connection.
+    Hello {
+        version: u32,
+    },
+    Status,
+    /// Starts search `id`, replacing (cancelling) any search before it.
+    Search {
+        id: u32,
+        text: String,
+        scope: Option<Scope>,
+        limit: u32,
+    },
+    Cancel {
+        id: u32,
+    },
+}
+
+/// A folder to search below: its drive letter and file reference number,
+/// both found by the app with the user's own rights (the helper never opens a
+/// path for a client).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scope {
+    pub drive: u8,
+    pub frn: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Response {
+    Hello {
+        version: u32,
+    },
+    Status(Vec<VolumeStatus>),
+    /// Results of search `id`, in batches; the last has `done` set.
+    Hits {
+        id: u32,
+        total: u64,
+        done: bool,
+        items: Vec<Item>,
+    },
+    Error {
+        id: u32,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeStatus {
+    /// `C:\`
+    pub root: String,
+    pub state: VolumeState,
+    pub records: u64,
+    pub memory: u64,
+    /// Why it is rebuilding or stopped, or how long loading took.
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeState {
+    Loading,
+    /// Up to date and following changes.
+    Ready,
+    /// Answering from an older index while reading the volume again.
+    Rebuilding,
+    /// Not following changes any more (or never could): see `detail`.
+    Stopped,
+}
+
+/// One search result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    /// Lower is better; comparable across volumes.
+    pub rank: u64,
+    pub attributes: u32,
+    /// Full path as WTF-8 (see [`crate::to_utf16`]).
+    pub path: Vec<u8>,
+}
+
+impl Request {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Vec::new();
+        match self {
+            Request::Hello { version } => {
+                w.push(1);
+                put_u32(&mut w, *version);
+            }
+            Request::Status => w.push(2),
+            Request::Search {
+                id,
+                text,
+                scope,
+                limit,
+            } => {
+                w.push(3);
+                put_u32(&mut w, *id);
+                put_bytes(&mut w, text.as_bytes());
+                match scope {
+                    None => w.push(0),
+                    Some(s) => {
+                        w.push(1);
+                        w.push(s.drive);
+                        put_u64(&mut w, s.frn);
+                    }
+                }
+                put_u32(&mut w, *limit);
+            }
+            Request::Cancel { id } => {
+                w.push(4);
+                put_u32(&mut w, *id);
+            }
+        }
+        w
+    }
+
+    pub fn decode(payload: &[u8]) -> io::Result<Self> {
+        let mut r = Cursor(payload);
+        let request = match r.u8()? {
+            1 => Request::Hello { version: r.u32()? },
+            2 => Request::Status,
+            3 => Request::Search {
+                id: r.u32()?,
+                text: r.string()?,
+                scope: match r.u8()? {
+                    0 => None,
+                    1 => {
+                        let drive = r.u8()?;
+                        if !drive.is_ascii_alphabetic() {
+                            return Err(bad(format!("drive letter {drive}")));
+                        }
+                        Some(Scope {
+                            drive,
+                            frn: r.u64()?,
+                        })
+                    }
+                    t => return Err(bad(format!("scope tag {t}"))),
+                },
+                limit: r.u32()?,
+            },
+            4 => Request::Cancel { id: r.u32()? },
+            t => return Err(bad(format!("request tag {t}"))),
+        };
+        r.end()?;
+        Ok(request)
+    }
+}
+
+impl Response {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Vec::new();
+        match self {
+            Response::Hello { version } => {
+                w.push(1);
+                put_u32(&mut w, *version);
+            }
+            Response::Status(volumes) => {
+                w.push(2);
+                put_u32(&mut w, volumes.len() as u32);
+                for v in volumes {
+                    put_bytes(&mut w, v.root.as_bytes());
+                    w.push(match v.state {
+                        VolumeState::Loading => 0,
+                        VolumeState::Ready => 1,
+                        VolumeState::Rebuilding => 2,
+                        VolumeState::Stopped => 3,
+                    });
+                    put_u64(&mut w, v.records);
+                    put_u64(&mut w, v.memory);
+                    put_bytes(&mut w, v.detail.as_bytes());
+                }
+            }
+            Response::Hits {
+                id,
+                total,
+                done,
+                items,
+            } => {
+                w.push(3);
+                put_u32(&mut w, *id);
+                put_u64(&mut w, *total);
+                w.push(u8::from(*done));
+                put_u32(&mut w, items.len() as u32);
+                for item in items {
+                    put_u64(&mut w, item.rank);
+                    put_u32(&mut w, item.attributes);
+                    put_bytes(&mut w, &item.path);
+                }
+            }
+            Response::Error { id, message } => {
+                w.push(4);
+                put_u32(&mut w, *id);
+                put_bytes(&mut w, message.as_bytes());
+            }
+        }
+        w
+    }
+
+    pub fn decode(payload: &[u8]) -> io::Result<Self> {
+        let mut r = Cursor(payload);
+        let response = match r.u8()? {
+            1 => Response::Hello { version: r.u32()? },
+            2 => {
+                // Each volume takes at least 22 bytes: a count past that is a lie.
+                let n = r.count(22)?;
+                let mut volumes = Vec::with_capacity(n);
+                for _ in 0..n {
+                    volumes.push(VolumeStatus {
+                        root: r.string()?,
+                        state: match r.u8()? {
+                            0 => VolumeState::Loading,
+                            1 => VolumeState::Ready,
+                            2 => VolumeState::Rebuilding,
+                            3 => VolumeState::Stopped,
+                            s => return Err(bad(format!("volume state {s}"))),
+                        },
+                        records: r.u64()?,
+                        memory: r.u64()?,
+                        detail: r.string()?,
+                    });
+                }
+                Response::Status(volumes)
+            }
+            3 => {
+                let id = r.u32()?;
+                let total = r.u64()?;
+                let done = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    d => return Err(bad(format!("done flag {d}"))),
+                };
+                let n = r.count(16)?;
+                let mut items = Vec::with_capacity(n);
+                for _ in 0..n {
+                    items.push(Item {
+                        rank: r.u64()?,
+                        attributes: r.u32()?,
+                        path: r.bytes()?.to_vec(),
+                    });
+                }
+                Response::Hits {
+                    id,
+                    total,
+                    done,
+                    items,
+                }
+            }
+            4 => Response::Error {
+                id: r.u32()?,
+                message: r.string()?,
+            },
+            t => return Err(bad(format!("response tag {t}"))),
+        };
+        r.end()?;
+        Ok(response)
+    }
+}
+
+/// Writes one frame: length, then payload.
+pub fn write_frame(w: &mut impl Write, payload: &[u8]) -> io::Result<()> {
+    let len = u32::try_from(payload.len()).map_err(|_| bad("frame over 4 GB".into()))?;
+    let mut frame = Vec::with_capacity(4 + payload.len());
+    frame.extend_from_slice(&len.to_le_bytes());
+    frame.extend_from_slice(payload);
+    w.write_all(&frame)
+}
+
+/// Reads one frame of at most `max` payload bytes. A longer length is an
+/// error before anything is allocated for it.
+pub fn read_frame(r: &mut impl Read, max: usize) -> io::Result<Vec<u8>> {
+    let mut len = [0u8; 4];
+    r.read_exact(&mut len)?;
+    let len = u32::from_le_bytes(len) as usize;
+    if len > max {
+        return Err(bad(format!("frame of {len} bytes, at most {max}")));
+    }
+    let mut payload = vec![0u8; len];
+    r.read_exact(&mut payload)?;
+    Ok(payload)
+}
+
+fn put_u32(w: &mut Vec<u8>, v: u32) {
+    w.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_u64(w: &mut Vec<u8>, v: u64) {
+    w.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_bytes(w: &mut Vec<u8>, b: &[u8]) {
+    put_u32(w, b.len() as u32);
+    w.extend_from_slice(b);
+}
+
+fn bad(msg: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+/// Reads fields off the front of a payload, checking every length.
+struct Cursor<'a>(&'a [u8]);
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
+        if n > self.0.len() {
+            return Err(bad(format!("{n} bytes wanted, {} left", self.0.len())));
+        }
+        let (head, rest) = self.0.split_at(n);
+        self.0 = rest;
+        Ok(head)
+    }
+
+    fn u8(&mut self) -> io::Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u32(&mut self) -> io::Result<u32> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn u64(&mut self) -> io::Result<u64> {
+        let mut a = [0u8; 8];
+        a.copy_from_slice(self.take(8)?);
+        Ok(u64::from_le_bytes(a))
+    }
+
+    fn bytes(&mut self) -> io::Result<&'a [u8]> {
+        let n = self.u32()? as usize;
+        self.take(n)
+    }
+
+    fn string(&mut self) -> io::Result<String> {
+        String::from_utf8(self.bytes()?.to_vec()).map_err(|_| bad("text is not UTF-8".into()))
+    }
+
+    /// A list length, refused if its items (at least `min` bytes each) could
+    /// not fit in what is left: no allocation is ever sized by a lie.
+    fn count(&mut self, min: usize) -> io::Result<usize> {
+        let n = self.u32()? as usize;
+        if n.saturating_mul(min) > self.0.len() {
+            return Err(bad(format!("{n} items in {} bytes", self.0.len())));
+        }
+        Ok(n)
+    }
+
+    fn end(&self) -> io::Result<()> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(bad(format!("{} bytes left over", self.0.len())))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn requests() -> Vec<Request> {
+        vec![
+            Request::Hello { version: 7 },
+            Request::Status,
+            Request::Search {
+                id: 3,
+                text: "report *.pdf".into(),
+                scope: None,
+                limit: 10_000,
+            },
+            Request::Search {
+                id: 4,
+                text: "Ünïcode".into(),
+                scope: Some(Scope {
+                    drive: b'C',
+                    frn: 0x0005_0000_0000_1234,
+                }),
+                limit: 5,
+            },
+            Request::Cancel { id: 4 },
+        ]
+    }
+
+    fn responses() -> Vec<Response> {
+        vec![
+            Response::Hello { version: 1 },
+            Response::Status(vec![
+                VolumeStatus {
+                    root: r"C:\".into(),
+                    state: VolumeState::Ready,
+                    records: 2_367_264,
+                    memory: 133_500_000,
+                    detail: "loaded in 98 ms".into(),
+                },
+                VolumeStatus {
+                    root: r"E:\".into(),
+                    state: VolumeState::Stopped,
+                    records: 0,
+                    memory: 0,
+                    detail: "the change journal is off".into(),
+                },
+            ]),
+            Response::Hits {
+                id: 3,
+                total: 12_089,
+                done: true,
+                items: vec![Item {
+                    rank: 1 << 62,
+                    attributes: 0x20,
+                    path: br"C:\Users\a\report.pdf".to_vec(),
+                }],
+            },
+            Response::Error {
+                id: 9,
+                message: "not in the index".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn every_message_round_trips_through_a_frame() {
+        for req in requests() {
+            let mut wire = Vec::new();
+            write_frame(&mut wire, &req.encode()).unwrap();
+            let payload = read_frame(&mut wire.as_slice(), MAX_REQUEST).unwrap();
+            assert_eq!(Request::decode(&payload).unwrap(), req);
+        }
+        for resp in responses() {
+            let mut wire = Vec::new();
+            write_frame(&mut wire, &resp.encode()).unwrap();
+            let payload = read_frame(&mut wire.as_slice(), MAX_RESPONSE).unwrap();
+            assert_eq!(Response::decode(&payload).unwrap(), resp);
+        }
+    }
+
+    #[test]
+    fn oversized_frames_are_refused_before_allocating() {
+        let mut wire = (MAX_REQUEST as u32 + 1).to_le_bytes().to_vec();
+        wire.extend([0; 16]);
+        let err = read_frame(&mut wire.as_slice(), MAX_REQUEST).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let huge = u32::MAX.to_le_bytes();
+        assert!(read_frame(&mut huge.as_slice(), MAX_RESPONSE).is_err());
+        // A frame cut short.
+        let mut cut = 10u32.to_le_bytes().to_vec();
+        cut.extend([1, 2, 3]);
+        assert!(read_frame(&mut cut.as_slice(), MAX_REQUEST).is_err());
+    }
+
+    #[test]
+    fn every_truncation_and_trailing_byte_is_an_error() {
+        for req in requests() {
+            let p = req.encode();
+            for cut in 0..p.len() {
+                assert!(Request::decode(&p[..cut]).is_err(), "{req:?} cut at {cut}");
+            }
+            let mut extra = p.clone();
+            extra.push(0);
+            assert!(Request::decode(&extra).is_err());
+        }
+        for resp in responses() {
+            let p = resp.encode();
+            for cut in 0..p.len() {
+                assert!(
+                    Response::decode(&p[..cut]).is_err(),
+                    "{resp:?} cut at {cut}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn garbage_never_panics() {
+        // Every one- and two-byte payload, and bit flips of real messages.
+        for a in 0..=255u8 {
+            let _ = Request::decode(&[a]);
+            let _ = Response::decode(&[a]);
+            for b in 0..=255u8 {
+                let _ = Request::decode(&[a, b]);
+                let _ = Response::decode(&[a, b]);
+            }
+        }
+        for req in requests() {
+            let p = req.encode();
+            for i in 0..p.len() {
+                for bit in 0..8 {
+                    let mut bad = p.clone();
+                    bad[i] ^= 1 << bit;
+                    let _ = Request::decode(&bad);
+                }
+            }
+        }
+        for resp in responses() {
+            let p = resp.encode();
+            for i in 0..p.len() {
+                for bit in 0..8 {
+                    let mut bad = p.clone();
+                    bad[i] ^= 1 << bit;
+                    let _ = Response::decode(&bad);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lying_counts_and_bad_fields_are_refused() {
+        // A Hits response claiming a billion items in a few bytes.
+        let mut p = vec![3];
+        p.extend(1u32.to_le_bytes());
+        p.extend(0u64.to_le_bytes());
+        p.push(1);
+        p.extend(1_000_000_000u32.to_le_bytes());
+        assert!(Response::decode(&p).is_err());
+        // Search text that is not UTF-8.
+        let mut p = vec![3];
+        p.extend(1u32.to_le_bytes());
+        p.extend(2u32.to_le_bytes());
+        p.extend([0xFF, 0xFE]);
+        p.push(0);
+        p.extend(10u32.to_le_bytes());
+        assert!(Request::decode(&p).is_err());
+        // A scope with a drive that is not a letter.
+        let req = Request::Search {
+            id: 1,
+            text: "x".into(),
+            scope: Some(Scope {
+                drive: b'C',
+                frn: 1,
+            }),
+            limit: 1,
+        };
+        let mut p = req.encode();
+        let at = p.len() - 4 - 8 - 1;
+        p[at] = b'1';
+        assert!(Request::decode(&p).is_err());
+    }
+}

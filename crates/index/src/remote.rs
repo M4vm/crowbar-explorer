@@ -1,0 +1,550 @@
+//! Both sides of a helper connection: [`serve`] runs in the helper and
+//! answers [`Client`]s from the app.
+//!
+//! A connection starts with `Hello`. The helper checks the client's account,
+//! answers with its protocol version, and closes if the versions differ.
+//! After that, requests are read on one thread while searches run on another,
+//! so a `Cancel` or a newer `Search` stops the one in progress. A search
+//! answers with `Hits` frames of about [`BATCH_BYTES`] each, the last marked
+//! `done`, or with one `Error`; a cancelled search sends nothing more.
+
+use crate::engine::Engine;
+use crate::pipe::{connect, current_user_sid, pipe_name, Pipe, Server};
+use crate::proto::{
+    read_frame, write_frame, Request, Response, Scope, MAX_LIMIT, MAX_REQUEST, MAX_RESPONSE,
+    PROTOCOL_VERSION,
+};
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Results per `Hits` frame, in bytes (about 2,500 typical paths).
+pub const BATCH_BYTES: usize = 256 * 1024;
+
+/// Accepts clients on `server` until [`Server::stop`], each on its own
+/// thread, then ends their connections (waiting up to 2 s for them).
+pub fn serve(engine: Arc<Engine>, server: Arc<Server>) -> io::Result<()> {
+    // Weak, so a finished session's pipe closes and its client sees the end.
+    let mut sessions: Vec<(Weak<Pipe>, JoinHandle<()>)> = Vec::new();
+    while let Some(pipe) = server.accept()? {
+        sessions.retain(|(_, thread)| !thread.is_finished());
+        let pipe = Arc::new(pipe);
+        let (p, e, allowed) = (
+            Arc::clone(&pipe),
+            Arc::clone(&engine),
+            server.allowed().to_owned(),
+        );
+        let spawned = std::thread::Builder::new()
+            .name("crowbar-client".into())
+            .spawn(move || {
+                let _ = session(&e, &p, &allowed);
+            });
+        // Out of threads: drop this client, keep serving the others.
+        if let Ok(thread) = spawned {
+            sessions.push((Arc::downgrade(&pipe), thread));
+        }
+    }
+    for pipe in sessions.iter().filter_map(|(p, _)| p.upgrade()) {
+        pipe.cancel();
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while sessions.iter().any(|(_, t)| !t.is_finished()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+struct Job {
+    id: u32,
+    text: String,
+    scope: Option<Scope>,
+    limit: u32,
+    cancel: Arc<AtomicBool>,
+}
+
+/// One client, from `Hello` until it leaves or the connection is cancelled.
+fn session(engine: &Engine, pipe: &Pipe, allowed: &str) -> io::Result<()> {
+    let first = Request::decode(&read_frame(&mut &*pipe, MAX_REQUEST)?)?;
+    let client = pipe.client_sid()?;
+    if client != allowed {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("client {client} is not {allowed}"),
+        ));
+    }
+    let Request::Hello { version } = first else {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "no Hello first"));
+    };
+    let out = Mutex::new(());
+    send(
+        pipe,
+        &out,
+        &Response::Hello {
+            version: PROTOCOL_VERSION,
+        },
+    )?;
+    if version != PROTOCOL_VERSION {
+        return Ok(());
+    }
+    let current: Mutex<(u32, Arc<AtomicBool>)> = Mutex::new((0, Arc::new(AtomicBool::new(false))));
+    let lock = || current.lock().unwrap_or_else(PoisonError::into_inner);
+    let (jobs, queue) = crossbeam_channel::unbounded::<Job>();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for job in queue {
+                if !job.cancel.load(Ordering::Relaxed) {
+                    run_search(engine, pipe, &out, &job);
+                }
+            }
+        });
+        let result = loop {
+            let request =
+                match read_frame(&mut &*pipe, MAX_REQUEST).and_then(|f| Request::decode(&f)) {
+                    Ok(r) => r,
+                    Err(e) => break Err(e),
+                };
+            match request {
+                Request::Hello { .. } => {
+                    break Err(io::Error::new(io::ErrorKind::InvalidData, "a second Hello"));
+                }
+                Request::Status => {
+                    if let Err(e) = send(pipe, &out, &Response::Status(engine.status())) {
+                        break Err(e);
+                    }
+                }
+                Request::Search {
+                    id,
+                    text,
+                    scope,
+                    limit,
+                } => {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let old = std::mem::replace(&mut *lock(), (id, Arc::clone(&cancel)));
+                    old.1.store(true, Ordering::Relaxed);
+                    let job = Job {
+                        id,
+                        text,
+                        scope,
+                        limit,
+                        cancel,
+                    };
+                    if jobs.send(job).is_err() {
+                        break Ok(());
+                    }
+                }
+                Request::Cancel { id } => {
+                    let current = lock();
+                    if current.0 == id {
+                        current.1.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        };
+        lock().1.store(true, Ordering::Relaxed);
+        drop(jobs);
+        // Ends a write blocked on a client that stopped reading.
+        pipe.cancel();
+        result
+    })
+}
+
+fn run_search(engine: &Engine, pipe: &Pipe, out: &Mutex<()>, job: &Job) {
+    let limit = job.limit.min(MAX_LIMIT) as usize;
+    let cancelled = || job.cancel.load(Ordering::Relaxed);
+    let (total, items) = match engine.search(&job.text, job.scope, limit, &job.cancel) {
+        Ok(Some(found)) => found,
+        Ok(None) => return,
+        Err(message) => {
+            let _ = send(
+                pipe,
+                out,
+                &Response::Error {
+                    id: job.id,
+                    message,
+                },
+            );
+            return;
+        }
+    };
+    let mut batch = Vec::new();
+    let mut bytes = 0;
+    for item in items {
+        bytes += 16 + item.path.len();
+        batch.push(item);
+        if bytes >= BATCH_BYTES {
+            if cancelled() {
+                return;
+            }
+            let hits = Response::Hits {
+                id: job.id,
+                total,
+                done: false,
+                items: std::mem::take(&mut batch),
+            };
+            if send(pipe, out, &hits).is_err() {
+                return;
+            }
+            bytes = 0;
+        }
+    }
+    if !cancelled() {
+        let hits = Response::Hits {
+            id: job.id,
+            total,
+            done: true,
+            items: batch,
+        };
+        let _ = send(pipe, out, &hits);
+    }
+}
+
+fn send(pipe: &Pipe, out: &Mutex<()>, response: &Response) -> io::Result<()> {
+    let _one_at_a_time = out.lock().unwrap_or_else(PoisonError::into_inner);
+    write_frame(&mut &*pipe, &response.encode())
+}
+
+/// The app's end of a connection to the helper. [`Self::send`] and
+/// [`Self::recv`] may be called from different threads at once.
+pub struct Client {
+    pipe: Pipe,
+    out: Mutex<()>,
+}
+
+/// Why [`Client::connect`] failed, so the app knows what to offer.
+#[derive(Debug)]
+pub enum ConnectError {
+    /// No helper is running for this user (not installed, or stopped).
+    NotRunning(io::Error),
+    /// The helper speaks another protocol version: update it.
+    Version {
+        helper: u32,
+    },
+    Other(io::Error),
+}
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConnectError::NotRunning(e) => write!(f, "the index helper is not running ({e})"),
+            ConnectError::Version { helper } => write!(
+                f,
+                "the index helper speaks protocol {helper}, this app {PROTOCOL_VERSION}"
+            ),
+            ConnectError::Other(e) => write!(f, "the index helper did not answer properly ({e})"),
+        }
+    }
+}
+
+impl std::error::Error for ConnectError {}
+
+impl Client {
+    /// Connects to this user's helper.
+    pub fn connect(timeout: Duration) -> Result<Self, ConnectError> {
+        let sid = current_user_sid().map_err(ConnectError::Other)?;
+        Self::connect_to(&pipe_name(&sid), timeout)
+    }
+
+    /// Connects to the helper at pipe `name` and says hello.
+    pub fn connect_to(name: &str, timeout: Duration) -> Result<Self, ConnectError> {
+        let pipe = connect(name, timeout).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => ConnectError::NotRunning(e),
+            _ => ConnectError::Other(e),
+        })?;
+        let client = Self {
+            pipe,
+            out: Mutex::new(()),
+        };
+        let hello = Request::Hello {
+            version: PROTOCOL_VERSION,
+        };
+        client.send(&hello).map_err(ConnectError::Other)?;
+        match client.recv().map_err(ConnectError::Other)? {
+            Response::Hello { version } if version == PROTOCOL_VERSION => Ok(client),
+            Response::Hello { version } => Err(ConnectError::Version { helper: version }),
+            other => Err(ConnectError::Other(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{other:?} instead of Hello"),
+            ))),
+        }
+    }
+
+    pub fn send(&self, request: &Request) -> io::Result<()> {
+        let _one_at_a_time = self.out.lock().unwrap_or_else(PoisonError::into_inner);
+        write_frame(&mut &self.pipe, &request.encode())
+    }
+
+    /// The next response; blocks until one comes or the connection ends.
+    pub fn recv(&self) -> io::Result<Response> {
+        Response::decode(&read_frame(&mut &self.pipe, MAX_RESPONSE)?)
+    }
+
+    /// Ends a [`Self::recv`] blocked on another thread.
+    pub fn close(&self) {
+        self.pipe.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{Item, VolumeState};
+    use crate::store::{Builder, JournalPos};
+    use std::sync::atomic::AtomicU32;
+
+    const ROOT: u64 = 5 | 5 << 48;
+
+    fn frn(record: u64) -> u64 {
+        1 << 48 | record
+    }
+
+    /// A C: volume with `Docs\notes.txt`, `note`, and `n` files `bulk-NNNNN.dat`.
+    fn engine(n: u64) -> Arc<Engine> {
+        let mut b = Builder::new(r"C:\");
+        b.add(frn(20), ROOT, 0x10, "Docs".encode_utf16()).unwrap();
+        b.add(frn(21), frn(20), 0x20, "notes.txt".encode_utf16())
+            .unwrap();
+        b.add(frn(22), ROOT, 0, "note".encode_utf16()).unwrap();
+        for i in 0..n {
+            let name = format!("bulk-{i:05}.dat");
+            b.add(frn(100 + i), ROOT, 0, name.encode_utf16()).unwrap();
+        }
+        Arc::new(Engine::with_indexes(vec![b.finish(JournalPos::default())]))
+    }
+
+    /// A helper serving `engine` on a fresh pipe, stopped on drop.
+    struct Helper {
+        name: String,
+        server: Arc<Server>,
+        thread: Option<JoinHandle<io::Result<()>>>,
+    }
+
+    impl Helper {
+        fn start(engine: Arc<Engine>) -> Self {
+            static N: AtomicU32 = AtomicU32::new(0);
+            let name = format!(
+                r"\\.\pipe\crowbar-remote-test-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            );
+            let server = Arc::new(Server::new(&name, &current_user_sid().unwrap()).unwrap());
+            let s = Arc::clone(&server);
+            let thread = Some(std::thread::spawn(move || serve(engine, s)));
+            Self {
+                name,
+                server,
+                thread,
+            }
+        }
+
+        fn client(&self) -> Client {
+            Client::connect_to(&self.name, Duration::from_secs(5)).unwrap()
+        }
+    }
+
+    impl Drop for Helper {
+        fn drop(&mut self) {
+            self.server.stop();
+            if let Some(t) = self.thread.take() {
+                t.join().unwrap().unwrap();
+            }
+        }
+    }
+
+    /// Sends a search and collects its answer: (total, items) or the error.
+    fn search(
+        c: &Client,
+        id: u32,
+        text: &str,
+        scope: Option<Scope>,
+        limit: u32,
+    ) -> Result<(u64, Vec<Item>), String> {
+        c.send(&Request::Search {
+            id,
+            text: text.into(),
+            scope,
+            limit,
+        })
+        .unwrap();
+        let mut items = Vec::new();
+        loop {
+            match c.recv().unwrap() {
+                Response::Hits {
+                    id: got,
+                    total,
+                    done,
+                    items: batch,
+                } if got == id => {
+                    items.extend(batch);
+                    if done {
+                        return Ok((total, items));
+                    }
+                }
+                Response::Error { id: got, message } if got == id => return Err(message),
+                _ => {}
+            }
+        }
+    }
+
+    fn paths(items: &[Item]) -> Vec<String> {
+        items
+            .iter()
+            .map(|i| String::from_utf8(i.path.clone()).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn status_and_search_over_the_pipe() {
+        let helper = Helper::start(engine(0));
+        let c = helper.client();
+        c.send(&Request::Status).unwrap();
+        let Response::Status(volumes) = c.recv().unwrap() else {
+            panic!("no status")
+        };
+        assert_eq!(volumes.len(), 1);
+        assert_eq!(
+            (volumes[0].state, volumes[0].records),
+            (VolumeState::Ready, 3)
+        );
+        let (total, items) = search(&c, 1, "note", None, 10).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(paths(&items), [r"C:\note", r"C:\Docs\notes.txt"]);
+        let docs = Scope {
+            drive: b'C',
+            frn: frn(20),
+        };
+        let (total, items) = search(&c, 2, "note", Some(docs), 10).unwrap();
+        assert_eq!(
+            (total, paths(&items)),
+            (1, vec![r"C:\Docs\notes.txt".to_owned()])
+        );
+        let gone = Scope {
+            drive: b'C',
+            frn: frn(99),
+        };
+        assert!(search(&c, 3, "note", Some(gone), 10).is_err());
+    }
+
+    #[test]
+    fn many_results_come_in_batches_and_the_limit_is_capped() {
+        let helper = Helper::start(engine(20_000));
+        let c = helper.client();
+        c.send(&Request::Search {
+            id: 7,
+            text: "bulk".into(),
+            scope: None,
+            limit: u32::MAX,
+        })
+        .unwrap();
+        let mut frames = 0;
+        let mut items = Vec::new();
+        loop {
+            let Response::Hits {
+                total,
+                done,
+                items: batch,
+                ..
+            } = c.recv().unwrap()
+            else {
+                panic!("not hits")
+            };
+            assert_eq!(total, 20_000);
+            frames += 1;
+            items.extend(batch);
+            if done {
+                break;
+            }
+        }
+        assert_eq!(items.len(), 20_000);
+        assert!(frames >= 2, "{frames} frames");
+        assert!(paths(&items[..2]) == [r"C:\bulk-00000.dat", r"C:\bulk-00001.dat"]);
+        const { assert!(MAX_LIMIT >= 20_000) };
+    }
+
+    #[test]
+    fn a_newer_search_replaces_the_one_before() {
+        let helper = Helper::start(engine(20_000));
+        let c = helper.client();
+        for id in 1..=20 {
+            c.send(&Request::Search {
+                id,
+                text: "bulk".into(),
+                scope: None,
+                limit: 20_000,
+            })
+            .unwrap();
+        }
+        // Whatever earlier searches got out, the last one always finishes.
+        let (total, items) = search(&c, 21, "notes", None, 10).unwrap();
+        assert_eq!((total, items.len()), (1, 1));
+        // And a cancelled search sends nothing more: Status answers next.
+        c.send(&Request::Search {
+            id: 22,
+            text: "bulk".into(),
+            scope: None,
+            limit: 1,
+        })
+        .unwrap();
+        c.send(&Request::Cancel { id: 22 }).unwrap();
+        c.send(&Request::Status).unwrap();
+        loop {
+            match c.recv().unwrap() {
+                Response::Status(_) => break,
+                Response::Hits { id: 22, .. } => {} // finished before the cancel landed
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_wrong_version_gets_the_helpers_and_is_closed() {
+        let helper = Helper::start(engine(0));
+        let pipe = connect(&helper.name, Duration::from_secs(5)).unwrap();
+        write_frame(&mut &pipe, &Request::Hello { version: 99 }.encode()).unwrap();
+        let hello = Response::decode(&read_frame(&mut &pipe, MAX_RESPONSE).unwrap()).unwrap();
+        assert_eq!(
+            hello,
+            Response::Hello {
+                version: PROTOCOL_VERSION
+            }
+        );
+        assert!(read_frame(&mut &pipe, MAX_RESPONSE).is_err());
+    }
+
+    #[test]
+    fn bad_requests_end_only_their_own_connection() {
+        let helper = Helper::start(engine(0));
+        let good = helper.client();
+        // No Hello first.
+        let pipe = connect(&helper.name, Duration::from_secs(5)).unwrap();
+        write_frame(&mut &pipe, &Request::Status.encode()).unwrap();
+        assert!(read_frame(&mut &pipe, MAX_RESPONSE).is_err());
+        // Garbage after Hello, and a frame over the cap.
+        let bad = helper.client();
+        write_frame(&mut &bad.pipe, &[0xEE, 1, 2]).unwrap();
+        assert!(bad.recv().is_err());
+        let big = helper.client();
+        let _ = write_frame(&mut &big.pipe, &vec![2u8; MAX_REQUEST + 1]);
+        assert!(big.recv().is_err());
+        // The first client is unaffected.
+        assert_eq!(search(&good, 1, "note", None, 10).unwrap().0, 2);
+    }
+
+    #[test]
+    fn stopping_the_helper_ends_connected_clients() {
+        let helper = Helper::start(engine(0));
+        let c = helper.client();
+        let t = Instant::now();
+        drop(helper);
+        assert!(c.recv().is_err());
+        assert!(t.elapsed() < Duration::from_secs(3));
+        match Client::connect_to(
+            r"\\.\pipe\crowbar-no-such-helper",
+            Duration::from_millis(50),
+        ) {
+            Err(ConnectError::NotRunning(_)) => {}
+            other => panic!("{:?}", other.err()),
+        }
+    }
+}

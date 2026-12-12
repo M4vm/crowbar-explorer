@@ -88,6 +88,9 @@ pub struct VolumeIndex {
     live: usize,
     /// Name bytes (both buffers) that belong to dead nodes or old names.
     garbage: usize,
+    /// Built or loaded: from now on the buffers grow by small steps, not by
+    /// doubling (see [`make_room`]).
+    settled: bool,
 }
 
 impl VolumeIndex {
@@ -101,6 +104,7 @@ impl VolumeIndex {
             journal: JournalPos::default(),
             live: 0,
             garbage: 0,
+            settled: false,
         }
     }
 
@@ -223,6 +227,7 @@ impl VolumeIndex {
         }
         if !same_name {
             let old = node.name.len as usize;
+            make_room(&mut self.names, name.len(), self.settled);
             let name = push_span(&mut self.names, |buf| buf.extend_from_slice(&name))?;
             self.garbage += old;
             self.nodes[slot as usize].name = name;
@@ -332,6 +337,8 @@ impl VolumeIndex {
             next_usn: saved.next_usn,
         };
         ix.live = count;
+        ix.by_record.shrink_to_fit();
+        ix.settled = true;
         Ok(ix)
     }
 
@@ -348,11 +355,15 @@ impl VolumeIndex {
             .ok()
             .filter(|&s| s != NONE)
             .ok_or_else(|| too_big("more than 4 billion records".into()))?;
+        make_room(&mut self.names, MAX_NAME_BYTES, self.settled);
         let name = push_span(&mut self.names, |buf| wtf8::push_utf16(buf, name))?;
         let record = record as usize;
         if self.by_record.len() <= record {
+            let more = record + 1 - self.by_record.len();
+            make_room(&mut self.by_record, more, self.settled);
             self.by_record.resize(record + 1, NONE);
         }
+        make_room(&mut self.nodes, 1, self.settled);
         self.nodes.push(Node {
             frn,
             parent,
@@ -533,11 +544,30 @@ impl Builder {
         self.index.journal = journal;
         self.index.nodes.shrink_to_fit();
         self.index.names.shrink_to_fit();
+        self.index.by_record.shrink_to_fit();
+        self.index.settled = true;
         self.index
     }
 }
 
 /// Appends to `buf` with `write` and returns the range written.
+/// The most WTF-8 bytes an NTFS name takes: 255 UTF-16 units, 3 bytes each.
+const MAX_NAME_BYTES: usize = 255 * 3;
+
+/// Makes room for `more` items. While building, Vec's own doubling (fast);
+/// once settled, steps of 1/32: a followed index would otherwise double its
+/// memory on the first new file (C: went from 134 to 248 MB).
+fn make_room<T>(v: &mut Vec<T>, more: usize, settled: bool) {
+    if v.capacity() - v.len() >= more {
+        return;
+    }
+    if settled {
+        v.reserve_exact(more.max(v.len() / 32));
+    } else {
+        v.reserve(more);
+    }
+}
+
 fn push_span(buf: &mut Vec<u8>, write: impl FnOnce(&mut Vec<u8>)) -> io::Result<Span> {
     let start = buf.len();
     write(buf);
@@ -900,5 +930,22 @@ mod tests {
         add(&mut b, frn(16, 1), frn(5, 5), 0, "abc");
         let ix = b.finish(JournalPos::default());
         assert!(ix.memory_bytes() >= 2 * size_of::<Node>() + 17 * 4 + 3);
+    }
+
+    #[test]
+    fn a_settled_index_grows_by_small_steps() {
+        let mut b = Builder::new(r"C:\");
+        for i in 0..10_000u64 {
+            add(&mut b, frn(16 + i, 1), frn(5, 5), 0, "some-file-name.txt");
+        }
+        let mut ix = b.finish(JournalPos::default());
+        let before = ix.memory_bytes();
+        assert_eq!(
+            apply(&mut ix, frn(10_016, 1), frn(5, 5), CREATE, 0, "new.txt"),
+            Change::Added
+        );
+        let after = ix.memory_bytes();
+        assert!(after < before + before / 10, "{before} -> {after}");
+        assert!(ix.slot_of(frn(10_016, 1)).is_some());
     }
 }

@@ -790,6 +790,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crowbar-helper"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "crowbar-index",
+ "windows 0.101.0",
+]
+
+[[package]]
 name = "crowbar-index"
 version = "0.1.0"
 dependencies = [

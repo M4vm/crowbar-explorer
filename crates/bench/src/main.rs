@@ -3,12 +3,16 @@
 //! Usage:
 //!   crowbar-bench <folder> [--runs N]           compare every backend on <folder>
 //!   crowbar-bench --walk <folder> [--runs N]    folder_size on 1, 2, 4, 8, all threads
+//!   crowbar-bench --watch <folder> [--runs N]   time from a new file to the watcher's
+//!                                               event and to a re-list that shows it
 //!   crowbar-bench --make-fixture <folder> <N>   create N empty files to test with
 //!
 //! Reports time to first batch (what the user feels) and total time, per backend.
 //! Run each folder twice: the first pass is "cold-ish", later ones hit the OS cache.
 
-use crowbar_fs_engine::{default_lister, folder_size, listers, ControlFlow, Lister};
+use crowbar_fs_engine::{
+    default_lister, folder_size, listers, watch_folder, ControlFlow, Lister, WatchEvent,
+};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
@@ -21,6 +25,12 @@ fn main() -> ExitCode {
         Some("--walk") => match args.get(1) {
             Some(folder) => {
                 parse_runs(&args[2..], 3).and_then(|runs| walk(Path::new(folder), runs))
+            }
+            None => Err(usage()),
+        },
+        Some("--watch") => match args.get(1) {
+            Some(folder) => {
+                parse_runs(&args[2..], 21).and_then(|runs| watch(Path::new(folder), runs))
             }
             None => Err(usage()),
         },
@@ -40,7 +50,7 @@ fn main() -> ExitCode {
 
 fn usage() -> String {
     "usage:\n  crowbar-bench <folder> [--runs N]\n  crowbar-bench --walk <folder> [--runs N]\n  \
-     crowbar-bench --make-fixture <folder> <count>"
+     crowbar-bench --watch <folder> [--runs N]\n  crowbar-bench --make-fixture <folder> <count>"
         .into()
 }
 
@@ -183,6 +193,113 @@ fn walk(dir: &Path, runs: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// How long to wait for a watcher event before calling the run failed.
+const WATCH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Quiet time after deleting a probe: the deletion's own events must not be
+/// taken for the next run's.
+const WATCH_SETTLE: Duration = Duration::from_millis(200);
+
+/// What the app does when a folder changes, timed: a file appears, the
+/// watcher reports it, and a re-list (the default lister) shows it. The app
+/// waits `DEBOUNCE` (150 ms) after the event before re-listing, so changes
+/// that come in bursts cost one re-list; that wait is not included here.
+fn watch(dir: &Path, runs: usize) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err(format!("not a folder: {}", dir.display()));
+    }
+    let lister = default_lister();
+    let watcher = watch_folder(dir.to_path_buf(), || {}).map_err(|e| e.to_string())?;
+    match watcher.events().recv_timeout(WATCH_TIMEOUT) {
+        Ok(WatchEvent::Started) => {}
+        Ok(WatchEvent::Stopped(e)) => return Err(format!("cannot watch: {e}")),
+        Ok(other) => return Err(format!("unexpected first event {other:?}")),
+        Err(_) => return Err("the watcher did not start".into()),
+    }
+    let entries = count(lister.as_ref(), dir, None)?.0;
+    println!(
+        "folder: {}   entries: {entries}   lister: {}   runs: {runs}\n",
+        dir.display(),
+        lister.name()
+    );
+    let (mut events, mut relists, mut totals) = (Vec::new(), Vec::new(), Vec::new());
+    for run in 0..runs {
+        let name = format!("crowbar-watch-probe-{}-{run}.tmp", std::process::id());
+        let probe = dir.join(&name);
+        let start = Instant::now();
+        std::fs::write(&probe, b"").map_err(|e| format!("{}: {e}", probe.display()))?;
+        let result = wait_and_relist(&watcher, lister.as_ref(), dir, &name, start);
+        // Always clean up, then wait for the folder to be quiet again.
+        let removed = std::fs::remove_file(&probe);
+        settle(&watcher);
+        let (event, listed) = result?;
+        removed.map_err(|e| format!("{}: {e}", probe.display()))?;
+        events.push(event);
+        relists.push(listed - event);
+        totals.push(listed);
+    }
+    println!("{:<34} {:>10} {:>10}", "", "median", "max");
+    for (label, v) in [
+        ("file created -> watcher event", events),
+        ("event -> re-list done", relists),
+        ("file created -> listed", totals),
+    ] {
+        let max = v.iter().max().copied().unwrap_or_default();
+        println!(
+            "{label:<34} {:>7.2} ms {:>7.2} ms",
+            median(v).as_secs_f64() * 1e3,
+            max.as_secs_f64() * 1e3
+        );
+    }
+    println!("\n(the app adds its 150 ms debounce between the event and the re-list)");
+    Ok(())
+}
+
+/// Waits for the change event, then re-lists and checks `name` is there.
+/// Returns the times from `start` to the event and to the end of the re-list.
+fn wait_and_relist(
+    watcher: &crowbar_fs_engine::Watcher,
+    lister: &dyn Lister,
+    dir: &Path,
+    name: &str,
+    start: Instant,
+) -> Result<(Duration, Duration), String> {
+    match watcher.events().recv_timeout(WATCH_TIMEOUT) {
+        Ok(WatchEvent::Changed) => {}
+        Ok(WatchEvent::Stopped(e)) => return Err(format!("watching stopped: {e}")),
+        Ok(other) => return Err(format!("unexpected event {other:?}")),
+        Err(_) => return Err(format!("no event within {WATCH_TIMEOUT:?}")),
+    }
+    let event = start.elapsed();
+    let (_, found) = count(lister, dir, Some(name))?;
+    let listed = start.elapsed();
+    if !found {
+        return Err(format!("the re-list did not show {name}"));
+    }
+    Ok((event, listed))
+}
+
+/// Drains events until none has come for `WATCH_SETTLE`.
+fn settle(watcher: &crowbar_fs_engine::Watcher) {
+    while watcher.events().recv_timeout(WATCH_SETTLE).is_ok() {}
+}
+
+/// Lists `dir`: how many entries, and whether one is called `name`.
+fn count(lister: &dyn Lister, dir: &Path, name: Option<&str>) -> Result<(usize, bool), String> {
+    let mut entries = 0;
+    let mut found = false;
+    lister
+        .list(dir, &mut |batch| {
+            entries += batch.len();
+            if let Some(name) = name {
+                found |= batch.iter().any(|e| e.name == *name);
+            }
+            ControlFlow::Continue(())
+        })
+        .map_err(|e| format!("{}: {e}", lister.name()))?;
+    Ok((entries, found))
+}
+
 fn make_fixture(rest: &[String]) -> Result<(), String> {
     let folder = rest.first().map(PathBuf::from).ok_or_else(usage)?;
     let count: usize = rest.get(1).and_then(|c| c.parse().ok()).ok_or_else(usage)?;
@@ -211,5 +328,19 @@ mod tests {
         assert!(parse_runs(&args(&["--runs", "0"]), 5).is_err());
         assert!(parse_runs(&args(&["--runs"]), 5).is_err());
         assert!(parse_runs(&args(&["--rusn", "3"]), 5).is_err());
+    }
+
+    #[test]
+    fn count_finds_a_listed_name() {
+        let dir = std::env::temp_dir().join(format!("crowbar-bench-count-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("probe.tmp"), b"").expect("probe");
+        std::fs::write(dir.join("other.tmp"), b"").expect("other");
+        let lister = default_lister();
+        let found = count(lister.as_ref(), &dir, Some("probe.tmp"));
+        let missing = count(lister.as_ref(), &dir, Some("gone.tmp"));
+        std::fs::remove_dir_all(&dir).expect("clean up");
+        assert_eq!(found, Ok((2, true)));
+        assert_eq!(missing, Ok((2, false)));
     }
 }

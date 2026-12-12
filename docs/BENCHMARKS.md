@@ -195,6 +195,74 @@ and clocks down.
     anything drawn once per row or item. The same applies to the copy queue and
     search results.
 
+## File operations (Phase 3)
+
+Copy, move, delete, rename and new folder run through the shell's
+`IFileOperation` on a background thread, so the UI never waits for them; their
+speed is the shell's. What Crowbar adds is measured here: how fast the list
+follows a change, how fast the right-click menu opens, and what drag and drop
+costs per frame.
+
+### A change shows up in the list (3b)
+
+**A new file is in the list about 0.15 s after it appears: 2.4 ms of that is
+ours on a 5,000-entry folder, 39 ms on 100,000.** The rest is a deliberate
+150 ms wait, so a burst of changes (a copy of many files) costs one re-list,
+not one per file.
+
+`crowbar-bench --watch <folder> --runs 21` creates a probe file, waits for the
+watcher's event (`ReadDirectoryChangesW`), re-lists the folder with the default
+lister and checks the probe is there, then deletes it and lets the folder
+settle. Two runs per folder, medians and max of 21 each:
+
+| folder | file created → event | event → re-list done | file created → listed |
+|---|---|---|---|
+| `fixtures\5k` (5,000 files) | 0.39–0.41 ms (max 0.5–5.0) | 2.04–2.06 ms (max 2.2) | 2.44–2.47 ms (max 2.7–7.1) |
+| `fixtures\100k` (100,000 files) | 0.35–0.39 ms (max 0.5) | 38.3–38.9 ms (max 41–42) | 38.6–39.3 ms (max 42) |
+
+In the app, after the event: the 150 ms debounce, then this re-list and a
+sort, both on background threads. The old list stays on screen until the new
+one is complete and sorted, then swaps in with the selection and scroll
+position kept. The one 5 ms event was a single outlier in the first run.
+
+### The right-click menu opens (3d)
+
+**Later menus open in 46–117 ms; the first file menu after start takes about
+0.6 s.** The menu is Windows' own (`IContextMenu`), so every shell extension
+installed adds its items, and loading them is most of the time. The F12 overlay
+shows the last menu's build time (from the click until the menu is ready to
+show).
+
+Measured on this machine, which has WinRAR, 7-Zip, Notepad++, VS Code, Defender,
+Malwarebytes and more installed; release build:
+
+| menu | time |
+|---|---|
+| first file menu, no warm-up | 1,019–1,038 ms |
+| first file menu, with warm-up | 614 ms |
+| first folder menu (with warm-up) | 245 ms |
+| empty-space menu | 35 ms |
+| any menu after that | 46–117 ms |
+
+The warm-up builds and drops one file's, one folder's and the background's
+menu on a background thread after the first listing, so the extensions' DLLs
+are already loaded at the first right-click. What it cannot do is the
+first-use work some extensions do on the thread that shows the menu.
+
+### Drag and drop, per frame (3e)
+
+**About 0.05 ms per frame with folders on screen; nothing measurable without.**
+Each frame the visible folder rows go to the drop target, so it knows where a
+drop would land. Scroll benchmark, the commit before 3e against 3e, 2 runs each:
+
+| folder | p50 before → after | p99 before → after |
+|---|---|---|
+| `fixtures\100k` (files only) | 0.87 → 0.87 ms | 1.32–1.45 → 1.18–1.19 ms |
+| `System32` (5,140 rows, many folders) | 1.15–1.18 → 1.21–1.25 ms | 1.45–1.53 → 1.62–1.77 ms |
+
+The System32 runs are 225 frames each, so their p99 is noisy. Against the
+7 ms budget, both are small.
+
 ## Open questions
 
 - **First batch on big real folders.** `std` delivers its first 512 entries 2 ms
@@ -203,6 +271,15 @@ and clocks down.
 - **Walker per-folder cost.** Each folder allocates a fresh 64 KB buffer and opens a
   handle. A per-thread reused buffer is an easy experiment; the open is probably the
   bigger share (antivirus filters see every open).
+- **First right-click.** 0.6 s remains after the warm-up, spent in shell
+  extensions on the UI thread. Building the first menu while the app is idle
+  would move that cost, but not remove it, and it would freeze the window
+  for that time instead.
+- **Watching a busy folder.** Every change re-lists the whole folder. With
+  100,000 entries that is 39 ms of background work per burst of changes:
+  fine for occasional changes, wasteful for a folder that changes every
+  second (a log folder, a download in progress). Patching the list from the
+  change records would avoid it, if it ever matters.
 - **Cold cache** and **network drives** are not measured yet. Listing on a network
   share also needs a timeout (CLAUDE.md), which cancellation alone does not give: a
   syscall already waiting is not interrupted.
@@ -215,8 +292,12 @@ cargo run --release -p crowbar-bench -- --make-fixture fixtures\100k 100000
 cargo run --release -p crowbar-bench -- fixtures\100k --runs 21
 cargo run --release -p crowbar-bench -- C:\Windows\System32 --runs 21
 cargo run --release -p crowbar-bench -- --walk "C:\Program Files" --runs 5
+cargo run --release -p crowbar-bench -- --make-fixture fixtures\5k 5000
+cargo run --release -p crowbar-bench -- --watch fixtures\5k --runs 21
+cargo run --release -p crowbar-bench -- --watch fixtures\100k --runs 21
 cargo run --release -p crowbar-app -- fixtures\100k --scroll-bench --no-vsync
 cargo run --release -p crowbar-app -- C:\Windows\System32 --scroll-bench --no-vsync
 ```
 
-In the app, F12 shows the same two numbers for the last 300 frames drawn.
+In the app, F12 shows the same two numbers for the last 300 frames drawn, and
+the last right-click menu's build time.

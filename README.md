@@ -1,8 +1,10 @@
 # Crowbar Explorer
 
 A fast, GPU-rendered file explorer for Windows, written in Rust.
-Status: Phase 3 (file operations) in progress. Phase 1 (listing) and Phase 2 (GPU UI,
-p99 frame time 2.4–2.7 ms scrolling 100k rows) results: docs/BENCHMARKS.md. See docs/PLAN.md.
+Status: Phase 4 (index and search) is next. Done: Phase 1 (listing), Phase 2 (GPU UI,
+p99 frame time 2.4–2.7 ms scrolling 100k rows) and Phase 3 (file operations, drag and
+drop, the shell's right-click menu, live updates). Numbers: docs/BENCHMARKS.md.
+Roadmap: docs/PLAN.md.
 
 ## One-time setup (Windows)
 
@@ -31,6 +33,23 @@ claude
 
 In Claude Code, follow docs/PROMPTS.md, starting with prompt 0.
 
+## Using it
+
+`cargo run --release -p crowbar-app -- [folder]` opens the folder (your home folder
+without one). It works like Explorer's details view:
+
+| | |
+|---|---|
+| Open | double-click or Enter (folders open in place, files in their program) |
+| Navigate | Alt+Left / Backspace, Alt+Right, Alt+Up, mouse back/forward buttons; Ctrl+L or Alt+D to type a path |
+| Select | click, Ctrl/Shift+click, arrows, PgUp/PgDn, Home/End, Ctrl+A, type a name |
+| Files | F2 rename, Del to Recycle Bin, Shift+Del permanently, Ctrl+Shift+N new folder |
+| Clipboard | Ctrl+C / Ctrl+X / Ctrl+V, working with Explorer both ways |
+| Right-click | Windows' own menu (Open with, Send to, Properties, your extensions); Shift for more; Shift+F10 or the menu key from the keyboard |
+| Drag and drop | to and from Explorer, the desktop and other programs; onto a folder row to drop inside it; Ctrl copies, Shift moves |
+| Refresh | automatic when the folder changes; F5 by hand |
+| F12 | frame times and the last right-click menu's build time |
+
 ## Layout
 
 ```
@@ -40,4 +59,5 @@ docs/PROMPTS.md    prompts to paste into Claude Code, phase by phase
 crates/fs-engine   listing backends, background streaming, folder sizes, file operations
 crates/bench       benchmark CLI
 crates/app         GPU UI (eframe/egui on wgpu, DirectX 12)
+assets/            app icon sources and the .ico built into crowbar.exe
 ```

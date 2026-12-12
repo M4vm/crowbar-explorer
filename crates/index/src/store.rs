@@ -5,6 +5,7 @@
 //! So a child whose parent was deleted without its own delete record (a missed
 //! change) points at a dead node and has no path, rather than a wrong one.
 
+use crate::persist::{corrupt, Saved, SavedNode};
 use crate::record::UsnRecord;
 use crate::wtf8;
 use std::io;
@@ -213,6 +214,119 @@ impl VolumeIndex {
         node.parent = parent;
         node.attributes = r.attributes;
         Ok(Change::Updated)
+    }
+
+    /// Drops dead nodes and old names. Slots change, so nothing may hold a slot
+    /// across this call. Briefly needs twice the memory.
+    pub fn compact(&mut self) -> io::Result<()> {
+        if self.garbage == 0 && self.live == self.nodes.len() {
+            return Ok(());
+        }
+        *self = Self::from_saved(self.to_saved()?)?;
+        Ok(())
+    }
+
+    /// The live nodes in slot order, names back to back (see `persist`).
+    pub(crate) fn to_saved(&self) -> io::Result<Saved> {
+        let mut remap = vec![NONE; self.nodes.len()];
+        let mut next: Slot = 0;
+        for (i, node) in self.nodes.iter().enumerate() {
+            if node.frn != 0 {
+                remap[i] = next;
+                next += 1;
+            }
+        }
+        let live_bytes = |buf: &[u8]| buf.len().saturating_sub(self.garbage / 2);
+        let mut saved = Saved {
+            root: self.root.clone(),
+            journal_id: self.journal.id,
+            next_usn: self.journal.next_usn,
+            root_slot: remap.get(self.root_slot as usize).copied().unwrap_or(NONE),
+            nodes: Vec::with_capacity(next as usize),
+            names: Vec::with_capacity(live_bytes(&self.names)),
+            folded: Vec::with_capacity(live_bytes(&self.folded)),
+        };
+        let len16 = |n: u32| u16::try_from(n).map_err(|_| too_big("a name over 64 KB".into()));
+        for node in self.nodes.iter().filter(|n| n.frn != 0) {
+            saved
+                .names
+                .extend_from_slice(self.bytes(&self.names, node.name));
+            saved
+                .folded
+                .extend_from_slice(self.bytes(&self.folded, node.folded));
+            saved.nodes.push(SavedNode {
+                frn: node.frn,
+                parent: remap.get(node.parent as usize).copied().unwrap_or(NONE),
+                attributes: node.attributes,
+                name_len: len16(node.name.len)?,
+                folded_len: len16(node.folded.len)?,
+            });
+        }
+        Ok(saved)
+    }
+
+    /// Rebuilds an index from its saved form, checking everything a lookup
+    /// relies on: name lengths add up, parents and the root are in range,
+    /// record numbers are plausible and unique.
+    pub(crate) fn from_saved(saved: Saved) -> io::Result<Self> {
+        let count = saved.nodes.len();
+        if Slot::try_from(count).map_or(true, |n| n == NONE) {
+            return Err(corrupt(format!("{count} nodes")));
+        }
+        let mut ix = Self::empty(saved.root);
+        ix.nodes.reserve_exact(count);
+        let (mut name_off, mut folded_off) = (0usize, 0usize);
+        for (slot, s) in saved.nodes.iter().enumerate() {
+            let record = s.frn & RECORD_MASK;
+            if s.frn == 0 || record >= MAX_RECORD {
+                return Err(corrupt(format!("record number {record}")));
+            }
+            if s.parent != NONE && s.parent as usize >= count {
+                return Err(corrupt(format!("parent {} of {count} nodes", s.parent)));
+            }
+            let record = record as usize;
+            if ix.by_record.len() <= record {
+                ix.by_record.resize(record + 1, NONE);
+            }
+            if ix.by_record[record] != NONE {
+                return Err(corrupt(format!("record {record} twice")));
+            }
+            ix.by_record[record] = slot as Slot;
+            let span = |off: &mut usize, len: u16| {
+                let span = Span {
+                    off: *off as u32,
+                    len: u32::from(len),
+                };
+                *off += usize::from(len);
+                span
+            };
+            ix.nodes.push(Node {
+                frn: s.frn,
+                parent: s.parent,
+                attributes: s.attributes,
+                name: span(&mut name_off, s.name_len),
+                folded: span(&mut folded_off, s.folded_len),
+            });
+        }
+        if name_off != saved.names.len() || folded_off != saved.folded.len() {
+            return Err(corrupt("name lengths do not add up".into()));
+        }
+        let root_ok = ix
+            .nodes
+            .get(saved.root_slot as usize)
+            .is_some_and(|n| n.frn & RECORD_MASK == ROOT_RECORD);
+        if !root_ok {
+            return Err(corrupt(format!("root slot {}", saved.root_slot)));
+        }
+        ix.names = saved.names;
+        ix.folded = saved.folded;
+        ix.root_slot = saved.root_slot;
+        ix.journal = JournalPos {
+            id: saved.journal_id,
+            next_usn: saved.next_usn,
+        };
+        ix.live = count;
+        Ok(ix)
     }
 
     /// Adds a live node (the record number must be free) and returns its slot.

@@ -18,3 +18,4 @@ windows = { version = "0.101.0", features = [
 
 [dependencies]
 crossbeam-channel = "0.5.17"
+rkyv = "0.8"

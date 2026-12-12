@@ -9,6 +9,8 @@
 //!                                               every fixed NTFS drive without one
 //!   crowbar-bench --journal <folder> [--runs N] time from create/rename/delete in <folder>
 //!                                               to the change being in the index (admin)
+//!   crowbar-bench --save <folder> [--runs N]    save and load the drive's index in <folder>,
+//!                                               then load + catch up after 1,000 new files (admin)
 //!   crowbar-bench --make-fixture <folder> <N>   create N empty files to test with
 //!
 //! Reports time to first batch (what the user feels) and total time, per backend.
@@ -45,6 +47,12 @@ fn main() -> ExitCode {
             }
             None => Err(usage()),
         },
+        Some("--save") => match args.get(1) {
+            Some(folder) => {
+                parse_runs(&args[2..], 3).and_then(|runs| save_load(Path::new(folder), runs))
+            }
+            None => Err(usage()),
+        },
         Some("--watch") => match args.get(1) {
             Some(folder) => {
                 parse_runs(&args[2..], 21).and_then(|runs| watch(Path::new(folder), runs))
@@ -69,6 +77,7 @@ fn usage() -> String {
     "usage:\n  crowbar-bench <folder> [--runs N]\n  crowbar-bench --walk <folder> [--runs N]\n  \
      crowbar-bench --watch <folder> [--runs N]\n  crowbar-bench --index [drive] [--runs N]\n  \
      crowbar-bench --journal <folder> [--runs N]\n  \
+     crowbar-bench --save <folder> [--runs N]\n  \
      crowbar-bench --make-fixture <folder> <count>"
         .into()
 }
@@ -425,11 +434,7 @@ fn journal(dir: &Path, runs: usize) -> Result<(), String> {
     if !dir.is_dir() {
         return Err(format!("not a folder: {}", dir.display()));
     }
-    let abs = std::path::absolute(dir).map_err(|e| e.to_string())?;
-    let root = match abs.to_str().map(str::as_bytes) {
-        Some([l, b':', ..]) if l.is_ascii_alphabetic() => format!("{}:\\", *l as char),
-        _ => return Err(format!("not on a drive letter: {}", abs.display())),
-    };
+    let (abs, root) = drive_of(dir)?;
     let start = Instant::now();
     let ix = crowbar_index::read_volume(&root, crowbar_index::DEFAULT_BUFFER)
         .map_err(|e| format!("{root}: {e}"))?;
@@ -513,6 +518,120 @@ fn journal(dir: &Path, runs: usize) -> Result<(), String> {
         ix.garbage_bytes() as f64 / 1e3
     );
     Ok(())
+}
+
+/// `dir` made absolute, and the root of the drive it is on (`C:\`).
+fn drive_of(dir: &Path) -> Result<(PathBuf, String), String> {
+    let abs = std::path::absolute(dir).map_err(|e| e.to_string())?;
+    match abs.to_str().map(str::as_bytes) {
+        Some([l, b':', ..]) if l.is_ascii_alphabetic() => {
+            let root = format!("{}:\\", *l as char);
+            Ok((abs, root))
+        }
+        _ => Err(format!("not on a drive letter: {}", abs.display())),
+    }
+}
+
+/// Files `--save` creates after saving, to time a restart's catch-up.
+const CATCH_UP_FILES: usize = 1000;
+
+/// Saves the index of the drive holding `dir` into `dir` and loads it back
+/// (`runs` times each), checks the loaded index matches, then times what a
+/// restart costs: load, plus catching up on files created since the save.
+fn save_load(dir: &Path, runs: usize) -> Result<(), String> {
+    use crowbar_index::{file_reference, follow, index_file, load, save, FollowEvent};
+    if !dir.is_dir() {
+        return Err(format!("not a folder: {}", dir.display()));
+    }
+    let (abs, root) = drive_of(dir)?;
+    let start = Instant::now();
+    let ix = crowbar_index::read_volume(&root, crowbar_index::DEFAULT_BUFFER)
+        .map_err(|e| format!("{root}: {e}"))?;
+    println!(
+        "drive {root}: {} records read in {:.1} s, {:.1} MB in memory   runs: {runs}\n",
+        ix.len(),
+        start.elapsed().as_secs_f64(),
+        ix.memory_bytes() as f64 / 1e6
+    );
+    let file = index_file(&abs, &root);
+    let result = (|| {
+        let (mut saves, mut loads, mut size) = (Vec::new(), Vec::new(), 0);
+        let mut loaded = None;
+        for _ in 0..runs {
+            let t = Instant::now();
+            size = save(&ix, &file).map_err(|e| e.to_string())?;
+            saves.push(t.elapsed());
+            let t = Instant::now();
+            loaded = Some(load(&file).map_err(|e| e.to_string())?);
+            loads.push(t.elapsed());
+        }
+        let loaded = loaded.ok_or("no runs")?;
+        println!(
+            "save: {:.0} ms, file {:.1} MB ({:.1} bytes per record)",
+            median(saves).as_secs_f64() * 1e3,
+            size as f64 / 1e6,
+            size as f64 / ix.len().max(1) as f64
+        );
+        println!(
+            "load: {:.0} ms, {:.1} MB in memory",
+            median(loads).as_secs_f64() * 1e3,
+            loaded.memory_bytes() as f64 / 1e6
+        );
+        // Saving compacts, but a fresh read has nothing to drop: same slots.
+        let step = (ix.len() / 1000).max(1);
+        let (mut sampled, mut same) = (0, 0);
+        for (a, b) in ix.slots().zip(loaded.slots()).step_by(step).take(1000) {
+            sampled += 1;
+            same += usize::from(ix.path_wtf8(a) == loaded.path_wtf8(b));
+        }
+        let identical = loaded.len() == ix.len() && loaded.journal() == ix.journal();
+        println!(
+            "loaded index: same size and journal position: {identical}, \
+             {same} of {sampled} sampled paths identical"
+        );
+        drop(loaded);
+
+        // A restart: files appear after the save, then load and catch up.
+        let probes = abs.join(format!("crowbar-catch-up-{}", std::process::id()));
+        std::fs::create_dir_all(&probes).map_err(|e| e.to_string())?;
+        let made = (|| {
+            let mut frns = Vec::with_capacity(CATCH_UP_FILES);
+            for i in 0..CATCH_UP_FILES {
+                let path = probes.join(format!("new-{i:04}.tmp"));
+                std::fs::write(&path, b"").map_err(|e| e.to_string())?;
+                frns.push(file_reference(&path).map_err(|e| e.to_string())?);
+            }
+            let t = Instant::now();
+            let loaded = load(&file).map_err(|e| e.to_string())?;
+            let load_time = t.elapsed();
+            let follower = follow(loaded, || {}).map_err(|e| e.to_string())?;
+            let (changes, took) = loop {
+                match follower.events().recv_timeout(Duration::from_secs(60)) {
+                    Ok(FollowEvent::CaughtUp { changes, took }) => break (changes, took),
+                    Ok(FollowEvent::Stopped(e)) => return Err(format!("following stopped: {e}")),
+                    Ok(FollowEvent::Rebuilding(why)) => return Err(format!("rebuilt: {why}")),
+                    Ok(_) => {}
+                    Err(_) => return Err("did not catch up within 60 s".into()),
+                }
+            };
+            let total = t.elapsed();
+            let ix = follower.read();
+            let found = frns.iter().filter(|&&f| ix.slot_of(f).is_some()).count();
+            println!(
+                "\nrestart after {CATCH_UP_FILES} new files: {:.0} ms in all = load {:.0} ms \
+                 + catch-up {:.0} ms ({changes} records changed the index)",
+                total.as_secs_f64() * 1e3,
+                load_time.as_secs_f64() * 1e3,
+                took.as_secs_f64() * 1e3
+            );
+            println!("new files in the index: {found} of {CATCH_UP_FILES}");
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&probes);
+        made
+    })();
+    let _ = std::fs::remove_file(&file);
+    result
 }
 
 fn make_fixture(rest: &[String]) -> Result<(), String> {

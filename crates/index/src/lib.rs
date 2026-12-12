@@ -10,7 +10,9 @@
 //! case-folded copy for matching, and parents as slot numbers, so a full path is
 //! built only when one is shown.
 //!
-//! [`follow`] keeps an index current from the volume's change journal.
+//! [`follow`] keeps an index current from the volume's change journal;
+//! [`save`] and [`load`] keep it across restarts, so only the changes since
+//! the last save are read again.
 //!
 //! The index holds no sizes or dates: the records do not carry them.
 
@@ -19,6 +21,7 @@ use std::path::Path;
 
 mod journal;
 mod mft;
+mod persist;
 mod record;
 mod store;
 mod volumes;
@@ -28,6 +31,7 @@ mod wtf8;
 
 pub use journal::{apply_journal_buffer, follow, FollowEvent, Follower, Shared};
 pub use mft::{read_volume, DEFAULT_BUFFER};
+pub use persist::{index_file, load, save};
 pub use record::{enum_buffer, Records, UsnRecord};
 pub use store::{Builder, Change, JournalPos, Slot, VolumeIndex, ROOT_RECORD};
 pub use volumes::fixed_ntfs_volumes;

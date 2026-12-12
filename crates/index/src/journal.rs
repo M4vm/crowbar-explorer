@@ -25,6 +25,10 @@ pub type Shared = Arc<RwLock<VolumeIndex>>;
 pub enum FollowEvent {
     /// A batch of records changed `changes` files or folders.
     Applied { changes: usize },
+    /// Every change made before following started is applied: the index is
+    /// up to date. `changes` records changed it on the way, which took `took`.
+    /// Sent once per start, and again after a rebuild.
+    CaughtUp { changes: usize, took: Duration },
     /// The journal no longer reaches back to the index, for this reason: the
     /// volume is being read again, and the old index answers meanwhile.
     Rebuilding(String),
@@ -53,6 +57,13 @@ impl Follower {
     /// Reads the index (a short read lock; the follower waits meanwhile).
     pub fn read(&self) -> RwLockReadGuard<'_, VolumeIndex> {
         read(&self.index)
+    }
+
+    /// Saves the index (see [`crate::save`]). The read lock is held only while
+    /// the compacted copy is made, not while it is written.
+    pub fn save(&self, path: &std::path::Path) -> io::Result<u64> {
+        let saved = self.read().to_saved()?;
+        crate::persist::write_saved(&saved, path)
     }
 
     /// The events, read with `try_recv`/`recv_timeout` after `notify` ran.
@@ -204,6 +215,7 @@ mod imp {
         stop: &Event,
         send: &dyn Fn(FollowEvent) -> bool,
     ) -> io::Result<Outcome> {
+        let start = Instant::now();
         let pos = read(index).journal();
         let journal = query_journal(&open_volume(root, false)?)?;
         if journal.UsnJournalID != pos.id {
@@ -215,6 +227,29 @@ mod imp {
         let volume = open_volume(root, true)?;
         let done = Event::new()?;
         let mut buf = vec![0u64; BUFFER / 8];
+        // Up to date once the position reaches where the journal stood now.
+        let target = journal.NextUsn;
+        let mut behind = Some(0usize);
+        let mut caught_up = |next: i64, changes: usize| -> bool {
+            match behind.as_mut() {
+                Some(total) => {
+                    *total += changes;
+                    if next < target {
+                        return true;
+                    }
+                    let changes = *total;
+                    behind = None;
+                    send(FollowEvent::CaughtUp {
+                        changes,
+                        took: start.elapsed(),
+                    })
+                }
+                None => true,
+            }
+        };
+        if !caught_up(pos.next_usn, 0) {
+            return Ok(Outcome::Stopped);
+        }
         loop {
             let input = READ_USN_JOURNAL_DATA_V1 {
                 StartUsn: read(index).journal().next_usn,
@@ -237,6 +272,9 @@ mod imp {
             let bytes = &as_bytes(&buf)[..n.min(BUFFER)];
             let changes = apply_journal_buffer(&mut write(index), bytes)?;
             if changes > 0 && !send(FollowEvent::Applied { changes }) {
+                return Ok(Outcome::Stopped);
+            }
+            if !caught_up(read(index).journal().next_usn, changes) {
                 return Ok(Outcome::Stopped);
             }
         }

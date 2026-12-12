@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/fs-engine", "crates/bench", "crates/app"]
+members = ["crates/fs-engine", "crates/index", "crates/bench", "crates/app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,6 +10,7 @@ publish = false
 
 [workspace.dependencies]
 crowbar-fs-engine = { path = "crates/fs-engine" }
+crowbar-index = { path = "crates/index" }
 
 [profile.release]
 debug = 1          # keep symbols for profiling

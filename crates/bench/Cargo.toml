@@ -8,4 +8,5 @@ publish.workspace = true
 
 [dependencies]
 crowbar-fs-engine.workspace = true
+crowbar-index.workspace = true
 rayon = "1.12.0"

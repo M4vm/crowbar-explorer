@@ -5,6 +5,8 @@
 //!   crowbar-bench --walk <folder> [--runs N]    folder_size on 1, 2, 4, 8, all threads
 //!   crowbar-bench --watch <folder> [--runs N]   time from a new file to the watcher's
 //!                                               event and to a re-list that shows it
+//!   crowbar-bench --index [drive] [--runs N]    read a drive's MFT into the index (admin);
+//!                                               every fixed NTFS drive without one
 //!   crowbar-bench --make-fixture <folder> <N>   create N empty files to test with
 //!
 //! Reports time to first batch (what the user feels) and total time, per backend.
@@ -28,6 +30,13 @@ fn main() -> ExitCode {
             }
             None => Err(usage()),
         },
+        Some("--index") => match args.get(1).filter(|a| !a.starts_with("--")) {
+            Some(drive) => {
+                parse_runs(&args[2..], 3).and_then(|runs| index(std::slice::from_ref(drive), runs))
+            }
+            None => parse_runs(&args[1..], 3)
+                .and_then(|runs| index(&crowbar_index::fixed_ntfs_volumes(), runs)),
+        },
         Some("--watch") => match args.get(1) {
             Some(folder) => {
                 parse_runs(&args[2..], 21).and_then(|runs| watch(Path::new(folder), runs))
@@ -50,7 +59,8 @@ fn main() -> ExitCode {
 
 fn usage() -> String {
     "usage:\n  crowbar-bench <folder> [--runs N]\n  crowbar-bench --walk <folder> [--runs N]\n  \
-     crowbar-bench --watch <folder> [--runs N]\n  crowbar-bench --make-fixture <folder> <count>"
+     crowbar-bench --watch <folder> [--runs N]\n  crowbar-bench --index [drive] [--runs N]\n  \
+     crowbar-bench --make-fixture <folder> <count>"
         .into()
 }
 
@@ -298,6 +308,104 @@ fn count(lister: &dyn Lister, dir: &Path, name: Option<&str>) -> Result<(usize, 
         })
         .map_err(|e| format!("{}: {e}", lister.name()))?;
     Ok((entries, found))
+}
+
+/// Buffer sizes `--index` compares for `FSCTL_ENUM_USN_DATA`.
+const INDEX_BUFFERS: [usize; 3] = [64 << 10, 256 << 10, 1 << 20];
+
+/// Reads each drive's MFT with each buffer size (`runs` times, median), then
+/// reports what the index holds, its memory, how long building every path
+/// takes, and whether a sample of paths exists on disk.
+fn index(drives: &[String], runs: usize) -> Result<(), String> {
+    if drives.is_empty() {
+        return Err("no fixed NTFS drives found".into());
+    }
+    for drive in drives {
+        let root = if drive.ends_with('\\') {
+            drive.clone()
+        } else {
+            format!("{drive}\\")
+        };
+        println!("drive: {root}   runs per buffer: {runs}\n");
+        println!("{:>8} {:>11}", "buffer", "read time");
+        let mut last = None;
+        for buffer in INDEX_BUFFERS {
+            let mut times = Vec::with_capacity(runs);
+            for _ in 0..runs {
+                let start = Instant::now();
+                let ix = crowbar_index::read_volume(&root, buffer).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::PermissionDenied {
+                        format!("{root}: {e}\nReading the MFT needs an administrator terminal.")
+                    } else {
+                        format!("{root}: {e}")
+                    }
+                })?;
+                times.push(start.elapsed());
+                last = Some(ix);
+            }
+            println!(
+                "{:>5} KB {:>8.0} ms",
+                buffer >> 10,
+                median(times).as_secs_f64() * 1e3
+            );
+        }
+        let Some(ix) = last else { continue };
+        index_report(&ix);
+    }
+    Ok(())
+}
+
+fn index_report(ix: &crowbar_index::VolumeIndex) {
+    let records = ix.len();
+    let folders = ix.slots().filter(|&s| ix.is_dir(s)).count();
+    let start = Instant::now();
+    let mut orphans = 0;
+    let mut path_bytes = 0;
+    for slot in ix.slots() {
+        match ix.path_wtf8(slot) {
+            Some(p) => path_bytes += p.len(),
+            None => orphans += 1,
+        }
+    }
+    let all_paths = start.elapsed();
+    let memory = ix.memory_bytes();
+    println!(
+        "\nrecords: {records} ({folders} folders, {} files), {orphans} without a path",
+        records - folders
+    );
+    println!(
+        "memory: {:.1} MB, {:.1} bytes per record",
+        memory as f64 / 1e6,
+        memory as f64 / records.max(1) as f64
+    );
+    for (part, bytes) in ix.memory() {
+        println!(
+            "  {part:<13} {:>7.1} MB {:>6.1} bytes per record",
+            bytes as f64 / 1e6,
+            bytes as f64 / records.max(1) as f64
+        );
+    }
+    println!(
+        "every path built once: {:.0} ms ({:.0} ns each, {:.1} MB of paths)",
+        all_paths.as_secs_f64() * 1e3,
+        all_paths.as_secs_f64() * 1e9 / records.max(1) as f64,
+        path_bytes as f64 / 1e6
+    );
+    let step = (records / 1000).max(1);
+    let (mut sampled, mut found) = (0, 0);
+    for slot in ix.slots().step_by(step).take(1000) {
+        if let Some(path) = ix.path(slot) {
+            sampled += 1;
+            // Metadata only: never opens the file, so cloud files stay online-only.
+            found += usize::from(std::fs::symlink_metadata(&path).is_ok());
+        }
+    }
+    let journal = ix.journal();
+    println!("sample: {found} of {sampled} paths exist on disk");
+    println!(
+        "journal: id {:#x}, next USN {}\n",
+        journal.id, journal.next_usn
+    );
 }
 
 fn make_fixture(rest: &[String]) -> Result<(), String> {

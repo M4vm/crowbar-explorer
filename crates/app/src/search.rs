@@ -951,6 +951,7 @@ mod tests {
             let started = Instant::now();
             let run = searcher.search(text, &scope, || {});
             let (mut first, mut done, mut filled) = (None, None, 0);
+            let mut first_dates = None;
             let (mut shown, mut total, mut sized) = (0, 0, 0);
             loop {
                 match run.events().recv_timeout(Duration::from_secs(20)).unwrap() {
@@ -967,6 +968,7 @@ mod tests {
                         }
                     }
                     SearchEvent::Filled { entries, .. } => {
+                        first_dates.get_or_insert(started.elapsed());
                         filled += entries.len();
                         sized += entries.iter().filter(|e| e.modified.is_some()).count();
                         if filled == shown {
@@ -976,10 +978,11 @@ mod tests {
                 }
             }
             println!(
-                "{text:>8} {:>10}: {shown} of {total}, first {:?}, done {:?}, metadata {:?} ({sized} dated)",
+                "{text:>8} {:>10}: {shown} of {total}, first {:?}, done {:?}, first dates {:?}, all dates {:?} ({sized} dated)",
                 if scope == Scope::AllDrives { "all" } else { "folder" },
                 first.unwrap_or_default(),
                 done.unwrap_or_default(),
+                first_dates.unwrap_or_default(),
                 started.elapsed(),
             );
             assert!(sized * 10 >= filled * 9, "most results get a date");

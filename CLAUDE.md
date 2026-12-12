@@ -16,9 +16,9 @@ crates/
   app/        GPU UI (wgpu + egui to prototype). Reads snapshots only, never touches disk.
   fs-engine/  Directory listing, change watching, file operations. Streams results.
   bench/      CLI benchmarks. Every performance claim must be backed by a number from here.
-  (later)
-  index/      MFT index + USN journal, runs inside the elevated helper.
+  index/      MFT index + USN journal + search, and the pipe protocol to the helper.
   helper/     Elevated Windows service that owns the index; talks to app over a named pipe.
+  (later)
   thumbs/     GPU thumbnail pipeline + BC7 disk cache.
 ```
 
@@ -40,7 +40,7 @@ After v1: v1.1 GPU fuzzy search, command palette, instant folder sizes, saved se
 v1.2 copy queue, "who's locking this file?" (Restart Manager), batch rename, archives as
 folders · v1.3 tabs + split panes, GPU semantic search.
 
-**Current phase: 4.** Update this line when a phase is done. (Phase 1–3 results: docs/BENCHMARKS.md.)
+**Current phase: 5.** Update this line when a phase is done. (Phase 1–4 results: docs/BENCHMARKS.md.)
 
 ## Commands
 

@@ -263,6 +263,127 @@ drop would land. Scroll benchmark, the commit before 3e against 3e, 2 runs each:
 The System32 runs are 225 frames each, so their p99 is noisy. Against the
 7 ms budget, both are small.
 
+## Index and search (Phase 4)
+
+**Search across both drives (3.4M names) answers in about 20 ms; a one-letter
+search in 65–90 ms. After a restart the index is ready in under a second.**
+Reading a drive from scratch takes 5 s for C: and 2 s for E:, once.
+
+The index holds each file's name, folder and attributes, read from the MFT
+(`FSCTL_ENUM_USN_DATA`) and kept current from the USN journal. It does not
+hold sizes or dates; results get those afterwards (see the app numbers). All
+runs: release build, elevated. C: has 2.37M records (349k folders), E: 1.07M.
+
+### Reading a drive (4a)
+
+`crowbar-bench --index <drive>`, median of 3:
+
+| drive | records | read | memory |
+|---|---|---|---|
+| C: (SSD) | 2,367,447 | 4.73–4.79 s | 126.7 MB (53.5 B per record) |
+| E: (HDD) | 1,058,113 | 2.06–2.10 s | 53.9 MB |
+
+4.5 s of C:'s read is inside `FSCTL_ENUM_USN_DATA` itself; parsing adds nothing
+measurable and building the index 0.65 s. The buffer size (64 KB, 256 KB,
+1 MB) makes no difference, so it is 64 KB. C:'s memory is the 24-byte nodes, the
+record-number table (12.1 MB) and the names as WTF-8.
+
+Memory went down twice during the phase:
+- **No stored lower-case copy of the names (4d).** C: 210 → 133.5 MB. Folding
+  each name while scanning costs about 4.5 ms per search instead.
+- **Growing by small steps (4e).** The first change after loading doubled the
+  node and name buffers (C: 134 → 248 MB). A settled index now grows by 1/32.
+
+### Following changes (4b)
+
+`crowbar-bench --journal <folder> --runs 21` times a probe file until the
+index shows it, medians / max:
+
+| | create | rename | delete |
+|---|---|---|---|
+| C: (`%TEMP%`) | 0.23 / 0.32 ms | 0.55 / 0.79 ms | 0.09 / 0.14 ms |
+| E: (`fixtures\5k`) | 0.23 / 0.32 ms | 0.26 / 0.43 ms | 0.12 / 0.17 ms |
+
+The first create after a read takes 38 ms on C: (16 ms on E:): it waits behind
+the changes made during the 5 s read.
+
+### Saving and loading (4c)
+
+`crowbar-bench --save <folder>`, median of 3, after the 4d change:
+
+| drive | file | load | restart with 1,000 new files |
+|---|---|---|---|
+| C: | 114.6 MB | 98 ms | 112 ms (load 88 + catch-up 24), 1,000 of 1,000 found |
+| E: | 46.6 MB | 54 ms* | 66 ms* (load 50 + catch-up 16) |
+
+\* Measured in 4c, before the lower-case copy was dropped (the file was then
+67.4 MB), so the current numbers are lower.
+
+The file is an rkyv archive, validated on load (the SYSTEM service reads it).
+Saving is written to a temporary file and renamed; it runs off the search
+path.
+
+### Searching (4d)
+
+`crowbar-bench --search <folder>`, inside the index, median of 5, 12 threads,
+at most 10,000 results kept:
+
+| search | C: whole drive | matches | E: whole drive |
+|---|---|---|---|
+| `explorer` | 11.6 ms | 1,395 | 4.5 ms |
+| `notepad` | 11.8 ms | | |
+| `win 32` (two words) | 14.5 ms | | |
+| `ex` | 15.6 ms | | 6.8 ms |
+| `e` | 30.1 ms | 1,644,219 | 14.5 ms |
+| `*.dll` | 33.3 ms | 112,635 | 11.9 ms |
+| no match | 11.6 ms | 0 | 4.6 ms |
+
+Below a folder (`C:\Windows`, `E:\project`): 4.5–33.7 ms. A new keystroke
+stops the previous search within one 32K-name chunk per thread.
+
+### Through the helper (4e)
+
+`crowbar-helper run --drives C:,E:` in an elevated console (the same code the
+service runs) and `crowbar-helper search` from another process:
+
+| | |
+|---|---|
+| first start, no saved index | E: ready 2.4 s, C: ready 5.7 s (in parallel) |
+| restart, saved index | E: ready 0.3–0.5 s, C: ready 0.6–0.9 s |
+| connect | 0.4–0.6 ms |
+| `explorer`, both drives | 19.2 ms (1,433 matches) |
+| `e`, both drives | 64.0 ms (2,412,085 matches, 10,000 sent) |
+| `*.rs` below `crates` | 12.3 ms (49) |
+| helper memory, C: + E: | 130.3 + 52.5 MB |
+
+Against the in-index times (11.6 ms on C: plus 4.5 ms on E:), the rest is
+merging the drives by rank, building the result paths and sending them in
+256 KB frames.
+
+### In the app (4f)
+
+The app's own search code against the helper (`cargo test --release -p
+crowbar-app searches_a_running_helper -- --ignored`), from the call until the
+first rows arrive, then until sizes and dates are filled in. Three runs; the
+first right after a restart of the PC (cold disk cache), then warm:
+
+| search | results | first rows | first 512 dated, cold / warm | all dated, cold / warm |
+|---|---|---|---|---|
+| `notepad`, all drives | 333 | 21–24 ms | 444 / 24–26 ms | 444 / 24–26 ms |
+| `e`, all drives | 10,000 of 2,413,238 | 76–86 ms | 606 / 91–99 ms | 31.9 s / 131–142 ms |
+| `*.rs`, open folder | 25 | 11–15 ms | 11–15 ms | 11–15 ms |
+| no match | 0 | 20–26 ms | | |
+
+New results replace the shown ones once the search ends, or after 250 ms if it
+is still running (the walker). Dates come from `GetFileAttributesExW`, 512
+results at a time in rank order, so the rows on top are dated first. The cold
+`e` run shows its cost on a hard disk: 10,000 metadata reads, most of them on
+E:, took 32 s. Sorting by date or size waits for them.
+
+Without the helper or admin rights the app walks the open folder with the
+parallel walker instead, at the folder-size speed above (1.2 s for the 285k
+entries of `C:\Windows`, warm); All drives then asks for the index.
+
 ## Open questions
 
 - **First batch on big real folders.** `std` delivers its first 512 entries 2 ms
@@ -280,6 +401,14 @@ The System32 runs are 225 frames each, so their p99 is noisy. Against the
   fine for occasional changes, wasteful for a folder that changes every
   second (a log folder, a download in progress). Patching the list from the
   change records would avoid it, if it ever matters.
+- **Dates for search results on a hard disk.** Cold, 10,000 results took 32 s
+  to date. Dating the rows on screen first (now: the top results first) would
+  help when scrolling down; sorting by date still needs them all.
+- **Index memory.** 180 MB for 3.4M names in the helper. Names could share
+  their folder's prefix bytes, or the record table could become a sorted
+  array; neither is needed yet.
+- **ReFS and FAT drives** are not indexed (128-bit file IDs, no journal);
+  search walks them.
 - **Cold cache** and **network drives** are not measured yet. Listing on a network
   share also needs a timeout (CLAUDE.md), which cancellation alone does not give: a
   syscall already waiting is not interrupted.
@@ -297,6 +426,15 @@ cargo run --release -p crowbar-bench -- --watch fixtures\5k --runs 21
 cargo run --release -p crowbar-bench -- --watch fixtures\100k --runs 21
 cargo run --release -p crowbar-app -- fixtures\100k --scroll-bench --no-vsync
 cargo run --release -p crowbar-app -- C:\Windows\System32 --scroll-bench --no-vsync
+# Phase 4, from an elevated terminal:
+cargo run --release -p crowbar-bench -- --index C:
+cargo run --release -p crowbar-bench -- --journal $env:TEMP --runs 21
+cargo run --release -p crowbar-bench -- --save $env:TEMP\crowbar-save
+cargo run --release -p crowbar-bench -- --search C:\Windows
+cargo run --release -p crowbar-helper -- run --drives C:,E:
+# then, from another terminal while the helper runs:
+cargo run --release -p crowbar-helper -- search explorer
+cargo test --release -p crowbar-app searches_a_running_helper -- --ignored --nocapture
 ```
 
 In the app, F12 shows the same two numbers for the last 300 frames drawn, and

@@ -1,10 +1,11 @@
 # Crowbar Explorer
 
 A fast, GPU-rendered file explorer for Windows, written in Rust.
-Status: Phase 4 (index and search) is next. Done: Phase 1 (listing), Phase 2 (GPU UI,
-p99 frame time 2.4–2.7 ms scrolling 100k rows) and Phase 3 (file operations, drag and
-drop, the shell's right-click menu, live updates). Numbers: docs/BENCHMARKS.md.
-Roadmap: docs/PLAN.md.
+Status: Phase 5 (GPU thumbnails) is next. Done: Phase 1 (listing), Phase 2 (GPU UI,
+p99 frame time 2.4–2.7 ms scrolling 100k rows), Phase 3 (file operations, drag and
+drop, the shell's right-click menu, live updates) and Phase 4 (search across all
+drives in about 20 ms, from an index kept by a small Windows service).
+Numbers: docs/BENCHMARKS.md. Roadmap: docs/PLAN.md.
 
 ## One-time setup (Windows)
 
@@ -48,7 +49,36 @@ without one). It works like Explorer's details view:
 | Right-click | Windows' own menu (Open with, Send to, Properties, your extensions); Shift for more; Shift+F10 or the menu key from the keyboard |
 | Drag and drop | to and from Explorer, the desktop and other programs; onto a folder row to drop inside it; Ctrl copies, Shift moves |
 | Refresh | automatic when the folder changes; F5 by hand |
+| Search | Ctrl+F or Ctrl+E, then type: the open folder and below, or all drives with the toggle; Esc or Back returns to the folder |
 | F12 | frame times and the last right-click menu's build time |
+
+## Search and the index helper
+
+Search works without setup: it walks the open folder, which takes seconds on a
+big folder. For instant search everywhere, install the index helper once. It is
+a small Windows service (`CrowbarIndex`, runs as SYSTEM) that reads the file
+names of your fixed NTFS drives from the MFT and keeps them current. Only your
+Windows account can ask it anything, and only for names.
+
+- **From the app:** click "Index all drives (one admin prompt)" in the status
+  bar and approve the prompt.
+- **By hand**, from an administrator terminal:
+  `target\release\crowbar-helper.exe install`
+  It copies itself to `C:\Program Files\Crowbar Explorer`, keeps its index and
+  `helper.log` in `C:\ProgramData\Crowbar Explorer`, and starts with Windows.
+  The first start reads each drive (about 5 s for 2.4M files); later starts load
+  the saved index in under a second.
+- **Check it:** `crowbar-helper status` and `crowbar-helper search <text>`.
+- **Remove it**, from an administrator terminal:
+  `"C:\Program Files\Crowbar Explorer\crowbar-helper.exe" uninstall`
+  This stops and deletes the service, its copy in Program Files and its index.
+- **Try it without installing:** `crowbar-helper run` in an administrator
+  terminal does the same work until Ctrl+C.
+
+Search results can show names inside folders your account cannot open, as
+Everything's service does. Without the helper, "Restart as administrator" in
+the status bar indexes inside the app instead; dropping files from other
+programs into an administrator window does not work.
 
 ## Layout
 
@@ -59,5 +89,7 @@ docs/PROMPTS.md    prompts to paste into Claude Code, phase by phase
 crates/fs-engine   listing backends, background streaming, folder sizes, file operations
 crates/bench       benchmark CLI
 crates/app         GPU UI (eframe/egui on wgpu, DirectX 12)
+crates/index       MFT index, USN journal, search, the helper's pipe protocol
+crates/helper      the CrowbarIndex Windows service (install, uninstall, run)
 assets/            app icon sources and the .ico built into crowbar.exe
 ```

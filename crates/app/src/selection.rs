@@ -167,12 +167,33 @@ impl Selection {
     }
 
     /// The selected flat indices, in increasing order.
-    fn flats(&self) -> impl Iterator<Item = usize> + '_ {
+    pub fn flats(&self) -> impl Iterator<Item = usize> + '_ {
         self.bits.iter().enumerate().flat_map(|(w, &word)| {
             (0..64)
                 .filter(move |bit| word & (1 << bit) != 0)
                 .map(move |bit| w * 64 + bit)
         })
+    }
+
+    /// Selects exactly `flats`, with the focus and anchor on `focus` (items
+    /// an operation just created).
+    pub fn select_only(&mut self, flats: impl IntoIterator<Item = usize>, focus: usize) {
+        self.clear();
+        for flat in flats {
+            self.set(flat, true);
+        }
+        self.focus = Some(focus);
+        self.anchor = Some(focus);
+    }
+
+    /// The flat index of each of `names` that `rows` has (any order), in one
+    /// pass: for selecting what an operation created once it shows up.
+    pub fn find_names(rows: &dyn Rows, names: &[std::ffi::OsString]) -> Vec<usize> {
+        let wanted: std::collections::HashSet<&OsStr> =
+            names.iter().map(|n| n.as_os_str()).collect();
+        (0..rows.len())
+            .filter(|&i| rows.flat_name(i).is_some_and(|name| wanted.contains(name)))
+            .collect()
     }
 
     /// Ctrl+Space: toggles the focused item.
@@ -338,6 +359,33 @@ fn starts_with_ignore_case(name: &OsStr, prefix: &str) -> bool {
 mod tests {
     use super::*;
     use std::ffi::OsString;
+
+    #[test]
+    fn created_items_are_found_and_selected_alone() {
+        let t = Table::new(&["a", "b", "c", "d"], &[3, 2, 1, 0]);
+        let mut s = Selection::default();
+        s.click(&t, 0, Mods::default());
+        let names = [
+            OsString::from("b"),
+            OsString::from("d"),
+            OsString::from("gone"),
+        ];
+        let found = Selection::find_names(&t, &names);
+        assert_eq!(found, [1, 3]);
+        s.select_only(found, 3);
+        assert_eq!(s.flats().collect::<Vec<_>>(), [1, 3]);
+        assert_eq!((s.count(), s.focus()), (2, Some(3)));
+        // Shift ranges now start from the new focus.
+        s.click(
+            &t,
+            2,
+            Mods {
+                ctrl: false,
+                shift: true,
+            },
+        );
+        assert_eq!(s.flats().collect::<Vec<_>>(), [1, 2, 3]);
+    }
 
     /// Display order given as flat indices; names indexed by flat index.
     struct Table {

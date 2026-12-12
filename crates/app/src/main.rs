@@ -16,6 +16,7 @@ mod nav;
 mod perf;
 mod refresh;
 mod selection;
+mod shell;
 mod sort;
 mod ui;
 
@@ -89,6 +90,9 @@ fn native_options(args: &Args) -> eframe::NativeOptions {
             .with_min_inner_size([480.0, 320.0]),
         ..Default::default()
     };
+    // egui's clipboard shortcuts turn Shift+Del into Cut and skip a clipboard
+    // that holds files; the app handles those keys itself (app/commands.rs).
+    options.clipboard_shortcuts = false;
     options.wgpu_options.surface.present_mode = if args.no_vsync {
         wgpu::PresentMode::AutoNoVsync
     } else {

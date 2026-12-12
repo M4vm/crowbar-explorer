@@ -740,6 +740,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_extras",
+ "raw-window-handle",
  "rayon",
  "windows 0.101.0",
 ]

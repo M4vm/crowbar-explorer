@@ -144,7 +144,7 @@ fn cancelled() -> io::Error {
 /// The path as the shell wants it: without a `\\?\` prefix (the shell parses
 /// display names, which do not use it).
 #[cfg(windows)]
-fn shell_path(path: &std::path::Path) -> PathBuf {
+pub fn shell_path(path: &std::path::Path) -> PathBuf {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     let unc: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
@@ -228,10 +228,15 @@ mod shell {
         }
         // Copying into the item's own folder makes "name - Copy", as Explorer
         // does; without this flag the shell fails with COPYENGINE_E_SAME_FILE.
-        if let Op::Copy { sources, dest } = op {
-            if sources.iter().any(|s| s.parent() == Some(dest.as_path())) {
+        // A new folder whose name is taken becomes "New folder (2)".
+        match op {
+            Op::Copy { sources, dest }
+                if sources.iter().any(|s| s.parent() == Some(dest.as_path())) =>
+            {
                 flags |= FOF_RENAMEONCOLLISION;
             }
+            Op::NewFolder { .. } => flags |= FOF_RENAMEONCOLLISION,
+            _ => {}
         }
         if options.quiet {
             flags |= FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI;
@@ -588,7 +593,15 @@ mod portable {
                 created(target);
             }
             Op::NewFolder { parent, name } => {
-                let target = parent.join(name);
+                // Like the shell: a taken name becomes "name (2)", "name (3)"...
+                let mut target = parent.join(name);
+                let mut n = 2;
+                while target.exists() {
+                    let mut numbered = name.clone();
+                    numbered.push(format!(" ({n})"));
+                    target = parent.join(numbered);
+                    n += 1;
+                }
                 fs::create_dir(&target)?;
                 created(target);
             }
@@ -799,6 +812,24 @@ mod tests {
             },
         );
         result.unwrap();
+    }
+
+    #[test]
+    fn a_taken_folder_name_gets_a_number() {
+        let s = Scratch::new("newdir");
+        let mut ops = quiet_ops();
+        let new_folder = || Op::NewFolder {
+            parent: s.0.clone(),
+            name: "New folder".into(),
+        };
+        let (first, result) = run(&mut ops, new_folder());
+        result.unwrap();
+        let (second, result) = run(&mut ops, new_folder());
+        result.unwrap();
+        assert_eq!(names(&first), ["New folder"]);
+        assert_eq!(second.len(), 1);
+        assert_ne!(second, first, "the second one gets another name");
+        assert!(second[0].is_dir());
     }
 
     #[cfg(windows)]

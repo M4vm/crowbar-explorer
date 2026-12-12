@@ -1,0 +1,531 @@
+//! File commands: open, delete, rename, new folder, copy, cut and paste.
+//!
+//! Everything that touches files goes to the `crowbar-fileops` thread
+//! ([`FileOps`]), whose shell dialogs (progress, conflicts, confirmations)
+//! belong to our window. The clipboard calls are the UI-thread exception (see
+//! [`crate::shell`]). The list updates through the watcher; what an operation
+//! created is selected once a refresh shows it.
+
+use super::CrowbarApp;
+use crate::selection::{find_flat, Rows, Selection};
+use crate::shell::clipboard::{self, Effect, Files};
+use crate::ui::address::NavCommand;
+use crate::ui::rename::{validate, Rename, RenameEnd};
+use crate::ui::table::Scroll;
+use crowbar_fs_engine::{FileOps, Op, OpEvent, OpId};
+use egui::{Event, Key, Modifiers};
+use std::ffi::OsString;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Opening more files than this at once needs a smaller selection (Explorer
+/// asks first; a stray Ctrl+A, Enter should not start 100k programs).
+const MAX_OPEN: usize = 15;
+
+/// How long after an operation ends its items may take to show up and still
+/// be selected.
+const SELECT_WAIT: Duration = Duration::from_secs(3);
+
+/// Items an operation creates, to select once the list shows them.
+pub(super) struct WantSelect {
+    op: OpId,
+    folder: PathBuf,
+    names: Vec<OsString>,
+    /// Rename the item once it is selected (a new folder).
+    rename: bool,
+    /// Set when the operation ends: stop waiting after this.
+    until: Option<Instant>,
+}
+
+/// Items that were cut: dimmed until pasted, or until something else
+/// replaces them on the clipboard.
+pub(super) struct CutMarks {
+    pub items: Selection,
+    sequence: u32,
+}
+
+impl CrowbarApp {
+    /// A text field has the keyboard (address bar or rename): file keys are off.
+    pub(super) fn typing(&self) -> bool {
+        self.address.is_editing() || self.rename.is_some()
+    }
+
+    /// Del, Shift+Del, F2, Ctrl+Shift+N, Ctrl+C/X/V (and Ctrl/Shift+Insert),
+    /// Enter.
+    pub(super) fn file_keys(&mut self, ui: &mut egui::Ui) -> Option<NavCommand> {
+        if self.typing() {
+            return None;
+        }
+        let pressed = |mods: Modifiers, key: Key| ui.input_mut(|i| i.consume_key(mods, key));
+        // Shift+Del before Del: a pattern without Shift also matches with it.
+        if pressed(Modifiers::SHIFT, Key::Delete) {
+            self.delete(false);
+        } else if pressed(Modifiers::NONE, Key::Delete) {
+            self.delete(true);
+        } else if pressed(Modifiers::NONE, Key::F2) {
+            self.start_rename();
+        } else if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::N) {
+            self.new_folder();
+        } else if pressed(Modifiers::COMMAND, Key::C) || pressed(Modifiers::COMMAND, Key::Insert) {
+            self.put_on_clipboard(Effect::Copy);
+        } else if pressed(Modifiers::COMMAND, Key::X) {
+            self.put_on_clipboard(Effect::Move);
+        } else if pressed(Modifiers::COMMAND, Key::V) || pressed(Modifiers::SHIFT, Key::Insert) {
+            self.paste();
+        } else if pressed(Modifiers::NONE, Key::Enter) {
+            return self.open_selection();
+        }
+        None
+    }
+
+    /// Double-click: a folder opens in place, a file with its program.
+    pub(super) fn activate(&mut self, flat: usize) -> Option<NavCommand> {
+        let entry = self.folder.get(flat)?;
+        let path = self.folder.path().join(&entry.name);
+        if entry.is_dir {
+            return Some(NavCommand::Go(path));
+        }
+        self.submit(Op::Open { item: path });
+        None
+    }
+
+    /// Enter: opens the selected files; with no file selected, goes into the
+    /// focused folder.
+    fn open_selection(&mut self) -> Option<NavCommand> {
+        let files: Vec<PathBuf> = self
+            .selection
+            .flats()
+            .filter_map(|flat| self.folder.get(flat))
+            .filter(|entry| !entry.is_dir)
+            .map(|entry| self.folder.path().join(&entry.name))
+            .collect();
+        if files.is_empty() {
+            let focus = self.selection.focus();
+            let flat = focus.filter(|&flat| self.selection.contains(flat))?;
+            return self.activate(flat);
+        }
+        if files.len() > MAX_OPEN {
+            self.message = Some(format!(
+                "{} files selected: select at most {MAX_OPEN} to open them at once",
+                files.len()
+            ));
+            return None;
+        }
+        for item in files {
+            self.submit(Op::Open { item });
+        }
+        None
+    }
+
+    /// The selected items' full paths.
+    fn selected_paths(&self) -> Vec<PathBuf> {
+        self.selection
+            .flats()
+            .filter_map(|flat| self.folder.get(flat))
+            .map(|entry| self.folder.path().join(&entry.name))
+            .collect()
+    }
+
+    /// Del: to the Recycle Bin. Shift+Del: permanently. The shell confirms.
+    fn delete(&mut self, recycle: bool) {
+        let items = self.selected_paths();
+        if !items.is_empty() {
+            self.submit(Op::Delete { items, recycle });
+        }
+    }
+
+    /// F2: edit the focused item's name in place.
+    fn start_rename(&mut self) {
+        let focus = self.selection.focus();
+        let Some(flat) = focus.filter(|&flat| self.selection.contains(flat)) else {
+            return;
+        };
+        self.begin_rename(flat);
+    }
+
+    fn begin_rename(&mut self, flat: usize) {
+        let Some(entry) = self.folder.get(flat) else {
+            return;
+        };
+        match Rename::new(flat, &entry.name, entry.is_dir) {
+            Some(rename) => {
+                self.rename = Some(rename);
+                self.scroll = Scroll::Row(self.folder.row_of(flat));
+            }
+            None => {
+                self.message =
+                    Some("This name is not valid Unicode, so it can't be edited here".into());
+            }
+        }
+    }
+
+    /// The rename field closed: rename, or reopen it if the name is not allowed.
+    pub(super) fn end_rename(&mut self, end: RenameEnd) {
+        let Some(mut rename) = self.rename.take() else {
+            return;
+        };
+        let RenameEnd::Commit(text) = end else {
+            return;
+        };
+        match validate(&text, &rename.original) {
+            Ok(None) => {}
+            Ok(Some(new_name)) => {
+                let item = self.folder.path().join(&rename.original);
+                let op = self.submit(Op::Rename { item, new_name });
+                self.want_select(op, false);
+            }
+            Err(why) => {
+                self.message = Some(why);
+                rename.refocus();
+                self.rename = Some(rename);
+            }
+        }
+    }
+
+    /// Ctrl+Shift+N: "New folder" (numbered if taken), then rename it.
+    fn new_folder(&mut self) {
+        let parent = self.folder.path().to_path_buf();
+        let op = self.submit(Op::NewFolder {
+            parent,
+            name: "New folder".into(),
+        });
+        self.want_select(op, true);
+    }
+
+    /// Ctrl+C / Ctrl+X: the selection onto the clipboard, as Explorer puts it.
+    fn put_on_clipboard(&mut self, effect: Effect) {
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        self.message = None;
+        match clipboard::put_files(self.hwnd, &paths, effect) {
+            Ok(sequence) => {
+                self.cut = (effect == Effect::Move).then(|| CutMarks {
+                    items: self.selection.clone(),
+                    sequence,
+                });
+            }
+            Err(e) => self.message = Some(format!("Cannot use the clipboard: {e}")),
+        }
+    }
+
+    /// Ctrl+V: copies or moves the clipboard's files into this folder.
+    fn paste(&mut self) {
+        let files = match clipboard::files(self.hwnd) {
+            Ok(Some(files)) => files,
+            Ok(None) => return,
+            Err(e) => {
+                self.message = Some(format!("Cannot use the clipboard: {e}"));
+                return;
+            }
+        };
+        let sequence = clipboard::sequence();
+        let Some(op) = paste_op(files, self.folder.path()) else {
+            return;
+        };
+        let moving = matches!(op, Op::Move { .. });
+        let id = self.submit(op);
+        self.want_select(id, false);
+        if moving {
+            self.paste_move = Some((id, sequence));
+        }
+    }
+
+    fn submit(&mut self, op: Op) -> OpId {
+        self.message = None;
+        let what = describe(&op);
+        let id = self.ops.submit(op);
+        self.running.push((id, what));
+        id
+    }
+
+    fn want_select(&mut self, op: OpId, rename: bool) {
+        self.want = Some(WantSelect {
+            op,
+            folder: self.folder.path().to_path_buf(),
+            names: Vec::new(),
+            rename,
+            until: None,
+        });
+    }
+
+    /// Reads the operations' events.
+    pub(super) fn poll_ops(&mut self, now: Instant) {
+        let events: Vec<OpEvent> = self.ops.events().try_iter().collect();
+        for event in events {
+            match event {
+                OpEvent::Started(_) => {}
+                // Only items directly in the destination are reported.
+                OpEvent::Created { id, path } => {
+                    if let (Some(want), Some(name)) = (&mut self.want, path.file_name()) {
+                        if want.op == id {
+                            want.names.push(name.to_owned());
+                        }
+                    }
+                }
+                OpEvent::Finished { id, result } => self.finished(id, result, now),
+            }
+        }
+        // Cut marks go once something else is put on the clipboard.
+        if self
+            .cut
+            .as_ref()
+            .is_some_and(|cut| cut.sequence != clipboard::sequence())
+        {
+            self.cut = None;
+        }
+    }
+
+    fn finished(&mut self, id: OpId, result: io::Result<()>, now: Instant) {
+        let what = self
+            .running
+            .iter()
+            .position(|&(op, _)| op == id)
+            .map(|at| self.running.remove(at).1);
+        match result {
+            // The user cancelled in a shell dialog: nothing to report.
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                self.message = Some(format!("{} failed: {e}", what.unwrap_or("The operation")))
+            }
+            Ok(()) => {
+                // Explorer empties the clipboard once cut files are pasted.
+                if let Some((op, sequence)) = self.paste_move {
+                    if op == id {
+                        clipboard::clear_if_unchanged(self.hwnd, sequence);
+                    }
+                }
+            }
+        }
+        if self.paste_move.is_some_and(|(op, _)| op == id) {
+            self.paste_move = None;
+        }
+        // A folder that is not watched still shows the result.
+        if what != Some("Open") {
+            self.refresh.changed(now);
+        }
+        if let Some(want) = &mut self.want {
+            if want.op == id {
+                want.until = Some(now + SELECT_WAIT);
+            }
+        }
+        self.try_select(now);
+    }
+
+    /// Selects what the last operation created, once it ended and the list
+    /// shows all of it (or the wait is over).
+    pub(super) fn try_select(&mut self, now: Instant) {
+        let Some(want) = &self.want else {
+            return;
+        };
+        let Some(until) = want.until else {
+            return; // still running
+        };
+        if want.names.is_empty() || want.folder != self.folder.path() {
+            self.want = None;
+            return;
+        }
+        let found = Selection::find_names(&self.folder, &want.names);
+        if found.len() < want.names.len() && now < until {
+            return; // the next refresh should have the rest
+        }
+        let rename = want.rename;
+        self.want = None;
+        let folder = &self.folder;
+        let Some(focus) = found
+            .iter()
+            .copied()
+            .min_by_key(|&flat| folder.row_of(flat))
+        else {
+            return;
+        };
+        self.selection.select_only(found.iter().copied(), focus);
+        self.scroll = Scroll::Row(self.folder.row_of(focus));
+        self.type_ahead.reset();
+        if rename && found.len() == 1 {
+            self.begin_rename(focus);
+        }
+    }
+
+    /// A refresh replaced the list: carries the cut marks and the rename over.
+    pub(super) fn carry_marks(&mut self, new: &crate::folder::FolderModel) {
+        if let Some(cut) = &mut self.cut {
+            cut.items = cut.items.carry_over(&self.folder, new);
+        }
+        if let Some(rename) = &mut self.rename {
+            match find_flat(new, &rename.original, rename.flat) {
+                Some(flat) => rename.flat = flat,
+                // Renamed or deleted by someone else meanwhile.
+                None => self.rename = None,
+            }
+        }
+    }
+
+    /// Navigating away: what belonged to the old folder goes.
+    pub(super) fn reset_commands(&mut self) {
+        self.rename = None;
+        self.cut = None;
+        self.want = None;
+        self.message = None;
+    }
+}
+
+/// The operations thread, with its dialogs owned by `hwnd`.
+pub(super) fn spawn_ops(ctx: &egui::Context, hwnd: isize) -> io::Result<FileOps> {
+    let ctx = ctx.clone();
+    let options = crowbar_fs_engine::OpsOptions {
+        owner: hwnd,
+        quiet: false,
+    };
+    FileOps::spawn(options, move || ctx.request_repaint())
+}
+
+fn describe(op: &Op) -> &'static str {
+    match op {
+        Op::Copy { .. } => "Copy",
+        Op::Move { .. } => "Move",
+        Op::Delete { .. } => "Delete",
+        Op::Rename { .. } => "Rename",
+        Op::NewFolder { .. } => "New folder",
+        Op::Open { .. } => "Open",
+    }
+}
+
+/// What pasting `files` into `dest` does. Cut items already in `dest` stay
+/// where they are (Explorer does the same); copies there get "- Copy" names.
+fn paste_op(files: Files, dest: &Path) -> Option<Op> {
+    let dest = dest.to_path_buf();
+    match files.effect {
+        Effect::Copy => Some(Op::Copy {
+            sources: files.paths,
+            dest,
+        }),
+        Effect::Move => {
+            let sources: Vec<PathBuf> = files
+                .paths
+                .into_iter()
+                .filter(|p| !p.parent().is_some_and(|parent| same_path(parent, &dest)))
+                .collect();
+            (!sources.is_empty()).then_some(Op::Move { sources, dest })
+        }
+    }
+}
+
+/// Path equality as Windows sees it: without a `\\?\` prefix, ignoring ASCII
+/// case. String-only, no disk access.
+fn same_path(a: &Path, b: &Path) -> bool {
+    let plain = |p: &Path| {
+        #[cfg(windows)]
+        let p = crowbar_fs_engine::shell_path(p);
+        PathBuf::from(p.as_os_str().to_ascii_lowercase())
+    };
+    plain(a) == plain(b)
+}
+
+/// egui's own clipboard shortcuts are off (they turn Shift+Del into Cut and
+/// ignore a clipboard holding files; see main.rs), so a focused text field
+/// gets them from here: Ctrl+C/X/V, Ctrl+Insert, Shift+Del and Shift+Insert
+/// become egui's Copy, Cut and Paste events. `paste_text` is read only for a paste.
+pub(super) fn text_field_clipboard(
+    events: &mut [Event],
+    mut paste_text: impl FnMut() -> Option<String>,
+) {
+    for event in events.iter_mut() {
+        let Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } = *event
+        else {
+            continue;
+        };
+        let cmd = modifiers.command_only();
+        let replacement = match key {
+            Key::C if cmd => Event::Copy,
+            Key::Insert if modifiers.ctrl && !modifiers.shift => Event::Copy,
+            Key::X if cmd => Event::Cut,
+            Key::Delete if modifiers.shift && !modifiers.ctrl => Event::Cut,
+            Key::V if cmd => Event::Paste(paste_text().unwrap_or_default().replace("\r\n", "\n")),
+            Key::Insert if modifiers.shift && !modifiers.ctrl => {
+                Event::Paste(paste_text().unwrap_or_default().replace("\r\n", "\n"))
+            }
+            _ => continue,
+        };
+        *event = replacement;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn text_fields_get_clipboard_events() {
+        let mut events = vec![
+            key(Key::C, Modifiers::COMMAND),
+            key(Key::X, Modifiers::COMMAND),
+            key(Key::V, Modifiers::COMMAND),
+            key(Key::Delete, Modifiers::SHIFT),
+            key(Key::Insert, Modifiers::SHIFT),
+            key(Key::Delete, Modifiers::NONE),
+            key(Key::A, Modifiers::COMMAND),
+        ];
+        let mut reads = 0;
+        text_field_clipboard(&mut events, || {
+            reads += 1;
+            Some("line\r\nnext".into())
+        });
+        assert_eq!(reads, 2, "the clipboard is read only to paste");
+        let pasted = Event::Paste("line\nnext".into());
+        assert_eq!(
+            events[..5],
+            [Event::Copy, Event::Cut, pasted.clone(), Event::Cut, pasted]
+        );
+        assert_eq!(events[5], key(Key::Delete, Modifiers::NONE));
+        assert_eq!(events[6], key(Key::A, Modifiers::COMMAND));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pasting_cut_items_into_their_own_folder_leaves_them() {
+        let dest = Path::new(r"C:\Work");
+        let files = |effect, paths: &[&str]| Files {
+            paths: paths.iter().map(PathBuf::from).collect(),
+            effect,
+        };
+        let here = [r"C:\Work\a.txt", r"c:\work\b.txt"];
+        assert_eq!(paste_op(files(Effect::Move, &here), dest), None);
+        assert_eq!(
+            paste_op(files(Effect::Move, &[r"C:\Work\a.txt", r"D:\x.txt"]), dest),
+            Some(Op::Move {
+                sources: vec![PathBuf::from(r"D:\x.txt")],
+                dest: dest.to_path_buf()
+            })
+        );
+        // Copies into the same folder are kept: the shell names them "- Copy".
+        assert!(matches!(
+            paste_op(files(Effect::Copy, &here), dest),
+            Some(Op::Copy { sources, .. }) if sources.len() == 2
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_and_plain_paths_are_the_same_folder() {
+        assert!(same_path(Path::new(r"\\?\C:\Work"), Path::new(r"c:\work")));
+        assert!(!same_path(Path::new(r"C:\Work"), Path::new(r"C:\Work2")));
+    }
+}

@@ -1,4 +1,4 @@
-//! Status bar: item count, load progress and errors.
+//! Status bar: item count, load progress, errors and the last command's error.
 
 use crate::app::WatchStatus;
 use crate::folder::{FolderModel, LoadState};
@@ -6,7 +6,13 @@ use crate::format::thousands;
 use egui::Ui;
 use std::time::Duration;
 
-pub fn show(ui: &mut Ui, folder: &FolderModel, selected: usize, watch: &WatchStatus) {
+pub fn show(
+    ui: &mut Ui,
+    folder: &FolderModel,
+    selected: usize,
+    watch: &WatchStatus,
+    message: Option<&str>,
+) {
     ui.horizontal(|ui| {
         let n = folder.len();
         ui.label(format!(
@@ -53,6 +59,10 @@ pub fn show(ui: &mut Ui, folder: &FolderModel, selected: usize, watch: &WatchSta
             ui.separator();
             ui.weak("Not watching (F5 to refresh)")
                 .on_hover_text(format!("Changes do not show up by themselves: {why}"));
+        }
+        if let Some(message) = message {
+            ui.separator();
+            ui.colored_label(ui.visuals().error_fg_color, message);
         }
     });
 }

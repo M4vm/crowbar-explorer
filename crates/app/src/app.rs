@@ -5,6 +5,10 @@
 //! [`RefreshTimer`]) into a second model, which replaces the shown one once it
 //! is listed and sorted, carrying the selection over by name. The scroll
 //! position is egui's and simply stays.
+//!
+//! File commands (open, delete, rename, copy/cut/paste) are in [`commands`].
+
+mod commands;
 
 use crate::folder::{FolderModel, LoadState};
 use crate::nav::History;
@@ -14,8 +18,10 @@ use crate::selection::{find_flat, Mods, Rows, Selection, TypeAhead};
 use crate::sort::{SortKey, SortWorker};
 use crate::ui;
 use crate::ui::address::{AddressBar, NavCommand, NavState};
-use crate::ui::table::Scroll;
-use crowbar_fs_engine::{default_lister, watch_folder, Lister, WatchEvent, Watcher};
+use crate::ui::rename::Rename;
+use crate::ui::table::{Marks, Scroll};
+use commands::{CutMarks, WantSelect};
+use crowbar_fs_engine::{default_lister, watch_folder, FileOps, Lister, OpId, WatchEvent, Watcher};
 use egui::{
     FontData, FontDefinitions, FontFamily, FontId, Key, Modifiers, PointerButton, TextStyle,
 };
@@ -60,6 +66,19 @@ pub struct CrowbarApp {
     overlay: bool,
     /// `--scroll-bench`: scroll the folder, print frame times, quit.
     bench: Option<ScrollBench>,
+    /// The window (an `HWND`), for the clipboard and shell dialogs; 0 if unknown.
+    hwnd: isize,
+    ops: FileOps,
+    /// Operations not finished yet, and what they are called in messages.
+    running: Vec<(OpId, &'static str)>,
+    rename: Option<Rename>,
+    cut: Option<CutMarks>,
+    /// Items the last operation creates, to select when they show up.
+    want: Option<WantSelect>,
+    /// A paste that moves cut files, and the clipboard it read them from.
+    paste_move: Option<(OpId, u32)>,
+    /// The last command's error, until the next command.
+    message: Option<String>,
 }
 
 impl CrowbarApp {
@@ -76,6 +95,8 @@ impl CrowbarApp {
         let folder = open_folder(&cc.egui_ctx, &lister, start.clone(), SortKey::default());
         set_title(&cc.egui_ctx, &folder);
         let (watcher, watch) = start_watch(&cc.egui_ctx, &start);
+        let hwnd = window_handle(cc);
+        let ops = commands::spawn_ops(&cc.egui_ctx, hwnd)?;
         Ok(Self {
             lister,
             folder,
@@ -96,6 +117,14 @@ impl CrowbarApp {
             last_app_ms: None,
             overlay: false,
             bench: scroll_bench.then(ScrollBench::new),
+            hwnd,
+            ops,
+            running: Vec::new(),
+            rename: None,
+            cut: None,
+            want: None,
+            paste_move: None,
+            message: None,
         })
     }
 
@@ -131,6 +160,7 @@ impl CrowbarApp {
         self.selection = Selection::default();
         self.type_ahead.reset();
         self.scroll = Scroll::Top;
+        self.reset_commands();
         set_title(ctx, &self.folder);
     }
 
@@ -203,8 +233,10 @@ impl CrowbarApp {
                     self.scroll = Scroll::Offset(offset);
                 }
                 self.selection = self.selection.carry_over(&self.folder, &new);
+                self.carry_marks(&new);
                 self.folder = new;
                 self.type_ahead.reset();
+                self.try_select(now);
             }
         }
         // A pending listing wakes the UI itself; otherwise wake for the timer.
@@ -215,17 +247,9 @@ impl CrowbarApp {
         }
     }
 
-    /// The command for `flat` if it is a folder (files open in Phase 3).
-    fn activate(&self, flat: usize) -> Option<NavCommand> {
-        let entry = self.folder.get(flat)?;
-        entry
-            .is_dir
-            .then(|| NavCommand::Go(self.folder.path().join(&entry.name)))
-    }
-
     /// Keyboard and mouse shortcuts that work anywhere outside the address field.
     fn shortcut(&mut self, ui: &mut egui::Ui) -> Option<NavCommand> {
-        if self.address.is_editing() {
+        if self.typing() {
             return None;
         }
         let pressed = |ui: &mut egui::Ui, mods: Modifiers, key: Key| {
@@ -251,11 +275,6 @@ impl CrowbarApp {
             None
         } else if pressed(ui, Modifiers::NONE, Key::F5) {
             Some(NavCommand::Refresh)
-        } else if pressed(ui, Modifiers::NONE, Key::Enter) {
-            let focus = self.selection.focus();
-            focus
-                .filter(|&flat| self.selection.contains(flat))
-                .and_then(|flat| self.activate(flat))
         } else {
             None
         }
@@ -264,7 +283,7 @@ impl CrowbarApp {
     /// Arrows, PgUp/PgDn, Home/End (with Shift and Ctrl), Ctrl+A, Ctrl+Space,
     /// Esc, and type-to-select.
     fn selection_keys(&mut self, ui: &egui::Ui) {
-        if self.address.is_editing() {
+        if self.typing() {
             return;
         }
         let events = ui.input(|i| i.events.clone());
@@ -335,6 +354,7 @@ impl eframe::App for CrowbarApp {
             pending.poll();
         }
         self.poll_watcher(now);
+        self.poll_ops(now);
         for result in self.sort.try_results() {
             match &mut self.pending {
                 Some(pending) if pending.id() == result.folder_id => pending.apply_sort(result),
@@ -352,9 +372,22 @@ impl eframe::App for CrowbarApp {
         self.bench_step(ctx, previous_frame);
     }
 
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // Clipboard keys go to a focused text field (address bar, rename).
+        if ctx.text_edit_focused() {
+            let hwnd = self.hwnd;
+            commands::text_field_clipboard(&mut raw_input.events, || {
+                crate::shell::clipboard::text(hwnd)
+            });
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let mut command = self.shortcut(ui);
+        if let Some(c) = self.file_keys(ui) {
+            command = Some(c);
+        }
         self.selection_keys(ui);
         egui::Panel::top("address").show(ui, |ui| {
             ui.add_space(4.0);
@@ -369,7 +402,14 @@ impl eframe::App for CrowbarApp {
             ui.add_space(4.0);
         });
         egui::Panel::bottom("status").show(ui, |ui| {
-            ui::status::show(ui, &self.folder, self.selection.count(), &self.watch);
+            let message = self.message.as_deref();
+            ui::status::show(
+                ui,
+                &self.folder,
+                self.selection.count(),
+                &self.watch,
+                message,
+            );
         });
         egui::CentralPanel::default().show(ui, |ui| {
             // Nothing listed at all: say why in the list area, not just the status bar.
@@ -387,7 +427,15 @@ impl eframe::App for CrowbarApp {
                 egui::Sense::CLICK,
             );
             let scroll = std::mem::replace(&mut self.scroll, Scroll::Keep);
-            let out = ui::table::show(ui, &self.folder, &self.selection, scroll, self.viewport);
+            let marks = Marks {
+                cut: self.cut.as_ref().map(|cut| &cut.items),
+                rename: self.rename.as_mut(),
+            };
+            let (folder, selection) = (&self.folder, &self.selection);
+            let out = ui::table::show(ui, folder, selection, scroll, self.viewport, marks);
+            if let Some(end) = out.rename_end {
+                self.end_rename(end);
+            }
             // Explorer: a plain click on empty space clears the selection.
             let plain = ui.input(|i| !i.modifiers.command && !i.modifiers.shift);
             if background.clicked() && out.clicked.is_none() && plain {
@@ -505,6 +553,22 @@ fn start_watch(ctx: &egui::Context, path: &std::path::Path) -> (Option<Watcher>,
         Ok(watcher) => (Some(watcher), WatchStatus::Starting),
         Err(e) => (None, WatchStatus::Off(e.to_string())),
     }
+}
+
+/// Our window's `HWND`, or 0 if it cannot be had (the clipboard then works
+/// without an owner and shell dialogs are not parented).
+#[cfg(windows)]
+fn window_handle(cc: &eframe::CreationContext<'_>) -> isize {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match cc.window_handle().map(|handle| handle.as_raw()) {
+        Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
+        _ => 0,
+    }
+}
+
+#[cfg(not(windows))]
+fn window_handle(_cc: &eframe::CreationContext<'_>) -> isize {
+    0
 }
 
 fn set_title(ctx: &egui::Context, folder: &FolderModel) {

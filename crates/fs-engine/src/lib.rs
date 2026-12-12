@@ -43,6 +43,8 @@ mod win;
 pub use find_first::FindFirstLister;
 #[cfg(windows)]
 pub use ntquery::NtQueryLister;
+#[cfg(windows)]
+pub use ops::shell_path;
 pub use ops::{FileOps, Op, OpEvent, OpId, OpsOptions};
 pub use stream::{list_in_background, ListEvent, Listing};
 pub use walk::{folder_size, FolderSize};

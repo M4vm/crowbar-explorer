@@ -4,6 +4,7 @@ use crate::folder::FolderModel;
 use crate::format;
 use crate::selection::{Mods, Selection};
 use crate::sort::{self, SortKey};
+use crate::ui::rename::{Rename, RenameEnd};
 use crowbar_fs_engine::Entry;
 use egui::{Align, Color32, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use egui_extras::{Column, TableBuilder};
@@ -28,6 +29,17 @@ pub struct TableOutput {
     pub page_rows: usize,
     /// Where the rows were drawn this frame, measured from the rows themselves.
     pub viewport: Option<Viewport>,
+    /// The rename field closed.
+    pub rename_end: Option<RenameEnd>,
+}
+
+/// Per-row state from the file commands.
+#[derive(Default)]
+pub struct Marks<'a> {
+    /// Cut items, drawn dimmed.
+    pub cut: Option<&'a Selection>,
+    /// The row whose name is being edited.
+    pub rename: Option<&'a mut Rename>,
 }
 
 /// The body's scroll position, as drawn.
@@ -77,6 +89,7 @@ pub fn show(
     selection: &Selection,
     scroll: Scroll,
     last: Option<Viewport>,
+    mut marks: Marks<'_>,
 ) -> TableOutput {
     let row_height = ui.text_style_height(&egui::TextStyle::Body) + 8.0;
     let icon_color = ui.visuals().widgets.inactive.fg_stroke.color;
@@ -161,6 +174,8 @@ pub fn show(
                     return;
                 };
                 row.set_selected(selection.contains(flat));
+                let mut renaming = marks.rename.as_deref_mut().filter(|r| r.flat == flat);
+                let dimmed = entry.hidden || marks.cut.is_some_and(|cut| cut.contains(flat));
                 let edges = |ui: &Ui, first: bool, last: bool| {
                     if focus == Some(flat) {
                         paint_focus_edges(ui, focus_stroke, first, last);
@@ -168,7 +183,15 @@ pub fn show(
                 };
                 row.col(|ui| {
                     edges(ui, true, false);
-                    name_cell(ui, entry, icon_color);
+                    icon(ui, entry.is_dir, icon_color);
+                    match renaming.as_deref_mut() {
+                        Some(rename) => {
+                            if let Some(end) = rename.show(ui) {
+                                out.rename_end = Some(end);
+                            }
+                        }
+                        None => name_label(ui, entry, dimmed),
+                    }
                 });
                 row.col(|ui| {
                     edges(ui, false, false);
@@ -198,10 +221,11 @@ pub fn show(
                         stride: rect.height(),
                     });
                 }
-                if response.clicked() {
+                // The rename field takes its own clicks.
+                if response.clicked() && renaming.is_none() {
                     out.clicked = Some((index, mods));
                 }
-                if response.double_clicked() {
+                if response.double_clicked() && renaming.is_none() {
                     out.activated = Some(flat);
                 }
             });
@@ -266,13 +290,17 @@ fn paint_arrow(ui: &Ui, rect: Rect, ascending: bool) {
         .add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
 }
 
-fn name_cell(ui: &mut Ui, entry: &Entry, color: Color32) {
+fn icon(ui: &mut Ui, is_dir: bool, color: Color32) {
     let size = Vec2::splat(ui.text_style_height(&egui::TextStyle::Body));
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    paint_icon(ui, rect, entry.is_dir, color);
+    paint_icon(ui, rect, is_dir, color);
+}
+
+/// The name, dimmed for hidden and cut items.
+fn name_label(ui: &mut Ui, entry: &Entry, dimmed: bool) {
     // Display only: the OsString in `entry` is what navigation uses.
     let label = egui::Label::new(entry.name.to_string_lossy()).truncate();
-    if entry.hidden {
+    if dimmed {
         ui.add_enabled(false, label);
     } else {
         ui.add(label);

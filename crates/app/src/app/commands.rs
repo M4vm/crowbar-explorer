@@ -7,6 +7,7 @@
 //! created is selected once a refresh shows it.
 
 use super::CrowbarApp;
+use crate::search::{leaf, parent};
 use crate::selection::{find_flat, Mods, Rows, Selection};
 use crate::shell::clipboard::{self, Effect, Files};
 use crate::shell::context_menu::{self, Choice, Request, Target};
@@ -69,7 +70,44 @@ pub(super) struct CutMarks {
 impl CrowbarApp {
     /// A text field has the keyboard (address bar or rename): file keys are off.
     pub(super) fn typing(&self) -> bool {
-        self.address.is_editing() || self.rename.is_some()
+        self.address.is_editing() || self.rename.is_some() || self.search_box.has_focus()
+    }
+
+    /// The selection as the shell takes it: a folder and names in it. Search
+    /// results from one folder use that folder; from several, the desktop
+    /// (an empty path) with full paths.
+    fn shell_items(&self) -> (PathBuf, Vec<OsString>) {
+        let entries: Vec<&crowbar_fs_engine::Entry> = self
+            .selection
+            .flats()
+            .filter_map(|flat| self.folder.get(flat))
+            .collect();
+        if !self.folder.is_results() {
+            let names = entries.iter().map(|e| e.name.clone()).collect();
+            return (self.folder.path().to_path_buf(), names);
+        }
+        let first = entries.first().map(|e| parent(&e.name));
+        let shared =
+            first.filter(|dir| !dir.is_empty() && entries.iter().all(|e| parent(&e.name) == *dir));
+        match shared {
+            Some(dir) => {
+                let names = entries.iter().map(|e| leaf(&e.name).to_owned()).collect();
+                (PathBuf::from(dir), names)
+            }
+            None => {
+                let names = entries.iter().map(|e| e.name.clone()).collect();
+                (PathBuf::new(), names)
+            }
+        }
+    }
+
+    /// Commands that need a folder say so in search results.
+    fn needs_folder(&mut self, what: &str) -> bool {
+        if self.folder.is_results() {
+            self.message = Some(format!("{what} works in a folder, not in search results"));
+            return true;
+        }
+        false
     }
 
     /// Del, Shift+Del, F2, Ctrl+Shift+N, Ctrl+C/X/V (and Ctrl/Shift+Insert),
@@ -187,14 +225,14 @@ impl CrowbarApp {
             ctx.request_repaint();
             return;
         }
-        let names: Vec<OsString> = if ask.items {
-            self.selection
-                .flats()
-                .filter_map(|flat| self.folder.get(flat))
-                .map(|entry| entry.name.clone())
-                .collect()
+        // Search results have no folder of their own to show a menu for.
+        if !ask.items && self.folder.is_results() {
+            return;
+        }
+        let (folder, names) = if ask.items {
+            self.shell_items()
         } else {
-            Vec::new()
+            (self.folder.path().to_path_buf(), Vec::new())
         };
         if ask.items && names.is_empty() {
             return;
@@ -206,7 +244,7 @@ impl CrowbarApp {
         };
         let request = Request {
             owner: self.hwnd,
-            folder: self.folder.path(),
+            folder: &folder,
             target,
             at: ask.at,
             extended: ask.extended,
@@ -261,19 +299,14 @@ impl CrowbarApp {
         if !dragdrop::left_button_down() {
             return;
         }
-        let names: Vec<OsString> = self
-            .selection
-            .flats()
-            .filter_map(|flat| self.folder.get(flat))
-            .map(|entry| entry.name.clone())
-            .collect();
+        let (folder, names) = self.shell_items();
         if names.is_empty() {
             return;
         }
         // The drag runs inside this frame, like a menu.
         self.times.skip_frame();
         self.message = None;
-        if let Err(e) = dragdrop::drag_out(self.hwnd, self.folder.path(), &names) {
+        if let Err(e) = dragdrop::drag_out(self.hwnd, &folder, &names) {
             self.message = Some(format!("Cannot drag: {e}"));
         }
         // The drag took the button's release: egui still thinks it is down.
@@ -388,8 +421,10 @@ impl CrowbarApp {
         let Some(entry) = self.folder.get(flat) else {
             return;
         };
-        match Rename::new(flat, &entry.name, entry.is_dir) {
-            Some(rename) => {
+        // In search results the field edits the file name, not the full path.
+        match Rename::new(flat, leaf(&entry.name), entry.is_dir) {
+            Some(mut rename) => {
+                rename.key = entry.name.clone();
                 self.rename = Some(rename);
                 self.scroll = Scroll::Row(self.folder.row_of(flat));
             }
@@ -411,7 +446,8 @@ impl CrowbarApp {
         match validate(&text, &rename.original) {
             Ok(None) => {}
             Ok(Some(new_name)) => {
-                let item = self.folder.path().join(&rename.original);
+                // The full path: the key is a full path in search results.
+                let item = self.folder.path().join(&rename.key);
                 let op = self.submit(Op::Rename { item, new_name });
                 self.want_select(op, false);
             }
@@ -425,6 +461,9 @@ impl CrowbarApp {
 
     /// Ctrl+Shift+N: "New folder" (numbered if taken), then rename it.
     fn new_folder(&mut self) {
+        if self.needs_folder("New folder") {
+            return;
+        }
         let parent = self.folder.path().to_path_buf();
         let op = self.submit(Op::NewFolder {
             parent,
@@ -453,6 +492,9 @@ impl CrowbarApp {
 
     /// Ctrl+V: copies or moves the clipboard's files into this folder.
     fn paste(&mut self) {
+        if self.needs_folder("Paste") {
+            return;
+        }
         let files = match clipboard::files(self.hwnd) {
             Ok(Some(files)) => files,
             Ok(None) => return,
@@ -482,6 +524,10 @@ impl CrowbarApp {
     }
 
     fn want_select(&mut self, op: OpId, rename: bool) {
+        // Search results re-run instead; what changed may not match any more.
+        if self.folder.is_results() {
+            return;
+        }
         self.want = Some(WantSelect {
             op,
             folder: self.folder.path().to_path_buf(),
@@ -595,7 +641,7 @@ impl CrowbarApp {
             cut.items = cut.items.carry_over(&self.folder, new);
         }
         if let Some(rename) = &mut self.rename {
-            match find_flat(new, &rename.original, rename.flat) {
+            match find_flat(new, &rename.key, rename.flat) {
                 Some(flat) => rename.flat = flat,
                 // Renamed or deleted by someone else meanwhile.
                 None => self.rename = None,

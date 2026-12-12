@@ -2,5 +2,6 @@
 
 pub mod address;
 pub mod rename;
+pub mod search_box;
 pub mod status;
 pub mod table;

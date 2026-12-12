@@ -7,6 +7,11 @@
 //! position is egui's and simply stays.
 //!
 //! File commands (open, delete, rename, copy/cut/paste) are in [`commands`].
+//!
+//! Searching shows results in place of the folder: typing in the search box
+//! starts a search into the second model (like a refresh), which replaces the
+//! shown list once it has results; the folder is put aside and comes back
+//! with its selection when the search ends (Esc, Back, or any navigation).
 
 mod commands;
 
@@ -14,11 +19,14 @@ use crate::folder::{FolderModel, LoadState};
 use crate::nav::History;
 use crate::perf::{BenchStep, FrameTimes, ScrollBench, Summary};
 use crate::refresh::RefreshTimer;
+use crate::search::{Scope, Searcher, Source};
 use crate::selection::{find_flat, Mods, Rows, Selection, TypeAhead};
 use crate::sort::{SortKey, SortWorker};
 use crate::ui;
 use crate::ui::address::{AddressBar, NavCommand, NavState};
 use crate::ui::rename::Rename;
+use crate::ui::search_box::{SearchAsk, SearchBox};
+use crate::ui::status::IndexAsk;
 use crate::ui::table::{Marks, Scroll};
 use commands::{CutMarks, MenuAsk, WantSelect};
 use crowbar_fs_engine::{default_lister, watch_folder, FileOps, Lister, OpId, WatchEvent, Watcher};
@@ -98,7 +106,18 @@ pub struct CrowbarApp {
     drops: crossbeam_channel::Receiver<crate::shell::dragdrop::Dropped>,
     /// Our drop target on the window; revoked when the app goes.
     _drop_target: Option<crate::shell::dragdrop::Registration>,
+    searcher: Searcher,
+    search_box: SearchBox,
+    /// The search shown, or about to be: its text and scope.
+    query: Option<(String, Scope)>,
+    /// The folder put aside while results are shown, and its selection.
+    saved: Option<(FolderModel, Selection)>,
+    /// An admin prompt for the helper is open; its outcome arrives here.
+    installing: Option<crossbeam_channel::Receiver<std::io::Result<Option<u32>>>>,
 }
+
+/// Room for the scope toggle and the search box at the toolbar's right end.
+const SEARCH_WIDTH: f32 = 330.0;
 
 impl CrowbarApp {
     pub fn new(
@@ -130,6 +149,11 @@ impl CrowbarApp {
             Ok(registration) => (Some(registration), None),
             Err(e) => (None, Some(format!("Dropping files here is off: {e}"))),
         };
+        let notify = cc.egui_ctx.clone();
+        let elevated = crate::search::is_elevated();
+        let searcher = Searcher::start(elevated, Arc::clone(&lister), move || {
+            notify.request_repaint()
+        });
         Ok(Self {
             lister,
             folder,
@@ -168,10 +192,26 @@ impl CrowbarApp {
             zone,
             drops,
             _drop_target: drop_target,
+            searcher,
+            search_box: SearchBox::default(),
+            query: None,
+            saved: None,
+            installing: None,
         })
     }
 
     fn run(&mut self, ctx: &egui::Context, command: NavCommand) {
+        // Searching: F5 searches again; Back ends the search; anything else
+        // ends it and then goes where it was asked to.
+        if self.query.is_some() || self.saved.is_some() {
+            if command == NavCommand::Refresh {
+                return self.refresh_now(ctx);
+            }
+            let restored = self.end_search(ctx);
+            if restored && command == NavCommand::Back {
+                return;
+            }
+        }
         let target = match command {
             NavCommand::Back => self.history.go_back().map(|p| p.to_path_buf()),
             NavCommand::Forward => self.history.go_forward().map(|p| p.to_path_buf()),
@@ -207,6 +247,133 @@ impl CrowbarApp {
         set_title(ctx, &self.folder);
     }
 
+    /// The search text or scope changed: search (again), or end the search
+    /// when the box is blank. The walker waits for a pause in typing; the
+    /// index answers each keystroke.
+    fn search_changed(&mut self, ctx: &egui::Context, now: Instant) {
+        let text = self.search_box.text().trim().to_owned();
+        if text.is_empty() {
+            self.end_search(ctx);
+            return;
+        }
+        let scope = if self.search_box.all_drives() {
+            Scope::AllDrives
+        } else {
+            Scope::Folder(self.history.current().to_path_buf())
+        };
+        self.query = Some((text, scope));
+        match self.searcher.source() {
+            Source::Helper | Source::InProcess => self.refresh.now(now),
+            Source::Starting | Source::Walk(_) => self.refresh.changed(now),
+        }
+        ctx.request_repaint();
+    }
+
+    /// Starts a search into a new results model.
+    fn start_search(&self, ctx: &egui::Context, text: &str, scope: &Scope) -> FolderModel {
+        let notify = ctx.clone();
+        let run = self
+            .searcher
+            .search(text, scope, move || notify.request_repaint());
+        let mut model = FolderModel::search(run);
+        if self.folder.is_results() {
+            // Searching again keeps the order the user chose for results.
+            model.set_sort_key(self.folder.sort_key());
+        }
+        model
+    }
+
+    /// Ends the search: the folder comes back as it was, then refreshes.
+    /// Returns whether results were shown (and the folder came back).
+    fn end_search(&mut self, ctx: &egui::Context) -> bool {
+        self.query = None;
+        self.search_box.clear();
+        if self.pending.as_ref().is_some_and(FolderModel::is_results) {
+            self.pending = None;
+        }
+        let Some((folder, selection)) = self.saved.take() else {
+            return false;
+        };
+        self.folder = folder;
+        self.selection = selection;
+        self.reset_commands();
+        self.type_ahead.reset();
+        // The folder's own table remembers where it was scrolled.
+        self.scroll = Scroll::Keep;
+        set_title(ctx, &self.folder);
+        self.refresh_now(ctx);
+        true
+    }
+
+    /// Carries out an offer from the index line.
+    fn index_ask(&mut self, ctx: &egui::Context, ask: IndexAsk) {
+        self.message = None;
+        let result = match ask {
+            IndexAsk::Install => self.install_helper(ctx),
+            IndexAsk::Restart => restart_as_admin(ctx, self.history.current()),
+        };
+        if let Err(e) = result {
+            self.message = Some(e);
+        }
+    }
+
+    /// Runs `crowbar-helper install --user <SID>` as administrator, on its
+    /// own thread (the prompt and the install take a while).
+    fn install_helper(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        use crate::shell::elevate;
+        use std::ffi::OsStr;
+        let sid = current_user_sid().map_err(|e| format!("Cannot install the index: {e}"))?;
+        // A missing helper is reported by the shell (no disk access here).
+        let exe = elevate::helper_exe().map_err(|e| format!("Cannot find the helper: {e}"))?;
+        let (done, outcome) = crossbeam_channel::bounded(1);
+        let notify = ctx.clone();
+        std::thread::Builder::new()
+            .name("crowbar-install-helper".into())
+            .spawn(move || {
+                let args = [
+                    OsStr::new("install"),
+                    OsStr::new("--user"),
+                    OsStr::new(&sid),
+                ];
+                let result = elevate::run_as_admin(&exe, &args, true).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        std::io::Error::new(
+                            e.kind(),
+                            "crowbar-helper.exe is not next to crowbar.exe",
+                        )
+                    } else {
+                        e
+                    }
+                });
+                let _ = done.send(result);
+                notify.request_repaint();
+            })
+            .map_err(|e| format!("Cannot install the index: {e}"))?;
+        self.installing = Some(outcome);
+        Ok(())
+    }
+
+    /// The helper install finished: connect to it.
+    fn poll_install(&mut self) {
+        let Some(outcome) = &self.installing else {
+            return;
+        };
+        let Ok(result) = outcome.try_recv() else {
+            return;
+        };
+        self.installing = None;
+        match result {
+            Ok(Some(0) | None) => self.searcher.connect(),
+            Ok(Some(code)) => {
+                self.message = Some(format!(
+                    "Installing the index failed (exit code {code}): see helper.log in C:\\ProgramData\\Crowbar Explorer"
+                ))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => self.message = Some(format!("Cannot install the index: {e}")),
+        }
+    }
+
     /// F5: re-list the folder now, keeping the selection; restarts a watcher
     /// that had stopped.
     fn refresh_now(&mut self, ctx: &egui::Context) {
@@ -227,7 +394,10 @@ impl CrowbarApp {
         for event in events {
             match event {
                 WatchEvent::Started => self.watch = WatchStatus::Watching,
-                WatchEvent::Changed => self.refresh.changed(now),
+                // While searching, the folder put aside refreshes when it
+                // comes back; a change there must not re-run the search.
+                WatchEvent::Changed if self.query.is_none() => self.refresh.changed(now),
+                WatchEvent::Changed => {}
                 WatchEvent::Stopped(e) => {
                     self.watch = WatchStatus::Off(e.to_string());
                     self.watcher = None;
@@ -265,21 +435,39 @@ impl CrowbarApp {
 
     /// Starts a due refresh, and swaps a settled one in.
     fn step_refresh(&mut self, ctx: &egui::Context, now: Instant) {
-        if self.refresh.take_due(now, self.pending.is_some()) {
-            let path = self.folder.path().to_path_buf();
-            let key = self.folder.sort_key();
-            self.pending = Some(open_folder(ctx, &self.lister, path, key));
-        }
-        if self.pending.as_ref().is_some_and(FolderModel::is_settled) {
-            if let Some(new) = self.pending.take() {
-                if let Some(offset) = self.anchored_offset(&new) {
-                    self.scroll = Scroll::Offset(offset);
+        // A new search replaces one still running (dropping it cancels it).
+        let busy = self.pending.is_some() && self.query.is_none();
+        if self.refresh.take_due(now, busy) {
+            self.pending = Some(match &self.query {
+                Some((text, scope)) => self.start_search(ctx, text, scope),
+                None => {
+                    let path = self.folder.path().to_path_buf();
+                    open_folder(ctx, &self.lister, path, self.folder.sort_key())
                 }
-                self.selection = self.selection.carry_over(&self.folder, &new);
-                self.carry_marks(&new);
-                self.folder = new;
-                self.type_ahead.reset();
-                self.try_select(now);
+            });
+        }
+        let ready = |p: &FolderModel| p.is_settled() || p.results_ready();
+        if self.pending.as_ref().is_some_and(ready) {
+            if let Some(new) = self.pending.take() {
+                if new.is_results() && !self.folder.is_results() {
+                    // The first results: the folder is put aside.
+                    let folder = std::mem::replace(&mut self.folder, new);
+                    let selection = std::mem::take(&mut self.selection);
+                    self.saved = Some((folder, selection));
+                    self.reset_commands();
+                    self.type_ahead.reset();
+                    self.scroll = Scroll::Top;
+                    self.set_search_title(ctx);
+                } else {
+                    if let Some(offset) = self.anchored_offset(&new) {
+                        self.scroll = Scroll::Offset(offset);
+                    }
+                    self.selection = self.selection.carry_over(&self.folder, &new);
+                    self.carry_marks(&new);
+                    self.folder = new;
+                    self.type_ahead.reset();
+                    self.try_select(now);
+                }
             }
         }
         // A pending listing wakes the UI itself; otherwise wake for the timer.
@@ -290,14 +478,33 @@ impl CrowbarApp {
         }
     }
 
+    fn set_search_title(&self, ctx: &egui::Context) {
+        let place = match &self.query {
+            Some((_, Scope::AllDrives)) => "all drives".to_owned(),
+            _ => folder_name(self.history.current()),
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+            "Search results in {place} - Crowbar Explorer"
+        )));
+    }
+
     /// Keyboard and mouse shortcuts that work anywhere outside the address field.
     fn shortcut(&mut self, ui: &mut egui::Ui) -> Option<NavCommand> {
-        if self.typing() {
-            return None;
-        }
         let pressed = |ui: &mut egui::Ui, mods: Modifiers, key: Key| {
             ui.input_mut(|i| i.consume_key(mods, key))
         };
+        // Search: Ctrl+F or Ctrl+E, also from inside the search box.
+        if !self.address.is_editing() && self.rename.is_none() {
+            let find =
+                pressed(ui, Modifiers::COMMAND, Key::F) || pressed(ui, Modifiers::COMMAND, Key::E);
+            if find {
+                self.search_box.focus();
+                return None;
+            }
+        }
+        if self.typing() {
+            return None;
+        }
         if pressed(ui, Modifiers::COMMAND, Key::L) || pressed(ui, Modifiers::ALT, Key::D) {
             self.address.start_editing(self.history.current());
             return None;
@@ -402,9 +609,13 @@ impl eframe::App for CrowbarApp {
         self.warm_up_menu();
         self.poll_watcher(now);
         self.poll_ops(now);
+        self.poll_install();
         for result in self.sort.try_results() {
-            match &mut self.pending {
-                Some(pending) if pending.id() == result.folder_id => pending.apply_sort(result),
+            match (&mut self.pending, &mut self.saved) {
+                (Some(pending), _) if pending.id() == result.folder_id => {
+                    pending.apply_sort(result)
+                }
+                (_, Some((saved, _))) if saved.id() == result.folder_id => saved.apply_sort(result),
                 _ => self.folder.apply_sort(result),
             }
         }
@@ -454,27 +665,66 @@ impl eframe::App for CrowbarApp {
                 can_forward: self.history.can_go_forward(),
                 can_up: self.history.parent().is_some(),
             };
-            if let Some(c) = self.address.show(ui, self.history.current(), &state) {
+            let current = self.history.current();
+            let place = folder_name(current);
+            let mut search = None;
+            let search_box = &mut self.search_box;
+            let nav = self.address.show(ui, current, &state, SEARCH_WIDTH, |ui| {
+                let width = ui.available_width().min(SEARCH_WIDTH);
+                search = search_box.show(ui, &place, width);
+            });
+            if let Some(c) = nav {
                 command = Some(c);
+            }
+            match search {
+                Some(SearchAsk::Text(_) | SearchAsk::Scope) => {
+                    self.search_changed(&ctx, Instant::now())
+                }
+                Some(SearchAsk::Clear) => {
+                    self.end_search(&ctx);
+                }
+                Some(SearchAsk::ToResults)
+                    if self.selection.count() == 0 && self.folder.len() > 0 =>
+                {
+                    self.selection.move_to(&self.folder, 0, Mods::default());
+                    self.scroll = Scroll::Row(0);
+                }
+                Some(SearchAsk::ToResults) | None => {}
             }
             ui.add_space(4.0);
         });
+        let mut index_ask = None;
         egui::Panel::bottom("status").show(ui, |ui| {
-            let message = self.message.as_deref();
-            ui::status::show(
-                ui,
-                &self.folder,
-                self.selection.count(),
-                &self.watch,
-                message,
-            );
+            ui.horizontal(|ui| {
+                let message = self.message.as_deref();
+                ui::status::show(
+                    ui,
+                    &self.folder,
+                    self.selection.count(),
+                    &self.watch,
+                    message,
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (source, volumes) = (self.searcher.source(), self.searcher.volumes());
+                    let busy = self.installing.is_some();
+                    index_ask = ui::status::index(ui, &source, &volumes, busy);
+                });
+            });
         });
+        if let Some(ask) = index_ask {
+            self.index_ask(&ctx, ask);
+        }
         egui::CentralPanel::default().show(ui, |ui| {
             // Nothing listed at all: say why in the list area, not just the status bar.
             if let (LoadState::Failed(err), 0) = (self.folder.state(), self.folder.len()) {
                 ui.centered_and_justified(|ui| {
                     ui.colored_label(ui.visuals().error_fg_color, err);
                 });
+                return;
+            }
+            let no_results = self.folder.is_results() && self.folder.len() == 0;
+            if no_results && *self.folder.state() == LoadState::Done {
+                ui.centered_and_justified(|ui| ui.weak("No items match your search."));
                 return;
             }
             // Under the table: rows, headers and the scroll bar sit on top and
@@ -505,7 +755,10 @@ impl eframe::App for CrowbarApp {
             let shift = ui.input(|i| i.modifiers.shift);
             if let Some(row) = out.menu_on {
                 self.row_menu(&ctx, row, shift);
-            } else if background.secondary_clicked() && self.rename.is_none() {
+            } else if background.secondary_clicked()
+                && self.rename.is_none()
+                && !self.folder.is_results()
+            {
                 self.background_menu(&ctx, shift);
             }
             self.page_rows = out.page_rows;
@@ -649,11 +902,44 @@ fn window_handle(_cc: &eframe::CreationContext<'_>) -> isize {
     0
 }
 
-fn set_title(ctx: &egui::Context, folder: &FolderModel) {
-    let name = folder.path().file_name().map_or_else(
-        || folder.path().display().to_string(),
+/// A folder's name for display: the last component, or the whole path for a
+/// drive root.
+fn folder_name(path: &std::path::Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
-    );
+    )
+}
+
+/// Relaunches Crowbar in `folder` as administrator (it then indexes in
+/// process) and closes this window once the new one is starting.
+fn restart_as_admin(ctx: &egui::Context, folder: &std::path::Path) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("Cannot restart: {e}"))?;
+    match crate::shell::elevate::run_as_admin(&exe, &[folder.as_os_str()], false) {
+        Ok(_) => {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(()),
+        Err(e) => Err(format!("Cannot restart as administrator: {e}")),
+    }
+}
+
+#[cfg(windows)]
+fn current_user_sid() -> std::io::Result<String> {
+    crowbar_index::pipe::current_user_sid()
+}
+
+#[cfg(not(windows))]
+fn current_user_sid() -> std::io::Result<String> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "the index helper needs Windows",
+    ))
+}
+
+fn set_title(ctx: &egui::Context, folder: &FolderModel) {
+    let name = folder_name(folder.path());
     ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
         "{name} - Crowbar Explorer"
     )));

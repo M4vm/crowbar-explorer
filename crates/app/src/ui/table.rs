@@ -16,6 +16,15 @@ const COLUMNS: [(sort::Column, &str); 4] = [
     (sort::Column::Size, "Size"),
 ];
 
+/// Search results add where each item is.
+const RESULT_COLUMNS: [(sort::Column, &str); 5] = [
+    (sort::Column::Name, "Name"),
+    (sort::Column::Folder, "Folder"),
+    (sort::Column::Modified, "Date modified"),
+    (sort::Column::Type, "Type"),
+    (sort::Column::Size, "Size"),
+];
+
 /// What the user did in the table this frame.
 #[derive(Default)]
 pub struct TableOutput {
@@ -105,6 +114,8 @@ pub fn show(
     let row_height = ui.text_style_height(&egui::TextStyle::Body) + 8.0;
     let icon_color = ui.visuals().widgets.inactive.fg_stroke.color;
     let key = folder.sort_key();
+    let results = folder.is_results();
+    let columns: &[(sort::Column, &str)] = if results { &RESULT_COLUMNS } else { &COLUMNS };
     let drop_on = marks.drop_on;
     let mut out = TableOutput::default();
     // The modifiers held at the click itself, not at the end of the frame: a
@@ -156,8 +167,9 @@ pub fn show(
             None => table = table.scroll_to_row(row, None),
         },
     }
-    table
-        .id_salt("details")
+    table = table
+        // Results and folders remember their column widths apart.
+        .id_salt(if results { "results" } else { "details" })
         .striped(true)
         .resizable(true)
         // Clicks only, not FOCUSABLE (which Sense::click() adds): egui keeps
@@ -168,12 +180,20 @@ pub fn show(
         // a drag and drop of the selection.
         .sense(Sense::CLICK | Sense::DRAG)
         .cell_layout(Layout::left_to_right(Align::Center))
-        .column(Column::initial(380.0).at_least(140.0).clip(true))
+        .column(
+            Column::initial(if results { 260.0 } else { 380.0 })
+                .at_least(140.0)
+                .clip(true),
+        );
+    if results {
+        table = table.column(Column::initial(320.0).at_least(80.0).clip(true));
+    }
+    table
         .column(Column::initial(150.0).at_least(80.0).clip(true))
         .column(Column::initial(130.0).at_least(60.0).clip(true))
         .column(Column::remainder().at_least(70.0))
         .header(row_height, |mut header| {
-            for (column, title) in COLUMNS {
+            for &(column, title) in columns {
                 let (_, response) = header.col(|ui| header_cell(ui, column, title, key));
                 if response.clicked() {
                     out.sort_clicked = Some(column);
@@ -206,6 +226,14 @@ pub fn show(
                         None => name_label(ui, entry, dimmed),
                     }
                 });
+                if results {
+                    row.col(|ui| {
+                        edges(ui, false, false);
+                        // Display only, like the name.
+                        let folder = crate::search::parent(&entry.name).to_string_lossy();
+                        ui.add(egui::Label::new(egui::RichText::new(folder).weak()).truncate());
+                    });
+                }
                 row.col(|ui| {
                     edges(ui, false, false);
                     ui.label(format::modified(entry));
@@ -324,7 +352,8 @@ fn icon(ui: &mut Ui, is_dir: bool, color: Color32) {
 /// The name, dimmed for hidden and cut items.
 fn name_label(ui: &mut Ui, entry: &Entry, dimmed: bool) {
     // Display only: the OsString in `entry` is what navigation uses.
-    let label = egui::Label::new(entry.name.to_string_lossy()).truncate();
+    let name = crate::search::leaf(&entry.name);
+    let label = egui::Label::new(name.to_string_lossy()).truncate();
     if dimmed {
         ui.add_enabled(false, label);
     } else {

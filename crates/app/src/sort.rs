@@ -25,9 +25,13 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Column {
     Name,
+    /// Search results: the folder an item is in.
+    Folder,
     Modified,
     Type,
     Size,
+    /// Search results: as ranked (arrival order). No header shows it.
+    Relevance,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,16 +200,27 @@ fn sort_order(
     cache: &mut NameKeyCache,
 ) -> Vec<u32> {
     let entries: Vec<&Entry> = chunks.iter().flat_map(|c| c.iter()).collect();
+    if key.column == Column::Relevance {
+        return (0..entries.len() as u32).collect();
+    }
     cache.update(folder_id, &entries);
     let names = &cache.keys;
     let types: Vec<String> = match key.column {
         Column::Type => entries.iter().map(|e| format::type_name(e)).collect(),
         _ => Vec::new(),
     };
+    let folders: Vec<NameKey> = match key.column {
+        Column::Folder => entries
+            .par_iter()
+            .map(|e| NameKey::of(crate::search::parent(&e.name)))
+            .collect(),
+        _ => Vec::new(),
+    };
     let column_cmp = |a: usize, b: usize| -> Ordering {
         let (ea, eb) = (entries[a], entries[b]);
         match key.column {
-            Column::Name => Ordering::Equal,
+            Column::Name | Column::Relevance => Ordering::Equal,
+            Column::Folder => folders[a].cmp(&folders[b]),
             Column::Modified => ea.modified.cmp(&eb.modified),
             Column::Type => types[a].cmp(&types[b]),
             Column::Size => ea.size.cmp(&eb.size),
@@ -237,11 +252,16 @@ struct NameKey(
 );
 
 impl NameKey {
+    /// The key of an entry's name (its file name, for search results).
     fn new(entry: &Entry) -> Self {
+        Self::of(crate::search::leaf(&entry.name))
+    }
+
+    fn of(name: &std::ffi::OsStr) -> Self {
         #[cfg(windows)]
         {
             use std::os::windows::ffi::OsStrExt;
-            let wide: Vec<u16> = entry.name.encode_wide().collect();
+            let wide: Vec<u16> = name.encode_wide().collect();
             Self(win::sort_key(&wide).unwrap_or_else(|| {
                 // Fallback keeps the order total: raw UTF-16 bytes.
                 wide.iter().flat_map(|c| c.to_be_bytes()).collect()
@@ -249,7 +269,7 @@ impl NameKey {
         }
         #[cfg(not(windows))]
         {
-            Self(natural_parts(&entry.name.to_string_lossy()))
+            Self(natural_parts(&name.to_string_lossy()))
         }
     }
 }
@@ -416,6 +436,32 @@ mod tests {
         assert_eq!(
             sorted(sample(), key(Column::Type, true)),
             ["alpha", "zeta", "file1.png", "File2.txt", "file10.txt"]
+        );
+    }
+
+    #[test]
+    fn search_results_sort_by_file_name_folder_or_rank() {
+        let results = || {
+            vec![
+                entry(r"C:\zz\b.txt", false, 1, 1),
+                entry(r"C:\aa\c.txt", false, 1, 1),
+                entry(r"D:\a.txt", false, 1, 1),
+                entry(r"C:\aa\Folder", true, 0, 1),
+            ]
+        };
+        // Rank order is arrival order, folders not first.
+        assert_eq!(
+            sorted(results(), key(Column::Relevance, true)),
+            [r"C:\zz\b.txt", r"C:\aa\c.txt", r"D:\a.txt", r"C:\aa\Folder"]
+        );
+        // By file name, not by full path.
+        assert_eq!(
+            sorted(results(), key(Column::Name, true)),
+            [r"C:\aa\Folder", r"D:\a.txt", r"C:\zz\b.txt", r"C:\aa\c.txt"]
+        );
+        assert_eq!(
+            sorted(results(), key(Column::Folder, true)),
+            [r"C:\aa\Folder", r"C:\aa\c.txt", r"C:\zz\b.txt", r"D:\a.txt"]
         );
     }
 

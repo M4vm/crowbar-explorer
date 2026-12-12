@@ -1,0 +1,1007 @@
+//! Search: the text in the search box, answered by the best source available.
+//!
+//! - The index helper service, over its pipe (installed once, one admin prompt).
+//! - The index in this process, when the app itself runs as administrator.
+//! - Otherwise walking the open folder with the lister: slower, and "All
+//!   drives" needs the index.
+//!
+//! A search streams [`SearchEvent`]s, like a folder listing. Each entry's
+//! name is the item's full path, so `folder.join(&entry.name)` is that path
+//! for every command. Index results carry no size or date: those are filled
+//! in chunk by chunk afterwards, top results first, from the file system's
+//! metadata (which never downloads a cloud-only file).
+
+use crossbeam_channel::{Receiver, Sender};
+use crowbar_fs_engine::{ControlFlow, Entry, Lister};
+use crowbar_index::proto::VolumeStatus;
+use crowbar_index::{Engine, Query};
+use rayon::prelude::*;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::SystemTime;
+
+/// Results asked for per search; the total says how many match in all.
+pub const LIMIT: u32 = 10_000;
+/// Entries per batch, and per metadata update.
+pub const CHUNK: usize = 512;
+
+/// Where to search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scope {
+    /// This folder and everything below it.
+    Folder(PathBuf),
+    AllDrives,
+}
+
+#[derive(Debug)]
+pub enum SearchEvent {
+    /// More results (in rank order for the index), and how many match in all
+    /// so far.
+    Batch { entries: Vec<Entry>, total: u64 },
+    /// Size and date for the `chunk`-th batch, same entries in the same order.
+    Filled { chunk: usize, entries: Vec<Entry> },
+    /// No more results. `Err` says why the search stopped.
+    Done(Result<(), String>),
+}
+
+/// Who answers searches right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// Looking for the helper.
+    Starting,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Helper,
+    /// Running as administrator: the index lives in this process.
+    InProcess,
+    /// No index: folders are walked.
+    Walk(NoIndex),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum NoIndex {
+    /// The helper is not installed, or not running.
+    NotRunning,
+    /// The helper speaks another protocol version: it needs updating.
+    Version { helper: u32 },
+    /// The helper was there but failed, or the in-process index could not start.
+    Failed(String),
+    /// Not on Windows.
+    #[cfg_attr(windows, allow(dead_code))]
+    Unsupported,
+}
+
+type Notify = Arc<dyn Fn() + Send + Sync>;
+
+/// The search sources, started in the background. Cheap to call from the UI.
+pub struct Searcher {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    source: Mutex<Source>,
+    volumes: Mutex<Vec<VolumeStatus>>,
+    lister: Arc<dyn Lister>,
+    notify: Notify,
+    engine: OnceLock<Arc<Engine>>,
+    #[cfg(windows)]
+    hub: Mutex<Option<Arc<hub::Hub>>>,
+}
+
+impl Inner {
+    fn new(source: Source, lister: Arc<dyn Lister>, notify: Notify) -> Self {
+        Self {
+            source: Mutex::new(source),
+            volumes: Mutex::new(Vec::new()),
+            lister,
+            notify,
+            engine: OnceLock::new(),
+            #[cfg(windows)]
+            hub: Mutex::new(None),
+        }
+    }
+
+    fn set_source(&self, source: Source) {
+        *self.source.lock().unwrap_or_else(PoisonError::into_inner) = source;
+        (self.notify)();
+    }
+
+    fn set_volumes(&self, volumes: Vec<VolumeStatus>) {
+        *self.volumes.lock().unwrap_or_else(PoisonError::into_inner) = volumes;
+        (self.notify)();
+    }
+}
+
+impl Searcher {
+    /// Starts looking for a source: the in-process index when `elevated`,
+    /// else the helper. `notify` wakes the UI when the source or the index
+    /// status changes.
+    pub fn start(
+        elevated: bool,
+        lister: Arc<dyn Lister>,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let inner = Inner::new(Source::Starting, lister, Arc::new(notify));
+        let searcher = Self {
+            inner: Arc::new(inner),
+        };
+        if elevated {
+            searcher.start_engine();
+        } else {
+            searcher.connect();
+        }
+        searcher
+    }
+
+    /// Who answers searches.
+    pub fn source(&self) -> Source {
+        self.inner
+            .source
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The index's drives, as last reported.
+    pub fn volumes(&self) -> Vec<VolumeStatus> {
+        self.inner
+            .volumes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Looks for the helper (again, after installing it).
+    pub fn connect(&self) {
+        #[cfg(windows)]
+        {
+            self.inner.set_source(Source::Starting);
+            let inner = Arc::clone(&self.inner);
+            let spawned = std::thread::Builder::new()
+                .name("crowbar-search-connect".into())
+                .spawn(move || hub::connect(&inner));
+            if let Err(e) = spawned {
+                self.inner
+                    .set_source(Source::Walk(NoIndex::Failed(e.to_string())));
+            }
+        }
+        #[cfg(not(windows))]
+        self.inner.set_source(Source::Walk(NoIndex::Unsupported));
+    }
+
+    /// The index in this process (administrator): kept in the user's local
+    /// app data, separate from the service's.
+    fn start_engine(&self) {
+        let dir = std::env::var_os("LOCALAPPDATA")
+            .map(|d| PathBuf::from(d).join("Crowbar Explorer").join("index"));
+        let weak = Arc::downgrade(&self.inner);
+        let notify = move || {
+            if let Some(inner) = weak.upgrade() {
+                if let Some(engine) = inner.engine.get() {
+                    inner.set_volumes(engine.status());
+                }
+            }
+        };
+        let roots = crowbar_index::fixed_ntfs_volumes();
+        let engine = Engine::start(dir.as_deref(), roots, notify);
+        let _ = self.inner.engine.set(Arc::new(engine));
+        self.inner.set_source(Source::InProcess);
+    }
+
+    /// Starts a search. Dropping the returned run cancels it.
+    pub fn search(
+        &self,
+        text: &str,
+        scope: &Scope,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) -> SearchRun {
+        let (reply, events) = crossbeam_channel::unbounded();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let notify: Notify = Arc::new(notify);
+        let job = Job {
+            text: text.to_owned(),
+            scope: scope.clone(),
+            cancel: Arc::clone(&cancel),
+            reply: reply.clone(),
+            notify: Arc::clone(&notify),
+        };
+        let inner = Arc::clone(&self.inner);
+        let source = self.source();
+        let spawned = std::thread::Builder::new()
+            .name("crowbar-search".into())
+            .spawn(move || run_job(&inner, source, job));
+        if let Err(e) = spawned {
+            let _ = reply.send(SearchEvent::Done(Err(format!(
+                "cannot start the search: {e}"
+            ))));
+            notify();
+        }
+        SearchRun { events, cancel }
+    }
+}
+
+impl Drop for Searcher {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(hub) = self
+            .inner
+            .hub
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            hub.close();
+        }
+    }
+}
+
+/// A search in progress: its events, and cancellation when dropped.
+pub struct SearchRun {
+    events: Receiver<SearchEvent>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl SearchRun {
+    pub fn events(&self) -> &Receiver<SearchEvent> {
+        &self.events
+    }
+
+    /// A run fed by a test.
+    #[cfg(test)]
+    pub fn for_test(events: Receiver<SearchEvent>) -> Self {
+        Self {
+            events,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl Drop for SearchRun {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+struct Job {
+    text: String,
+    scope: Scope,
+    cancel: Arc<AtomicBool>,
+    reply: Sender<SearchEvent>,
+    notify: Notify,
+}
+
+impl Job {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// Sends an event; false once nobody listens (the run was dropped).
+    fn send(&self, event: SearchEvent) -> bool {
+        let sent = self.reply.send(event).is_ok();
+        (self.notify)();
+        sent
+    }
+}
+
+/// What a source found: entries (full-path names) and the total so far.
+enum Found {
+    Items(Vec<Entry>, u64),
+    Done(Result<(), String>),
+}
+
+/// Runs one search on its own thread: asks the source, streams batches, then
+/// fills in sizes and dates when the source did not have them.
+fn run_job(inner: &Arc<Inner>, source: Source, job: Job) {
+    let (found, results) = crossbeam_channel::unbounded::<Found>();
+    let needs_fill = match source {
+        #[cfg(windows)]
+        Source::Helper => {
+            let hub = inner
+                .hub
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            match hub {
+                Some(hub) => hub::search(&hub, &job, found),
+                None => walk_or_refuse(inner, &job, found),
+            }
+        }
+        Source::InProcess => match inner.engine.get() {
+            Some(engine) => {
+                let engine = Arc::clone(engine);
+                let (text, scope) = (job.text.clone(), job.scope.clone());
+                let cancel = Arc::clone(&job.cancel);
+                std::thread::spawn(move || engine_search(&engine, &text, &scope, &cancel, &found));
+                true
+            }
+            None => walk_or_refuse(inner, &job, found),
+        },
+        _ => walk_or_refuse(inner, &job, found),
+    };
+    let mut chunks: Vec<Vec<Entry>> = Vec::new();
+    for item in results {
+        if job.cancelled() {
+            return;
+        }
+        match item {
+            Found::Items(entries, total) => {
+                if entries.is_empty() {
+                    // Only a new total (the walk's last word).
+                    if !job.send(SearchEvent::Batch { entries, total }) {
+                        return;
+                    }
+                    continue;
+                }
+                for chunk in entries.chunks(CHUNK) {
+                    chunks.push(chunk.to_vec());
+                    let batch = SearchEvent::Batch {
+                        entries: chunk.to_vec(),
+                        total,
+                    };
+                    if !job.send(batch) {
+                        return;
+                    }
+                }
+            }
+            Found::Done(result) => {
+                let ok = result.is_ok();
+                if !job.send(SearchEvent::Done(result)) || !ok {
+                    return;
+                }
+                break;
+            }
+        }
+    }
+    if !needs_fill {
+        return;
+    }
+    for (i, mut entries) in chunks.into_iter().enumerate() {
+        if job.cancelled() {
+            return;
+        }
+        entries.par_iter_mut().for_each(fill);
+        if !job.send(SearchEvent::Filled { chunk: i, entries }) {
+            return;
+        }
+    }
+}
+
+/// No index: walk the folder (results come with metadata). All drives
+/// cannot be walked in a reasonable time. Returns whether metadata is needed.
+fn walk_or_refuse(inner: &Arc<Inner>, job: &Job, found: Sender<Found>) -> bool {
+    match &job.scope {
+        Scope::AllDrives => {
+            let _ = found.send(Found::Done(Err(
+                "Searching all drives needs the index: install it, or run as administrator".into(),
+            )));
+        }
+        Scope::Folder(root) => {
+            let lister = Arc::clone(&inner.lister);
+            let (root, cancel) = (root.clone(), Arc::clone(&job.cancel));
+            let query = Query::parse(&job.text);
+            std::thread::spawn(move || walk(&*lister, &root, &query, &cancel, &found));
+        }
+    }
+    false
+}
+
+/// Searches the in-process index.
+fn engine_search(
+    engine: &Engine,
+    text: &str,
+    scope: &Scope,
+    cancel: &AtomicBool,
+    found: &Sender<Found>,
+) {
+    let scope = match scope {
+        Scope::AllDrives => None,
+        Scope::Folder(path) => match index_scope(path) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                let _ = found.send(Found::Done(Err(e)));
+                return;
+            }
+        },
+    };
+    match engine.search(text, scope, LIMIT as usize, cancel) {
+        Ok(Some((total, items))) => {
+            let entries = items
+                .into_iter()
+                .map(|i| entry_of(&i.path, i.attributes))
+                .collect();
+            let _ = found.send(Found::Items(entries, total));
+            let _ = found.send(Found::Done(Ok(())));
+        }
+        Ok(None) => {}
+        Err(message) => {
+            let _ = found.send(Found::Done(Err(message)));
+        }
+    }
+}
+
+/// The drive letter and file reference of a folder, for an index scope.
+/// Opens the folder (no data access), so never call it on the UI thread.
+fn index_scope(path: &Path) -> Result<crowbar_index::proto::Scope, String> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let bytes = bytes.strip_prefix(br"\\?\").unwrap_or(bytes);
+    let drive = match bytes {
+        [d, b':', ..] if d.is_ascii_alphabetic() => d.to_ascii_uppercase(),
+        _ => {
+            return Err(format!(
+                "{} is not on a local drive, so it is not indexed",
+                path.display()
+            ))
+        }
+    };
+    let frn = crowbar_index::file_reference(path)
+        .map_err(|e| format!("Cannot search {}: {e}", path.display()))?;
+    Ok(crowbar_index::proto::Scope { drive, frn })
+}
+
+/// An entry for an index hit: its WTF-8 full path and attributes; no size or
+/// date yet.
+fn entry_of(path: &[u8], attributes: u32) -> Entry {
+    const DIRECTORY: u32 = 0x10;
+    const HIDDEN: u32 = 0x2;
+    const REPARSE: u32 = 0x400;
+    Entry {
+        name: os_string(path),
+        is_dir: attributes & DIRECTORY != 0,
+        size: 0,
+        modified: None,
+        hidden: attributes & HIDDEN != 0,
+        link: attributes & REPARSE != 0,
+    }
+}
+
+#[cfg(windows)]
+fn os_string(wtf8: &[u8]) -> OsString {
+    use std::os::windows::ffi::OsStringExt;
+    OsString::from_wide(&crowbar_index::to_utf16(wtf8))
+}
+
+#[cfg(not(windows))]
+fn os_string(wtf8: &[u8]) -> OsString {
+    String::from_utf8_lossy(wtf8).into_owned().into()
+}
+
+/// Where the last separator is, if any.
+fn last_separator(bytes: &[u8]) -> Option<usize> {
+    bytes.iter().rposition(|&b| b == b'\\' || b == b'/')
+}
+
+/// The last component of an entry's name: the name itself in a folder, the
+/// file name in search results.
+pub fn leaf(name: &OsStr) -> &OsStr {
+    let bytes = name.as_encoded_bytes();
+    match last_separator(bytes) {
+        // SAFETY: splitting right after an ASCII separator keeps the bytes a
+        // valid OsStr encoding.
+        Some(at) => unsafe { OsStr::from_encoded_bytes_unchecked(&bytes[at + 1..]) },
+        None => name,
+    }
+}
+
+/// The folder part of a full-path name (empty for a plain name). A drive
+/// root keeps its separator (`C:\`).
+pub fn parent(name: &OsStr) -> &OsStr {
+    let bytes = name.as_encoded_bytes();
+    match last_separator(bytes) {
+        Some(at) => {
+            let end = if at > 0 && bytes[at - 1] == b':' {
+                at + 1
+            } else {
+                at
+            };
+            // SAFETY: as in `leaf`: the cut is at or right after an ASCII
+            // separator.
+            unsafe { OsStr::from_encoded_bytes_unchecked(&bytes[..end]) }
+        }
+        None => OsStr::new(""),
+    }
+}
+
+/// Size, date, hidden and folder flags from the file system. Metadata only:
+/// a cloud-only file stays in the cloud.
+fn fill(entry: &mut Entry) {
+    if let Some(m) = metadata(&entry.name) {
+        entry.size = if m.is_dir { 0 } else { m.size };
+        entry.modified = m.modified;
+        entry.is_dir = m.is_dir;
+        entry.hidden = m.hidden;
+    }
+}
+
+struct Meta {
+    size: u64,
+    modified: Option<SystemTime>,
+    is_dir: bool,
+    hidden: bool,
+}
+
+#[cfg(windows)]
+fn metadata(path: &OsStr) -> Option<Meta> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileAttributesExW, GetFileExInfoStandard, WIN32_FILE_ATTRIBUTE_DATA,
+    };
+    let mut wide: Vec<u16> = path.encode_wide().collect();
+    if !wide.starts_with(&[b'\\' as u16, b'\\' as u16]) {
+        wide.splice(0..0, r"\\?\".encode_utf16());
+    }
+    wide.push(0);
+    let mut data = WIN32_FILE_ATTRIBUTE_DATA::default();
+    // SAFETY: a NUL-terminated path and a struct of the size this info level
+    // writes, both alive across the call.
+    unsafe {
+        GetFileAttributesExW(
+            PCWSTR(wide.as_ptr()),
+            GetFileExInfoStandard,
+            &mut data as *mut _ as *mut _,
+        )
+    }
+    .ok()?;
+    let time = data.ftLastWriteTime;
+    let ticks = u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
+    // FILETIME counts 100 ns ticks from 1601; Unix time starts 11644473600 s later.
+    const UNIX_START: u64 = 116_444_736_000_000_000;
+    let modified = ticks
+        .checked_sub(UNIX_START)
+        .map(|t| SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(t.saturating_mul(100)));
+    Some(Meta {
+        size: u64::from(data.nFileSizeHigh) << 32 | u64::from(data.nFileSizeLow),
+        modified: modified.filter(|_| ticks != 0),
+        is_dir: data.dwFileAttributes & 0x10 != 0,
+        hidden: data.dwFileAttributes & 0x2 != 0,
+    })
+}
+
+// Runs on a search thread, never the UI thread.
+#[cfg(not(windows))]
+#[allow(clippy::disallowed_methods)]
+fn metadata(path: &OsStr) -> Option<Meta> {
+    let m = std::fs::symlink_metadata(path).ok()?;
+    Some(Meta {
+        size: m.len(),
+        modified: m.modified().ok(),
+        is_dir: m.is_dir(),
+        hidden: false,
+    })
+}
+
+/// What every folder visit of one walk shares.
+struct Walk<'a> {
+    lister: &'a dyn Lister,
+    query: &'a Query,
+    cancel: &'a AtomicBool,
+    found: &'a Sender<Found>,
+    total: AtomicU64,
+    sent: AtomicU32,
+}
+
+/// Walks `root` in parallel, sending the names that match `query` (up to
+/// [`LIMIT`], counting all of them), never following links.
+fn walk(
+    lister: &dyn Lister,
+    root: &Path,
+    query: &Query,
+    cancel: &AtomicBool,
+    found: &Sender<Found>,
+) {
+    let w = Walk {
+        lister,
+        query,
+        cancel,
+        found,
+        total: AtomicU64::new(0),
+        sent: AtomicU32::new(0),
+    };
+    let result = rayon::scope(|s| visit(s, &w, root.to_path_buf()));
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    let done = result.map_err(|e| format!("Cannot search {}: {e}", root.display()));
+    // The final total, past what was sent.
+    let _ = found.send(Found::Items(Vec::new(), w.total.load(Ordering::Relaxed)));
+    let _ = found.send(Found::Done(done));
+}
+
+// The listing runs on a search thread (rayon's pool), never the UI thread.
+#[allow(clippy::disallowed_methods)]
+fn visit<'s>(scope: &rayon::Scope<'s>, w: &'s Walk<'s>, dir: PathBuf) -> std::io::Result<()> {
+    w.lister.list(&dir, &mut |batch| {
+        let mut hits = Vec::new();
+        for entry in batch {
+            if entry.is_dir && !entry.link {
+                let sub = dir.join(&entry.name);
+                // A subfolder that cannot be listed is skipped.
+                scope.spawn(move |s| drop(visit(s, w, sub)));
+            }
+            if w.query
+                .rank_name(entry.name.as_encoded_bytes(), 0)
+                .is_some()
+            {
+                w.total.fetch_add(1, Ordering::Relaxed);
+                if w.sent.fetch_add(1, Ordering::Relaxed) < LIMIT {
+                    let name = dir.join(&entry.name).into_os_string();
+                    hits.push(Entry { name, ..entry });
+                }
+            }
+        }
+        if !hits.is_empty() {
+            let _ = w
+                .found
+                .send(Found::Items(hits, w.total.load(Ordering::Relaxed)));
+        }
+        if w.cancel.load(Ordering::Relaxed) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+}
+
+/// Whether this process runs elevated (as administrator).
+#[cfg(windows)]
+pub fn is_elevated() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut token = HANDLE::default();
+    // SAFETY: the pseudo-handle needs no closing; `token` is closed below.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
+        return false;
+    }
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut len = 0u32;
+    // SAFETY: the buffer is a TOKEN_ELEVATION of the size passed.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut _),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+    }
+    .is_ok();
+    // SAFETY: closes the token opened above, once.
+    let _ = unsafe { CloseHandle(token) };
+    ok && elevation.TokenIsElevated != 0
+}
+
+#[cfg(not(windows))]
+pub fn is_elevated() -> bool {
+    false
+}
+
+/// The connection to the helper service: one writer and one reader thread,
+/// answers sent to each search by id.
+#[cfg(windows)]
+mod hub {
+    use super::{entry_of, index_scope, Found, Inner, Job, NoIndex, Scope, Source, LIMIT};
+    use crossbeam_channel::{RecvTimeoutError, Sender};
+    use crowbar_index::proto::{Request, Response};
+    use crowbar_index::remote::{Client, ConnectError};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError, Weak};
+    use std::time::Duration;
+
+    /// How often the helper is asked for its drives' status.
+    const STATUS_EVERY: Duration = Duration::from_secs(3);
+
+    pub struct Hub {
+        client: Arc<Client>,
+        requests: Sender<Request>,
+        sinks: Mutex<HashMap<u32, Sender<Found>>>,
+        next_id: AtomicU32,
+    }
+
+    impl Hub {
+        pub fn close(&self) {
+            self.client.close();
+        }
+
+        fn sinks(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Sender<Found>>> {
+            self.sinks.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+
+    /// Connects (on a background thread) and starts the hub, or records why not.
+    pub fn connect(inner: &Arc<Inner>) {
+        let client = match Client::connect(Duration::from_secs(2)) {
+            Ok(c) => Arc::new(c),
+            Err(ConnectError::NotRunning(_)) => {
+                return inner.set_source(Source::Walk(NoIndex::NotRunning))
+            }
+            Err(ConnectError::Version { helper }) => {
+                return inner.set_source(Source::Walk(NoIndex::Version { helper }))
+            }
+            Err(e) => return inner.set_source(Source::Walk(NoIndex::Failed(e.to_string()))),
+        };
+        let (requests, queue) = crossbeam_channel::unbounded::<Request>();
+        let hub = Arc::new(Hub {
+            client: Arc::clone(&client),
+            requests,
+            sinks: Mutex::new(HashMap::new()),
+            next_id: AtomicU32::new(1),
+        });
+        // Writer: requests in order, and a status request every few seconds.
+        let writer = Arc::clone(&client);
+        let _ = std::thread::Builder::new()
+            .name("crowbar-helper-write".into())
+            .spawn(move || {
+                let _ = writer.send(&Request::Status);
+                loop {
+                    let request = match queue.recv_timeout(STATUS_EVERY) {
+                        Ok(r) => r,
+                        Err(RecvTimeoutError::Timeout) => Request::Status,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    };
+                    if writer.send(&request).is_err() {
+                        return;
+                    }
+                }
+            });
+        let (weak_inner, weak_hub) = (Arc::downgrade(inner), Arc::downgrade(&hub));
+        let _ = std::thread::Builder::new()
+            .name("crowbar-helper-read".into())
+            .spawn(move || read_loop(&client, &weak_inner, &weak_hub));
+        *inner.hub.lock().unwrap_or_else(PoisonError::into_inner) = Some(hub);
+        inner.set_source(Source::Helper);
+    }
+
+    fn read_loop(client: &Client, inner: &Weak<Inner>, hub: &Weak<Hub>) {
+        loop {
+            let response = client.recv();
+            let (Some(inner), Some(hub)) = (inner.upgrade(), hub.upgrade()) else {
+                return;
+            };
+            match response {
+                Ok(Response::Status(volumes)) => inner.set_volumes(volumes),
+                Ok(Response::Hits {
+                    id,
+                    total,
+                    done,
+                    items,
+                }) => {
+                    let sink = hub.sinks().get(&id).cloned();
+                    if let Some(sink) = sink {
+                        let entries = items
+                            .iter()
+                            .map(|i| entry_of(&i.path, i.attributes))
+                            .collect();
+                        let _ = sink.send(Found::Items(entries, total));
+                        if done {
+                            let _ = sink.send(Found::Done(Ok(())));
+                            hub.sinks().remove(&id);
+                        }
+                    }
+                }
+                Ok(Response::Error { id, message }) => {
+                    let sink = hub.sinks().remove(&id);
+                    if let Some(sink) = sink {
+                        let _ = sink.send(Found::Done(Err(message)));
+                    }
+                }
+                Ok(Response::Hello { .. }) => {}
+                Err(e) => {
+                    let lost = format!("the index helper stopped answering ({e})");
+                    for (_, sink) in hub.sinks().drain() {
+                        let _ = sink.send(Found::Done(Err(lost.clone())));
+                    }
+                    *inner.hub.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                    inner.set_volumes(Vec::new());
+                    inner.set_source(Source::Walk(NoIndex::Failed(lost)));
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Sends one search; answers arrive through `found`. Returns true: index
+    /// results need their metadata filled in.
+    pub fn search(hub: &Arc<Hub>, job: &Job, found: Sender<Found>) -> bool {
+        let scope = match &job.scope {
+            Scope::AllDrives => None,
+            Scope::Folder(path) => match index_scope(path) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    let _ = found.send(Found::Done(Err(e)));
+                    return true;
+                }
+            },
+        };
+        let id = hub.next_id.fetch_add(1, Ordering::Relaxed);
+        hub.sinks().insert(id, found);
+        let request = Request::Search {
+            id,
+            text: job.text.clone(),
+            scope,
+            limit: LIMIT,
+        };
+        let _ = hub.requests.send(request);
+        // Tell the helper to stop once the run is dropped before it is done.
+        let (hub, cancel) = (Arc::downgrade(hub), Arc::clone(&job.cancel));
+        std::thread::spawn(move || loop {
+            let Some(h) = hub.upgrade() else { return };
+            if !h.sinks().contains_key(&id) {
+                return; // finished
+            }
+            if cancel.load(Ordering::Relaxed) {
+                if h.sinks().remove(&id).is_some() {
+                    let _ = h.requests.send(Request::Cancel { id });
+                }
+                return;
+            }
+            drop(h);
+            std::thread::sleep(Duration::from_millis(20));
+        });
+        true
+    }
+}
+
+// Tests make their own files to search.
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn leaf_and_parent_split_full_paths() {
+        assert_eq!(leaf(OsStr::new(r"C:\a\b.txt")), "b.txt");
+        assert_eq!(leaf(OsStr::new("plain.txt")), "plain.txt");
+        assert_eq!(parent(OsStr::new(r"C:\a\b.txt")), r"C:\a");
+        assert_eq!(parent(OsStr::new(r"C:\b.txt")), r"C:\");
+        assert_eq!(parent(OsStr::new("plain")), "");
+        assert_eq!(leaf(OsStr::new(r"C:\ünï\çödé.txt")), "çödé.txt");
+    }
+
+    #[test]
+    fn index_hits_become_entries() {
+        let e = entry_of(br"C:\Docs", 0x10 | 0x2);
+        assert_eq!(e.name, OsString::from(r"C:\Docs"));
+        assert!(e.is_dir && e.hidden && !e.link);
+        assert_eq!((e.size, e.modified), (0, None));
+    }
+
+    fn collect(run: &SearchRun) -> (Vec<Entry>, u64, Result<(), String>) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (mut entries, mut total) = (Vec::new(), 0);
+        loop {
+            match run
+                .events()
+                .recv_deadline(deadline)
+                .expect("search timed out")
+            {
+                SearchEvent::Batch {
+                    entries: batch,
+                    total: t,
+                } => {
+                    entries.extend(batch);
+                    total = t;
+                }
+                SearchEvent::Filled { .. } => {}
+                SearchEvent::Done(r) => return (entries, total, r),
+            }
+        }
+    }
+
+    #[test]
+    fn walking_finds_matches_below_a_folder() {
+        let root = std::env::temp_dir().join(format!("crowbar-search-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub/deeper")).unwrap();
+        std::fs::write(root.join("Report.txt"), b"x").unwrap();
+        std::fs::write(root.join("sub/deeper/old-report.pdf"), b"xy").unwrap();
+        std::fs::write(root.join("sub/other.txt"), b"").unwrap();
+        // Walking only: no index source here.
+        let lister: Arc<dyn Lister> = Arc::from(crowbar_fs_engine::default_lister());
+        let inner = Inner::new(Source::Walk(NoIndex::NotRunning), lister, Arc::new(|| {}));
+        let searcher = Searcher {
+            inner: Arc::new(inner),
+        };
+        let run = searcher.search("report", &Scope::Folder(root.clone()), || {});
+        let (entries, total, result) = collect(&run);
+        assert_eq!(result, Ok(()));
+        assert_eq!(total, 2);
+        let mut names: Vec<_> = entries.iter().map(|e| PathBuf::from(&e.name)).collect();
+        names.sort();
+        let deep = root.join("sub").join("deeper").join("old-report.pdf");
+        assert_eq!(names, [root.join("Report.txt"), deep]);
+        // Metadata comes from the listing itself.
+        let pdf = entries
+            .iter()
+            .find(|e| leaf(&e.name) == "old-report.pdf")
+            .unwrap();
+        assert_eq!(pdf.size, 2);
+        assert!(pdf.modified.is_some());
+        // All drives cannot be walked.
+        let (_, _, result) = collect(&searcher.search("report", &Scope::AllDrives, || {}));
+        assert!(result.unwrap_err().contains("index"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Against a running helper (`crowbar-helper run`): the app's own
+    /// search path end to end, with timings.
+    #[test]
+    #[ignore = "needs a running crowbar-helper"]
+    fn searches_a_running_helper() {
+        let lister: Arc<dyn Lister> = Arc::from(crowbar_fs_engine::default_lister());
+        let searcher = Searcher::start(false, lister, || {});
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while searcher.source() == Source::Starting && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(searcher.source(), Source::Helper);
+        let here = std::env::current_dir().unwrap();
+        for (text, scope) in [
+            ("notepad", Scope::AllDrives),
+            ("e", Scope::AllDrives),
+            ("*.rs", Scope::Folder(here.clone())),
+            ("zzqxj", Scope::AllDrives),
+        ] {
+            let started = Instant::now();
+            let run = searcher.search(text, &scope, || {});
+            let (mut first, mut done, mut filled) = (None, None, 0);
+            let (mut shown, mut total, mut sized) = (0, 0, 0);
+            loop {
+                match run.events().recv_timeout(Duration::from_secs(20)).unwrap() {
+                    SearchEvent::Batch { entries, total: t } => {
+                        first.get_or_insert(started.elapsed());
+                        shown += entries.len();
+                        total = t;
+                    }
+                    SearchEvent::Done(r) => {
+                        r.unwrap();
+                        done = Some(started.elapsed());
+                        if shown == 0 {
+                            break;
+                        }
+                    }
+                    SearchEvent::Filled { entries, .. } => {
+                        filled += entries.len();
+                        sized += entries.iter().filter(|e| e.modified.is_some()).count();
+                        if filled == shown {
+                            break;
+                        }
+                    }
+                }
+            }
+            println!(
+                "{text:>8} {:>10}: {shown} of {total}, first {:?}, done {:?}, metadata {:?} ({sized} dated)",
+                if scope == Scope::AllDrives { "all" } else { "folder" },
+                first.unwrap_or_default(),
+                done.unwrap_or_default(),
+                started.elapsed(),
+            );
+            assert!(sized * 10 >= filled * 9, "most results get a date");
+        }
+    }
+
+    #[test]
+    fn metadata_fills_size_and_date() {
+        let file =
+            std::env::temp_dir().join(format!("crowbar-search-meta-{}.bin", std::process::id()));
+        std::fs::write(&file, [0u8; 1234]).unwrap();
+        let mut e = entry_of(file.as_os_str().as_encoded_bytes(), 0);
+        fill(&mut e);
+        assert_eq!(e.size, 1234);
+        let age = SystemTime::now()
+            .duration_since(e.modified.unwrap())
+            .unwrap_or_default();
+        assert!(age < Duration::from_secs(60), "{age:?}");
+        std::fs::remove_file(&file).unwrap();
+        // A file gone meanwhile keeps what it had.
+        let mut gone = entry_of(br"C:\no\such\file.txt", 0);
+        fill(&mut gone);
+        assert_eq!((gone.size, gone.modified), (0, None));
+    }
+}

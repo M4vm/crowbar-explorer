@@ -15,6 +15,9 @@ pub struct Rename {
     pub flat: usize,
     /// The name before editing: what the operation renames.
     pub original: OsString,
+    /// The entry's name in the list, to find it again after a refresh: the
+    /// same as `original` in a folder, the full path in search results.
+    pub key: OsString,
     text: String,
     /// Select the text (without the extension) on the next frame.
     focus_next: bool,
@@ -39,6 +42,7 @@ impl Rename {
         Some(Self {
             flat,
             original: name.to_owned(),
+            key: name.to_owned(),
             text,
             focus_next: true,
             whole: is_dir,

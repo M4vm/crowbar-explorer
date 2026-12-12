@@ -15,6 +15,7 @@ mod format;
 mod nav;
 mod perf;
 mod refresh;
+mod search;
 mod selection;
 mod shell;
 mod sort;

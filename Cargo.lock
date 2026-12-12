@@ -760,6 +760,7 @@ dependencies = [
  "anyhow",
  "crossbeam-channel",
  "crowbar-fs-engine",
+ "crowbar-index",
  "eframe",
  "egui",
  "egui_extras",

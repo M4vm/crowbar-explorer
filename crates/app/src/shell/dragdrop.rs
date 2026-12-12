@@ -335,7 +335,9 @@ mod imp {
                 copy: allowed.0 & DROPEFFECT_COPY.0 != 0,
                 moving: allowed.0 & DROPEFFECT_MOVE.0 != 0,
             };
-            let dropped = paths.first().and_then(|first| {
+            // No folder (search results' background): nowhere to drop.
+            let into = Some(&dest).filter(|d| !d.as_os_str().is_empty());
+            let dropped = into.and(paths.first()).and_then(|first| {
                 let kind = choose(keys, allowed, same_volume(first, &dest))?;
                 let op = drop_op(&paths, &dest, kind)?;
                 Some((kind, Dropped { op, into: dest }))

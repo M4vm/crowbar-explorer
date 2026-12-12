@@ -7,9 +7,15 @@
 //! Display order: the latest sorted permutation (which covers the first
 //! `order.len()` entries), then the entries that arrived after it, in arrival
 //! order. While loading, a re-sort is requested at most every [`RESORT_EVERY`].
+//!
+//! Search results are a model too ([`FolderModel::search`]): entries named by
+//! their full path, streamed from a [`SearchRun`], shown in rank order until a
+//! column is clicked. Their `path()` is empty, so `path().join(name)` is still
+//! each item's full path, and the shell treats the empty path as the desktop.
 
+use crate::search::{leaf, SearchEvent, SearchRun};
 use crate::selection::Rows;
-use crate::sort::{SortKey, SortRequest, SortResult};
+use crate::sort::{Column, SortKey, SortRequest, SortResult};
 use crowbar_fs_engine::{list_in_background, Entry, ListEvent, Lister, Listing};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -19,6 +25,10 @@ use std::time::{Duration, Instant};
 
 /// How often the list is re-sorted while entries are still arriving.
 pub const RESORT_EVERY: Duration = Duration::from_millis(100);
+
+/// New search results replace the shown ones when the search ends, or after
+/// this long if they have rows by then.
+const SHOW_RESULTS_AFTER: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadState {
@@ -51,6 +61,16 @@ pub struct FolderModel {
     /// Its sort requests hold a weak reference, so the worker skips them once
     /// this model is gone.
     alive: Arc<()>,
+    /// Set for search results.
+    search: Option<Search>,
+}
+
+/// What a results model knows beyond its entries.
+struct Search {
+    /// Dropping it cancels the search.
+    run: Option<SearchRun>,
+    /// How many match in all (more than are shown past the limit).
+    total: u64,
 }
 
 struct SortState {
@@ -110,11 +130,50 @@ impl FolderModel {
                 took: None,
             },
             alive: Arc::new(()),
+            search: None,
         }
+    }
+
+    /// Search results, streamed from `run`. Shown in rank order
+    /// (the order the results arrive in) until another column is chosen.
+    pub fn search(run: SearchRun) -> Self {
+        let key = SortKey {
+            column: Column::Relevance,
+            ascending: true,
+        };
+        let mut model = Self::empty(PathBuf::new(), key);
+        model.search = Some(Search {
+            run: Some(run),
+            total: 0,
+        });
+        model
+    }
+
+    /// True for search results.
+    pub fn is_results(&self) -> bool {
+        self.search.is_some()
+    }
+
+    /// Results worth showing before the search ends (a walk can take long):
+    /// some rows, and long enough for a fast source to have finished.
+    pub fn results_ready(&self) -> bool {
+        self.search.is_some() && self.len > 0 && self.started.elapsed() >= SHOW_RESULTS_AFTER
+    }
+
+    /// How many items match in all, for results (can exceed `len()`).
+    pub fn search_total(&self) -> Option<u64> {
+        self.search.as_ref().map(|s| s.total)
     }
 
     /// Takes everything the listing thread has sent so far. Never blocks.
     pub fn poll(&mut self) {
+        if let Some(run) = self.search.as_ref().and_then(|s| s.run.as_ref()) {
+            let events: Vec<SearchEvent> = run.events().try_iter().collect();
+            for event in events {
+                self.apply_search(event);
+            }
+            return;
+        }
         let Some(listing) = &self.listing else {
             return;
         };
@@ -150,6 +209,48 @@ impl FolderModel {
                 };
                 // The thread has exited; dropping the handle is free now.
                 self.listing = None;
+            }
+        }
+    }
+
+    fn apply_search(&mut self, event: SearchEvent) {
+        match event {
+            SearchEvent::Batch { entries, total } => {
+                if let Some(search) = &mut self.search {
+                    search.total = total;
+                }
+                if entries.is_empty() {
+                    return;
+                }
+                if self.first_rows_after.is_none() {
+                    self.first_rows_after = Some(self.started.elapsed());
+                }
+                self.starts.push(self.len);
+                self.len += entries.len();
+                self.chunks.push(entries.into());
+                self.sort.dirty = true;
+            }
+            SearchEvent::Filled { chunk, entries } => {
+                let same = self
+                    .chunks
+                    .get(chunk)
+                    .is_some_and(|c| c.len() == entries.len());
+                if same {
+                    self.chunks[chunk] = entries.into();
+                    // Only these columns read what was filled in.
+                    if matches!(self.sort.key.column, Column::Size | Column::Modified) {
+                        self.sort.dirty = true;
+                        self.sort.last_request = None;
+                    }
+                }
+            }
+            SearchEvent::Done(result) => {
+                self.done_after = Some(self.started.elapsed());
+                self.listed_at = Some(Instant::now());
+                self.state = match result {
+                    Ok(()) => LoadState::Done,
+                    Err(e) => LoadState::Failed(e),
+                };
             }
         }
     }
@@ -303,7 +404,8 @@ impl Rows for FolderModel {
     }
 
     fn name(&self, row: usize) -> Option<&OsStr> {
-        self.row(row).map(|(_, entry)| entry.name.as_os_str())
+        // The file name in search results, for type-to-select.
+        self.row(row).map(|(_, entry)| leaf(&entry.name))
     }
 
     fn flat_name(&self, flat: usize) -> Option<&OsStr> {
@@ -424,6 +526,50 @@ mod tests {
         m.apply_sort(result(&m, r.generation, &[0]));
         m.set_sort_key(SortKey::default().clicked(Column::Size));
         assert!(m.take_sort_request(t0).is_some());
+    }
+
+    #[test]
+    fn search_results_stream_fill_in_and_finish() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut m = FolderModel::search(SearchRun::for_test(rx));
+        assert!(m.is_results());
+        assert_eq!(m.sort_key().column, Column::Relevance);
+        let full = |p: &str| Entry {
+            name: p.into(),
+            ..entry("")
+        };
+        tx.send(SearchEvent::Batch {
+            entries: vec![full(r"C:\a\report.txt"), full(r"C:\b\rep.pdf")],
+            total: 7,
+        })
+        .unwrap();
+        m.poll();
+        assert_eq!((m.len(), m.search_total()), (2, Some(7)));
+        assert_eq!(m.name(1), Some(OsStr::new("rep.pdf")));
+        assert_eq!(
+            m.path().join(&m.get(0).unwrap().name),
+            PathBuf::from(r"C:\a\report.txt")
+        );
+        // Size and date arrive later for the same chunk; a wrong length is ignored.
+        let mut filled = vec![full(r"C:\a\report.txt"), full(r"C:\b\rep.pdf")];
+        filled[1].size = 42;
+        tx.send(SearchEvent::Filled {
+            chunk: 0,
+            entries: vec![full("x")],
+        })
+        .unwrap();
+        tx.send(SearchEvent::Done(Ok(()))).unwrap();
+        tx.send(SearchEvent::Filled {
+            chunk: 0,
+            entries: filled,
+        })
+        .unwrap();
+        m.poll();
+        assert_eq!(m.get(1).unwrap().size, 42);
+        assert_eq!(m.state(), &LoadState::Done);
+        tx.send(SearchEvent::Done(Err("gone".into()))).unwrap();
+        m.poll();
+        assert_eq!(m.state(), &LoadState::Failed("gone".into()));
     }
 
     #[test]

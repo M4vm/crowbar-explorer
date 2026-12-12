@@ -49,8 +49,16 @@ impl AddressBar {
         self.editing
     }
 
-    /// Draws the toolbar row. Returns a command if the user gave one.
-    pub fn show(&mut self, ui: &mut Ui, current: &Path, state: &NavState) -> Option<NavCommand> {
+    /// Draws the toolbar row, leaving `trailing_width` at the right end for
+    /// `trailing` (the search box). Returns a command if the user gave one.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        current: &Path,
+        state: &NavState,
+        trailing_width: f32,
+        trailing: impl FnOnce(&mut Ui),
+    ) -> Option<NavCommand> {
         let mut command = None;
         let height = ui.spacing().interact_size.y + 6.0;
         ui.horizontal(|ui| {
@@ -74,13 +82,14 @@ impl AddressBar {
                 command = Some(NavCommand::Up);
             }
             let refresh_width = height + ui.spacing().item_spacing.x;
-            let bar_width = (ui.available_width() - refresh_width).max(100.0);
+            let bar_width = (ui.available_width() - refresh_width - trailing_width).max(100.0);
             if let Some(c) = self.bar(ui, current, Vec2::new(bar_width, height)) {
                 command = Some(c);
             }
             if button(ui, true, "\u{21BB}", "Refresh (F5)") {
                 command = Some(NavCommand::Refresh);
             }
+            trailing(ui);
         });
         command
     }

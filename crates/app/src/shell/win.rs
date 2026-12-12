@@ -14,7 +14,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    BHID_SFObject, IShellFolder, IShellItem, SHCreateItemFromParsingName,
+    BHID_SFObject, IShellFolder, IShellItem, SHCreateItemFromParsingName, SHGetDesktopFolder,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetCursorPos, PostMessageW, WM_LBUTTONUP, WM_MOUSEMOVE,
@@ -67,7 +67,15 @@ impl Drop for Pidls {
 }
 
 /// The folder as a shell folder.
+///
+/// An empty path is the desktop, the root of the shell's namespace: its
+/// children include every full path, for items from different folders
+/// (search results).
 pub(super) fn shell_folder(path: &std::path::Path) -> io::Result<IShellFolder> {
+    if path.as_os_str().is_empty() {
+        // SAFETY: no arguments; returns an owned interface.
+        return Ok(unsafe { SHGetDesktopFolder() }?);
+    }
     let path = wide(shell_path(path).as_os_str());
     // SAFETY: a NUL-terminated path that outlives the call.
     let item: IShellItem = unsafe { SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None) }?;

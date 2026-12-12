@@ -45,6 +45,21 @@ impl Query {
         self.words.is_empty() && self.patterns.is_empty()
     }
 
+    /// Ranks one WTF-8 name at `depth` folders below the volume root the way
+    /// [`search`] ranks index hits (lower is better), or `None` if it does not
+    /// match. For searching without the index (walking a folder).
+    pub fn rank_name(&self, name: &[u8], depth: usize) -> Option<u64> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut folded = Vec::with_capacity(name.len());
+        fold_wtf8(name, &mut folded);
+        let class = self.rank(&folded)? as u64;
+        let depth = depth.min(0xFFF) as u64;
+        let name_len = name.len().min(0xFFFF) as u64;
+        Some(class << 62 | depth << 48 | name_len << 32)
+    }
+
     /// Whether a case-folded name matches, and how well (lower is better).
     fn rank(&self, folded: &[u8]) -> Option<Class> {
         if self.patterns.iter().any(|p| !wildcard(p, folded)) {
@@ -291,6 +306,17 @@ mod tests {
     use crate::store::{Builder, JournalPos};
 
     const DIR: u32 = 0x10;
+
+    #[test]
+    fn single_names_rank_like_index_hits() {
+        let q = Query::parse("note");
+        assert!(q.rank_name(b"Note", 1) < q.rank_name(b"notes.txt", 1));
+        assert!(q.rank_name(b"notes.txt", 1) < q.rank_name(b"notes.txt", 2));
+        assert!(q.rank_name(b"my-note", 0) < q.rank_name(b"keynote", 0));
+        assert_eq!(q.rank_name(b"other", 0), None);
+        assert_eq!(Query::parse("  ").rank_name(b"x", 0), None);
+        assert!(Query::parse("*.RS").rank_name(b"main.rs", 3).is_some());
+    }
 
     #[test]
     fn wildcards_match_whole_names() {

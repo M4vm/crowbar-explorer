@@ -29,6 +29,17 @@ pub fn push_folded_utf16(out: &mut Vec<u8>, units: impl IntoIterator<Item = u16>
     }
 }
 
+/// Appends the case-folded form of a WTF-8 name to `out`: ASCII names (most
+/// of them) by a byte-wise lowercase, others through UTF-16 like
+/// [`push_folded_utf16`].
+pub fn fold_wtf8(name: &[u8], out: &mut Vec<u8>) {
+    if name.is_ascii() {
+        out.extend(name.iter().map(u8::to_ascii_lowercase));
+    } else {
+        push_folded_utf16(out, to_utf16(name));
+    }
+}
+
 /// Case-folds a query the same way names are folded, character by character.
 /// (`str::to_lowercase` differs: it turns a final Σ into ς.)
 pub fn fold_str(s: &str) -> String {
@@ -152,5 +163,15 @@ mod tests {
         let mut folded = Vec::new();
         push_folded_utf16(&mut folded, [b'A' as u16, 0xDC00]);
         assert_eq!(folded, [b'a', 0xED, 0xB0, 0x80]);
+        // From WTF-8: the ASCII fast path and the general path agree.
+        for name in ["Mixed.Case.TXT", "ÄBC Σ.TXT"] {
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            fold_wtf8(name.as_bytes(), &mut a);
+            push_folded_utf16(&mut b, name.encode_utf16());
+            assert_eq!(a, b);
+        }
+        let mut lone = Vec::new();
+        fold_wtf8(&[b'X', 0xED, 0xB0, 0x80], &mut lone);
+        assert_eq!(lone, [b'x', 0xED, 0xB0, 0x80]);
     }
 }

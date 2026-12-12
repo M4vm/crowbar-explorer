@@ -794,6 +794,8 @@ name = "crowbar-index"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
+ "memchr",
+ "rayon",
  "rkyv",
  "windows 0.101.0",
 ]

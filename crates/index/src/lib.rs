@@ -6,9 +6,9 @@
 //! the folders takes minutes. It needs administrator rights: opening a volume
 //! handle does. The elevated helper (a later step) runs it.
 //!
-//! The records go into a [`VolumeIndex`]: names in one contiguous buffer, a
-//! case-folded copy for matching, and parents as slot numbers, so a full path is
-//! built only when one is shown.
+//! The records go into a [`VolumeIndex`]: names in one contiguous buffer and
+//! parents as slot numbers, so a full path is built only when one is shown.
+//! [`search`] matches names in parallel, case-folding them as it goes.
 //!
 //! [`follow`] keeps an index current from the volume's change journal;
 //! [`save`] and [`load`] keep it across restarts, so only the changes since
@@ -23,6 +23,7 @@ mod journal;
 mod mft;
 mod persist;
 mod record;
+mod search;
 mod store;
 mod volumes;
 #[cfg(windows)]
@@ -33,9 +34,10 @@ pub use journal::{apply_journal_buffer, follow, FollowEvent, Follower, Shared};
 pub use mft::{read_volume, DEFAULT_BUFFER};
 pub use persist::{index_file, load, save};
 pub use record::{enum_buffer, Records, UsnRecord};
+pub use search::{search, Hit, Hits, Query};
 pub use store::{Builder, Change, JournalPos, Slot, VolumeIndex, ROOT_RECORD};
 pub use volumes::fixed_ntfs_volumes;
-pub use wtf8::{fold_str, push_folded_utf16, push_utf16, to_utf16};
+pub use wtf8::{fold_str, fold_wtf8, push_folded_utf16, push_utf16, to_utf16};
 
 /// The file reference number of `path` (MFT record and sequence number), the
 /// key [`VolumeIndex::slot_of`] takes. Reads metadata only: a cloud-only file

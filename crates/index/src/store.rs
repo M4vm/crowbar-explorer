@@ -50,7 +50,6 @@ struct Node {
     parent: Slot,
     attributes: u32,
     name: Span,
-    folded: Span,
 }
 
 /// Where the volume's change journal stood when the index was read: changes
@@ -83,8 +82,6 @@ pub struct VolumeIndex {
     by_record: Vec<Slot>,
     /// Names as WTF-8, back to back.
     names: Vec<u8>,
-    /// The same names case-folded, for matching.
-    folded: Vec<u8>,
     root_slot: Slot,
     journal: JournalPos,
     /// Live nodes, the root included.
@@ -100,7 +97,6 @@ impl VolumeIndex {
             nodes: Vec::new(),
             by_record: Vec::new(),
             names: Vec::new(),
-            folded: Vec::new(),
             root_slot: NONE,
             journal: JournalPos::default(),
             live: 0,
@@ -120,6 +116,32 @@ impl VolumeIndex {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// One past the highest slot (dead slots included): the range to scan.
+    pub fn slot_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn root_slot(&self) -> Slot {
+        self.root_slot
+    }
+
+    /// How many folders down from the root `slot` is (a file in the root is
+    /// at depth 1); `usize::MAX` without a path.
+    pub fn depth(&self, slot: Slot) -> usize {
+        let mut depth = 0;
+        let mut at = slot;
+        while at != self.root_slot {
+            match self.node(at) {
+                Some(node) if depth < MAX_DEPTH => {
+                    depth += 1;
+                    at = node.parent;
+                }
+                _ => return usize::MAX,
+            }
+        }
+        depth
     }
 
     /// Every live slot except the root's.
@@ -200,15 +222,10 @@ impl VolumeIndex {
             return Ok(Change::None);
         }
         if !same_name {
-            let (old_name, old_folded) = (node.name, node.folded);
+            let old = node.name.len as usize;
             let name = push_span(&mut self.names, |buf| buf.extend_from_slice(&name))?;
-            let folded = push_span(&mut self.folded, |buf| {
-                wtf8::push_folded_utf16(buf, r.name_units())
-            })?;
-            self.garbage += (old_name.len + old_folded.len) as usize;
-            let node = &mut self.nodes[slot as usize];
-            node.name = name;
-            node.folded = folded;
+            self.garbage += old;
+            self.nodes[slot as usize].name = name;
         }
         let node = &mut self.nodes[slot as usize];
         node.parent = parent;
@@ -236,30 +253,24 @@ impl VolumeIndex {
                 next += 1;
             }
         }
-        let live_bytes = |buf: &[u8]| buf.len().saturating_sub(self.garbage / 2);
         let mut saved = Saved {
             root: self.root.clone(),
             journal_id: self.journal.id,
             next_usn: self.journal.next_usn,
             root_slot: remap.get(self.root_slot as usize).copied().unwrap_or(NONE),
             nodes: Vec::with_capacity(next as usize),
-            names: Vec::with_capacity(live_bytes(&self.names)),
-            folded: Vec::with_capacity(live_bytes(&self.folded)),
+            names: Vec::with_capacity(self.names.len().saturating_sub(self.garbage)),
         };
         let len16 = |n: u32| u16::try_from(n).map_err(|_| too_big("a name over 64 KB".into()));
         for node in self.nodes.iter().filter(|n| n.frn != 0) {
             saved
                 .names
                 .extend_from_slice(self.bytes(&self.names, node.name));
-            saved
-                .folded
-                .extend_from_slice(self.bytes(&self.folded, node.folded));
             saved.nodes.push(SavedNode {
                 frn: node.frn,
                 parent: remap.get(node.parent as usize).copied().unwrap_or(NONE),
                 attributes: node.attributes,
                 name_len: len16(node.name.len)?,
-                folded_len: len16(node.folded.len)?,
             });
         }
         Ok(saved)
@@ -275,7 +286,7 @@ impl VolumeIndex {
         }
         let mut ix = Self::empty(saved.root);
         ix.nodes.reserve_exact(count);
-        let (mut name_off, mut folded_off) = (0usize, 0usize);
+        let mut name_off = 0usize;
         for (slot, s) in saved.nodes.iter().enumerate() {
             let record = s.frn & RECORD_MASK;
             if s.frn == 0 || record >= MAX_RECORD {
@@ -292,23 +303,19 @@ impl VolumeIndex {
                 return Err(corrupt(format!("record {record} twice")));
             }
             ix.by_record[record] = slot as Slot;
-            let span = |off: &mut usize, len: u16| {
-                let span = Span {
-                    off: *off as u32,
-                    len: u32::from(len),
-                };
-                *off += usize::from(len);
-                span
-            };
             ix.nodes.push(Node {
                 frn: s.frn,
                 parent: s.parent,
                 attributes: s.attributes,
-                name: span(&mut name_off, s.name_len),
-                folded: span(&mut folded_off, s.folded_len),
+                name: Span {
+                    off: u32::try_from(name_off)
+                        .map_err(|_| corrupt("over 4 GB of names".into()))?,
+                    len: u32::from(s.name_len),
+                },
             });
+            name_off += usize::from(s.name_len);
         }
-        if name_off != saved.names.len() || folded_off != saved.folded.len() {
+        if name_off != saved.names.len() {
             return Err(corrupt("name lengths do not add up".into()));
         }
         let root_ok = ix
@@ -319,7 +326,6 @@ impl VolumeIndex {
             return Err(corrupt(format!("root slot {}", saved.root_slot)));
         }
         ix.names = saved.names;
-        ix.folded = saved.folded;
         ix.root_slot = saved.root_slot;
         ix.journal = JournalPos {
             id: saved.journal_id,
@@ -333,7 +339,6 @@ impl VolumeIndex {
     fn insert<I>(&mut self, frn: u64, parent: Slot, attributes: u32, name: I) -> io::Result<Slot>
     where
         I: IntoIterator<Item = u16>,
-        I::IntoIter: Clone,
     {
         let record = frn & RECORD_MASK;
         if record >= MAX_RECORD {
@@ -343,9 +348,7 @@ impl VolumeIndex {
             .ok()
             .filter(|&s| s != NONE)
             .ok_or_else(|| too_big("more than 4 billion records".into()))?;
-        let units = name.into_iter();
-        let name = push_span(&mut self.names, |buf| wtf8::push_utf16(buf, units.clone()))?;
-        let folded = push_span(&mut self.folded, |buf| wtf8::push_folded_utf16(buf, units))?;
+        let name = push_span(&mut self.names, |buf| wtf8::push_utf16(buf, name))?;
         let record = record as usize;
         if self.by_record.len() <= record {
             self.by_record.resize(record + 1, NONE);
@@ -355,7 +358,6 @@ impl VolumeIndex {
             parent,
             attributes,
             name,
-            folded,
         });
         self.by_record[record] = slot;
         self.live += 1;
@@ -369,7 +371,7 @@ impl VolumeIndex {
         };
         let record = (node.frn & RECORD_MASK) as usize;
         node.frn = 0;
-        self.garbage += (node.name.len + node.folded.len) as usize;
+        self.garbage += node.name.len as usize;
         self.live -= 1;
         if self.by_record.get(record) == Some(&slot) {
             self.by_record[record] = NONE;
@@ -381,9 +383,11 @@ impl VolumeIndex {
         self.node(slot).map(|n| self.bytes(&self.names, n.name))
     }
 
-    /// The case-folded name, for matching against [`crate::fold_str`].
-    pub fn folded(&self, slot: Slot) -> Option<&[u8]> {
-        self.node(slot).map(|n| self.bytes(&self.folded, n.folded))
+    /// The case-folded name, as search matches it (see [`crate::fold_wtf8`]).
+    pub fn folded(&self, slot: Slot) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        wtf8::fold_wtf8(self.name(slot)?, &mut out);
+        Some(out)
     }
 
     pub fn attributes(&self, slot: Slot) -> Option<u32> {
@@ -446,9 +450,8 @@ impl VolumeIndex {
         self.memory().iter().map(|(_, bytes)| bytes).sum()
     }
 
-    /// [`Self::memory_bytes`] by part: nodes, the record-number table, names
-    /// and folded names.
-    pub fn memory(&self) -> [(&'static str, usize); 4] {
+    /// [`Self::memory_bytes`] by part: nodes, the record-number table, names.
+    pub fn memory(&self) -> [(&'static str, usize); 3] {
         [
             ("nodes", self.nodes.capacity() * size_of::<Node>()),
             (
@@ -456,7 +459,6 @@ impl VolumeIndex {
                 self.by_record.capacity() * size_of::<Slot>(),
             ),
             ("names", self.names.capacity()),
-            ("folded names", self.folded.capacity()),
         ]
     }
 
@@ -493,7 +495,6 @@ impl Builder {
     pub fn add<I>(&mut self, frn: u64, parent: u64, attributes: u32, name: I) -> io::Result<()>
     where
         I: IntoIterator<Item = u16>,
-        I::IntoIter: Clone,
     {
         let record = frn & RECORD_MASK;
         if record < FIRST_USER_RECORD && record != ROOT_RECORD {
@@ -532,7 +533,6 @@ impl Builder {
         self.index.journal = journal;
         self.index.nodes.shrink_to_fit();
         self.index.names.shrink_to_fit();
-        self.index.folded.shrink_to_fit();
         self.index
     }
 }
@@ -594,7 +594,7 @@ mod tests {
             path(&ix, notes).as_deref(),
             Some(r"C:\Users\Docs\Notes.TXT")
         );
-        assert_eq!(ix.folded(notes), Some(&b"notes.txt"[..]));
+        assert_eq!(ix.folded(notes), Some(b"notes.txt".to_vec()));
         assert!(!ix.is_dir(notes));
         assert!(ix.is_dir(slot_named(&ix, "Docs")));
         assert_eq!(
@@ -750,7 +750,7 @@ mod tests {
         assert_eq!(ix.slot_of(frn(40, 1)), None);
         assert_eq!(ix.len(), 2);
         assert!(ix.slots().all(|s| ix.name(s) != Some(&b"a.txt"[..])));
-        assert_eq!(ix.garbage_bytes(), 10);
+        assert_eq!(ix.garbage_bytes(), 5, "the name \"a.txt\"");
     }
 
     #[test]
@@ -781,7 +781,7 @@ mod tests {
         );
         let a = ix.slot_of(frn(40, 1)).unwrap();
         assert_eq!(path(&ix, a).as_deref(), Some(r"C:\Users\Docs\B.TXT"));
-        assert_eq!(ix.folded(a), Some(&b"b.txt"[..]));
+        assert_eq!(ix.folded(a), Some(b"b.txt".to_vec()));
         // Move Docs up to the root: its child follows without a record of its own.
         apply(
             &mut ix,
@@ -899,6 +899,6 @@ mod tests {
         let mut b = Builder::new(r"C:\");
         add(&mut b, frn(16, 1), frn(5, 5), 0, "abc");
         let ix = b.finish(JournalPos::default());
-        assert!(ix.memory_bytes() >= 2 * size_of::<Node>() + 17 * 4 + 6);
+        assert!(ix.memory_bytes() >= 2 * size_of::<Node>() + 17 * 4 + 3);
     }
 }

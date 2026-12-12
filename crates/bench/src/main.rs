@@ -11,6 +11,8 @@
 //!                                               to the change being in the index (admin)
 //!   crowbar-bench --save <folder> [--runs N]    save and load the drive's index in <folder>,
 //!                                               then load + catch up after 1,000 new files (admin)
+//!   crowbar-bench --search <folder> [--runs N]  search the folder's drive, everywhere and
+//!                                               below <folder> (admin)
 //!   crowbar-bench --make-fixture <folder> <N>   create N empty files to test with
 //!
 //! Reports time to first batch (what the user feels) and total time, per backend.
@@ -53,6 +55,12 @@ fn main() -> ExitCode {
             }
             None => Err(usage()),
         },
+        Some("--search") => match args.get(1) {
+            Some(folder) => {
+                parse_runs(&args[2..], 5).and_then(|runs| search(Path::new(folder), runs))
+            }
+            None => Err(usage()),
+        },
         Some("--watch") => match args.get(1) {
             Some(folder) => {
                 parse_runs(&args[2..], 21).and_then(|runs| watch(Path::new(folder), runs))
@@ -78,6 +86,7 @@ fn usage() -> String {
      crowbar-bench --watch <folder> [--runs N]\n  crowbar-bench --index [drive] [--runs N]\n  \
      crowbar-bench --journal <folder> [--runs N]\n  \
      crowbar-bench --save <folder> [--runs N]\n  \
+     crowbar-bench --search <folder> [--runs N]\n  \
      crowbar-bench --make-fixture <folder> <count>"
         .into()
 }
@@ -530,6 +539,70 @@ fn drive_of(dir: &Path) -> Result<(PathBuf, String), String> {
         }
         _ => Err(format!("not on a drive letter: {}", abs.display())),
     }
+}
+
+/// What `--search` types: growing prefixes, a whole word, a pattern, two words.
+const SEARCHES: [&str; 8] = [
+    "e", "ex", "exp", "explorer", "notepad", "*.dll", "win 32", "zzqx",
+];
+/// Results kept per search, as the app will ask for.
+const SEARCH_LIMIT: usize = 10_000;
+
+/// Reads the drive holding `dir`, then times each of `SEARCHES` over the whole
+/// drive and below `dir`.
+fn search(dir: &Path, runs: usize) -> Result<(), String> {
+    use crowbar_index::{file_reference, search, Query};
+    use std::sync::atomic::AtomicBool;
+    if !dir.is_dir() {
+        return Err(format!("not a folder: {}", dir.display()));
+    }
+    let (abs, root) = drive_of(dir)?;
+    let ix = crowbar_index::read_volume(&root, crowbar_index::DEFAULT_BUFFER)
+        .map_err(|e| format!("{root}: {e}"))?;
+    let scope = file_reference(&abs)
+        .ok()
+        .and_then(|frn| ix.slot_of(frn))
+        .ok_or_else(|| format!("{} is not in the index", abs.display()))?;
+    let threads = rayon::current_num_threads();
+    println!(
+        "drive {root}: {} records   scope: {}   threads: {threads}   runs: {runs}, limit {SEARCH_LIMIT}\n",
+        ix.len(),
+        abs.display()
+    );
+    println!(
+        "{:<10} {:>14} {:>10}   {:>14} {:>10}",
+        "query", "drive matches", "time", "below matches", "time"
+    );
+    let never = AtomicBool::new(false);
+    let time = |scope: &dyn Fn() -> Option<usize>| -> Result<(usize, f64), String> {
+        let mut times = Vec::with_capacity(runs);
+        let mut total = 0;
+        for _ in 0..runs {
+            let t = Instant::now();
+            total = scope().ok_or("cancelled")?;
+            times.push(t.elapsed());
+        }
+        Ok((total, median(times).as_secs_f64() * 1e3))
+    };
+    for text in SEARCHES {
+        let q = Query::parse(text);
+        let (ix, q, never) = (&ix, &q, &never);
+        let run = |scope| move || search(ix, q, scope, SEARCH_LIMIT, never).map(|h| h.total);
+        let (all, all_ms) = time(&run(None))?;
+        let (below, below_ms) = time(&run(Some(scope)))?;
+        println!("{text:<10} {all:>14} {all_ms:>7.1} ms   {below:>14} {below_ms:>7.1} ms");
+    }
+    println!("\n(left: whole drive; right: below the scope folder; medians)");
+    let q = Query::parse("explorer");
+    if let Some(hits) = search(&ix, &q, None, 5, &never) {
+        println!("\ntop 5 for \"explorer\":");
+        for hit in hits.hits {
+            if let Some(path) = ix.path(hit.slot) {
+                println!("  {}", path.display());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Files `--save` creates after saving, to time a restart's catch-up.

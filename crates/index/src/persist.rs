@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 
 const MAGIC: [u8; 8] = *b"CRWBIDX\0";
 /// Bump when [`Saved`] changes: an old file is then rebuilt, not misread.
-const VERSION: u32 = 1;
+/// 2: no folded names (folded while searching instead).
+const VERSION: u32 = 2;
 /// Magic, version, 4 bytes reserved. A multiple of 16 keeps the archive aligned.
 const HEADER: usize = 16;
 
@@ -32,7 +33,6 @@ pub(crate) struct Saved {
     pub root_slot: u32,
     pub nodes: Vec<SavedNode>,
     pub names: Vec<u8>,
-    pub folded: Vec<u8>,
 }
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, Copy)]
@@ -42,7 +42,6 @@ pub(crate) struct SavedNode {
     pub parent: u32,
     pub attributes: u32,
     pub name_len: u16,
-    pub folded_len: u16,
 }
 
 /// Where the index of the volume at `root` (`C:\`) is kept in `dir`.
@@ -158,12 +157,7 @@ mod tests {
                     .into_iter()
                     .find(|&f| ix.slot_of(f) == Some(s))
                     .unwrap();
-                (
-                    frn,
-                    path,
-                    ix.folded(s).unwrap().to_vec(),
-                    ix.attributes(s).unwrap(),
-                )
+                (frn, path, ix.folded(s).unwrap(), ix.attributes(s).unwrap())
             })
             .collect();
         v.sort();

@@ -27,6 +27,11 @@ pub struct TableOutput {
     pub activated: Option<usize>,
     /// A row was right-clicked: its display row.
     pub menu_on: Option<usize>,
+    /// A drag started on a row with the left button: its display row.
+    pub drag_from: Option<usize>,
+    /// The folder rows drawn this frame (flat index, window points), where
+    /// a drop goes into that folder.
+    pub folder_rows: Vec<(usize, Rect)>,
     /// Where the focused row was drawn (window points), for a keyboard menu.
     pub focus_rect: Option<Rect>,
     /// How many rows fit in the visible area (for PgUp/PgDn).
@@ -44,6 +49,8 @@ pub struct Marks<'a> {
     pub cut: Option<&'a Selection>,
     /// The row whose name is being edited.
     pub rename: Option<&'a mut Rename>,
+    /// The folder row a drag would drop into, highlighted.
+    pub drop_on: Option<usize>,
 }
 
 /// The body's scroll position, as drawn.
@@ -98,6 +105,7 @@ pub fn show(
     let row_height = ui.text_style_height(&egui::TextStyle::Body) + 8.0;
     let icon_color = ui.visuals().widgets.inactive.fg_stroke.color;
     let key = folder.sort_key();
+    let drop_on = marks.drop_on;
     let mut out = TableOutput::default();
     // The modifiers held at the click itself, not at the end of the frame: a
     // quick Shift-click can press and release Shift within one frame.
@@ -156,8 +164,9 @@ pub fn show(
         // every focusable widget's Id in a cache that only arrow-key focus
         // moves prune, so focusable cells grew it by 4 entries per row ever
         // drawn (memory, and a multi-ms frame at each rehash). Keyboard
-        // selection is ours (`selection_keys`), not egui focus.
-        .sense(Sense::CLICK)
+        // selection is ours (`selection_keys`), not egui focus. Drags start
+        // a drag and drop of the selection.
+        .sense(Sense::CLICK | Sense::DRAG)
         .cell_layout(Layout::left_to_right(Align::Center))
         .column(Column::initial(380.0).at_least(140.0).clip(true))
         .column(Column::initial(150.0).at_least(80.0).clip(true))
@@ -177,7 +186,7 @@ pub fn show(
                 let Some((flat, entry)) = folder.row(index) else {
                     return;
                 };
-                row.set_selected(selection.contains(flat));
+                row.set_selected(selection.contains(flat) || drop_on == Some(flat));
                 let mut renaming = marks.rename.as_deref_mut().filter(|r| r.flat == flat);
                 let dimmed = entry.hidden || marks.cut.is_some_and(|cut| cut.contains(flat));
                 let edges = |ui: &Ui, first: bool, last: bool| {
@@ -234,6 +243,12 @@ pub fn show(
                 }
                 if response.secondary_clicked() && renaming.is_none() {
                     out.menu_on = Some(index);
+                }
+                if response.drag_started_by(egui::PointerButton::Primary) && renaming.is_none() {
+                    out.drag_from = Some(index);
+                }
+                if entry.is_dir && rect.is_finite() {
+                    out.folder_rows.push((flat, rect));
                 }
                 if focus == Some(flat) && rect.is_finite() {
                     out.focus_rect = Some(rect);

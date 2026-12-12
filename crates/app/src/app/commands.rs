@@ -10,6 +10,7 @@ use super::CrowbarApp;
 use crate::selection::{find_flat, Mods, Rows, Selection};
 use crate::shell::clipboard::{self, Effect, Files};
 use crate::shell::context_menu::{self, Choice, Request, Target};
+use crate::shell::dragdrop::{self, same_path, Zone, ZoneRow};
 use crate::ui::address::NavCommand;
 use crate::ui::rename::{validate, Rename, RenameEnd};
 use crate::ui::table::Scroll;
@@ -49,6 +50,12 @@ pub(super) struct MenuAsk {
     extended: bool,
     /// Frames to wait first: a click is handled after the table is drawn,
     /// so only the next frame shows the new selection.
+    wait: u8,
+}
+
+/// A drag of the selection out of the window, started next frame (like
+/// `MenuAsk`, once the selection it drags is on screen).
+pub(super) struct DragAsk {
     wait: u8,
 }
 
@@ -225,6 +232,91 @@ impl CrowbarApp {
             }
             Err(e) => self.message = Some(format!("Cannot show the menu: {e}")),
         }
+    }
+
+    /// A drag started on a row: an unselected row becomes the selection,
+    /// then the selection is dragged.
+    pub(super) fn row_drag(&mut self, ctx: &egui::Context, row: usize) {
+        let flat = self.folder.flat(row);
+        if !self.selection.contains(flat) {
+            self.selection.move_to(&self.folder, row, Mods::default());
+            self.type_ahead.reset();
+        }
+        self.drag = Some(DragAsk { wait: 1 });
+        ctx.request_repaint();
+    }
+
+    /// Runs an asked-for drag (from `logic`). The drop target does the work.
+    pub(super) fn drag_out(&mut self, ctx: &egui::Context) {
+        let Some(mut ask) = self.drag.take() else {
+            return;
+        };
+        if ask.wait > 0 {
+            ask.wait -= 1;
+            self.drag = Some(ask);
+            ctx.request_repaint();
+            return;
+        }
+        // Let go already (a quick flick): nothing to drag.
+        if !dragdrop::left_button_down() {
+            return;
+        }
+        let names: Vec<OsString> = self
+            .selection
+            .flats()
+            .filter_map(|flat| self.folder.get(flat))
+            .map(|entry| entry.name.clone())
+            .collect();
+        if names.is_empty() {
+            return;
+        }
+        // The drag runs inside this frame, like a menu.
+        self.times.skip_frame();
+        self.message = None;
+        if let Err(e) = dragdrop::drag_out(self.hwnd, self.folder.path(), &names) {
+            self.message = Some(format!("Cannot drag: {e}"));
+        }
+        // The drag took the button's release: egui still thinks it is down.
+        self.release_left = true;
+        ctx.request_repaint();
+    }
+
+    /// Carries out drops onto the window (sent by the drop target).
+    pub(super) fn poll_drops(&mut self) {
+        while let Ok(dropped) = self.drops.try_recv() {
+            let here = same_path(&dropped.into, self.folder.path());
+            let id = self.submit(dropped.op);
+            if here {
+                self.want_select(id, false);
+            }
+        }
+    }
+
+    /// Tells the drop target where things are, as drawn this frame.
+    pub(super) fn update_zone(&self, scale: f32, folder_rows: &[(usize, egui::Rect)]) {
+        let Ok(mut zone) = self.zone.lock() else {
+            return;
+        };
+        let zone: &mut Zone = &mut zone;
+        if zone.folder != self.folder.path() {
+            zone.folder = self.folder.path().to_path_buf();
+        }
+        zone.scale = scale;
+        zone.rows.clear();
+        for &(flat, rect) in folder_rows {
+            if let Some(entry) = self.folder.get(flat) {
+                zone.rows.push(ZoneRow {
+                    flat,
+                    rect,
+                    path: self.folder.path().join(&entry.name),
+                });
+            }
+        }
+    }
+
+    /// The folder row a drag over the window would drop into.
+    pub(super) fn drop_on(&self) -> Option<usize> {
+        self.zone.lock().ok().and_then(|zone| zone.hover)
     }
 
     /// Double-click: a folder opens in place, a file with its program.
@@ -531,6 +623,7 @@ impl CrowbarApp {
     /// Navigating away: what belonged to the old folder goes.
     pub(super) fn reset_commands(&mut self) {
         self.menu = None;
+        self.drag = None;
         self.rename = None;
         self.cut = None;
         self.want = None;
@@ -577,17 +670,6 @@ fn paste_op(files: Files, dest: &Path) -> Option<Op> {
             (!sources.is_empty()).then_some(Op::Move { sources, dest })
         }
     }
-}
-
-/// Path equality as Windows sees it: without a `\\?\` prefix, ignoring ASCII
-/// case. String-only, no disk access.
-fn same_path(a: &Path, b: &Path) -> bool {
-    let plain = |p: &Path| {
-        #[cfg(windows)]
-        let p = crowbar_fs_engine::shell_path(p);
-        PathBuf::from(p.as_os_str().to_ascii_lowercase())
-    };
-    plain(a) == plain(b)
 }
 
 /// egui's own clipboard shortcuts are off (they turn Shift+Del into Cut and

@@ -102,7 +102,9 @@ pub fn client_to_screen(_owner: isize, x: i32, y: i32) -> (i32, i32) {
 }
 
 #[cfg(windows)]
-pub use imp::{client_to_screen, cursor_pos, show, warm_up};
+pub use crate::shell::win::{client_to_screen, cursor_pos};
+#[cfg(windows)]
+pub use imp::{show, warm_up};
 
 /// Builds and drops a menu for `names` in `folder`, and for its background,
 /// on a background thread, so the shell extensions' DLLs are loaded before
@@ -113,33 +115,24 @@ pub fn warm_up(_folder: std::path::PathBuf, _names: Vec<OsString>) {}
 #[cfg(windows)]
 mod imp {
     use super::{our_choice, Choice, Outcome, Request, Target};
+    use crate::shell::win::{after_modal_loop, child_ids, hwnd, shell_folder, wide, Com};
     use crowbar_fs_engine::shell_path;
-    use std::ffi::OsStr;
     use std::io;
-    use std::os::windows::ffi::OsStrExt;
     use std::time::Instant;
     use windows::core::{Interface, PCSTR, PCWSTR, PSTR};
-    use windows::Win32::Foundation::{
-        ERROR_CANCELLED, HWND, LPARAM, LRESULT, POINT, RPC_E_CHANGED_MODE, WPARAM,
-    };
-    use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
-    use windows::Win32::System::Com::{
-        CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
-        COINIT_DISABLE_OLE1DDE,
-    };
+    use windows::Win32::Foundation::{ERROR_CANCELLED, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
-        BHID_SFObject, DefSubclassProc, IContextMenu, IContextMenu2, IContextMenu3, IShellFolder,
-        IShellItem, RemoveWindowSubclass, SHCreateItemFromParsingName, SetWindowSubclass,
-        CMF_CANRENAME, CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_CONTROL_DOWN, CMIC_MASK_PTINVOKE,
-        CMIC_MASK_SHIFT_DOWN, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, GCS_VERBW,
-        SEE_MASK_UNICODE,
+        DefSubclassProc, IContextMenu, IContextMenu2, IContextMenu3, RemoveWindowSubclass,
+        SetWindowSubclass, CMF_CANRENAME, CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_CONTROL_DOWN,
+        CMIC_MASK_PTINVOKE, CMIC_MASK_SHIFT_DOWN, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX,
+        GCS_VERBW, SEE_MASK_UNICODE,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, DestroyMenu, GetClientRect, GetCursorPos, PostMessageW,
-        TrackPopupMenuEx, HMENU, MF_GRAYED, MF_SEPARATOR, MF_STRING, SW_SHOWNORMAL, TPM_RETURNCMD,
-        TPM_RIGHTBUTTON, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_MOUSEMOVE,
+        AppendMenuW, CreatePopupMenu, DestroyMenu, TrackPopupMenuEx, HMENU, MF_GRAYED,
+        MF_SEPARATOR, MF_STRING, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DRAWITEM,
+        WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
     };
 
     /// Command ids the shell may use: `FIRST..=LAST`. 0 means "no choice".
@@ -150,53 +143,6 @@ mod imp {
     const ID_PASTE: u32 = 0x8002;
     /// Our subclass id while the menu is open.
     const SUBCLASS_ID: usize = 0x00C0_FFEE;
-
-    fn wide(s: &OsStr) -> Vec<u16> {
-        s.encode_wide().chain(Some(0)).collect()
-    }
-
-    fn hwnd(owner: isize) -> HWND {
-        HWND(owner as *mut _)
-    }
-
-    /// COM on this thread for as long as it lives. winit has normally
-    /// initialized OLE here already; then this only adds a reference.
-    struct Com(bool);
-
-    impl Com {
-        fn init() -> io::Result<Self> {
-            // SAFETY: no pointers; balanced in Drop when it succeeded.
-            let hr =
-                unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-            if hr == RPC_E_CHANGED_MODE {
-                // A multithreaded apartment: menus still work, nothing to undo.
-                return Ok(Self(false));
-            }
-            hr.ok()?;
-            Ok(Self(true))
-        }
-    }
-
-    impl Drop for Com {
-        fn drop(&mut self) {
-            if self.0 {
-                // SAFETY: balances the successful CoInitializeEx above.
-                unsafe { CoUninitialize() };
-            }
-        }
-    }
-
-    /// Child item ids, freed on drop.
-    struct Pidls(Vec<*mut ITEMIDLIST>);
-
-    impl Drop for Pidls {
-        fn drop(&mut self) {
-            for &pidl in &self.0 {
-                // SAFETY: each was allocated by ParseDisplayName for us.
-                unsafe { CoTaskMemFree(Some(pidl as *const _)) };
-            }
-        }
-    }
 
     /// The menu handle, destroyed on drop.
     struct Popup(HMENU);
@@ -285,39 +231,6 @@ mod imp {
         }
         // SAFETY: passes everything else on to the window's own procedure.
         unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
-    }
-
-    /// The folder as a shell folder.
-    fn shell_folder(path: &std::path::Path) -> io::Result<IShellFolder> {
-        let path = wide(shell_path(path).as_os_str());
-        // SAFETY: a NUL-terminated path that outlives the call.
-        let item: IShellItem = unsafe { SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None) }?;
-        // SAFETY: a plain COM call on a live item.
-        Ok(unsafe { item.BindToHandler(None, &BHID_SFObject) }?)
-    }
-
-    /// Item ids for `names` in `folder`. Names that no longer exist are left out.
-    fn child_ids(folder: &IShellFolder, owner: HWND, names: &[std::ffi::OsString]) -> Pidls {
-        let mut pidls = Pidls(Vec::with_capacity(names.len()));
-        for name in names {
-            let name = wide(name);
-            let mut pidl = std::ptr::null_mut();
-            // SAFETY: a NUL-terminated name; on success `pidl` is ours to free.
-            let parsed = unsafe {
-                folder.ParseDisplayName(
-                    owner,
-                    None,
-                    PCWSTR(name.as_ptr()),
-                    None,
-                    &mut pidl,
-                    std::ptr::null_mut(),
-                )
-            };
-            if parsed.is_ok() && !pidl.is_null() {
-                pidls.0.push(pidl);
-            }
-        }
-        pidls
     }
 
     /// The canonical verb of command `offset` ("rename", "properties"...), if
@@ -491,7 +404,7 @@ mod imp {
             }
             .0
         };
-        tell_window_where_the_pointer_is(owner);
+        after_modal_loop(owner, false);
         let choice = match u32::try_from(picked) {
             Ok(id) if (FIRST..=LAST).contains(&id) => {
                 let offset = id - FIRST;
@@ -509,54 +422,6 @@ mod imp {
             _ => Choice::Nothing,
         };
         Ok(Outcome { choice, build })
-    }
-
-    /// While the menu is open the window hears that the pointer left it, and
-    /// egui then ignores clicks until the mouse moves. A mouse-move message
-    /// with where the pointer is now (if over the window) puts that right, so
-    /// a click without moving first still works.
-    fn tell_window_where_the_pointer_is(owner: HWND) {
-        let (x, y) = cursor_pos();
-        let mut p = POINT { x, y };
-        let mut client = windows::Win32::Foundation::RECT::default();
-        // SAFETY: each call writes one struct of ours; a bad window fails.
-        let inside = unsafe {
-            ScreenToClient(owner, &mut p).as_bool() && GetClientRect(owner, &mut client).is_ok()
-        } && (0..client.right).contains(&p.x)
-            && (0..client.bottom).contains(&p.y);
-        if !inside {
-            return;
-        }
-        // winit drops a move to the position it already has, so move one
-        // pixel aside first, then back.
-        let aside = if p.x > 0 { p.x - 1 } else { p.x + 1 };
-        for x in [aside, p.x] {
-            // Client coordinates as WM_MOUSEMOVE packs them: x low, y high.
-            let packed = (x & 0xFFFF) as u32 | ((p.y & 0xFFFF) as u32) << 16;
-            // SAFETY: posts a plain message to our own window.
-            let _ = unsafe {
-                PostMessageW(
-                    Some(owner),
-                    WM_MOUSEMOVE,
-                    WPARAM(0),
-                    LPARAM(packed as isize),
-                )
-            };
-        }
-    }
-
-    pub fn cursor_pos() -> (i32, i32) {
-        let mut p = POINT::default();
-        // SAFETY: writes one POINT.
-        let _ = unsafe { GetCursorPos(&mut p) };
-        (p.x, p.y)
-    }
-
-    pub fn client_to_screen(owner: isize, x: i32, y: i32) -> (i32, i32) {
-        let mut p = POINT { x, y };
-        // SAFETY: writes one POINT; a bad window leaves it unchanged.
-        let _ = unsafe { ClientToScreen(hwnd(owner), &mut p) };
-        (p.x, p.y)
     }
 }
 

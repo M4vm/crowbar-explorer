@@ -89,6 +89,15 @@ pub struct CrowbarApp {
     /// points), where a keyboard-opened menu appears.
     focus_rect: Option<egui::Rect>,
     list_origin: Option<egui::Pos2>,
+    /// A drag out of the window to start next frame.
+    drag: Option<commands::DragAsk>,
+    /// A drag just ended: egui must hear the left button's release it took.
+    release_left: bool,
+    /// What the drop target sees of the window, and the drops it sends.
+    zone: Arc<std::sync::Mutex<crate::shell::dragdrop::Zone>>,
+    drops: crossbeam_channel::Receiver<crate::shell::dragdrop::Dropped>,
+    /// Our drop target on the window; revoked when the app goes.
+    _drop_target: Option<crate::shell::dragdrop::Registration>,
 }
 
 impl CrowbarApp {
@@ -108,6 +117,19 @@ impl CrowbarApp {
         let hwnd = window_handle(cc);
         crate::window_icon::use_exe_icon(hwnd);
         let ops = commands::spawn_ops(&cc.egui_ctx, hwnd)?;
+        let zone = Arc::new(std::sync::Mutex::new(
+            crate::shell::dragdrop::Zone::default(),
+        ));
+        let (drop_sender, drops) = crossbeam_channel::unbounded();
+        let (drop_target, message) = match crate::shell::dragdrop::register(
+            hwnd,
+            Arc::clone(&zone),
+            drop_sender,
+            cc.egui_ctx.clone(),
+        ) {
+            Ok(registration) => (Some(registration), None),
+            Err(e) => (None, Some(format!("Dropping files here is off: {e}"))),
+        };
         Ok(Self {
             lister,
             folder,
@@ -135,12 +157,17 @@ impl CrowbarApp {
             cut: None,
             want: None,
             paste_move: None,
-            message: None,
+            message,
             menu: None,
             menu_build: None,
             menu_warmed: false,
             focus_rect: None,
             list_origin: None,
+            drag: None,
+            release_left: false,
+            zone,
+            drops,
+            _drop_target: drop_target,
         })
     }
 
@@ -370,6 +397,8 @@ impl eframe::App for CrowbarApp {
             pending.poll();
         }
         self.show_menu(ctx, now);
+        self.drag_out(ctx);
+        self.poll_drops();
         self.warm_up_menu();
         self.poll_watcher(now);
         self.poll_ops(now);
@@ -391,6 +420,17 @@ impl eframe::App for CrowbarApp {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // After a drag out, the release the drag took (where the pointer was
+        // last seen; it is no click, the pointer moved since the press).
+        if std::mem::take(&mut self.release_left) {
+            let pos = ctx.input(|i| i.pointer.latest_pos()).unwrap_or_default();
+            raw_input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
         // Clipboard keys go to a focused text field (address bar, rename).
         if ctx.text_edit_focused() {
             let hwnd = self.hwnd;
@@ -445,9 +485,11 @@ impl eframe::App for CrowbarApp {
                 egui::Sense::CLICK,
             );
             let scroll = std::mem::replace(&mut self.scroll, Scroll::Keep);
+            let drop_on = self.drop_on();
             let marks = Marks {
                 cut: self.cut.as_ref().map(|cut| &cut.items),
                 rename: self.rename.as_mut(),
+                drop_on,
             };
             let (folder, selection) = (&self.folder, &self.selection);
             let out = ui::table::show(ui, folder, selection, scroll, self.viewport, marks);
@@ -469,6 +511,10 @@ impl eframe::App for CrowbarApp {
             self.page_rows = out.page_rows;
             self.viewport = out.viewport;
             self.focus_rect = out.focus_rect;
+            self.update_zone(ctx.pixels_per_point(), &out.folder_rows);
+            if let Some(row) = out.drag_from {
+                self.row_drag(&ctx, row);
+            }
             self.list_origin = Some(ui.max_rect().min);
             if let Some((row, mods)) = out.clicked {
                 self.selection.click(&self.folder, row, mods);

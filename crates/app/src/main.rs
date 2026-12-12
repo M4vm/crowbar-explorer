@@ -87,7 +87,9 @@ fn native_options(args: &Args) -> eframe::NativeOptions {
         } else {
             [1100.0, 720.0]
         })
-        .with_min_inner_size([480.0, 320.0]);
+        .with_min_inner_size([480.0, 320.0])
+        // Our own drop target replaces winit's (shell/dragdrop.rs).
+        .with_drag_and_drop(false);
     if let Some(icon) = window_icon::icon_data() {
         viewport = viewport.with_icon(icon);
     }

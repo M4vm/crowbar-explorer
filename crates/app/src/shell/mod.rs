@@ -1,5 +1,5 @@
 //! Windows shell pieces that must run on the window's own (UI) thread: the
-//! clipboard and the right-click menu now; drag and drop later in Phase 3.
+//! clipboard, the right-click menu, and drag and drop.
 //!
 //! The deliberate exception to "never block the UI thread": these calls are
 //! user-initiated. The clipboard never touches the disk. The menu reads item
@@ -8,3 +8,6 @@
 
 pub mod clipboard;
 pub mod context_menu;
+pub mod dragdrop;
+#[cfg(windows)]
+mod win;

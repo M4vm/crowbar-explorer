@@ -50,6 +50,8 @@ fn hdrop_bytes(paths: &[Vec<u16>]) -> Vec<u8> {
 }
 
 #[cfg(windows)]
+pub(crate) use imp::query_files;
+#[cfg(windows)]
 pub use imp::{clear_if_unchanged, files, has_files, put_files, sequence, text};
 
 #[cfg(not(windows))]
@@ -264,7 +266,7 @@ mod imp {
     }
 
     /// The paths in a `CF_HDROP` block.
-    fn query_files(hdrop: HDROP) -> Vec<PathBuf> {
+    pub(crate) fn query_files(hdrop: HDROP) -> Vec<PathBuf> {
         // SAFETY: `hdrop` is a live CF_HDROP block; index u32::MAX asks for
         // the count, and each call gets a buffer of the length it reported.
         unsafe {

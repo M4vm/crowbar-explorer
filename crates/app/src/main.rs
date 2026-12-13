@@ -112,6 +112,17 @@ fn native_options(args: &Args) -> eframe::NativeOptions {
         setup.instance_descriptor.backends =
             wgpu::Backends::from_env().unwrap_or(wgpu::Backends::DX12);
     }
+    // BC7 textures for thumbnails (docs/BENCHMARKS.md, "Thumbnails"): every
+    // DirectX 12 GPU has them; without them thumbnails are uploaded as RGBA.
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        let base = std::sync::Arc::clone(&setup.device_descriptor);
+        setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+            let mut descriptor = base(adapter);
+            descriptor.required_features |=
+                adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC;
+            descriptor
+        });
+    }
     options
 }
 

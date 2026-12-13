@@ -456,6 +456,30 @@ screenshots) it redid 44 of 56: 9.3 ms per thumbnail, 809/s on 12 threads,
 mean 38.3 dB, worst 32.6 dB. The BC7 encode can run after the thumbnail is on
 screen (it is for the cache), so it does not delay the first picture.
 
+### Disk cache (5c)
+
+**A folder seen before gets its thumbnails at 7,900–9,200 per second (about
+0.12 ms each), and making the cache costs what is on screen 0.5–5%.** BC7 for
+the cache is encoded only when no picture waits to be decoded, so it never
+slows down what is on screen.
+
+`crowbar-bench --thumbs <folder> --runs 3`, 11 workers, 256 px, a new cache
+in a temporary folder; best of 3 (cold runs each start from an empty cache):
+
+| | Fixture, 80 photos | Screenshots, 200 PNG |
+|---|---|---|
+| No cache (`crowbar-thumbs`, same run) | 87.3 images/s | 1,489 images/s |
+| Cold: all answered (on screen) | 86.9 images/s | 1,408 images/s |
+| Cold: answered, BC7-encoded and stored | 86.8 images/s | 622 images/s |
+| **Warm: all from the cache** | **7,921 images/s** (0.126 ms each) | **9,171 images/s** (0.109 ms each) |
+| Cache size | 3.9 MB (49.2 KB each) | 8.3 MB (41.6 KB each) |
+| Index reopened | 0.51 ms | 0.52 ms |
+
+The first version encoded inline, after each answer: screenshots reached the
+screen at 614/s instead of 1,489/s, because each 5 ms encode held up the next
+decode. Encodes now wait in a queue of up to 256 pictures that workers take
+only when idle; past 256 a worker encodes its own (memory stays under 64 MB).
+
 ## Open questions
 
 - **First batch on big real folders.** `std` delivers its first 512 entries 2 ms

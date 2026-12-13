@@ -21,7 +21,7 @@ crates/
   index/      MFT index + USN journal + search, and the pipe protocol to the helper.
   helper/     Elevated Windows service that owns the index; talks to app over a named pipe.
   thumbs/     Thumbnails: WIC decode on worker threads, newest request generation only;
-              BC7 disk cache from 5c, video and shell providers from 5d.
+              BC7 pack-file disk cache; video and shell providers from 5d.
 ```
 
 Data flow: `fs-engine` / `index` / `thumbs` → channels (crossbeam or flume) → `app`.

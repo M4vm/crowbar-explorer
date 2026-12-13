@@ -14,6 +14,7 @@
 
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Longest side of the thumbnails measured.
@@ -311,6 +312,7 @@ pub fn run(folder: &Path, runs: usize, limit: usize) -> Result<(), String> {
         let (pool, answers) = crowbar_thumbs::Thumbnailer::new(
             threads_used,
             crowbar_thumbs::default_decoder(),
+            None,
             || {},
         );
         let t = Instant::now();
@@ -342,6 +344,7 @@ pub fn run(folder: &Path, runs: usize, limit: usize) -> Result<(), String> {
         ms(best),
         files.len()
     );
+    cached_runs(&files, threads_used, runs)?;
 
     // 4. BC7.
     println!("\nBC7 of {THUMB} px thumbnails (per thumbnail; PSNR against the RGBA thumbnail)");
@@ -447,6 +450,102 @@ pub fn run(folder: &Path, runs: usize, limit: usize) -> Result<(), String> {
     }
     println!("\n(warm file cache; medians unless noted)");
     Ok(())
+}
+
+/// The disk cache (5c), in a temporary folder: a cold pass (decode, then BC7
+/// and store after each answer) and warm passes (all from the cache).
+fn cached_runs(files: &[PathBuf], threads: usize, runs: usize) -> Result<(), String> {
+    use crowbar_thumbs::{Cache, Request, Thumbnailer};
+    let dir = std::env::temp_dir().join(format!("crowbar-bench-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let requests: Vec<Request> = files
+        .iter()
+        .map(|f| Request {
+            path: f.clone(),
+            edge: THUMB,
+            size: 0,
+            modified: None,
+            cloud: false,
+        })
+        .collect();
+    // One pass: time until every answer is in, and until the pool has also
+    // finished storing (dropping it waits for the workers). Counts cache hits.
+    let pass = |cache: &Arc<Cache>| -> Result<(Duration, Duration, usize), String> {
+        let (pool, answers) = Thumbnailer::new(
+            threads,
+            crowbar_thumbs::default_decoder(),
+            Some(Arc::clone(cache)),
+            || {},
+        );
+        let t = Instant::now();
+        pool.submit(requests.clone());
+        let mut hits = 0;
+        for _ in 0..requests.len() {
+            let done = answers
+                .recv_timeout(Duration::from_secs(60))
+                .map_err(|_| "crowbar-thumbs: no answer within 60 s".to_string())?;
+            done.result
+                .map_err(|e| format!("{}: {e}", done.request.path.display()))?;
+            hits += usize::from(done.from_cache);
+        }
+        let answered = t.elapsed();
+        while !pool.idle() {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        Ok((answered, t.elapsed(), hits))
+    };
+    let result = (|| {
+        let open = |d: &Path| Cache::open(d, crowbar_thumbs::cache::DEFAULT_BYTES).map(Arc::new);
+        // Cold: each run starts from an empty cache.
+        let (mut cold, mut cold_stored, mut size) = (Duration::MAX, Duration::MAX, 0);
+        for _ in 0..runs {
+            drop(std::fs::remove_dir_all(&dir));
+            let cache = open(&dir).map_err(|e| e.to_string())?;
+            let (answered, stored, _) = pass(&cache)?;
+            cold = cold.min(answered);
+            cold_stored = cold_stored.min(stored);
+            size = cache.bytes();
+        }
+        let t = Instant::now();
+        let cache = open(&dir).map_err(|e| e.to_string())?;
+        let reopen = t.elapsed();
+        let mut warm = Duration::MAX;
+        let mut hits = 0;
+        for _ in 0..runs {
+            let (answered, _, h) = pass(&cache)?;
+            warm = warm.min(answered);
+            hits = h;
+        }
+        let n = files.len() as f64;
+        println!("\nThrough the disk cache (5c), {threads} workers, {THUMB} px");
+        println!(
+            "  cold: on screen              {:>8.1} images/s  ({})",
+            n / cold.as_secs_f64(),
+            ms(cold)
+        );
+        println!(
+            "  cold: + BC7 and stored       {:>8.1} images/s  ({})",
+            n / cold_stored.as_secs_f64(),
+            ms(cold_stored)
+        );
+        println!(
+            "  warm: from the cache         {:>8.1} images/s  ({}, {:.3} ms each; {hits} of {} hits)",
+            n / warm.as_secs_f64(),
+            ms(warm),
+            warm.as_secs_f64() * 1e3 / n,
+            files.len()
+        );
+        println!(
+            "  cache: {:.1} MB for {} thumbnails ({:.1} KB each); reopened in {}",
+            size as f64 / 1e6,
+            files.len(),
+            size as f64 / n / 1e3,
+            ms(reopen)
+        );
+        Ok::<(), String>(())
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
 }
 
 fn dxc_chosen() -> bool {

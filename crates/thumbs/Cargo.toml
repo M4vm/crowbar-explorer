@@ -7,11 +7,15 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# BC7 decode on the CPU (quality checks, and GPUs without BC textures).
+block_compression = { version = "0.11.0", default-features = false, features = ["bc7"] }
 crossbeam-channel = "0.5.17"
 crowbar-fs-engine.workspace = true
 thiserror = "2.0.21"
 
 [target."cfg(windows)".dependencies]
+# BC7 encode: Intel's ISPC kernels, prebuilt (docs/BENCHMARKS.md, 5a).
+intel_tex_2 = "0.5.0"
 windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Imaging",

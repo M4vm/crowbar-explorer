@@ -1,0 +1,1070 @@
+//! The thumbnail disk cache: one append-only pack file per size, plus an index.
+//!
+//! Not a folder of small files: thousands of tiny files are slow to open on
+//! NTFS, and antivirus scans each one.
+//!
+//! - **Pack** (`thumbs-256.pack`): records of a 36-byte header (magic, key,
+//!   size, format, length, CRC-32 of the payload) and the payload (BC7
+//!   blocks, or RGBA where there is no encoder). Only ever appended to,
+//!   except by compaction.
+//! - **Index** (`thumbs-256.index`): key → place in the pack, and when each
+//!   thumbnail was last used. Fixed-size records, so no serializer. Saved on
+//!   drop, every [`SAVE_EVERY`] writes, and after compaction; written to a
+//!   temporary file and renamed. It is only a speed-up: a missing or damaged
+//!   index is rebuilt from the pack's headers, and records appended after it
+//!   was saved (a crash) are picked up the same way.
+//! - **Damage**: a pack record with a bad header or checksum ends the pack;
+//!   it is cut off there. A payload that fails its checksum when read is a
+//!   miss, and is forgotten.
+//! - **Size**: past its share of the budget, a pack is compacted on a
+//!   background thread: the most recently used thumbnails are copied to a new
+//!   file until it is three quarters full, and the rest are dropped. The copy
+//!   runs without the lock; only records appended meanwhile are copied under
+//!   it.
+//!
+//! Opening reads the index from disk: do it on a worker, not the UI thread.
+//! [`Cache::contains`] never touches the disk.
+
+use crate::{Pixels, Request, Thumb};
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::SystemTime;
+
+/// The sizes kept (longest side). Others (the preview pane's) are not cached.
+pub const SIZES: [u32; 2] = [96, 256];
+/// The default budget for all packs together.
+pub const DEFAULT_BYTES: u64 = 1 << 30;
+/// The index is saved after this many new thumbnails.
+pub const SAVE_EVERY: u32 = 1024;
+
+const PACK_MAGIC: [u8; 4] = *b"CBT1";
+const INDEX_MAGIC: [u8; 4] = *b"CBTI";
+const INDEX_VERSION: u32 = 1;
+const HEADER: usize = 36;
+const INDEX_HEADER: usize = 32;
+const INDEX_RECORD: usize = 44;
+/// No thumbnail payload is larger (256 x 256 RGBA is 256 KB).
+const MAX_PAYLOAD: u32 = 1 << 20;
+
+/// Which cached thumbnail: a hash of the file's path (case-folded), size and
+/// modified time, for one of [`SIZES`]. A file that changed has a new key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Key {
+    pub edge: u32,
+    pub hash: u128,
+}
+
+impl Key {
+    /// The key for `request`, or `None` when its size is not cached.
+    pub fn of(request: &Request) -> Option<Self> {
+        if !SIZES.contains(&request.edge) {
+            return None;
+        }
+        let mut h = Fnv::new();
+        hash_path(&mut h, &request.path);
+        h.bytes(&[0xff]);
+        h.bytes(&request.size.to_le_bytes());
+        let nanos = request
+            .modified
+            .and_then(|m| m.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        h.bytes(&nanos.to_le_bytes());
+        h.bytes(&request.edge.to_le_bytes());
+        Some(Self {
+            edge: request.edge,
+            hash: h.0,
+        })
+    }
+}
+
+/// FNV-1a, 128 bits: a defined hash, so keys stay the same across builds.
+struct Fnv(u128);
+
+impl Fnv {
+    fn new() -> Self {
+        Self(0x6c62_272e_07bb_0142_62b8_2175_6295_c58d)
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        const PRIME: u128 = (1 << 88) + (1 << 8) + 0x3b;
+        for &b in bytes {
+            self.0 ^= b as u128;
+            self.0 = self.0.wrapping_mul(PRIME);
+        }
+    }
+}
+
+/// Windows paths ignore case: `C:\Photos\A.jpg` and `c:\photos\a.JPG` are
+/// one file, so they hash the same.
+#[cfg(windows)]
+fn hash_path(h: &mut Fnv, path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    for c in char::decode_utf16(path.as_os_str().encode_wide()) {
+        match c {
+            Ok(c) => {
+                for l in c.to_lowercase() {
+                    h.bytes(&(l as u32).to_le_bytes());
+                }
+            }
+            Err(e) => h.bytes(&(e.unpaired_surrogate() as u32).to_le_bytes()),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn hash_path(h: &mut Fnv, path: &Path) {
+    h.bytes(path.as_os_str().as_encoded_bytes());
+}
+
+/// CRC-32 (IEEE), for pack payloads and the index.
+fn crc32(bytes: &[u8]) -> u32 {
+    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut t = [0u32; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 {
+                    0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+            }
+            *slot = c;
+        }
+        t
+    });
+    !bytes.iter().fold(!0u32, |c, &b| {
+        table[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8)
+    })
+}
+
+#[cfg(windows)]
+fn read_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset)? {
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            n => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+}
+
+#[cfg(windows)]
+fn write_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_write(buf, offset)? {
+            0 => return Err(io::ErrorKind::WriteZero.into()),
+            n => {
+                buf = &buf[n..];
+                offset += n as u64;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn write_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(file, buf, offset)
+}
+
+/// Where one thumbnail is in its pack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Slot {
+    /// Start of the record (its header).
+    offset: u64,
+    len: u32,
+    width: u16,
+    height: u16,
+    format: u8,
+    /// Use counter value when last read or written: higher is more recent.
+    used: u64,
+}
+
+impl Slot {
+    fn record_len(&self) -> u64 {
+        HEADER as u64 + self.len as u64
+    }
+}
+
+const FORMAT_RGBA: u8 = 0;
+const FORMAT_BC7: u8 = 1;
+
+/// A record header, as written in the pack.
+struct Header {
+    hash: u128,
+    width: u16,
+    height: u16,
+    format: u8,
+    len: u32,
+    crc: u32,
+}
+
+impl Header {
+    fn to_bytes(&self) -> [u8; HEADER] {
+        let mut b = [0u8; HEADER];
+        b[0..4].copy_from_slice(&PACK_MAGIC);
+        b[4..20].copy_from_slice(&self.hash.to_le_bytes());
+        b[20..22].copy_from_slice(&self.width.to_le_bytes());
+        b[22..24].copy_from_slice(&self.height.to_le_bytes());
+        b[24] = self.format;
+        b[28..32].copy_from_slice(&self.len.to_le_bytes());
+        b[32..36].copy_from_slice(&self.crc.to_le_bytes());
+        b
+    }
+
+    /// `None` for anything that is not a plausible record header.
+    fn parse(b: &[u8; HEADER]) -> Option<Self> {
+        let u16_at = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
+        let u32_at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+        let h = Self {
+            hash: u128::from_le_bytes(b[4..20].try_into().ok()?),
+            width: u16_at(20),
+            height: u16_at(22),
+            format: b[24],
+            len: u32_at(28),
+            crc: u32_at(32),
+        };
+        let ok = b[0..4] == PACK_MAGIC
+            && h.width > 0
+            && h.height > 0
+            && h.format <= FORMAT_BC7
+            && h.len > 0
+            && h.len <= MAX_PAYLOAD
+            && h.len as usize == payload_len(h.format, h.width as u32, h.height as u32);
+        ok.then_some(h)
+    }
+}
+
+fn payload_len(format: u8, width: u32, height: u32) -> usize {
+    if format == FORMAT_BC7 {
+        crate::bc7::blocks_len(width, height)
+    } else {
+        width as usize * height as usize * 4
+    }
+}
+
+struct Inner {
+    file: File,
+    entries: HashMap<u128, Slot>,
+    /// End of the pack: where the next record goes.
+    len: u64,
+    /// Use counter, saved with the index.
+    tick: u64,
+    /// New records since the index was saved.
+    unsaved: u32,
+    /// Compact once the pack is past this (raised after a failed attempt).
+    compact_at: u64,
+}
+
+/// One size's pack and index.
+struct Pack {
+    edge: u32,
+    pack: PathBuf,
+    index: PathBuf,
+    cap: u64,
+    inner: Mutex<Inner>,
+    /// Held across taking an index snapshot and writing it, so snapshots
+    /// reach the disk in the order they were taken. Taken before `inner`.
+    saving: Mutex<()>,
+    compacting: AtomicBool,
+}
+
+impl Pack {
+    fn open(dir: &Path, edge: u32, cap: u64) -> io::Result<Self> {
+        let pack = dir.join(format!("thumbs-{edge}.pack"));
+        let index = dir.join(format!("thumbs-{edge}.index"));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&pack)?;
+        let len = file.metadata()?.len();
+        let (mut entries, saved_len, tick) = match load_index(&index) {
+            Some((entries, saved_len, tick)) if saved_len <= len => (entries, saved_len, tick),
+            _ => (HashMap::new(), 0, 0),
+        };
+        let mut tick = tick;
+        // Records the index does not know (it is missing, or older than a crash).
+        let end = scan(&file, saved_len, len, &mut entries, &mut tick)?;
+        if end < len {
+            file.set_len(end)?;
+        }
+        let unsaved = if end != saved_len { 1 } else { 0 };
+        Ok(Self {
+            edge,
+            pack,
+            index,
+            cap,
+            inner: Mutex::new(Inner {
+                file,
+                entries,
+                len: end,
+                tick,
+                unsaved,
+                compact_at: cap,
+            }),
+            saving: Mutex::new(()),
+            compacting: AtomicBool::new(false),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn get(&self, hash: u128) -> Option<Thumb> {
+        let mut inner = self.lock();
+        let slot = *inner.entries.get(&hash)?;
+        let mut payload = vec![0u8; slot.len as usize];
+        let mut header = [0u8; HEADER];
+        let read = read_at(&inner.file, &mut header, slot.offset)
+            .and_then(|()| read_at(&inner.file, &mut payload, slot.offset + HEADER as u64));
+        let good = read.is_ok()
+            && Header::parse(&header).is_some_and(|h| h.hash == hash && h.crc == crc32(&payload));
+        if !good {
+            inner.entries.remove(&hash);
+            inner.unsaved += 1;
+            return None;
+        }
+        inner.tick += 1;
+        let tick = inner.tick;
+        if let Some(s) = inner.entries.get_mut(&hash) {
+            s.used = tick;
+        }
+        let pixels = if slot.format == FORMAT_BC7 {
+            Pixels::Bc7(payload)
+        } else {
+            Pixels::Rgba(payload)
+        };
+        Some(Thumb {
+            width: slot.width as u32,
+            height: slot.height as u32,
+            pixels,
+        })
+    }
+
+    /// Appends `thumb`; returns whether the pack is now due for compaction.
+    fn put(&self, hash: u128, thumb: &Thumb) -> io::Result<bool> {
+        let (format, payload) = match &thumb.pixels {
+            Pixels::Rgba(p) => (FORMAT_RGBA, p),
+            Pixels::Bc7(p) => (FORMAT_BC7, p),
+        };
+        let (width, height) = (
+            u16::try_from(thumb.width).map_err(io::Error::other)?,
+            u16::try_from(thumb.height).map_err(io::Error::other)?,
+        );
+        if payload.len() != payload_len(format, thumb.width, thumb.height)
+            || width == 0
+            || height == 0
+        {
+            return Err(io::Error::other(
+                "thumbnail payload does not match its size",
+            ));
+        }
+        let header = Header {
+            hash,
+            width,
+            height,
+            format,
+            len: payload.len() as u32,
+            crc: crc32(payload),
+        };
+        let mut record = Vec::with_capacity(HEADER + payload.len());
+        record.extend_from_slice(&header.to_bytes());
+        record.extend_from_slice(payload);
+        let mut inner = self.lock();
+        let offset = inner.len;
+        write_at(&inner.file, &record, offset)?;
+        inner.len += record.len() as u64;
+        inner.tick += 1;
+        let used = inner.tick;
+        inner.entries.insert(
+            hash,
+            Slot {
+                offset,
+                len: header.len,
+                width,
+                height,
+                format,
+                used,
+            },
+        );
+        inner.unsaved += 1;
+        let save = inner.unsaved >= SAVE_EVERY;
+        let due = inner.len > inner.compact_at;
+        drop(inner);
+        if save {
+            self.save()?;
+        }
+        Ok(due)
+    }
+
+    /// Writes the index if anything changed since the last save.
+    fn save(&self) -> io::Result<()> {
+        let _order = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.lock();
+        if inner.unsaved == 0 {
+            return Ok(());
+        }
+        let bytes = index_bytes(&inner);
+        inner.unsaved = 0;
+        drop(inner);
+        write_file(&self.index, &bytes)
+    }
+
+    /// Starts compaction on a background thread, unless one is running.
+    fn compact_later(self: &Arc<Self>) {
+        if self.compacting.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let pack = Arc::clone(self);
+        let started = std::thread::Builder::new()
+            .name(format!("thumbs-compact-{}", self.edge))
+            .spawn(move || {
+                let _ = pack.compact();
+                pack.compacting.store(false, Ordering::Release);
+            });
+        if started.is_err() {
+            self.compacting.store(false, Ordering::Release);
+        }
+    }
+
+    /// Keeps the most recently used thumbnails, up to three quarters of the
+    /// cap, in a new pack file that replaces the old one.
+    fn compact(&self) -> io::Result<()> {
+        let target = self.cap / 4 * 3;
+        // 1. Under the lock: what to keep, and where the pack ended.
+        let (keep, snapshot_end) = {
+            let inner = self.lock();
+            let mut all: Vec<(u128, Slot)> = inner.entries.iter().map(|(&h, &s)| (h, s)).collect();
+            all.sort_by_key(|(_, s)| std::cmp::Reverse(s.used));
+            let mut total = 0u64;
+            let keep: Vec<(u128, Slot)> = all
+                .into_iter()
+                .take_while(|(_, s)| {
+                    total += s.record_len();
+                    total <= target
+                })
+                .collect();
+            (keep, inner.len)
+        };
+        // 2. Without the lock: copy them to a new file, oldest offset first.
+        let mut tmp = self.pack.as_os_str().to_owned();
+        tmp.push(".compact");
+        let tmp = PathBuf::from(tmp);
+        let copied = (|| {
+            let source = File::open(&self.pack)?;
+            let mut out = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
+            let mut sorted = keep;
+            sorted.sort_by_key(|(_, s)| s.offset);
+            let mut moved = HashMap::with_capacity(sorted.len());
+            let mut at = 0u64;
+            let mut buf = Vec::new();
+            for (hash, slot) in sorted {
+                buf.resize(slot.record_len() as usize, 0);
+                read_at(&source, &mut buf, slot.offset)?;
+                out.write_all(&buf)?;
+                moved.insert(hash, Slot { offset: at, ..slot });
+                at += slot.record_len();
+            }
+            out.flush()?;
+            let file = out.into_inner().map_err(|e| e.into_error())?;
+            file.sync_all()?;
+            Ok::<_, io::Error>((moved, at))
+        })();
+        let (mut moved, mut at) = match copied {
+            Ok(x) => x,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                let mut inner = self.lock();
+                inner.compact_at = inner.len + self.cap / 8;
+                return Err(e);
+            }
+        };
+        // 3. Under the lock: records written meanwhile, then the swap.
+        let mut inner = self.lock();
+        let tail = (|| {
+            let new = OpenOptions::new().read(true).write(true).open(&tmp)?;
+            let mut offset = snapshot_end;
+            let mut buf = Vec::new();
+            while offset < inner.len {
+                let mut header = [0u8; HEADER];
+                read_at(&inner.file, &mut header, offset)?;
+                let h = Header::parse(&header).ok_or_else(|| io::Error::other("bad record"))?;
+                buf.resize(HEADER + h.len as usize, 0);
+                read_at(&inner.file, &mut buf, offset)?;
+                write_at(&new, &buf, at)?;
+                let used = inner.entries.get(&h.hash).map_or(inner.tick, |s| s.used);
+                moved.insert(
+                    h.hash,
+                    Slot {
+                        offset: at,
+                        len: h.len,
+                        width: h.width,
+                        height: h.height,
+                        format: h.format,
+                        used,
+                    },
+                );
+                at += buf.len() as u64;
+                offset += buf.len() as u64;
+            }
+            new.sync_all()?;
+            Ok::<_, io::Error>(new)
+        })();
+        let new = match tail {
+            Ok(new) => new,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                inner.compact_at = inner.len + self.cap / 8;
+                return Err(e);
+            }
+        };
+        // Keep the latest use counts for what was kept, and forget what a
+        // failed read dropped meanwhile.
+        moved.retain(|hash, slot| match inner.entries.get(hash) {
+            Some(s) => {
+                slot.used = slot.used.max(s.used);
+                true
+            }
+            None => false,
+        });
+        // Close the old pack before replacing it; the new handle follows its
+        // file through the rename.
+        drop(std::mem::replace(&mut inner.file, new));
+        if let Err(e) = std::fs::rename(&tmp, &self.pack) {
+            // Back to the old pack, as if nothing happened.
+            if let Ok(old) = OpenOptions::new().read(true).write(true).open(&self.pack) {
+                inner.file = old;
+                let _ = std::fs::remove_file(&tmp);
+                inner.compact_at = inner.len + self.cap / 8;
+                return Err(e);
+            }
+            // The old pack cannot be opened either: carry on with the new one
+            // under its temporary name for this session.
+        }
+        inner.entries = moved;
+        inner.len = at;
+        inner.compact_at = self.cap;
+        inner.unsaved += 1;
+        drop(inner);
+        self.save()
+    }
+}
+
+/// Reads records from `from` to `to`, adding them to `entries`. Returns where
+/// the good records end: at the first bad one, or `to`.
+fn scan(
+    file: &File,
+    from: u64,
+    to: u64,
+    entries: &mut HashMap<u128, Slot>,
+    tick: &mut u64,
+) -> io::Result<u64> {
+    let mut offset = from;
+    let mut payload = Vec::new();
+    while offset + HEADER as u64 <= to {
+        let mut header = [0u8; HEADER];
+        read_at(file, &mut header, offset)?;
+        let Some(h) = Header::parse(&header) else {
+            break;
+        };
+        let end = offset + HEADER as u64 + h.len as u64;
+        if end > to {
+            break;
+        }
+        payload.resize(h.len as usize, 0);
+        read_at(file, &mut payload, offset + HEADER as u64)?;
+        if crc32(&payload) != h.crc {
+            break;
+        }
+        *tick += 1;
+        entries.insert(
+            h.hash,
+            Slot {
+                offset,
+                len: h.len,
+                width: h.width,
+                height: h.height,
+                format: h.format,
+                used: *tick,
+            },
+        );
+        offset = end;
+    }
+    Ok(offset)
+}
+
+fn index_bytes(inner: &Inner) -> Vec<u8> {
+    let mut b = Vec::with_capacity(INDEX_HEADER + inner.entries.len() * INDEX_RECORD + 4);
+    b.extend_from_slice(&INDEX_MAGIC);
+    b.extend_from_slice(&INDEX_VERSION.to_le_bytes());
+    b.extend_from_slice(&inner.len.to_le_bytes());
+    b.extend_from_slice(&inner.tick.to_le_bytes());
+    b.extend_from_slice(&(inner.entries.len() as u64).to_le_bytes());
+    for (hash, s) in &inner.entries {
+        b.extend_from_slice(&hash.to_le_bytes());
+        b.extend_from_slice(&s.offset.to_le_bytes());
+        b.extend_from_slice(&s.len.to_le_bytes());
+        b.extend_from_slice(&s.width.to_le_bytes());
+        b.extend_from_slice(&s.height.to_le_bytes());
+        b.extend_from_slice(&[s.format, 0, 0, 0]);
+        b.extend_from_slice(&s.used.to_le_bytes());
+    }
+    let crc = crc32(&b);
+    b.extend_from_slice(&crc.to_le_bytes());
+    b
+}
+
+/// The index: entries, the pack length it covers, and the use counter.
+/// `None` when missing or damaged in any way.
+fn load_index(path: &Path) -> Option<(HashMap<u128, Slot>, u64, u64)> {
+    let mut b = Vec::new();
+    File::open(path).ok()?.read_to_end(&mut b).ok()?;
+    if b.len() < INDEX_HEADER + 4 {
+        return None;
+    }
+    let (body, crc) = b.split_at(b.len() - 4);
+    if crc32(body) != u32::from_le_bytes(crc.try_into().ok()?) || body[0..4] != INDEX_MAGIC {
+        return None;
+    }
+    let u64_at = |i: usize| {
+        body.get(i..i + 8)
+            .map(|s| u64::from_le_bytes(s.try_into().unwrap_or_default()))
+    };
+    if u32::from_le_bytes(body[4..8].try_into().ok()?) != INDEX_VERSION {
+        return None;
+    }
+    let (len, tick, count) = (u64_at(8)?, u64_at(16)?, u64_at(24)? as usize);
+    if body.len() != INDEX_HEADER + count.checked_mul(INDEX_RECORD)? {
+        return None;
+    }
+    let mut entries = HashMap::with_capacity(count);
+    for r in body[INDEX_HEADER..].as_chunks::<INDEX_RECORD>().0 {
+        let hash = u128::from_le_bytes(r[0..16].try_into().ok()?);
+        let slot = Slot {
+            offset: u64::from_le_bytes(r[16..24].try_into().ok()?),
+            len: u32::from_le_bytes(r[24..28].try_into().ok()?),
+            width: u16::from_le_bytes(r[28..30].try_into().ok()?),
+            height: u16::from_le_bytes(r[30..32].try_into().ok()?),
+            format: r[32],
+            used: u64::from_le_bytes(r[36..44].try_into().ok()?),
+        };
+        if slot.offset + slot.record_len() > len {
+            return None;
+        }
+        entries.insert(hash, slot);
+    }
+    Some((entries, len, tick))
+}
+
+/// Writes `bytes` to a temporary file and renames it over `path`, so a crash
+/// never leaves half a file.
+fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let written = (|| {
+        let mut file = File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// The cache: a pack per size in [`SIZES`].
+pub struct Cache {
+    packs: Vec<Arc<Pack>>,
+}
+
+impl Cache {
+    /// Opens (or creates) the cache in `dir`, with `max_bytes` for all packs:
+    /// a fifth for the small size, the rest for the large one.
+    pub fn open(dir: &Path, max_bytes: u64) -> io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let packs = SIZES
+            .iter()
+            .map(|&edge| {
+                let cap = if edge == SIZES[0] {
+                    max_bytes / 5
+                } else {
+                    max_bytes - max_bytes / 5
+                };
+                Pack::open(dir, edge, cap).map(Arc::new)
+            })
+            .collect::<io::Result<_>>()?;
+        Ok(Self { packs })
+    }
+
+    /// `%LOCALAPPDATA%\Crowbar Explorer\thumbs`.
+    pub fn default_dir() -> Option<PathBuf> {
+        let base = std::env::var_os("LOCALAPPDATA")?;
+        Some(PathBuf::from(base).join("Crowbar Explorer").join("thumbs"))
+    }
+
+    fn pack(&self, edge: u32) -> Option<&Arc<Pack>> {
+        self.packs.iter().find(|p| p.edge == edge)
+    }
+
+    /// Whether `key` is cached. Memory only: safe on the UI thread.
+    pub fn contains(&self, key: &Key) -> bool {
+        self.pack(key.edge)
+            .is_some_and(|p| p.lock().entries.contains_key(&key.hash))
+    }
+
+    /// The cached thumbnail, read from disk; `None` when missing or damaged.
+    pub fn get(&self, key: &Key) -> Option<Thumb> {
+        self.pack(key.edge)?.get(key.hash)
+    }
+
+    /// Stores `thumb`, and starts compaction in the background when the
+    /// pack has grown past its share.
+    pub fn put(&self, key: &Key, thumb: &Thumb) -> io::Result<()> {
+        let pack = self
+            .pack(key.edge)
+            .ok_or_else(|| io::Error::other("size not cached"))?;
+        if pack.put(key.hash, thumb)? {
+            pack.compact_later();
+        }
+        Ok(())
+    }
+
+    /// Saves every index that has changed.
+    pub fn save(&self) -> io::Result<()> {
+        for p in &self.packs {
+            p.save()?;
+        }
+        Ok(())
+    }
+
+    /// Bytes on disk in the packs.
+    pub fn bytes(&self) -> u64 {
+        self.packs.iter().map(|p| p.lock().len).sum()
+    }
+
+    /// Thumbnails cached.
+    pub fn len(&self) -> usize {
+        self.packs.iter().map(|p| p.lock().entries.len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Compacts every pack now, on this thread (tests and benchmarks).
+    pub fn compact_now(&self) -> io::Result<()> {
+        for p in &self.packs {
+            while p.compacting.swap(true, Ordering::AcqRel) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let done = p.compact();
+            p.compacting.store(false, Ordering::Release);
+            done?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Cache {
+    fn drop(&mut self) {
+        for p in &self.packs {
+            while p.compacting.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        let _ = self.save();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("crowbar-cache-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn req(name: &str, edge: u32) -> Request {
+        Request {
+            path: PathBuf::from(format!("C:\\pics\\{name}")),
+            edge,
+            size: 100,
+            modified: Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)),
+            cloud: false,
+        }
+    }
+
+    fn key(name: &str) -> Key {
+        Key::of(&req(name, 256)).unwrap()
+    }
+
+    /// A small RGBA thumbnail whose pixels all equal `n`.
+    fn thumb(n: u8, w: u32, h: u32) -> Thumb {
+        Thumb {
+            width: w,
+            height: h,
+            pixels: Pixels::Rgba(vec![n; (w * h * 4) as usize]),
+        }
+    }
+
+    fn pack_path(dir: &Path) -> PathBuf {
+        dir.join("thumbs-256.pack")
+    }
+
+    #[test]
+    fn keys_change_when_the_file_does() {
+        let base = req("a.jpg", 256);
+        let k = Key::of(&base).unwrap();
+        assert_eq!(Key::of(&base.clone()), Some(k));
+        let mut bigger = base.clone();
+        bigger.size += 1;
+        let mut newer = base.clone();
+        newer.modified = newer
+            .modified
+            .map(|m| m + std::time::Duration::from_secs(1));
+        let mut other = base.clone();
+        other.path = PathBuf::from("C:\\pics\\b.jpg");
+        for changed in [bigger, newer, other] {
+            assert_ne!(Key::of(&changed), Some(k));
+        }
+        assert_ne!(Key::of(&req("a.jpg", 96)).unwrap().hash, k.hash);
+        // Sizes outside SIZES are never cached.
+        assert_eq!(Key::of(&req("a.jpg", 600)), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn keys_ignore_case_on_windows() {
+        let mut upper = req("A.JPG", 256);
+        upper.path = PathBuf::from("C:\\PICS\\A.JPG");
+        assert_eq!(Key::of(&upper), Key::of(&req("a.jpg", 256)));
+    }
+
+    #[test]
+    fn crc_matches_the_standard() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(b""), 0);
+    }
+
+    #[test]
+    fn round_trip_and_reopen() {
+        let dir = Scratch::new("round");
+        {
+            let c = Cache::open(&dir.0, DEFAULT_BYTES).unwrap();
+            assert!(c.is_empty());
+            c.put(&key("a"), &thumb(1, 8, 6)).unwrap();
+            let bc7 = Thumb {
+                width: 5,
+                height: 3,
+                pixels: Pixels::Bc7(vec![7; crate::bc7::blocks_len(5, 3)]),
+            };
+            c.put(&key("b"), &bc7).unwrap();
+            assert!(c.contains(&key("a")));
+            assert!(!c.contains(&key("zzz")));
+            assert_eq!(c.get(&key("a")), Some(thumb(1, 8, 6)));
+            assert_eq!(c.get(&key("b")), Some(bc7));
+            assert_eq!(c.get(&key("zzz")), None);
+        }
+        // Reopened: from the index saved on drop.
+        let c = Cache::open(&dir.0, DEFAULT_BYTES).unwrap();
+        assert_eq!(c.len(), 2);
+        assert_eq!(c.get(&key("a")), Some(thumb(1, 8, 6)));
+    }
+
+    #[test]
+    fn a_lost_or_damaged_index_is_rebuilt_from_the_pack() {
+        let dir = Scratch::new("index");
+        {
+            let c = Cache::open(&dir.0, DEFAULT_BYTES).unwrap();
+            for i in 0..5 {
+                c.put(&key(&i.to_string()), &thumb(i, 4, 4)).unwrap();
+            }
+        }
+        let index = dir.0.join("thumbs-256.index");
+        // Damaged: one byte flipped.
+        let mut b = std::fs::read(&index).unwrap();
+        b[40] ^= 0xff;
+        std::fs::write(&index, &b).unwrap();
+        let c = Cache::open(&dir.0, DEFAULT_BYTES).unwrap();
+        assert_eq!(c.len(), 5);
+        assert_eq!(c.get(&key("3")), Some(thumb(3, 4, 4)));
+        drop(c);
+        // Gone altogether.
+        std::fs::remove_file(&index).unwrap();
+        let c = Cache::open(&dir.0, DEFAULT_BYTES).unwrap();
+        assert_eq!(c.len(), 5);
+    }
+
+    #[test]
+    fn records_after_a_crash_are_found() {
+        let dir = Scratch::new("crash");
+        {
+            let c = Cache::open(&dir.0, DEFAULT_BYTES).unwrap();
+            c.put(&key("a"), &thumb(1, 4, 4)).unwrap();
+        }
+        // A crash after writing "b": the index on disk is the one from before.
+        let index = dir.0.join("thumbs-256.index");
+        let before = std::fs::read(&index).unwrap();
+        {
+            let c = Cache::open(&dir.0, DEFAULT_BYTES).unwrap();
+            c.put(&key("b"), &thumb(2, 4, 4)).unwrap();
+        }
+        std::fs::write(&index, before).unwrap();
+        let c = Cache::open(&dir.0, DEFAULT_BYTES).unwrap();
+        assert_eq!(c.get(&key("a")), Some(thumb(1, 4, 4)));
+        assert_eq!(c.get(&key("b")), Some(thumb(2, 4, 4)));
+    }
+
+    #[test]
+    fn a_damaged_pack_is_cut_at_the_damage() {
+        let dir = Scratch::new("pack");
+        {
+            let c = Cache::open(&dir.0, DEFAULT_BYTES).unwrap();
+            for i in 0..3 {
+                c.put(&key(&i.to_string()), &thumb(i, 4, 4)).unwrap();
+            }
+        }
+        let record = (HEADER + 64) as u64;
+        let pack = pack_path(&dir.0);
+        let mut b = std::fs::read(&pack).unwrap();
+        // The second record's payload is damaged; and a torn write at the end.
+        b[record as usize + HEADER + 10] ^= 0xff;
+        b.extend_from_slice(&PACK_MAGIC);
+        std::fs::write(&pack, &b).unwrap();
+
+        // With the index: the damaged one is a miss, the others are fine.
+        let c = Cache::open(&dir.0, DEFAULT_BYTES).unwrap();
+        assert_eq!(c.get(&key("1")), None);
+        assert!(!c.contains(&key("1")));
+        assert_eq!(c.get(&key("2")), Some(thumb(2, 4, 4)));
+        drop(c);
+
+        // Without it: the scan stops at the damage and cuts the pack there.
+        std::fs::remove_file(dir.0.join("thumbs-256.index")).unwrap();
+        let c = Cache::open(&dir.0, DEFAULT_BYTES).unwrap();
+        assert_eq!(c.get(&key("0")), Some(thumb(0, 4, 4)));
+        assert!(!c.contains(&key("1")));
+        assert!(!c.contains(&key("2")));
+        assert_eq!(std::fs::metadata(&pack).unwrap().len(), record);
+    }
+
+    #[test]
+    fn compaction_keeps_the_most_recently_used() {
+        let dir = Scratch::new("compact");
+        let record = (HEADER + 16 * 16 * 4) as u64;
+        // Room for 20 records in the large pack; compaction keeps 15.
+        let cap = record * 20;
+        let c = Cache::open(&dir.0, cap * 5 / 4).unwrap();
+        for i in 0..18u8 {
+            c.put(&key(&i.to_string()), &thumb(i, 16, 16)).unwrap();
+        }
+        // The oldest five are looked at again: now they are the newest.
+        for i in 0..5u8 {
+            assert!(c.get(&key(&i.to_string())).is_some());
+        }
+        c.compact_now().unwrap();
+        let kept: Vec<u8> = (0..18u8)
+            .filter(|i| c.contains(&key(&i.to_string())))
+            .collect();
+        // 15 fit in three quarters of the cap: the 5 looked at, and 10 newest.
+        assert_eq!(kept, [0, 1, 2, 3, 4, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]);
+        assert_eq!(
+            std::fs::metadata(pack_path(&dir.0)).unwrap().len(),
+            record * 15
+        );
+        for i in kept {
+            assert_eq!(c.get(&key(&i.to_string())), Some(thumb(i, 16, 16)));
+        }
+        // And it all survives a reopen.
+        drop(c);
+        let c = Cache::open(&dir.0, cap * 5 / 4).unwrap();
+        assert_eq!(c.len(), 15);
+        assert_eq!(c.get(&key("17")), Some(thumb(17, 16, 16)));
+    }
+
+    #[test]
+    fn writes_during_compaction_are_kept() {
+        let dir = Scratch::new("busy");
+        let record = (HEADER + 16 * 16 * 4) as u64;
+        let cap = record * 40;
+        let c = Arc::new(Cache::open(&dir.0, cap * 5 / 4).unwrap());
+        // Many rounds of writers racing background compactions.
+        let writers: Vec<_> = (0..4u8)
+            .map(|w| {
+                let c = Arc::clone(&c);
+                std::thread::spawn(move || {
+                    for i in 0..60u8 {
+                        let name = format!("{w}-{i}");
+                        c.put(&key(&name), &thumb(i, 16, 16)).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        c.put(&key("last"), &thumb(9, 16, 16)).unwrap();
+        c.compact_now().unwrap();
+        // The newest write survives compaction.
+        assert_eq!(c.get(&key("last")), Some(thumb(9, 16, 16)));
+        assert!(c.len() >= 20, "{}", c.len());
+        // Everything still listed reads back whole.
+        for w in 0..4u8 {
+            for i in 0..60u8 {
+                let k = key(&format!("{w}-{i}"));
+                if c.contains(&k) {
+                    assert_eq!(c.get(&k), Some(thumb(i, 16, 16)));
+                }
+            }
+        }
+        assert!(c.bytes() <= cap);
+    }
+
+    #[test]
+    fn mismatched_payloads_are_refused() {
+        let dir = Scratch::new("refuse");
+        let c = Cache::open(&dir.0, DEFAULT_BYTES).unwrap();
+        let bad = Thumb {
+            width: 4,
+            height: 4,
+            pixels: Pixels::Rgba(vec![0; 10]),
+        };
+        assert!(c.put(&key("x"), &bad).is_err());
+        assert!(c.put(&Key { edge: 600, hash: 1 }, &thumb(1, 4, 4)).is_err());
+    }
+}

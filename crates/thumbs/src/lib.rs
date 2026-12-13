@@ -10,13 +10,18 @@
 //!   would download it.
 //! - Decoders run on these workers only, never on the UI thread.
 //!
-//! Phase 5b decodes images through WIC ([`default_decoder`]). The disk cache
-//! and BC7 come in 5c; video and the shell's own providers in 5d.
+//! With a [`Cache`], a request goes: cache (answered as BC7, never reading
+//! the file) → decoder → answered at once as RGBA → BC7 encoded and stored
+//! for next time. Cache hits jump the queue: pictures seen before appear
+//! first. Video and the shell's own providers come in 5d.
 
+pub mod bc7;
+pub mod cache;
 mod orient;
 #[cfg(windows)]
 mod wic;
 
+pub use cache::{Cache, Key};
 pub use orient::orient;
 
 use crossbeam_channel::{Receiver, Sender};
@@ -82,13 +87,64 @@ pub enum Error {
     Decode(String),
 }
 
+/// A thumbnail's pixels, as the GPU will take them.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Pixels {
+    /// Premultiplied RGBA, rows packed.
+    Rgba(Vec<u8>),
+    /// BC7 blocks of premultiplied RGBA, the edges padded to whole 4x4
+    /// blocks (a texture for them is rounded up to multiples of 4).
+    Bc7(Vec<u8>),
+}
+
+/// A finished thumbnail, `width` x `height` as shown.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Thumb {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Pixels,
+}
+
+impl Thumb {
+    /// Premultiplied RGBA, decoding BC7 on the CPU if need be (for GPUs
+    /// without BC textures).
+    pub fn to_rgba(&self) -> Vec<u8> {
+        match &self.pixels {
+            Pixels::Rgba(p) => p.clone(),
+            Pixels::Bc7(b) => bc7::decode(self.width, self.height, b),
+        }
+    }
+}
+
+impl From<Image> for Thumb {
+    fn from(i: Image) -> Self {
+        Self {
+            width: i.width,
+            height: i.height,
+            pixels: Pixels::Rgba(i.rgba),
+        }
+    }
+}
+
+impl std::fmt::Debug for Thumb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match self.pixels {
+            Pixels::Rgba(_) => "RGBA",
+            Pixels::Bc7(_) => "BC7",
+        };
+        write!(f, "Thumb({}x{} {kind})", self.width, self.height)
+    }
+}
+
 /// The answer to one request.
 #[derive(Debug)]
 pub struct Done {
     pub request: Request,
     /// The generation that was current when the work started.
     pub generation: u64,
-    pub result: Result<Image, Error>,
+    pub result: Result<Thumb, Error>,
+    /// Read from the disk cache rather than decoded.
+    pub from_cache: bool,
 }
 
 /// Turns a file into a thumbnail. Called on worker threads only, never for a
@@ -137,6 +193,10 @@ impl Decoder for Nothing {
     }
 }
 
+/// At most this many decoded pictures wait for their cache write (256 KB
+/// each at 256 px); past it, a worker stores its own picture straight away.
+pub const MAX_STORES: usize = 256;
+
 /// Worker threads for decoding: all cores but one, so the UI thread keeps one.
 pub fn default_threads() -> usize {
     std::thread::available_parallelism()
@@ -147,10 +207,18 @@ pub fn default_threads() -> usize {
 
 struct State {
     generation: u64,
+    /// Requests the cache has: served before any decoding.
+    hits: VecDeque<Request>,
     queue: VecDeque<Request>,
     /// Being decoded now. A new request equal to one of these is not queued
     /// again: its answer is already on the way.
     in_flight: HashSet<Request>,
+    /// Decoded pictures waiting for their BC7 encode and cache write. Taken
+    /// only when nothing waits to be decoded, so storing never slows down
+    /// what is on screen. Kept across generations: it is finished work.
+    stores: VecDeque<(Key, Image)>,
+    /// Cache writes in progress.
+    storing: usize,
     stop: bool,
 }
 
@@ -158,6 +226,7 @@ struct Shared {
     state: Mutex<State>,
     wake: Condvar,
     decoder: Arc<dyn Decoder>,
+    cache: Option<Arc<Cache>>,
     done: Sender<Done>,
     notify: Box<dyn Fn() + Send + Sync>,
 }
@@ -177,23 +246,28 @@ pub struct Thumbnailer {
 }
 
 impl Thumbnailer {
-    /// Starts `threads` workers. Answers arrive on the returned channel;
-    /// `notify` runs after each one is sent.
+    /// Starts `threads` workers, with an optional disk cache. Answers arrive
+    /// on the returned channel; `notify` runs after each one is sent.
     pub fn new(
         threads: usize,
         decoder: Arc<dyn Decoder>,
+        cache: Option<Arc<Cache>>,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> (Self, Receiver<Done>) {
         let (done, answers) = crossbeam_channel::unbounded();
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 generation: 0,
+                hits: VecDeque::new(),
                 queue: VecDeque::new(),
                 in_flight: HashSet::new(),
+                stores: VecDeque::new(),
+                storing: 0,
                 stop: false,
             }),
             wake: Condvar::new(),
             decoder,
+            cache,
             done,
             notify: Box::new(notify),
         });
@@ -212,16 +286,32 @@ impl Thumbnailer {
     /// Replaces every request still waiting with `requests`, in the order
     /// given (put the visible ones first). Returns the new generation.
     ///
-    /// Requests already being decoded finish and are answered; equal ones in
-    /// `requests` are not queued again.
+    /// Requests already being worked on finish and are answered; equal ones
+    /// in `requests` are not queued again. Cached ones go first; checking
+    /// the cache here only looks in memory.
     pub fn submit(&self, requests: Vec<Request>) -> u64 {
+        let cached: Vec<bool> = requests
+            .iter()
+            .map(|r| {
+                self.shared
+                    .cache
+                    .as_ref()
+                    .zip(Key::of(r))
+                    .is_some_and(|(c, k)| c.contains(&k))
+            })
+            .collect();
         let mut state = self.shared.lock();
         state.generation += 1;
+        state.hits.clear();
         state.queue.clear();
         let mut seen = HashSet::new();
-        for r in requests {
+        for (r, hit) in requests.into_iter().zip(cached) {
             if !state.in_flight.contains(&r) && seen.insert(r.clone()) {
-                state.queue.push_back(r);
+                if hit {
+                    state.hits.push_back(r);
+                } else {
+                    state.queue.push_back(r);
+                }
             }
         }
         let generation = state.generation;
@@ -241,7 +331,18 @@ impl Thumbnailer {
 
     /// Requests waiting for a worker.
     pub fn waiting(&self) -> usize {
-        self.shared.lock().queue.len()
+        let state = self.shared.lock();
+        state.hits.len() + state.queue.len()
+    }
+
+    /// Whether every request is answered and every cache write done.
+    pub fn idle(&self) -> bool {
+        let state = self.shared.lock();
+        state.hits.is_empty()
+            && state.queue.is_empty()
+            && state.stores.is_empty()
+            && state.in_flight.is_empty()
+            && state.storing == 0
     }
 }
 
@@ -250,7 +351,10 @@ impl Drop for Thumbnailer {
         {
             let mut state = self.shared.lock();
             state.stop = true;
+            state.hits.clear();
             state.queue.clear();
+            // Unstored pictures are only lost cache entries.
+            state.stores.clear();
         }
         self.shared.wake.notify_all();
         // Each worker finishes at most the one picture it is on.
@@ -260,37 +364,117 @@ impl Drop for Thumbnailer {
     }
 }
 
+enum Job {
+    Answer(Request, u64),
+    Store(Key, Image),
+}
+
 fn work(shared: &Shared) {
     loop {
-        let (request, generation) = {
+        let job = {
             let mut state = shared.lock();
             loop {
                 if state.stop {
                     return;
                 }
-                if let Some(r) = state.queue.pop_front() {
+                if let Some(r) = state.hits.pop_front().or_else(|| state.queue.pop_front()) {
                     state.in_flight.insert(r.clone());
-                    break (r, state.generation);
+                    break Job::Answer(r, state.generation);
+                }
+                if let Some((key, image)) = state.stores.pop_front() {
+                    state.storing += 1;
+                    break Job::Store(key, image);
                 }
                 state = shared.wake.wait(state).unwrap_or_else(|e| e.into_inner());
             }
         };
-        let result = if request.cloud {
-            Err(Error::Cloud)
-        } else {
-            shared.decoder.decode(&request.path, request.edge)
-        };
-        shared.lock().in_flight.remove(&request);
+        match job {
+            Job::Answer(request, generation) => {
+                if !serve(shared, &request, generation) {
+                    return; // nobody is listening any more
+                }
+            }
+            Job::Store(key, image) => {
+                store(shared, &key, &image);
+                shared.lock().storing -= 1;
+            }
+        }
+    }
+}
+
+/// Encodes `image` to BC7 (where there is an encoder) and writes it to the cache.
+fn store(shared: &Shared, key: &Key, image: &Image) {
+    let Some(cache) = &shared.cache else {
+        return;
+    };
+    let stored = match bc7::encode(image) {
+        Some(blocks) => Thumb {
+            width: image.width,
+            height: image.height,
+            pixels: Pixels::Bc7(blocks),
+        },
+        None => image.clone().into(),
+    };
+    // A full or read-only disk only means no cache: nothing to report.
+    let _ = cache.put(key, &stored);
+}
+
+/// Answers one request (exactly once), and queues a decoded picture the
+/// cache keeps for storing. Returns false when the answer channel is closed.
+fn serve(shared: &Shared, request: &Request, generation: u64) -> bool {
+    let send = |result: Result<Thumb, Error>, from_cache: bool| {
+        // No longer "on the way" once sent: asked for again after this, it
+        // is worked on again (even while its BC7 copy is still being stored).
+        shared.lock().in_flight.remove(request);
         let sent = shared.done.send(Done {
-            request,
+            request: request.clone(),
             generation,
             result,
+            from_cache,
         });
-        if sent.is_err() {
-            return; // nobody is listening any more
+        if sent.is_ok() {
+            (shared.notify)();
         }
-        (shared.notify)();
+        sent.is_ok()
+    };
+    let cached = shared.cache.as_ref().zip(Key::of(request));
+    // Cached thumbnails never read the file, so they are fine for cloud files.
+    if let Some((cache, key)) = &cached {
+        if let Some(thumb) = cache.get(key) {
+            return send(Ok(thumb), true);
+        }
     }
+    if request.cloud {
+        return send(Err(Error::Cloud), false);
+    }
+    let image = match shared.decoder.decode(&request.path, request.edge) {
+        Ok(image) => image,
+        Err(e) => return send(Err(e), false),
+    };
+    let Some((_, key)) = cached else {
+        return send(Ok(image.into()), false);
+    };
+    // On screen first, as RGBA; the BC7 encode is only for next time, and
+    // waits until nothing else does. Queued before the answer goes out, so
+    // the pool never looks idle with a write still to come.
+    let answer: Thumb = image.clone().into();
+    let mut state = shared.lock();
+    let queued = state.stores.len() < MAX_STORES;
+    if queued {
+        state.stores.push_back((key, image.clone()));
+    } else {
+        state.storing += 1;
+    }
+    drop(state);
+    if queued {
+        shared.wake.notify_one();
+    }
+    let alive = send(Ok(answer), false);
+    if !queued {
+        store(shared, &key, &image);
+        shared.lock().storing -= 1;
+    }
+    alive
 }
 
 #[cfg(test)]
@@ -368,7 +552,7 @@ mod tests {
         for _ in 0..3 {
             open.send(()).unwrap();
         }
-        let (t, answers) = Thumbnailer::new(1, d, || {});
+        let (t, answers) = Thumbnailer::new(1, d, None, || {});
         t.submit(vec![req("a"), req("b"), req("c")]);
         let got: Vec<PathBuf> = (0..3)
             .map(|_| answers.recv_timeout(WAIT).unwrap().request.path)
@@ -379,7 +563,7 @@ mod tests {
     #[test]
     fn a_new_generation_drops_what_is_still_waiting() {
         let (d, open, starts) = gated();
-        let (t, answers) = Thumbnailer::new(1, Arc::clone(&d) as Arc<dyn Decoder>, || {});
+        let (t, answers) = Thumbnailer::new(1, Arc::clone(&d) as Arc<dyn Decoder>, None, || {});
         let first = t.submit(vec![req("a"), req("b"), req("c")]);
         // The only worker is now inside "a".
         assert_eq!(starts.recv_timeout(WAIT).unwrap(), PathBuf::from("a"));
@@ -399,7 +583,7 @@ mod tests {
     #[test]
     fn work_in_flight_is_not_repeated() {
         let (d, open, starts) = gated();
-        let (t, answers) = Thumbnailer::new(2, Arc::clone(&d) as Arc<dyn Decoder>, || {});
+        let (t, answers) = Thumbnailer::new(2, Arc::clone(&d) as Arc<dyn Decoder>, None, || {});
         t.submit(vec![req("a")]);
         starts.recv_timeout(WAIT).unwrap();
         // Still visible after a scroll: asked again, plus a duplicate.
@@ -424,7 +608,7 @@ mod tests {
 
     #[test]
     fn cloud_files_never_reach_the_decoder() {
-        let (t, answers) = Thumbnailer::new(2, Arc::new(Panics), || {});
+        let (t, answers) = Thumbnailer::new(2, Arc::new(Panics), None, || {});
         let mut r = req("OneDrive/photo.jpg");
         r.cloud = true;
         t.submit(vec![r.clone()]);
@@ -437,7 +621,7 @@ mod tests {
     fn notify_runs_after_each_answer() {
         let count = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&count);
-        let (t, answers) = Thumbnailer::new(1, Arc::new(Panics), move || {
+        let (t, answers) = Thumbnailer::new(1, Arc::new(Panics), None, move || {
             seen.fetch_add(1, Ordering::SeqCst);
         });
         let cloud = |n: &str| Request {
@@ -454,7 +638,7 @@ mod tests {
     #[test]
     fn cancel_and_drop_do_not_wait_for_the_queue() {
         let (d, open, starts) = gated();
-        let (t, _answers) = Thumbnailer::new(1, Arc::clone(&d) as Arc<dyn Decoder>, || {});
+        let (t, _answers) = Thumbnailer::new(1, Arc::clone(&d) as Arc<dyn Decoder>, None, || {});
         t.submit((0..1000).map(|i| req(&i.to_string())).collect());
         starts.recv_timeout(WAIT).unwrap();
         t.cancel();
@@ -462,6 +646,205 @@ mod tests {
         open.send(()).unwrap();
         drop(t);
         assert_eq!(d.calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Answers an 8x8 grey picture, counting calls.
+    #[derive(Default)]
+    struct Solid {
+        calls: AtomicUsize,
+    }
+
+    impl Decoder for Solid {
+        fn decode(&self, _path: &Path, _edge: u32) -> Result<Image, Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Image {
+                width: 8,
+                height: 8,
+                rgba: [90, 90, 90, 255].repeat(64),
+            })
+        }
+    }
+
+    /// A cache in a folder of its own, removed on drop.
+    struct TempCache {
+        cache: Arc<Cache>,
+        dir: PathBuf,
+    }
+
+    impl TempCache {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("crowbar-pool-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let cache = Arc::new(Cache::open(&dir, cache::DEFAULT_BYTES).unwrap());
+            Self { cache, dir }
+        }
+    }
+
+    impl Drop for TempCache {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn at(name: &str, edge: u32) -> Request {
+        Request { edge, ..req(name) }
+    }
+
+    #[test]
+    fn decoded_once_then_served_from_the_cache() {
+        let tc = TempCache::new("once");
+        let d = Arc::new(Solid::default());
+        let (t, answers) = Thumbnailer::new(
+            1,
+            Arc::clone(&d) as Arc<dyn Decoder>,
+            Some(Arc::clone(&tc.cache)),
+            || {},
+        );
+        t.submit(vec![at("a", 256)]);
+        let first = answers.recv_timeout(WAIT).unwrap();
+        assert!(!first.from_cache);
+        // Shown as RGBA at once.
+        assert!(matches!(
+            first.result.as_ref().unwrap().pixels,
+            Pixels::Rgba(_)
+        ));
+        // The store happens after the answer; wait for it.
+        let key = Key::of(&at("a", 256)).unwrap();
+        let deadline = std::time::Instant::now() + WAIT;
+        while !tc.cache.contains(&key) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        t.submit(vec![at("a", 256)]);
+        let second = answers.recv_timeout(WAIT).unwrap();
+        assert!(second.from_cache);
+        let thumb = second.result.unwrap();
+        assert_eq!((thumb.width, thumb.height), (8, 8));
+        if cfg!(windows) {
+            assert!(matches!(thumb.pixels, Pixels::Bc7(_)));
+        }
+        let rgba = thumb.to_rgba();
+        assert_eq!(rgba.len(), 8 * 8 * 4);
+        assert!(rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| p[0].abs_diff(90) <= 2));
+        assert_eq!(d.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn sizes_the_cache_does_not_keep_are_always_decoded() {
+        let tc = TempCache::new("uncached");
+        let d = Arc::new(Solid::default());
+        let (t, answers) = Thumbnailer::new(
+            1,
+            Arc::clone(&d) as Arc<dyn Decoder>,
+            Some(Arc::clone(&tc.cache)),
+            || {},
+        );
+        for _ in 0..2 {
+            t.submit(vec![at("a", 600)]);
+            assert!(!answers.recv_timeout(WAIT).unwrap().from_cache);
+        }
+        drop(t);
+        assert_eq!(d.calls.load(Ordering::SeqCst), 2);
+        assert!(tc.cache.is_empty());
+    }
+
+    #[test]
+    fn cached_cloud_files_are_shown_and_others_are_not_read() {
+        let tc = TempCache::new("cloud");
+        let mut seen = at("seen.jpg", 96);
+        seen.cloud = true;
+        let thumb: Thumb = Image {
+            width: 2,
+            height: 2,
+            rgba: vec![1; 16],
+        }
+        .into();
+        tc.cache.put(&Key::of(&seen).unwrap(), &thumb).unwrap();
+        let mut unseen = at("unseen.jpg", 96);
+        unseen.cloud = true;
+        let (t, answers) =
+            Thumbnailer::new(1, Arc::new(Panics), Some(Arc::clone(&tc.cache)), || {});
+        t.submit(vec![unseen.clone(), seen.clone()]);
+        let mut got: Vec<Done> = (0..2)
+            .map(|_| answers.recv_timeout(WAIT).unwrap())
+            .collect();
+        got.sort_by_key(|d| d.request.path.clone());
+        assert_eq!(got[0].request, seen);
+        assert_eq!(got[0].result.as_ref().unwrap(), &thumb);
+        assert_eq!(got[1].request, unseen);
+        assert_eq!(got[1].result, Err(Error::Cloud));
+    }
+
+    #[test]
+    fn cache_hits_jump_the_queue() {
+        let tc = TempCache::new("order");
+        let thumb: Thumb = Image {
+            width: 1,
+            height: 1,
+            rgba: vec![0; 4],
+        }
+        .into();
+        for n in ["c", "d"] {
+            tc.cache
+                .put(&Key::of(&at(n, 256)).unwrap(), &thumb)
+                .unwrap();
+        }
+        let (d, open, starts) = gated();
+        let (t, answers) = Thumbnailer::new(
+            1,
+            Arc::clone(&d) as Arc<dyn Decoder>,
+            Some(Arc::clone(&tc.cache)),
+            || {},
+        );
+        // Hold the only worker inside a decode while the next submit lands.
+        t.submit(vec![at("busy", 256)]);
+        starts.recv_timeout(WAIT).unwrap();
+        t.submit(vec![at("a", 256), at("b", 256), at("c", 256), at("d", 256)]);
+        for _ in 0..3 {
+            open.send(()).unwrap();
+        }
+        let order: Vec<String> = (0..5)
+            .map(|_| {
+                let done = answers.recv_timeout(WAIT).unwrap();
+                done.request.path.to_string_lossy().into_owned()
+            })
+            .collect();
+        assert_eq!(order, ["busy", "c", "d", "a", "b"]);
+    }
+
+    #[test]
+    fn storing_waits_until_nothing_needs_decoding() {
+        let tc = TempCache::new("later");
+        let (d, open, starts) = gated();
+        let (t, answers) = Thumbnailer::new(
+            1,
+            Arc::clone(&d) as Arc<dyn Decoder>,
+            Some(Arc::clone(&tc.cache)),
+            || {},
+        );
+        t.submit(vec![at("a", 256), at("b", 256), at("c", 256)]);
+        open.send(()).unwrap();
+        open.send(()).unwrap();
+        answers.recv_timeout(WAIT).unwrap();
+        answers.recv_timeout(WAIT).unwrap();
+        // The only worker is inside "c": "a" and "b" are answered, not stored.
+        assert_eq!(starts.recv_timeout(WAIT).unwrap(), PathBuf::from("a"));
+        assert_eq!(starts.recv_timeout(WAIT).unwrap(), PathBuf::from("b"));
+        assert_eq!(starts.recv_timeout(WAIT).unwrap(), PathBuf::from("c"));
+        assert!(tc.cache.is_empty());
+        assert!(!t.idle());
+        open.send(()).unwrap();
+        answers.recv_timeout(WAIT).unwrap();
+        let deadline = std::time::Instant::now() + WAIT;
+        while !t.idle() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(t.idle());
+        assert_eq!(tc.cache.len(), 3);
     }
 
     #[test]

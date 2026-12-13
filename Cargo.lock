@@ -830,8 +830,10 @@ dependencies = [
 name = "crowbar-thumbs"
 version = "0.1.0"
 dependencies = [
+ "block_compression",
  "crossbeam-channel",
  "crowbar-fs-engine",
+ "intel_tex_2",
  "thiserror 2.0.21",
  "windows 0.101.0",
 ]

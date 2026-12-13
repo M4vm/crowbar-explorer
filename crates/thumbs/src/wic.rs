@@ -718,7 +718,7 @@ mod tests {
                 p
             })
             .collect();
-        let (t, answers) = crate::Thumbnailer::new(4, crate::default_decoder(), || {});
+        let (t, answers) = crate::Thumbnailer::new(4, crate::default_decoder(), None, || {});
         t.submit(
             paths
                 .iter()
@@ -737,6 +737,7 @@ mod tests {
                 .unwrap();
             let img = done.result.unwrap();
             assert_eq!((img.width, img.height), (32, 16));
+            assert!(matches!(img.pixels, crate::Pixels::Rgba(_)));
         }
     }
 }

@@ -242,6 +242,27 @@ impl ScrollBench {
     }
 }
 
+/// The process's peak working set and its private memory now, in bytes.
+/// The working set includes the GPU driver's shared pages.
+#[cfg(windows)]
+pub fn peak_memory() -> Option<(usize, usize)> {
+    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut counters = PROCESS_MEMORY_COUNTERS::default();
+    let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    // SAFETY: the pseudo-handle of this process needs no closing; the
+    // counters struct is the size given.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
+    ok.as_bool()
+        .then_some((counters.PeakWorkingSetSize, counters.PagefileUsage))
+}
+
+/// Not measured off Windows.
+#[cfg(not(windows))]
+pub fn peak_memory() -> Option<(usize, usize)> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

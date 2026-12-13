@@ -1025,6 +1025,18 @@ impl CrowbarApp {
             BenchStep::ScrollTo(row) => self.scroll = Scroll::Row(row),
             BenchStep::Done => {
                 println!("{}", bench.report(rows, page));
+                let (count, bytes) = self.thumbs.usage();
+                let process = crate::perf::peak_memory().map_or("?".into(), |(peak, private)| {
+                    format!(
+                        "working set peak {} MB, private {} MB",
+                        peak >> 20,
+                        private >> 20
+                    )
+                });
+                println!(
+                    "memory: thumbnails on the GPU {count}, {:.1} MB; {process}",
+                    bytes as f64 / (1 << 20) as f64
+                );
                 self.bench = None;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }

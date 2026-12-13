@@ -37,13 +37,13 @@ Data flow: `fs-engine` / `index` / `thumbs` → channels (crossbeam or flume) �
    drag and drop, shell context menus (`IContextMenu`, COM: budget extra time).
 4. **Index + search** — MFT reader (`FSCTL_ENUM_USN_DATA`), USN journal watcher,
    elevated helper service, "Run as administrator" fallback, rkyv-saved index.
-5. **GPU thumbnails** — GPU decode/downscale, video frames via Media Foundation, BC7 cache.
+5. **GPU thumbnails** — CPU decode (WIC, measured faster in 5a), video frames via Media Foundation, BC7 cache, grid view, preview pane.
 
 After v1: v1.1 GPU fuzzy search, command palette, instant folder sizes, saved searches ·
 v1.2 copy queue, "who's locking this file?" (Restart Manager), batch rename, archives as
 folders · v1.3 tabs + split panes, GPU semantic search.
 
-**Current phase: 5.** Update this line when a phase is done. (Phase 1–4 results: docs/BENCHMARKS.md.)
+**Current phase: v1 done; v1.1 next.** Update this line when a phase is done. (Phase 1–5 results: docs/BENCHMARKS.md.)
 
 ## Commands
 

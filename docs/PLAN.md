@@ -35,9 +35,9 @@ every drive is immediate, and the UI never stutters, even with 500k files in one
                ^ listings    ^ textures     ^ search hits (named pipe)
    +-------------+   +-------------+   +------------------------------+
    | fs-engine   |   | thumbs      |   | helper (elevated service)    |
-   | listing,    |   | GPU decode, |   |  index: MFT + USN journal    |
-   | watching,   |   | BC7 cache   |   |  fallback: "Run as admin"    |
-   | file ops    |   |             |   |                              |
+   | listing,    |   | WIC, video, |   |  index: MFT + USN journal    |
+   | watching,   |   | shell, BC7  |   |  fallback: "Run as admin"    |
+   | file ops    |   | disk cache  |   |                              |
    +-------------+   +-------------+   +------------------------------+
                \           |              /
                 +----------------------+
@@ -56,7 +56,9 @@ working (Windows blocks drag and drop from normal apps into elevated windows).
 | 2 GPU UI | 3–4 | Window, virtualized list, streamed loading, sorting |
 | 3 File operations | 5–6 | Recycle Bin, drag and drop, context menus (COM, often runs over) |
 | 4 Index + search | 7–9 | MFT index, elevated helper, admin mode, live search |
-| 5 GPU thumbnails | 10–12 | GPU decode, BC7 cache, preview pane |
+| 5 GPU thumbnails | 10–12 | BC7 cache, grid view, preview pane (decode stayed on the CPU: faster, see BENCHMARKS) |
+
+v1 (phases 1–5) is done: docs/BENCHMARKS.md has the numbers for each phase.
 
 After v1, in order:
 

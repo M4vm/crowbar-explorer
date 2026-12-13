@@ -1,10 +1,12 @@
 # Crowbar Explorer
 
 A fast, GPU-rendered file explorer for Windows, written in Rust.
-Status: Phase 5 (GPU thumbnails) is next. Done: Phase 1 (listing), Phase 2 (GPU UI,
-p99 frame time 2.4–2.7 ms scrolling 100k rows), Phase 3 (file operations, drag and
-drop, the shell's right-click menu, live updates) and Phase 4 (search across all
-drives in about 20 ms, from an index kept by a small Windows service).
+Status: v1 is done; v1.1 (GPU fuzzy search, command palette) is next. Done: Phase 1
+(listing), Phase 2 (GPU UI, p99 frame time 2.4–2.7 ms scrolling 100k rows), Phase 3
+(file operations, drag and drop, the shell's right-click menu, live updates), Phase 4
+(search across all drives in about 20 ms, from an index kept by a small Windows
+service) and Phase 5 (thumbnails: a grid view, a preview pane, Windows' type icons;
+a folder seen before shows its thumbnails in about 0.1 s).
 Numbers: docs/BENCHMARKS.md. Roadmap: docs/PLAN.md.
 
 ## One-time setup (Windows)
@@ -37,7 +39,7 @@ In Claude Code, follow docs/PROMPTS.md, starting with prompt 0.
 ## Using it
 
 `cargo run --release -p crowbar-app -- [folder]` opens the folder (your home folder
-without one). It works like Explorer's details view:
+without one; `--grid` starts in the thumbnail grid). It works like Explorer:
 
 | | |
 |---|---|
@@ -50,6 +52,8 @@ without one). It works like Explorer's details view:
 | Drag and drop | to and from Explorer, the desktop and other programs; onto a folder row to drop inside it; Ctrl copies, Shift moves |
 | Refresh | automatic when the folder changes; F5 by hand |
 | Search | Ctrl+F or Ctrl+E, then type: the open folder and below, or all drives with the toggle; Esc or Back returns to the folder |
+| Views | the buttons at the bottom right; Ctrl+Shift+1 / 2 / 3 for extra large, large and medium icons, Ctrl+Shift+6 for details; Ctrl+scroll to zoom |
+| Preview | Alt+P or its button at the bottom right: a large picture and the file's details |
 | F12 | frame times and the last right-click menu's build time |
 
 ## Search and the index helper
@@ -92,5 +96,6 @@ crates/bench       benchmark CLI
 crates/app         GPU UI (eframe/egui on wgpu, DirectX 12)
 crates/index       MFT index, USN journal, search, the helper's pipe protocol
 crates/helper      the CrowbarIndex Windows service (install, uninstall, run)
+crates/thumbs      thumbnails: WIC, Media Foundation, shell providers; BC7 disk cache
 assets/            app icon sources and the .ico built into crowbar.exe
 ```

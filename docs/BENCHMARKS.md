@@ -387,6 +387,28 @@ entries of `C:\Windows`, warm); All drives then asks for the index.
 
 ## Thumbnails (Phase 5)
 
+**A folder seen before shows its first screen of thumbnails 55–140 ms after
+Crowbar starts. New ones are made at 86 photos/s (12 MP) or 1,450
+screenshots/s, and the grid scrolls with p99 frames of 3–7 ms.** Summary
+(5g); the step sections below have the detail.
+
+| | Result | Where |
+|---|---|---|
+| New thumbnails, 11 workers | 86/s for 12 MP photos, 1,450/s for screenshots; video 61 ms each (median), shell providers 3.7 ms | 5b, 5d |
+| From the disk cache | 7,900–9,200/s (0.11–0.13 ms each) | 5c |
+| First screen ready, cached | System32 grid 53–70 ms, photos 56–83 ms, screenshots 106–136 ms | 5e, 5g |
+| First screen ready, empty cache | screenshots 183 ms, photos 675 ms (files in Windows' file cache) | 5e |
+| Photos read cold from a hard disk | 24 s; 3.0 s with one reader per spinning disk (branch `claude/elated-heyrovsky-2e1a86`, not merged yet) | 5e |
+| Grid scroll, frame p99 | System32 2.9–3.5 ms, screenshots 5.0–6.6 ms (goal: under 7 ms) | 5e, 5g |
+| Details scroll with row thumbnails, frame p99 | System32 3.4–4.3 ms (1.8–2.7 ms with outline icons) | 5f |
+| Video memory for thumbnails | 2.5 MB for 444 screenshot tiles at 96 px (BC7); budget 256 MB | 5g |
+| Disk cache | 41–49 KB per 256 px thumbnail; capped at 1 GB | 5c |
+
+Process memory did not change with thumbnails: 530–540 MB private in
+System32 or Screenshots, 660–730 MB with 100,000 rows, the same with the
+thumbnail pool switched off (5g, `--scroll-bench` now prints it). See open
+questions.
+
 **Decision (5a): thumbnails are made on the CPU.** WIC decodes straight to
 thumbnail size, and Intel's ISPC encoder makes the BC7 for the cache: "ultra
 fast", redone at "very fast" when it falls below 38 dB. The GPU draws the
@@ -593,9 +615,15 @@ cached.
   array; neither is needed yet.
 - **ReFS and FAT drives** are not indexed (128-bit file IDs, no journal);
   search walks them.
-- **Cold cache** and **network drives** are not measured yet. Listing on a network
-  share also needs a timeout (CLAUDE.md), which cancellation alone does not give: a
-  syscall already waiting is not interrupted.
+- **Cold cache** and **network drives** are not measured for listing yet. Listing on
+  a network share also needs a timeout (CLAUDE.md), which cancellation alone does not
+  give: a syscall already waiting is not interrupted. (Thumbnails have one: 5d.)
+- **Process memory.** 530 MB private with a small folder open, 730 MB with
+  100,000 rows, thumbnails or not. Most of the base is likely the DirectX 12
+  driver; the 200 MB for 100,000 rows (2 KB a row) is ours and worth a look.
+- **Row thumbnails in a fresh session** cost 0.3 ms a frame while the workers
+  try types that have none (5f). Remembering those types across sessions
+  would remove it.
 
 ## Reproduce
 
@@ -625,6 +653,7 @@ cargo run --release -p crowbar-bench -- --thumbs E:\crowbar-photos --runs 2
 $env:WGPU_BACKEND = "vulkan"; cargo run --release -p crowbar-bench -- --thumbs E:\crowbar-photos --runs 2
 cargo run --release -p crowbar-bench -- --thumbs-sources $env:USERPROFILE\Downloads
 cargo run --release -p crowbar-app -- C:\Windows\System32 --scroll-bench --no-vsync --grid
+cargo run --release -p crowbar-app -- $env:USERPROFILE\Pictures\Screenshots --scroll-bench --no-vsync --grid
 ```
 
 In the app, F12 shows the same two numbers for the last 300 frames drawn, and

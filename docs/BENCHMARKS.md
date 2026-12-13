@@ -349,7 +349,8 @@ service runs) and `crowbar-helper search` from another process:
 | | |
 |---|---|
 | first start, no saved index | E: ready 2.4 s, C: ready 5.7 s (in parallel) |
-| restart, saved index | E: ready 0.3–0.5 s, C: ready 0.6–0.9 s |
+| same, as the installed service right after a reboot (cold) | C: 29.9 s, E: 74.3 s |
+| restart, saved index | E: ready 0.1–0.5 s, C: ready 0.6–0.9 s (service restart: 0.6 s) |
 | connect | 0.4–0.6 ms |
 | `explorer`, both drives | 19.2 ms (1,433 matches) |
 | `e`, both drives | 64.0 ms (2,412,085 matches, 10,000 sent) |

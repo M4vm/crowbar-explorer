@@ -66,8 +66,9 @@ Windows account can ask it anything, and only for names.
   `target\release\crowbar-helper.exe install`
   It copies itself to `C:\Program Files\Crowbar Explorer`, keeps its index and
   `helper.log` in `C:\ProgramData\Crowbar Explorer`, and starts with Windows.
-  The first start reads each drive (about 5 s for 2.4M files); later starts load
-  the saved index in under a second.
+  The first start reads each drive: 5 s for 2.4M files on an SSD when Windows
+  has the MFT cached, 30 s right after a reboot, longer on a hard disk (74 s for
+  1M files here). Later starts load the saved index in under a second.
 - **Check it:** `crowbar-helper status` and `crowbar-helper search <text>`.
 - **Remove it**, from an administrator terminal:
   `"C:\Program Files\Crowbar Explorer\crowbar-helper.exe" uninstall`

@@ -13,7 +13,10 @@
 //!                                               then load + catch up after 1,000 new files (admin)
 //!   crowbar-bench --search <folder> [--runs N]  search the folder's drive, everywhere and
 //!                                               below <folder> (admin)
+//!   crowbar-bench --thumbs <folder> [--runs N] decode, downscale and BC7-encode the
+//!                                               images in <folder> every way (Windows)
 //!   crowbar-bench --make-fixture <folder> <N>   create N empty files to test with
+//!   crowbar-bench --make-fixture-photos <folder> <N>  create N 12 MP test photos (Windows)
 //!
 //! Reports time to first batch (what the user feels) and total time, per backend.
 //! Run each folder twice: the first pass is "cold-ish", later ones hit the OS cache.
@@ -26,10 +29,20 @@ use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+mod thumbs;
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("--make-fixture") => make_fixture(&args[1..]),
+        Some("--make-fixture-photos") => make_photos(&args[1..]),
+        Some("--thumbs") => match args.get(1) {
+            Some(folder) => {
+                parse_runs(&args[2..], 3).and_then(|runs| thumbs(Path::new(folder), runs))
+            }
+            None => Err(usage()),
+        },
         Some("--walk") => match args.get(1) {
             Some(folder) => {
                 parse_runs(&args[2..], 3).and_then(|runs| walk(Path::new(folder), runs))
@@ -87,7 +100,9 @@ fn usage() -> String {
      crowbar-bench --journal <folder> [--runs N]\n  \
      crowbar-bench --save <folder> [--runs N]\n  \
      crowbar-bench --search <folder> [--runs N]\n  \
-     crowbar-bench --make-fixture <folder> <count>"
+     crowbar-bench --thumbs <folder> [--runs N]\n  \
+     crowbar-bench --make-fixture <folder> <count>\n  \
+     crowbar-bench --make-fixture-photos <folder> <count>"
         .into()
 }
 
@@ -705,6 +720,32 @@ fn save_load(dir: &Path, runs: usize) -> Result<(), String> {
     })();
     let _ = std::fs::remove_file(&file);
     result
+}
+
+/// At most this many images from the folder are measured.
+#[cfg(windows)]
+const THUMB_IMAGES: usize = 200;
+
+#[cfg(windows)]
+fn thumbs(folder: &Path, runs: usize) -> Result<(), String> {
+    thumbs::run(folder, runs, THUMB_IMAGES)
+}
+
+#[cfg(not(windows))]
+fn thumbs(_folder: &Path, _runs: usize) -> Result<(), String> {
+    Err("--thumbs needs Windows (WIC)".into())
+}
+
+#[cfg(windows)]
+fn make_photos(rest: &[String]) -> Result<(), String> {
+    let folder = rest.first().map(PathBuf::from).ok_or_else(usage)?;
+    let count: usize = rest.get(1).and_then(|c| c.parse().ok()).ok_or_else(usage)?;
+    thumbs::make_photos(&folder, count)
+}
+
+#[cfg(not(windows))]
+fn make_photos(_rest: &[String]) -> Result<(), String> {
+    Err("--make-fixture-photos needs Windows (WIC)".into())
 }
 
 fn make_fixture(rest: &[String]) -> Result<(), String> {

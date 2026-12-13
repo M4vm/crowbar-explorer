@@ -385,6 +385,68 @@ Without the helper or admin rights the app walks the open folder with the
 parallel walker instead, at the folder-size speed above (1.2 s for the 285k
 entries of `C:\Windows`, warm); All drives then asks for the index.
 
+## Thumbnails (Phase 5)
+
+**Decision (5a): thumbnails are made on the CPU.** WIC decodes straight to
+thumbnail size, and Intel's ISPC encoder makes the BC7 for the cache: "ultra
+fast", redone at "very fast" when it falls below 38 dB. The GPU draws the
+thumbnails and keeps them as BC7 textures (4× less video memory than RGBA). It
+does not decode, scale or encode them:
+
+- **Downscaling on the GPU loses to sending the pixels there.** A 12 MP decode is
+  48 MB to upload: 9–11 ms of the GPU's 19–21 ms, against 30 ms for WIC's Fant
+  scaler on the CPU. For JPEG there is nothing to downscale: WIC's decoder
+  reduces by 1/8 while decoding. For screenshots the CPU is faster outright
+  (0.8 vs 1.2 ms).
+- **GPU BC7 does not work on our backend.** `block_compression`'s BC7 shader
+  fails on DX12's FXC compiler (error X3511, after about 9 minutes of trying).
+  DXC would need `dxcompiler.dll` shipped with the app. On Vulkan it compiles in
+  12.5 s and encodes ultra fast in 0.32 ms per thumbnail, but 12 CPU threads
+  already encode 7,400–10,300 per second (0.1 ms each).
+- **Ultra fast alone is not good enough for text.** It is fine on photos
+  (52.6 dB) but drops to 24 dB on some screenshots, where letters smear. Very
+  fast keeps the worst case at 31.7 dB but is 13× slower. Redoing only the
+  thumbnails under 38 dB costs 1.7 ms per thumbnail (median) on screenshots,
+  and 800–1,160 thumbnails/s on 12 threads, which is still faster than decoding
+  photos.
+
+`crowbar-bench --thumbs <folder> --runs 2`. 256 px thumbnails (longest side;
+smaller images keep their size). Warm file cache. PSNR is on RGB against the
+uncompressed thumbnail; "worst" is the worst single image.
+
+### Decode (5a)
+
+| | 12 MP fixture, 80 images (60 JPEG, 20 PNG) | `Pictures\Screenshots`, 200 PNG |
+|---|---|---|
+| Full decode, 1 thread | 66.8 ms | 1.42 ms |
+| WIC scaler to 256 px, 1 thread | 39.7 ms | 1.92 ms |
+| Full decode + Fant, 12 threads | 53 images/s | 1,379 images/s |
+| WIC scaler, 12 threads | **107 images/s** | **1,816 images/s** |
+| Downscale a full decode, CPU (Fant) | 29.8 ms | 0.83 ms |
+| Downscale a full decode, GPU (upload + box filter + read-back) | 20.7 ms (11.1 upload) | 1.21 ms |
+
+The decoder reduced the 60 fixture JPEGs to 500×375 (1/8). It did not reduce
+any PNG.
+
+### BC7 (5a)
+
+Per 256 px thumbnail. ISPC on the CPU; GPU on Vulkan (DX12 cannot compile it):
+
+| Encoder | Fixture: 1 thread | 12 threads | PSNR mean | Screenshots: 1 thread | 12 threads | PSNR mean / worst |
+|---|---|---|---|---|---|---|
+| CPU ultra fast | 0.80 ms | 7,431/s | 52.6 dB | 0.79 ms | 8,974/s | 39.4 / 24.0 dB |
+| CPU very fast | 11.1 ms | 525/s | 53.3 dB | 10.3 ms | 640/s | 44.6 / 31.7 dB |
+| CPU fast | 18.9 ms | 310/s | 53.5 dB | 17.4 ms | 379/s | 44.8 / 31.7 dB |
+| CPU basic | 48.4 ms | 138/s | 53.8 dB | 43.6 ms | 148/s | 45.7 / 33.7 dB |
+| **CPU adaptive** (ultra fast, very fast under 38 dB) | | | | 1.68 ms (mean 5.3) | 1,161/s | 42.2 / 31.7 dB |
+| GPU ultra fast, batches of 32 | 0.32 ms | | 52.0 dB | | | |
+| GPU very fast, batches of 32 | 5.31 ms | | 52.8 dB | | | |
+
+Adaptive redid 84 of 200 screenshots. On `Pictures\Roblox` (56 PNG game
+screenshots) it redid 44 of 56: 9.3 ms per thumbnail, 809/s on 12 threads,
+mean 38.3 dB, worst 32.6 dB. The BC7 encode can run after the thumbnail is on
+screen (it is for the cache), so it does not delay the first picture.
+
 ## Open questions
 
 - **First batch on big real folders.** `std` delivers its first 512 entries 2 ms
@@ -436,6 +498,10 @@ cargo run --release -p crowbar-helper -- run --drives C:,E:
 # then, from another terminal while the helper runs:
 cargo run --release -p crowbar-helper -- search explorer
 cargo test --release -p crowbar-app searches_a_running_helper -- --ignored --nocapture
+# Phase 5:
+cargo run --release -p crowbar-bench -- --make-fixture-photos E:\crowbar-photos 80
+cargo run --release -p crowbar-bench -- --thumbs E:\crowbar-photos --runs 2
+$env:WGPU_BACKEND = "vulkan"; cargo run --release -p crowbar-bench -- --thumbs E:\crowbar-photos --runs 2
 ```
 
 In the app, F12 shows the same two numbers for the last 300 frames drawn, and

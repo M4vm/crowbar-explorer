@@ -2,7 +2,14 @@
 
 pub mod address;
 pub mod grid;
+pub mod preview;
 pub mod rename;
 pub mod search_box;
 pub mod status;
 pub mod table;
+
+/// What draws a file's picture: its thumbnail, else its type's icon.
+pub struct Art<'a> {
+    pub thumbs: &'a mut crate::thumbs::Thumbs,
+    pub icons: &'a mut crate::icons::Icons,
+}

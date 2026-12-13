@@ -4,7 +4,9 @@ use crate::folder::FolderModel;
 use crate::format;
 use crate::selection::{Mods, Selection};
 use crate::sort::{self, SortKey};
+use crate::ui::grid;
 use crate::ui::rename::{Rename, RenameEnd};
+use crate::ui::Art;
 use crowbar_fs_engine::Entry;
 use egui::{Align, Color32, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use egui_extras::{Column, TableBuilder};
@@ -120,15 +122,23 @@ pub fn show(
     scroll: Scroll,
     last: Option<Viewport>,
     mut marks: Marks<'_>,
+    art: Art<'_>,
 ) -> TableOutput {
     let row_height = ui.text_style_height(&egui::TextStyle::Body) + 8.0;
-    let icon_color = ui.visuals().widgets.inactive.fg_stroke.color;
+    let icon_pt = ui.text_style_height(&egui::TextStyle::Body);
+    let icon_px = icon_pt * ui.ctx().pixels_per_point();
+    let thumb_size = grid::thumb_edge(icon_px);
+    let icon_size = crate::icons::Size::for_px(icon_px);
+    let visuals = ui.visuals().clone();
+    let mut first_drawn = usize::MAX;
+    let mut last_drawn = 0;
     let key = folder.sort_key();
     let results = folder.is_results();
     let columns: &[(sort::Column, &str)] = if results { &RESULT_COLUMNS } else { &COLUMNS };
     let drop_on = marks.drop_on;
     let mut out = TableOutput {
         columns: 1,
+        thumb_edge: thumb_size,
         ..TableOutput::default()
     };
     let mods = click_mods(ui);
@@ -200,6 +210,8 @@ pub fn show(
                 let Some((flat, entry)) = folder.row(index) else {
                     return;
                 };
+                first_drawn = first_drawn.min(index);
+                last_drawn = last_drawn.max(index + 1);
                 row.set_selected(selection.contains(flat) || drop_on == Some(flat));
                 let mut renaming = marks.rename.as_deref_mut().filter(|r| r.flat == flat);
                 let dimmed = entry.hidden || marks.cut.is_some_and(|cut| cut.contains(flat));
@@ -210,7 +222,21 @@ pub fn show(
                 };
                 row.col(|ui| {
                     edges(ui, true, false);
-                    icon(ui, entry.is_dir, icon_color);
+                    let (square, _) = ui.allocate_exact_size(Vec2::splat(icon_pt), Sense::hover());
+                    let thumb =
+                        grid::request(folder, entry, thumb_size).and_then(|r| art.thumbs.get(&r));
+                    let icon = match thumb {
+                        Some(_) => None,
+                        None => art.icons.get(entry, icon_size),
+                    };
+                    let look = grid::Look {
+                        thumb,
+                        icon,
+                        is_dir: entry.is_dir,
+                        asked: thumb_size,
+                        dimmed,
+                    };
+                    grid::paint_picture(ui, square, look, &visuals, false);
                     match renaming.as_deref_mut() {
                         Some(rename) => {
                             if let Some(end) = rename.show(ui) {
@@ -278,6 +304,9 @@ pub fn show(
                 }
             });
         });
+    if first_drawn < last_drawn {
+        out.visible = first_drawn..last_drawn;
+    }
     out
 }
 
@@ -362,12 +391,6 @@ fn paint_arrow(ui: &Ui, rect: Rect, ascending: bool) {
         .add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
 }
 
-fn icon(ui: &mut Ui, is_dir: bool, color: Color32) {
-    let size = Vec2::splat(ui.text_style_height(&egui::TextStyle::Body));
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    paint_icon(ui, rect, is_dir, color);
-}
-
 /// The name, dimmed for hidden and cut items.
 fn name_label(ui: &mut Ui, entry: &Entry, dimmed: bool) {
     // Display only: the OsString in `entry` is what navigation uses.
@@ -380,7 +403,8 @@ fn name_label(ui: &mut Ui, entry: &Entry, dimmed: bool) {
     }
 }
 
-/// A small outline folder or page, until real shell icons arrive (Phase 5).
+/// A small outline folder or page, while the shell's icon is being made
+/// (and on systems without one).
 pub(crate) fn paint_icon(ui: &Ui, rect: Rect, is_dir: bool, color: Color32) {
     let p = ui.painter();
     let stroke = Stroke::new(1.2, color);

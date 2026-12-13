@@ -12,6 +12,7 @@
 mod app;
 mod folder;
 mod format;
+mod icons;
 mod nav;
 mod perf;
 mod refresh;

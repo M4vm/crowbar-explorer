@@ -35,7 +35,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
 /// The sizes kept (longest side). Others (the preview pane's) are not cached.
-pub const SIZES: [u32; 2] = [96, 256];
+pub const SIZES: [u32; 3] = [32, 96, 256];
+/// Each size's share of the budget, in twentieths: details rows (32), large
+/// icons (96), extra large and the preview (256).
+const SHARES: [u64; 3] = [1, 4, 15];
 /// The default budget for all packs together.
 pub const DEFAULT_BYTES: u64 = 1 << 30;
 /// The index is saved after this many new thumbnails.
@@ -700,20 +703,14 @@ pub struct Cache {
 }
 
 impl Cache {
-    /// Opens (or creates) the cache in `dir`, with `max_bytes` for all packs:
-    /// a fifth for the small size, the rest for the large one.
+    /// Opens (or creates) the cache in `dir`, with `max_bytes` for all packs,
+    /// shared as [`SHARES`] says.
     pub fn open(dir: &Path, max_bytes: u64) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
         let packs = SIZES
             .iter()
-            .map(|&edge| {
-                let cap = if edge == SIZES[0] {
-                    max_bytes / 5
-                } else {
-                    max_bytes - max_bytes / 5
-                };
-                Pack::open(dir, edge, cap).map(Arc::new)
-            })
+            .zip(SHARES)
+            .map(|(&edge, share)| Pack::open(dir, edge, max_bytes * share / 20).map(Arc::new))
             .collect::<io::Result<_>>()?;
         Ok(Self { packs })
     }
@@ -983,13 +980,18 @@ mod tests {
         assert_eq!(std::fs::metadata(&pack).unwrap().len(), record);
     }
 
+    /// The whole budget that gives the 256 px pack `cap` bytes.
+    fn large(cap: u64) -> u64 {
+        (cap * 20).div_ceil(SHARES[2])
+    }
+
     #[test]
     fn compaction_keeps_the_most_recently_used() {
         let dir = Scratch::new("compact");
         let record = (HEADER + 16 * 16 * 4) as u64;
         // Room for 20 records in the large pack; compaction keeps 15.
         let cap = record * 20;
-        let c = Cache::open(&dir.0, cap * 5 / 4).unwrap();
+        let c = Cache::open(&dir.0, large(cap)).unwrap();
         for i in 0..18u8 {
             c.put(&key(&i.to_string()), &thumb(i, 16, 16)).unwrap();
         }
@@ -1012,7 +1014,7 @@ mod tests {
         }
         // And it all survives a reopen.
         drop(c);
-        let c = Cache::open(&dir.0, cap * 5 / 4).unwrap();
+        let c = Cache::open(&dir.0, large(cap)).unwrap();
         assert_eq!(c.len(), 15);
         assert_eq!(c.get(&key("17")), Some(thumb(17, 16, 16)));
     }
@@ -1022,7 +1024,7 @@ mod tests {
         let dir = Scratch::new("busy");
         let record = (HEADER + 16 * 16 * 4) as u64;
         let cap = record * 40;
-        let c = Arc::new(Cache::open(&dir.0, cap * 5 / 4).unwrap());
+        let c = Arc::new(Cache::open(&dir.0, large(cap)).unwrap());
         // Many rounds of writers racing background compactions.
         let writers: Vec<_> = (0..4u8)
             .map(|w| {

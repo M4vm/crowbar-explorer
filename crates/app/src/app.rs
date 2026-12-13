@@ -16,6 +16,7 @@
 mod commands;
 
 use crate::folder::{FolderModel, LoadState};
+use crate::icons::Icons;
 use crate::nav::History;
 use crate::perf::{BenchStep, FrameTimes, ScrollBench, Summary};
 use crate::refresh::RefreshTimer;
@@ -149,6 +150,10 @@ pub struct CrowbarApp {
     /// Ctrl+scroll zoom gathered until it makes one step.
     zoom: f32,
     thumbs: Thumbs,
+    icons: Icons,
+    /// The preview pane is open (Alt+P), and the large picture it wants.
+    preview: bool,
+    preview_want: Option<crowbar_thumbs::Request>,
     /// Every thumbnail on screen is drawn (or has none): for the benchmark.
     thumbs_settled: bool,
 }
@@ -253,6 +258,9 @@ impl CrowbarApp {
             columns: 1,
             zoom: 1.0,
             thumbs,
+            icons: Icons::new(&cc.egui_ctx),
+            preview: false,
+            preview_want: None,
             thumbs_settled: true,
         })
     }
@@ -579,6 +587,9 @@ impl CrowbarApp {
             Some(NavCommand::Forward)
         } else if pressed(ui, Modifiers::ALT, Key::ArrowUp) {
             Some(NavCommand::Up)
+        } else if pressed(ui, Modifiers::ALT, Key::P) {
+            self.preview = !self.preview;
+            None
         } else if pressed(ui, Modifiers::NONE, Key::F12) {
             self.overlay = !self.overlay;
             None
@@ -708,6 +719,7 @@ impl eframe::App for CrowbarApp {
         let now = Instant::now();
         self.folder.poll();
         self.thumbs.poll();
+        self.icons.poll();
         if let Some(pending) = &mut self.pending {
             pending.poll();
         }
@@ -817,6 +829,9 @@ impl eframe::App for CrowbarApp {
                     if let Some(view) = ui::status::view_buttons(ui, self.view) {
                         self.set_view(view);
                     }
+                    if ui::status::preview_button(ui, self.preview) {
+                        self.preview = !self.preview;
+                    }
                     ui.separator();
                     let (source, volumes) = (self.searcher.source(), self.searcher.volumes());
                     let busy = self.installing.is_some();
@@ -826,6 +841,21 @@ impl eframe::App for CrowbarApp {
         });
         if let Some(ask) = index_ask {
             self.index_ask(&ctx, ask);
+        }
+        self.preview_want = None;
+        if self.preview {
+            egui::Panel::right("preview")
+                .resizable(true)
+                .default_size(300.0)
+                .min_size(200.0)
+                .max_size(800.0)
+                .show(ui, |ui| {
+                    let art = ui::Art {
+                        thumbs: &mut self.thumbs,
+                        icons: &mut self.icons,
+                    };
+                    self.preview_want = ui::preview::show(ui, &self.folder, &self.selection, art);
+                });
         }
         egui::CentralPanel::default().show(ui, |ui| {
             // Nothing listed at all: say why in the list area, not just the status bar.
@@ -855,9 +885,13 @@ impl eframe::App for CrowbarApp {
                 drop_on,
             };
             let (folder, selection) = (&self.folder, &self.selection);
+            let art = ui::Art {
+                thumbs: &mut self.thumbs,
+                icons: &mut self.icons,
+            };
             let out = match self.view {
                 View::Details => {
-                    ui::table::show(ui, folder, selection, scroll, self.viewport, marks)
+                    ui::table::show(ui, folder, selection, scroll, self.viewport, marks, art)
                 }
                 View::Grid(edge) => grid::show(
                     ui,
@@ -866,7 +900,7 @@ impl eframe::App for CrowbarApp {
                     scroll,
                     self.viewport,
                     marks,
-                    &mut self.thumbs,
+                    art,
                     edge,
                 ),
             };
@@ -926,10 +960,10 @@ impl eframe::App for CrowbarApp {
 }
 
 impl CrowbarApp {
-    /// Asks for the grid's visible thumbnails, then the next page's; in
-    /// details, nothing (what still waits is dropped).
+    /// Asks for the visible thumbnails (tiles, or the small ones in details
+    /// rows), then the next page's.
     fn want_thumbnails(&mut self, out: &ui::table::TableOutput) {
-        if !matches!(self.view, View::Grid(_)) || !self.thumbs.is_on() {
+        if !self.thumbs.is_on() {
             self.thumbs.want(std::iter::empty());
             self.thumbs_settled = true;
             return;
@@ -938,14 +972,22 @@ impl CrowbarApp {
         let on_screen = visible.len();
         let ahead = visible.end..(visible.end + visible.len()).min(self.folder.len());
         let folder = &self.folder;
-        let wanted: Vec<_> = visible
-            .chain(ahead)
-            .filter_map(|row| folder.row(row))
-            .filter_map(|(_, entry)| grid::request(folder, entry, out.thumb_edge))
+        let wanted: Vec<_> = self
+            .preview_want
+            .clone()
+            .into_iter()
+            .chain(
+                visible
+                    .chain(ahead)
+                    .filter_map(|row| folder.row(row))
+                    .filter_map(|(_, entry)| grid::request(folder, entry, out.thumb_edge)),
+            )
             .collect();
         // Folders take no request: count the visible files only.
         let files = visible_files(folder, out.visible.clone());
-        self.thumbs_settled = on_screen > 0 && self.thumbs.settled(wanted.iter().take(files));
+        let skip = usize::from(self.preview_want.is_some());
+        self.thumbs_settled =
+            on_screen > 0 && self.thumbs.settled(wanted.iter().skip(skip).take(files));
         self.thumbs.want(wanted);
     }
 

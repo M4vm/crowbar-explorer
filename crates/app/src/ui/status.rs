@@ -245,6 +245,29 @@ pub fn view_buttons(ui: &mut egui::Ui, view: crate::app::View) -> Option<crate::
     clicked
 }
 
+/// The preview pane's toggle: a framed page with a picture area on its
+/// right. True when clicked.
+pub fn preview_button(ui: &mut egui::Ui, open: bool) -> bool {
+    let size = egui::Vec2::splat(ui.text_style_height(&egui::TextStyle::Body) + 4.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let visuals = ui.style().interact_selectable(&response, open);
+    if open || response.hovered() {
+        ui.painter().rect_filled(rect, 2.0, visuals.weak_bg_fill);
+    }
+    let r = rect.shrink(4.0);
+    let color = visuals.fg_stroke.color;
+    let p = ui.painter();
+    p.rect_stroke(
+        r,
+        1.0,
+        egui::Stroke::new(1.0, color),
+        egui::StrokeKind::Inside,
+    );
+    let pane = egui::Rect::from_min_max(egui::pos2(r.center().x + 1.0, r.top()), r.max);
+    p.rect_filled(pane, 1.0, color);
+    response.on_hover_text("Preview pane (Alt+P)").clicked()
+}
+
 /// Four squares for the grid; three lines for details.
 fn paint_view_icon(ui: &egui::Ui, r: egui::Rect, grid: bool, color: egui::Color32) {
     let p = ui.painter();

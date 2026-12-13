@@ -7,9 +7,10 @@
 //! copy into the GPU queue (64 KB for a 256 px BC7 thumbnail).
 
 use crossbeam_channel::Receiver;
-use crowbar_thumbs::{Done, Pixels, Request, Thumb, Thumbnailer};
+use crowbar_thumbs::{Done, Error, Pixels, Request, Thumb, Thumbnailer};
 use egui::{Rect, TextureId, Vec2};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::sync::Arc;
 
 /// Video memory for thumbnails: about 4,000 at 256 px in BC7.
@@ -17,6 +18,17 @@ pub const BUDGET: usize = 256 << 20;
 /// Thumbnails that could not be made, remembered so they are not asked for
 /// again every frame. Forgotten all at once past this many.
 const MAX_FAILED: usize = 50_000;
+/// A file type is no longer asked for after this many files of it had no
+/// thumbnail and none had one (DLLs, INIs: in a details view of System32,
+/// trying each one kept 11 workers busy and slowed scrolling).
+const GIVE_UP: u32 = 8;
+
+/// How files of one type (extension) fared this session.
+#[derive(Default, Clone, Copy)]
+struct Tally {
+    made: u32,
+    none: u32,
+}
 
 /// A thumbnail ready to draw.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,6 +66,8 @@ pub struct Thumbs {
     gpu: Option<Box<dyn Upload>>,
     shown: HashMap<Request, Slot>,
     failed: HashSet<Request>,
+    /// Per lower-case extension.
+    types: HashMap<OsString, Tally>,
     /// The requests last given to the pool.
     asked: HashSet<Request>,
     bytes: usize,
@@ -88,6 +102,7 @@ impl Thumbs {
             gpu,
             shown: HashMap::new(),
             failed: HashSet::new(),
+            types: HashMap::new(),
             asked: HashSet::new(),
             bytes: 0,
             budget: BUDGET,
@@ -133,6 +148,7 @@ impl Thumbs {
             if self.shown.contains_key(&done.request) {
                 continue;
             }
+            self.tally(&done);
             let uploaded = match (&done.result, &mut self.gpu) {
                 (Ok(thumb), Some(gpu)) => gpu.upload(thumb),
                 _ => None,
@@ -154,6 +170,30 @@ impl Thumbs {
         }
     }
 
+    /// Counts a made thumbnail, or a file that has none, for its type. Cloud
+    /// files, timeouts and oversized pictures say nothing about the type.
+    fn tally(&mut self, done: &Done) {
+        let made = match &done.result {
+            Ok(_) => true,
+            Err(Error::Unsupported | Error::Decode(_)) => false,
+            Err(Error::Cloud | Error::TooLarge(..) | Error::TimedOut) => return,
+        };
+        let tally = self.types.entry(type_of(&done.request)).or_default();
+        if made {
+            tally.made += 1;
+        } else {
+            tally.none = tally.none.saturating_add(1);
+        }
+    }
+
+    /// Whether `request` is worth asking for: its type is not one that never
+    /// had a thumbnail.
+    fn worth_asking(&self, request: &Request) -> bool {
+        self.types
+            .get(&type_of(request))
+            .is_none_or(|t| t.made > 0 || t.none < GIVE_UP)
+    }
+
     /// The thumbnail for `request`, if it is ready; marks it as on screen.
     pub fn get(&mut self, request: &Request) -> Option<Shown> {
         let slot = self.shown.get_mut(request)?;
@@ -168,7 +208,9 @@ impl Thumbs {
     pub fn want(&mut self, wanted: impl IntoIterator<Item = Request>) {
         let missing: Vec<Request> = wanted
             .into_iter()
-            .filter(|r| !self.shown.contains_key(r) && !self.failed.contains(r))
+            .filter(|r| {
+                !self.shown.contains_key(r) && !self.failed.contains(r) && self.worth_asking(r)
+            })
             .collect();
         if let Pool::Ready(pool, _) = &self.pool {
             if missing.iter().any(|r| !self.asked.contains(r)) {
@@ -183,9 +225,11 @@ impl Thumbs {
         self.evict();
     }
 
-    /// Whether every one of `requests` is shown or known to have none.
+    /// Whether every one of `requests` is shown, known to have none, or of a
+    /// type not asked for.
     pub fn settled<'a>(&self, mut requests: impl Iterator<Item = &'a Request>) -> bool {
-        requests.all(|r| self.shown.contains_key(r) || self.failed.contains(r))
+        requests
+            .all(|r| self.shown.contains_key(r) || self.failed.contains(r) || !self.worth_asking(r))
     }
 
     /// Frees the textures off screen longest until under the budget.
@@ -352,6 +396,15 @@ impl Upload for Gpu {
     }
 }
 
+/// A request's file type: its extension, lower-cased ("" for none).
+fn type_of(request: &Request) -> OsString {
+    request
+        .path
+        .extension()
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,6 +498,25 @@ mod tests {
         t.want([req("a"), req("b"), req("bad")]);
         assert!(t.asked.is_empty());
         assert_eq!(t.usage(), (2, 2000));
+    }
+
+    #[test]
+    fn types_that_never_have_thumbnails_are_no_longer_asked_for() {
+        let mut t = thumbs(FakeGpu::default());
+        let bad: Vec<String> = (0..GIVE_UP).map(|i| format!("bad{i}.dll")).collect();
+        let bad: Vec<&str> = bad.iter().map(String::as_str).collect();
+        settle(&mut t, &bad);
+        // A new DLL is not asked for, and counts as settled.
+        t.want([req("bad-next.DLL")]);
+        assert!(t.asked.is_empty());
+        assert!(t.settled([req("bad-next.dll")].iter()));
+        // One made thumbnail keeps a type worth asking for.
+        settle(&mut t, &["bad0.png", "good.png", "bad1.png"]);
+        let more: Vec<String> = (2..20).map(|i| format!("bad{i}.png")).collect();
+        let more: Vec<&str> = more.iter().map(String::as_str).collect();
+        settle(&mut t, &more);
+        t.want([req("bad-next.png")]);
+        assert!(t.asked.contains(&req("bad-next.png")));
     }
 
     #[test]

@@ -542,6 +542,32 @@ none); then it scrolls one page a frame, thumbnails streaming in:
   disk seek between them. With the files in Windows' file cache it is the
   675 ms above. Fewer readers per spinning disk is a follow-up.
 
+### Preview pane, type icons, row thumbnails (5f)
+
+Details rows now show a 32 px thumbnail (a third cache size, 1/20 of the
+budget) or the shell's icon for the file type (`SHGetFileInfoW` with
+`SHGFI_USEFILEATTRIBUTES`: from the name alone, no disk access, one per type
+and size). The preview pane (Alt+P) decodes at 512 or 1024 px and is not
+cached.
+
+`--scroll-bench --no-vsync`, 1280 x 800, System32 (5,140 items), 3 runs:
+
+| View | | app p50 | app p99 | frame p99 |
+|---|---|---|---|---|
+| details | 5e (outline icons) | 0.83 ms | 1.1-1.5 ms | 1.8-2.7 ms |
+| details | 5f | 1.12-1.18 ms | 2.1-2.7 ms | 3.4-4.3 ms |
+| grid | 5f | 0.92-1.02 ms | 1.8 ms | 2.9-3.1 ms |
+
+- The extra 0.3 ms in details is the thumbnail workers, not the UI: with the
+  requests built but not submitted, details is back at 0.92 ms p50. Every
+  scrolled frame brings ~23 new rows, and 11 workers try each file (WIC,
+  then the shell's providers). System32 is mostly DLLs, which have none.
+- So a type is no longer asked for once 8 files of it had no thumbnail and
+  none had one. Each bench run is a new process scrolling for 0.6 s, so most
+  of that run comes before the give-up: the table is the worst case.
+- Still under the 7 ms goal with room to spare. Screenshots (461 PNG) in
+  details: ready 89 ms, app p99 2.4 ms.
+
 ## Open questions
 
 - **First batch on big real folders.** `std` delivers its first 512 entries 2 ms

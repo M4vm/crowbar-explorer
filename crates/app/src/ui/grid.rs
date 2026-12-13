@@ -3,9 +3,11 @@
 //! file command works the same in both.
 
 use crate::folder::FolderModel;
+use crate::icons;
 use crate::selection::Selection;
-use crate::thumbs::{Shown, Thumbs};
+use crate::thumbs::Shown;
 use crate::ui::table::{click_mods, paint_icon, Marks, Scroll, TableOutput, Viewport};
+use crate::ui::Art;
 use crowbar_fs_engine::Entry;
 use crowbar_thumbs::Request;
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
@@ -97,7 +99,7 @@ pub fn show(
     scroll: Scroll,
     last: Option<Viewport>,
     mut marks: Marks<'_>,
-    thumbs: &mut Thumbs,
+    art: Art<'_>,
     edge: f32,
 ) -> TableOutput {
     let line_height = ui.text_style_height(&egui::TextStyle::Body);
@@ -106,6 +108,7 @@ pub fn show(
     let layout = Layout::new(width, edge, line_height);
     let px = edge * ui.ctx().pixels_per_point();
     let size = thumb_edge(px);
+    let icon_size = icons::Size::for_px(px);
     let items = folder.len();
     let stride = layout.stride();
     let mut out = TableOutput {
@@ -182,9 +185,20 @@ pub fn show(
                 Pos2::new(rect.center().x - edge / 2.0, rect.top() + PAD),
                 Vec2::splat(edge),
             );
-            let thumb = request(folder, entry, size).and_then(|r| thumbs.get(&r));
+            let thumb = request(folder, entry, size).and_then(|r| art.thumbs.get(&r));
+            let icon = match thumb {
+                Some(_) => None,
+                None => art.icons.get(entry, icon_size),
+            };
             let dimmed = entry.hidden || marks.cut.is_some_and(|cut| cut.contains(flat));
-            paint_picture(ui, picture, thumb, entry.is_dir, size, dimmed, &visuals);
+            let look = Look {
+                thumb,
+                icon,
+                is_dir: entry.is_dir,
+                asked: size,
+                dimmed,
+            };
+            paint_picture(ui, picture, look, &visuals, true);
             let label = Rect::from_min_max(
                 Pos2::new(rect.left() + 2.0, picture.bottom() + PAD),
                 Pos2::new(rect.right() - 2.0, rect.bottom()),
@@ -234,26 +248,37 @@ pub fn show(
     out
 }
 
-/// The thumbnail fitted in `square`, or the type's icon while there is none.
-fn paint_picture(
-    ui: &Ui,
-    square: Rect,
-    thumb: Option<Shown>,
-    is_dir: bool,
-    asked: u32,
-    dimmed: bool,
-    visuals: &egui::Visuals,
-) {
-    let tint = if dimmed {
+/// What to draw for one item.
+pub struct Look {
+    pub thumb: Option<Shown>,
+    pub icon: Option<egui::TextureId>,
+    pub is_dir: bool,
+    /// The thumbnail size asked for: a smaller picture is its real size.
+    pub asked: u32,
+    /// Hidden or cut: drawn faded.
+    pub dimmed: bool,
+}
+
+/// The thumbnail fitted in `square`, else the type's icon, else an outline
+/// while the icon is being made. `bottom`: pictures sit on the square's
+/// bottom edge (tiles), else they are centred (rows).
+pub fn paint_picture(ui: &Ui, square: Rect, look: Look, visuals: &egui::Visuals, bottom: bool) {
+    let tint = if look.dimmed {
         Color32::from_white_alpha(128)
     } else {
         Color32::WHITE
     };
-    let Some(thumb) = thumb else {
+    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    let Some(thumb) = look.thumb else {
+        if let Some(icon) = look.icon {
+            ui.painter().image(icon, square, uv, tint);
+            return;
+        }
         let icon = Rect::from_center_size(square.center(), Vec2::splat(square.width() * 0.6));
         let color = visuals.widgets.inactive.fg_stroke.color;
-        return paint_icon(ui, icon, is_dir, color);
+        return paint_icon(ui, icon, look.is_dir, color);
     };
+    let asked = look.asked;
     let ppp = ui.ctx().pixels_per_point();
     let (w, h) = (thumb.size.x, thumb.size.y);
     // A picture smaller than asked for is its real size: shown at that size,
@@ -263,10 +288,12 @@ fn paint_picture(
     let scale = if natural { fit.min(1.0 / ppp) } else { fit };
     let size = Vec2::new(w * scale, h * scale);
     // Bottom-aligned like Explorer, so names line up under pictures.
-    let rect = Rect::from_min_size(
-        Pos2::new(square.center().x - size.x / 2.0, square.bottom() - size.y),
-        size,
-    );
+    let top = if bottom {
+        square.bottom() - size.y
+    } else {
+        square.center().y - size.y / 2.0
+    };
+    let rect = Rect::from_min_size(Pos2::new(square.center().x - size.x / 2.0, top), size);
     ui.painter().image(thumb.id, rect, thumb.uv, tint);
 }
 
@@ -333,6 +360,8 @@ mod tests {
 
     #[test]
     fn thumbnails_are_never_scaled_up_when_a_size_fits() {
+        assert_eq!(thumb_edge(20.0), 32);
+        assert_eq!(thumb_edge(32.0), 32);
         assert_eq!(thumb_edge(48.0), 96);
         assert_eq!(thumb_edge(96.0), 96);
         assert_eq!(thumb_edge(97.0), 256);

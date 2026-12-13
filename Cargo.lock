@@ -788,6 +788,7 @@ dependencies = [
  "block_compression",
  "crowbar-fs-engine",
  "crowbar-index",
+ "crowbar-thumbs",
  "intel_tex_2",
  "pollster",
  "rayon",
@@ -822,6 +823,16 @@ dependencies = [
  "memchr",
  "rayon",
  "rkyv",
+ "windows 0.101.0",
+]
+
+[[package]]
+name = "crowbar-thumbs"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "crowbar-fs-engine",
+ "thiserror 2.0.21",
  "windows 0.101.0",
 ]
 

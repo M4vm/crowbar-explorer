@@ -66,6 +66,23 @@ pub struct Entry {
     /// A symlink, junction or other link to somewhere else. Walkers must not
     /// descend into it: a junction can point at its own parent and loop forever.
     pub link: bool,
+    /// The file's data is not on this disk (a OneDrive or other cloud
+    /// placeholder, or an offline file): reading it would start a download.
+    /// Nothing may open it for its contents (thumbnails, previews, hashes).
+    pub cloud: bool,
+}
+
+/// Whether Windows file attributes mark a file whose data is elsewhere:
+/// recall on data access or on open (cloud placeholders), or offline.
+pub fn is_cloud(attributes: u32) -> bool {
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
+    const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x4_0000;
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+    attributes
+        & (FILE_ATTRIBUTE_OFFLINE
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
+        != 0
 }
 
 /// What a backend hands each batch to. Return [`ControlFlow::Break`] to stop the
@@ -154,6 +171,7 @@ impl Lister for StdLister {
                 modified: meta.modified().ok(),
                 hidden: flags.hidden,
                 link: meta.file_type().is_symlink(),
+                cloud: flags.cloud,
             };
             if batcher.push(entry).is_break() {
                 return Ok(());
@@ -167,6 +185,7 @@ impl Lister for StdLister {
 struct StdFlags {
     is_dir: bool,
     hidden: bool,
+    cloud: bool,
 }
 
 /// On Windows, read the attributes like the native backends do, so a junction
@@ -180,6 +199,7 @@ fn std_flags(_name: &std::ffi::OsStr, meta: &std::fs::Metadata) -> StdFlags {
     StdFlags {
         is_dir: attrs & FILE_ATTRIBUTE_DIRECTORY != 0,
         hidden: attrs & FILE_ATTRIBUTE_HIDDEN != 0,
+        cloud: is_cloud(attrs),
     }
 }
 
@@ -188,6 +208,7 @@ fn std_flags(name: &std::ffi::OsStr, meta: &std::fs::Metadata) -> StdFlags {
     StdFlags {
         is_dir: meta.is_dir(),
         hidden: name.as_encoded_bytes().starts_with(b"."),
+        cloud: false,
     }
 }
 
@@ -334,6 +355,16 @@ mod tests {
         let small = NtQueryLister::new(NtQueryLister::MIN_BUFFER);
         assert_eq!(sorted(&small), sorted(&StdLister));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cloud_attributes_are_recognised() {
+        assert!(is_cloud(0x40_0000)); // recall on data access (OneDrive online-only)
+        assert!(is_cloud(0x4_0000)); // recall on open
+        assert!(is_cloud(0x1000 | 0x20)); // offline, archive
+        assert!(!is_cloud(0x20)); // archive only
+        assert!(!is_cloud(0x10 | 0x2)); // hidden folder
+        assert!(!is_cloud(0x8_0000)); // pinned: always kept on this device
     }
 
     #[cfg(windows)]

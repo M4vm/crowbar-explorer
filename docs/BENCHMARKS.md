@@ -428,6 +428,15 @@ uncompressed thumbnail; "worst" is the worst single image.
 The decoder reduced the 60 fixture JPEGs to 500×375 (1/8). It did not reduce
 any PNG.
 
+**Through `crowbar-thumbs` (5b)**: its worker pool and WIC decoder, with the
+premultiply and EXIF orientation the app needs, at 90–92% of the bare WIC scaler
+in the same run (`--runs 3`):
+
+| | Fixture | Screenshots |
+|---|---|---|
+| WIC scaler, 12 threads | 95.3 images/s | 1,581 images/s |
+| `crowbar-thumbs`, 11 workers (one core left for the UI) | **86.2 images/s** | **1,453 images/s** |
+
 ### BC7 (5a)
 
 Per 256 px thumbnail. ISPC on the CPU; GPU on Vulkan (DX12 cannot compile it):

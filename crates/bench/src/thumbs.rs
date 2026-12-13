@@ -69,22 +69,9 @@ fn photo_pixels(w: u32, h: u32, seed: u32) -> Vec<u8> {
     out
 }
 
-/// Thumbnail size for an image: longest side `THUMB`, aspect kept, at least 1.
-/// Images already that small keep their size (never scaled up).
-pub fn thumb_size(w: u32, h: u32) -> (u32, u32) {
-    if w.max(h) <= THUMB {
-        (w.max(1), h.max(1))
-    } else if w >= h {
-        (
-            THUMB,
-            ((h as u64 * THUMB as u64) / w.max(1) as u64).max(1) as u32,
-        )
-    } else {
-        (
-            ((w as u64 * THUMB as u64) / h.max(1) as u64).max(1) as u32,
-            THUMB,
-        )
-    }
+/// Thumbnail size for an image, as the app makes them.
+fn thumb_size(w: u32, h: u32) -> (u32, u32) {
+    crowbar_thumbs::thumb_size(w, h, THUMB)
 }
 
 /// Rounds up to a multiple of 4 (BC7 works on 4x4 blocks).
@@ -315,6 +302,46 @@ pub fn run(folder: &Path, runs: usize, limit: usize) -> Result<(), String> {
             files.len()
         );
     }
+
+    // The real thing: crowbar-thumbs' workers and WIC decoder (premultiplied,
+    // turned upright), as the app will run it.
+    let threads_used = crowbar_thumbs::default_threads();
+    let mut best = Duration::MAX;
+    for _ in 0..runs {
+        let (pool, answers) = crowbar_thumbs::Thumbnailer::new(
+            threads_used,
+            crowbar_thumbs::default_decoder(),
+            || {},
+        );
+        let t = Instant::now();
+        pool.submit(
+            files
+                .iter()
+                .map(|f| crowbar_thumbs::Request {
+                    path: f.clone(),
+                    edge: THUMB,
+                    size: 0,
+                    modified: None,
+                    cloud: false,
+                })
+                .collect(),
+        );
+        for _ in 0..files.len() {
+            let done = answers
+                .recv_timeout(Duration::from_secs(60))
+                .map_err(|_| "crowbar-thumbs: no answer within 60 s".to_string())?;
+            done.result
+                .map_err(|e| format!("{}: {e}", done.request.path.display()))?;
+        }
+        best = best.min(t.elapsed());
+    }
+    println!(
+        "  {:<28} {:>8.1} images/s  ({} for {}, {threads_used} workers)",
+        "crowbar-thumbs",
+        files.len() as f64 / best.as_secs_f64(),
+        ms(best),
+        files.len()
+    );
 
     // 4. BC7.
     println!("\nBC7 of {THUMB} px thumbnails (per thumbnail; PSNR against the RGBA thumbnail)");
@@ -1087,16 +1114,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn thumbnails_keep_the_aspect() {
-        assert_eq!(thumb_size(4000, 3000), (256, 192));
-        assert_eq!(thumb_size(3000, 4000), (192, 256));
-        assert_eq!(thumb_size(256, 256), (256, 256));
-        assert_eq!(thumb_size(10_000, 1), (256, 1));
-        assert_eq!(thumb_size(49, 47), (49, 47));
-        assert_eq!(thumb_size(0, 0), (1, 1));
-    }
 
     #[test]
     fn padding_repeats_the_edge() {

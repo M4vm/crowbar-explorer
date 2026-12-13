@@ -266,6 +266,7 @@ fn parse_records(
                 modified: win::filetime_to_system_time(write),
                 hidden: attrs & FILE_ATTRIBUTE_HIDDEN.0 != 0,
                 link: win::is_link(attrs, tag),
+                cloud: crate::is_cloud(attrs),
             });
             if flow.is_break() {
                 return Ok(ControlFlow::Break(()));

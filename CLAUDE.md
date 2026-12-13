@@ -6,7 +6,9 @@ Working name: **Crowbar Explorer** (crate prefix `crowbar-`). Not final.
 ## The one rule that shapes everything
 
 Speed comes from the **filesystem engine**, not the GPU. The GPU is used for:
-rendering the UI, decoding thumbnails, and (later) fuzzy/semantic search.
+rendering the UI, holding thumbnails as BC7 textures, and (later) fuzzy/semantic
+search. Thumbnails are decoded and BC7-encoded on the CPU: measured faster in 5a
+(docs/BENCHMARKS.md, "Thumbnails").
 Never block the UI thread on disk I/O. Every layer talks to the UI through channels.
 
 ## Architecture
@@ -18,8 +20,8 @@ crates/
   bench/      CLI benchmarks. Every performance claim must be backed by a number from here.
   index/      MFT index + USN journal + search, and the pipe protocol to the helper.
   helper/     Elevated Windows service that owns the index; talks to app over a named pipe.
-  (later)
-  thumbs/     GPU thumbnail pipeline + BC7 disk cache.
+  thumbs/     Thumbnails: WIC decode on worker threads, newest request generation only;
+              BC7 disk cache from 5c, video and shell providers from 5d.
 ```
 
 Data flow: `fs-engine` / `index` / `thumbs` → channels (crossbeam or flume) → `app`.

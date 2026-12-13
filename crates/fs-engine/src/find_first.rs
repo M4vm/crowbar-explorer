@@ -124,5 +124,6 @@ fn entry_from(data: &WIN32_FIND_DATAW) -> Option<Entry> {
         hidden: attrs & FILE_ATTRIBUTE_HIDDEN.0 != 0,
         // dwReserved0 holds the reparse tag when FILE_ATTRIBUTE_REPARSE_POINT is set.
         link: win::is_link(attrs, data.dwReserved0),
+        cloud: crate::is_cloud(attrs),
     })
 }

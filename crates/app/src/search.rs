@@ -453,6 +453,7 @@ fn entry_of(path: &[u8], attributes: u32) -> Entry {
         modified: None,
         hidden: attributes & HIDDEN != 0,
         link: attributes & REPARSE != 0,
+        cloud: crowbar_fs_engine::is_cloud(attributes),
     }
 }
 
@@ -511,6 +512,7 @@ fn fill(entry: &mut Entry) {
         entry.modified = m.modified;
         entry.is_dir = m.is_dir;
         entry.hidden = m.hidden;
+        entry.cloud = m.cloud;
     }
 }
 
@@ -519,6 +521,7 @@ struct Meta {
     modified: Option<SystemTime>,
     is_dir: bool,
     hidden: bool,
+    cloud: bool,
 }
 
 #[cfg(windows)]
@@ -556,6 +559,7 @@ fn metadata(path: &OsStr) -> Option<Meta> {
         modified: modified.filter(|_| ticks != 0),
         is_dir: data.dwFileAttributes & 0x10 != 0,
         hidden: data.dwFileAttributes & 0x2 != 0,
+        cloud: crowbar_fs_engine::is_cloud(data.dwFileAttributes),
     })
 }
 
@@ -569,6 +573,7 @@ fn metadata(path: &OsStr) -> Option<Meta> {
         modified: m.modified().ok(),
         is_dir: m.is_dir(),
         hidden: false,
+        cloud: false,
     })
 }
 

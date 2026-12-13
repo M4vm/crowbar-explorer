@@ -12,6 +12,7 @@ crowbar-index.workspace = true
 rayon = "1.12.0"
 
 [target."cfg(windows)".dependencies]
+crowbar-thumbs.workspace = true
 block_compression = { version = "0.11.0", default-features = false, features = ["bc7", "wgpu"] }
 intel_tex_2 = "0.5.0"
 pollster = "1.0.3"

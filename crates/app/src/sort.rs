@@ -382,6 +382,7 @@ mod tests {
             modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 - age_secs)),
             hidden: false,
             link: false,
+            cloud: false,
         }
     }
 

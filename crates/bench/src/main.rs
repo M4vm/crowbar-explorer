@@ -15,6 +15,8 @@
 //!                                               below <folder> (admin)
 //!   crowbar-bench --thumbs <folder> [--runs N] decode, downscale and BC7-encode the
 //!                                               images in <folder> every way (Windows)
+//!   crowbar-bench --thumbs-sources <folder>     time each thumbnail source (pictures, video,
+//!                                               shell) on the files in <folder> (Windows)
 //!   crowbar-bench --make-fixture <folder> <N>   create N empty files to test with
 //!   crowbar-bench --make-fixture-photos <folder> <N>  create N 12 MP test photos (Windows)
 //!
@@ -37,6 +39,10 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("--make-fixture") => make_fixture(&args[1..]),
         Some("--make-fixture-photos") => make_photos(&args[1..]),
+        Some("--thumbs-sources") => match args.get(1) {
+            Some(folder) => thumbs_sources(Path::new(folder)),
+            None => Err(usage()),
+        },
         Some("--thumbs") => match args.get(1) {
             Some(folder) => {
                 parse_runs(&args[2..], 3).and_then(|runs| thumbs(Path::new(folder), runs))
@@ -101,6 +107,7 @@ fn usage() -> String {
      crowbar-bench --save <folder> [--runs N]\n  \
      crowbar-bench --search <folder> [--runs N]\n  \
      crowbar-bench --thumbs <folder> [--runs N]\n  \
+     crowbar-bench --thumbs-sources <folder>\n  \
      crowbar-bench --make-fixture <folder> <count>\n  \
      crowbar-bench --make-fixture-photos <folder> <count>"
         .into()
@@ -729,6 +736,16 @@ const THUMB_IMAGES: usize = 200;
 #[cfg(windows)]
 fn thumbs(folder: &Path, runs: usize) -> Result<(), String> {
     thumbs::run(folder, runs, THUMB_IMAGES)
+}
+
+#[cfg(windows)]
+fn thumbs_sources(folder: &Path) -> Result<(), String> {
+    thumbs::sources(folder, 256)
+}
+
+#[cfg(not(windows))]
+fn thumbs_sources(_folder: &Path) -> Result<(), String> {
+    Err("--thumbs-sources needs Windows".into())
 }
 
 #[cfg(not(windows))]

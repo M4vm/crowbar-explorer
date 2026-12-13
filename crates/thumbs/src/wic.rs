@@ -21,8 +21,8 @@ use windows::Win32::System::Com::StructuredStorage::{
     PropVariantClear, PropVariantToUInt16, PROPVARIANT,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
-    STGM_READ, STGM_SHARE_DENY_NONE,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, IStream, CLSCTX_INPROC_SERVER,
+    COINIT_MULTITHREADED, STGM_READ, STGM_SHARE_DENY_NONE,
 };
 use windows::Win32::UI::Shell::SHCreateStreamOnFileEx;
 
@@ -32,21 +32,45 @@ pub struct Wic;
 
 impl Decoder for Wic {
     fn decode(&self, path: &Path, edge: u32) -> Result<Image, Error> {
-        THREAD.with(|t| {
-            let t = match t.get() {
-                Some(t) => t,
-                None => {
-                    let made = Thread::new()?;
-                    t.get_or_init(|| made)
-                }
-            };
-            let known = EXTENSIONS.get_or_init(|| extensions(&t.factory));
+        with_factory(|factory| {
+            let known = EXTENSIONS.get_or_init(|| extensions(factory));
             if !has_extension(path, known) {
                 return Err(Error::Unsupported);
             }
-            decode(&t.factory, path, edge)
+            decode(factory, path, edge)
         })
     }
+}
+
+/// Whether an installed WIC decoder takes `path`'s extension.
+pub(crate) fn is_picture(path: &Path) -> bool {
+    match EXTENSIONS.get() {
+        Some(known) => has_extension(path, known),
+        None => with_factory(|f| {
+            Ok(has_extension(
+                path,
+                EXTENSIONS.get_or_init(|| extensions(f)),
+            ))
+        })
+        .unwrap_or(false),
+    }
+}
+
+/// Runs `f` with this thread's WIC factory, setting up COM (multithreaded)
+/// and the factory the first time.
+pub(crate) fn with_factory<R>(
+    f: impl FnOnce(&IWICImagingFactory) -> Result<R, Error>,
+) -> Result<R, Error> {
+    THREAD.with(|t| {
+        let t = match t.get() {
+            Some(t) => t,
+            None => {
+                let made = Thread::new()?;
+                t.get_or_init(|| made)
+            }
+        };
+        f(&t.factory)
+    })
 }
 
 thread_local! {
@@ -94,7 +118,7 @@ impl Drop for Com {
     }
 }
 
-fn fail(what: &str, e: windows::core::Error) -> Error {
+pub(crate) fn fail(what: &str, e: windows::core::Error) -> Error {
     Error::Decode(format!("{what}: {}", e.message()))
 }
 
@@ -154,7 +178,7 @@ fn extensions(factory: &IWICImagingFactory) -> HashSet<String> {
 
 /// `path` as a NUL-terminated wide string, with the `\\?\` prefix when it is
 /// too long for the classic limit.
-fn wide(path: &Path) -> Vec<u16> {
+pub(crate) fn wide(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
     const MAX_PATH: usize = 260;
@@ -175,13 +199,32 @@ fn wide(path: &Path) -> Vec<u16> {
     out
 }
 
-fn decode(factory: &IWICImagingFactory, path: &Path, edge: u32) -> Result<Image, Error> {
+/// Opens `path` for reading its contents, after checking it may be read:
+/// - The listing's cloud flag can be stale (the file may have been freed up
+///   since); asking for attributes never downloads anything.
+/// - Shared for reading, writing and deleting: making a thumbnail must never
+///   stop the user's own programs from saving or removing the file.
+pub(crate) fn open_shared(path: &Path) -> Result<IStream, Error> {
+    check(path)?;
     let name = wide(path);
-    let name = PCWSTR(name.as_ptr());
-    // The listing's cloud flag can be stale: the file may have been freed up
-    // since. Asking for attributes never downloads anything.
     // SAFETY: a NUL-terminated path alive across the call.
-    let attrs = unsafe { GetFileAttributesW(name) };
+    unsafe {
+        SHCreateStreamOnFileEx(
+            PCWSTR(name.as_ptr()),
+            STGM_READ.0 | STGM_SHARE_DENY_NONE.0,
+            0,
+            false,
+            None,
+        )
+    }
+    .map_err(|e| fail("open", e))
+}
+
+/// Whether `path` is a file whose contents are on this disk now.
+pub(crate) fn check(path: &Path) -> Result<(), Error> {
+    let name = wide(path);
+    // SAFETY: a NUL-terminated path alive across the call.
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(name.as_ptr())) };
     if attrs == INVALID_FILE_ATTRIBUTES {
         return Err(Error::Decode(std::io::Error::last_os_error().to_string()));
     }
@@ -191,13 +234,59 @@ fn decode(factory: &IWICImagingFactory, path: &Path, edge: u32) -> Result<Image,
     if attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
         return Err(Error::Unsupported);
     }
-    // Shared for reading, writing and deleting: making a thumbnail must never
-    // stop the user's own programs from saving or removing the file.
-    // SAFETY: a NUL-terminated path alive across the call.
-    let stream = unsafe {
-        SHCreateStreamOnFileEx(name, STGM_READ.0 | STGM_SHARE_DENY_NONE.0, 0, false, None)
+    Ok(())
+}
+
+/// Scales `width` x `height` BGRA pixels (rows `stride` bytes apart) to a
+/// thumbnail with longest side `edge`: premultiplied RGBA.
+pub(crate) fn from_bgra(
+    factory: &IWICImagingFactory,
+    width: u32,
+    height: u32,
+    stride: u32,
+    bgra: &[u8],
+    edge: u32,
+) -> Result<Image, Error> {
+    // SAFETY: the bitmap copies `bgra`, which holds stride * height bytes.
+    let bitmap = unsafe {
+        factory.CreateBitmapFromMemory(width, height, &GUID_WICPixelFormat32bppBGRA, stride, bgra)
     }
-    .map_err(|e| fail("open", e))?;
+    .map_err(|e| fail("bitmap", e))?;
+    let source: IWICBitmapSource = bitmap.cast().map_err(|e| fail("bitmap", e))?;
+    let (tw, th) = thumb_size(width, height, edge);
+    let source = if (tw, th) == (width, height) {
+        source
+    } else {
+        scale(factory, &premultiplied(factory, &source)?, tw, th)?
+    };
+    copy_rgba(factory, &source, tw, th)
+}
+
+/// `source` (already `w` x `h`) as premultiplied RGBA.
+fn copy_rgba(
+    factory: &IWICImagingFactory,
+    source: &IWICBitmapSource,
+    w: u32,
+    h: u32,
+) -> Result<Image, Error> {
+    let mut rgba = vec![0u8; w as usize * h as usize * 4];
+    let pixels = premultiplied(factory, source)?;
+    // SAFETY: the buffer holds exactly stride * height bytes.
+    unsafe { pixels.CopyPixels(std::ptr::null(), w * 4, &mut rgba) }
+        .map_err(|e| fail("decode", e))?;
+    // BGRA to RGBA.
+    for p in rgba.as_chunks_mut::<4>().0 {
+        p.swap(0, 2);
+    }
+    Ok(Image {
+        width: w,
+        height: h,
+        rgba,
+    })
+}
+
+fn decode(factory: &IWICImagingFactory, path: &Path, edge: u32) -> Result<Image, Error> {
+    let stream = open_shared(path)?;
     // SAFETY: plain COM calls on objects this function owns.
     let frame = unsafe {
         factory
@@ -225,23 +314,7 @@ fn decode(factory: &IWICImagingFactory, path: &Path, edge: u32) -> Result<Image,
         // Straight on the frame: JPEG then decodes at a reduced size.
         scale(factory, &frame, tw, th)?
     };
-    let mut rgba = vec![0u8; tw as usize * th as usize * 4];
-    let pixels = premultiplied(factory, &source)?;
-    // SAFETY: the buffer holds exactly stride * height bytes.
-    unsafe { pixels.CopyPixels(std::ptr::null(), tw * 4, &mut rgba) }
-        .map_err(|e| fail("decode", e))?;
-    // BGRA to RGBA.
-    for p in rgba.as_chunks_mut::<4>().0 {
-        p.swap(0, 2);
-    }
-    Ok(orient(
-        Image {
-            width: tw,
-            height: th,
-            rgba,
-        },
-        tag,
-    ))
+    Ok(orient(copy_rgba(factory, &source, tw, th)?, tag))
 }
 
 /// `source` as premultiplied BGRA, 8 bits a channel.
@@ -324,7 +397,7 @@ fn orientation(frame: &IWICBitmapFrameDecode) -> u16 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::PathBuf;
     use windows::core::GUID;
@@ -366,6 +439,11 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    /// Writes BGRA pixels as a PNG.
+    pub(crate) fn write_png(path: &Path, w: u32, h: u32, bgra: &[u8]) {
+        write(path, GUID_ContainerFormatPng, w, h, bgra, None);
     }
 
     /// Writes BGRA pixels as `container`, optionally with an EXIF orientation.

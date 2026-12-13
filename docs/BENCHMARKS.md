@@ -480,6 +480,38 @@ screen at 614/s instead of 1,489/s, because each 5 ms encode held up the next
 decode. Encodes now wait in a queue of up to 256 pictures that workers take
 only when idle; past 256 a worker encodes its own (memory stays under 64 MB).
 
+### Sources: video and the shell (5d)
+
+**Every picture and 15 of 16 videos in a real Downloads folder (473 files)
+got a thumbnail; a video frame takes 61 ms (median).** The one video
+without is audio-only. PDFs have none: no PDF thumbnail provider is
+installed here, so Explorer shows only their icon too.
+
+`crowbar-bench --thumbs-sources C:\Users\…\Downloads`, 256 px, one file at a
+time through the app's decoder (WIC, then Media Foundation, then the shell):
+
+| Source | Files | Thumbnails | Median | Slowest |
+|---|---|---|---|---|
+| Picture (WIC) | 133 | 133 (.png, .jpg, .webp, .gif, .avif, .ico) | 4.2 ms | 210 ms |
+| Video (Media Foundation) | 16 | 15 (.mp4, .mkv, .mov) | 61 ms | 970 ms |
+| Shell providers | 324 | 8 (.pdn, .ttf, one .mp3 with cover art) | 3.7 ms | 24 ms |
+
+- Video: the frame 10% in. A seek lands on the key frame before it, so the
+  reader decodes forward to 10% (at most 30 frames); the slowest file is
+  the one decoding most frames.
+- Shell providers run on 4 STA threads with a 5 s timeout. A file type
+  whose provider times out is skipped for the rest of the session (tested
+  with a provider that hangs, not seen on this PC).
+- Network drives: at most 2 workers on network files at a time, 10 s
+  timeout, and a share that times out is skipped. The other workers keep
+  making local thumbnails (tested with a share that hangs).
+- Online-only files are never read: they only get what Windows' own
+  thumbnail cache has (`SIIGBF_INCACHEONLY`), and attributes are checked
+  again just before any read. There are no online-only files on this PC, so
+  this is tested by marking real files offline.
+- Pictures through the cache pool are unchanged: screenshots 1,672 images/s
+  without the cache, 1,619/s cold to screen, 9,345/s warm.
+
 ## Open questions
 
 - **First batch on big real folders.** `std` delivers its first 512 entries 2 ms
@@ -535,6 +567,7 @@ cargo test --release -p crowbar-app searches_a_running_helper -- --ignored --noc
 cargo run --release -p crowbar-bench -- --make-fixture-photos E:\crowbar-photos 80
 cargo run --release -p crowbar-bench -- --thumbs E:\crowbar-photos --runs 2
 $env:WGPU_BACKEND = "vulkan"; cargo run --release -p crowbar-bench -- --thumbs E:\crowbar-photos --runs 2
+cargo run --release -p crowbar-bench -- --thumbs-sources $env:USERPROFILE\Downloads
 ```
 
 In the app, F12 shows the same two numbers for the last 300 frames drawn, and

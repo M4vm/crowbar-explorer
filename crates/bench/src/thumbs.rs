@@ -1210,6 +1210,107 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 }
 
+/// `--thumbs-sources <folder>`: every file in `folder` (not below) through
+/// the app's decoder, one at a time, timed per source; then through the pool.
+pub fn sources(folder: &Path, edge: u32) -> Result<(), String> {
+    use crowbar_thumbs::{default_decoder, source_of, Source};
+    let mut files: Vec<PathBuf> = std::fs::read_dir(folder)
+        .map_err(|e| format!("{}: {e}", folder.display()))?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.path())
+        .collect();
+    files.sort();
+    let decoder = default_decoder();
+    println!(
+        "Thumbnail sources, {} files in {}, {edge} px, one at a time",
+        files.len(),
+        folder.display()
+    );
+    // Online-only files: only what Windows' thumbnail cache has, and they
+    // must still be online-only afterwards (nothing downloaded).
+    let cloud: Vec<PathBuf> = files.iter().filter(|f| is_cloud(f)).cloned().collect();
+    files.retain(|f| !is_cloud(f));
+    if !cloud.is_empty() {
+        let t = Instant::now();
+        let shown = cloud
+            .iter()
+            .filter(|f| decoder.cached_only(f, edge).is_ok())
+            .count();
+        let still = cloud.iter().filter(|f| is_cloud(f)).count();
+        println!(
+            "  Cloud    {:>4} files, {shown:>4} thumbnails from Windows' cache in {}; {still} of {} still online-only",
+            cloud.len(),
+            ms(t.elapsed()),
+            cloud.len()
+        );
+    }
+    for source in [Source::Picture, Source::Video, Source::Shell] {
+        let mut times = Vec::new();
+        let mut failed: std::collections::BTreeMap<String, usize> = Default::default();
+        // Extension -> (thumbnails, files).
+        let mut types: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
+        for f in files.iter().filter(|f| source_of(f) == source) {
+            let t = Instant::now();
+            let r = decoder.decode(f, edge);
+            let took = t.elapsed();
+            let ext = f
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            let kind = types.entry(ext).or_default();
+            kind.1 += 1;
+            match r {
+                Ok(_) => {
+                    kind.0 += 1;
+                    times.push(took);
+                }
+                Err(e) => *failed.entry(e.to_string()).or_default() += 1,
+            }
+        }
+        let n = times.len() + failed.values().sum::<usize>();
+        if n == 0 {
+            continue;
+        }
+        let ok = times.len();
+        let worst = times.iter().max().copied().unwrap_or_default();
+        let total: Duration = times.iter().sum();
+        let med = if ok > 0 {
+            median(times)
+        } else {
+            Duration::ZERO
+        };
+        println!(
+            "  {:<8} {n:>4} files, {ok:>4} thumbnails: median {}, slowest {}, total {}",
+            format!("{source:?}"),
+            ms(med),
+            ms(worst),
+            ms(total)
+        );
+        for (why, count) in failed {
+            println!("             {count:>4} without: {why}");
+        }
+        // The types that got thumbnails, most files first.
+        let mut shown: Vec<_> = types.into_iter().filter(|(_, (ok, _))| *ok > 0).collect();
+        shown.sort_by_key(|(_, (_, n))| std::cmp::Reverse(*n));
+        let line: Vec<String> = shown
+            .iter()
+            .take(8)
+            .map(|(ext, (ok, n))| format!(".{ext} {ok}/{n}"))
+            .collect();
+        if !line.is_empty() {
+            println!("             with thumbnails: {}", line.join(", "));
+        }
+    }
+    Ok(())
+}
+
+fn is_cloud(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    // Attributes only: never recalls the file.
+    std::fs::symlink_metadata(path).is_ok_and(|m| crowbar_fs_engine::is_cloud(m.file_attributes()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

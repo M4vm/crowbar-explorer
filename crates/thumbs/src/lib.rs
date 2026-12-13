@@ -6,18 +6,32 @@
 //! called after each one so the UI can repaint.
 //!
 //! Rules every source follows:
-//! - A cloud-only file ([`Entry::cloud`]) never reaches a decoder: reading it
-//!   would download it.
+//! - A cloud-only file ([`Entry::cloud`]) is never read: reading it would
+//!   download it. It only gets [`Decoder::cached_only`] (on Windows, what
+//!   Windows' own thumbnail cache already has).
 //! - Decoders run on these workers only, never on the UI thread.
+//! - Files on network drives are decoded by at most [`MAX_REMOTE`] workers
+//!   at a time, each with a timeout ([`Network`]), so a slow share never
+//!   holds up local thumbnails.
 //!
 //! With a [`Cache`], a request goes: cache (answered as BC7, never reading
 //! the file) → decoder → answered at once as RGBA → BC7 encoded and stored
 //! for next time. Cache hits jump the queue: pictures seen before appear
-//! first. Video and the shell's own providers come in 5d.
+//! first.
+//!
+//! On Windows the decoder tries WIC (pictures), then Media Foundation
+//! (video), then the shell's thumbnail providers (everything else).
 
 pub mod bc7;
 pub mod cache;
 mod orient;
+#[cfg(windows)]
+mod shell;
+#[cfg(windows)]
+mod sources;
+pub mod timed;
+#[cfg(windows)]
+mod video;
 #[cfg(windows)]
 mod wic;
 
@@ -26,11 +40,12 @@ pub use orient::orient;
 
 use crossbeam_channel::{Receiver, Sender};
 use crowbar_fs_engine::Entry;
-use std::collections::{HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
+use timed::{Apartment, Timed};
 
 /// One thumbnail wanted: a file as the listing saw it, at a size.
 ///
@@ -85,6 +100,8 @@ pub enum Error {
     TooLarge(u32, u32),
     #[error("{0}")]
     Decode(String),
+    #[error("making the thumbnail took too long")]
+    TimedOut,
 }
 
 /// A thumbnail's pixels, as the GPU will take them.
@@ -147,10 +164,16 @@ pub struct Done {
     pub from_cache: bool,
 }
 
-/// Turns a file into a thumbnail. Called on worker threads only, never for a
-/// cloud-only file.
+/// Turns a file into a thumbnail. Called on worker threads only.
 pub trait Decoder: Send + Sync + 'static {
+    /// Reads the file. Never called for a cloud-only file.
     fn decode(&self, path: &Path, edge: u32) -> Result<Image, Error>;
+
+    /// For a cloud-only file: a thumbnail only if one is already on this
+    /// computer, without reading the file.
+    fn cached_only(&self, _path: &Path, _edge: u32) -> Result<Image, Error> {
+        Err(Error::Cloud)
+    }
 }
 
 /// Pictures larger than this many pixels are refused (a damaged or hostile
@@ -170,12 +193,12 @@ pub fn thumb_size(width: u32, height: u32, edge: u32) -> (u32, u32) {
     }
 }
 
-/// The decoder for this platform: WIC on Windows; elsewhere one that supports
-/// nothing (tests use their own).
+/// The decoder for this platform: WIC, Media Foundation and the shell on
+/// Windows; elsewhere one that supports nothing (tests use their own).
 pub fn default_decoder() -> Arc<dyn Decoder> {
     #[cfg(windows)]
     {
-        Arc::new(wic::Wic)
+        Arc::new(sources::Sources::default())
     }
     #[cfg(not(windows))]
     {
@@ -197,6 +220,110 @@ impl Decoder for Nothing {
 /// each at 256 px); past it, a worker stores its own picture straight away.
 pub const MAX_STORES: usize = 256;
 
+/// Which source makes a file's thumbnail (by its name only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Source {
+    /// WIC: a picture format an installed decoder takes.
+    Picture,
+    /// Media Foundation (the shell when it cannot).
+    Video,
+    /// The shell's thumbnail providers, if one is registered for the type.
+    Shell,
+}
+
+/// The source [`default_decoder`] tries first for `path`.
+pub fn source_of(path: &Path) -> Source {
+    #[cfg(windows)]
+    {
+        if wic::is_picture(path) {
+            Source::Picture
+        } else if video::is_video(path) {
+            Source::Video
+        } else {
+            Source::Shell
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Source::Shell
+    }
+}
+
+/// Workers decoding files on network drives at once, at most.
+pub const MAX_REMOTE: usize = 2;
+/// How long a network file may take once its decode has started.
+pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How network files are told apart and read.
+pub struct Network {
+    /// Whether a root (the path's first component: `C:\`, `\\server\share`)
+    /// is on a network drive. Asked once per root, on a worker.
+    pub is_remote: Box<dyn Fn(&Path) -> bool + Send + Sync>,
+    /// Runs their decodes with a timeout; a share that times out is
+    /// skipped for the rest of the session.
+    pub pool: Arc<Timed>,
+}
+
+impl Default for Network {
+    fn default() -> Self {
+        Self {
+            is_remote: Box::new(is_remote_root),
+            pool: Timed::new(
+                "thumbs-network",
+                MAX_REMOTE,
+                NETWORK_TIMEOUT,
+                Apartment::Multi,
+            ),
+        }
+    }
+}
+
+/// The first component of `path`: its drive or share, as a key.
+fn root_of(path: &Path) -> PathBuf {
+    match path.components().next() {
+        Some(Component::Prefix(p)) => {
+            let mut root = PathBuf::from(p.as_os_str());
+            root.push(Component::RootDir);
+            root
+        }
+        Some(c) => PathBuf::from(c.as_os_str()),
+        None => PathBuf::new(),
+    }
+}
+
+/// Whether `root` (from [`root_of`]) is a network drive: a share path, or a
+/// drive letter mapped to one.
+pub fn is_remote_root(root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        match root.components().next() {
+            Some(Component::Prefix(p)) => match p.kind() {
+                Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
+                Prefix::Disk(d) | Prefix::VerbatimDisk(d) => drive_is_remote(d),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = root;
+        false
+    }
+}
+
+#[cfg(windows)]
+fn drive_is_remote(letter: u8) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_REMOTE: u32 = 4;
+    let root = [letter as u16, b':' as u16, b'\\' as u16, 0];
+    // SAFETY: a NUL-terminated drive root alive across the call.
+    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_REMOTE }
+}
+
 /// Worker threads for decoding: all cores but one, so the UI thread keeps one.
 pub fn default_threads() -> usize {
     std::thread::available_parallelism()
@@ -209,7 +336,13 @@ struct State {
     generation: u64,
     /// Requests the cache has: served before any decoding.
     hits: VecDeque<Request>,
+    /// Local files, and files whose drive is not known yet.
     queue: VecDeque<Request>,
+    /// Files on network drives, taken while fewer than [`MAX_REMOTE`] are
+    /// being decoded.
+    remote: VecDeque<Request>,
+    /// Network files being decoded now.
+    remote_busy: usize,
     /// Being decoded now. A new request equal to one of these is not queued
     /// again: its answer is already on the way.
     in_flight: HashSet<Request>,
@@ -227,6 +360,9 @@ struct Shared {
     wake: Condvar,
     decoder: Arc<dyn Decoder>,
     cache: Option<Arc<Cache>>,
+    network: Network,
+    /// Roots known to be on a network drive (true) or local (false).
+    roots: Mutex<HashMap<PathBuf, bool>>,
     done: Sender<Done>,
     notify: Box<dyn Fn() + Send + Sync>,
 }
@@ -236,6 +372,15 @@ impl Shared {
         // A worker that panicked mid-update leaves nothing half-written that
         // matters here; keep going with the data as it is.
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn roots(&self) -> MutexGuard<'_, HashMap<PathBuf, bool>> {
+        self.roots.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether `path` is on a network drive, if its root is known yet.
+    fn known_remote(&self, path: &Path) -> Option<bool> {
+        self.roots().get(&root_of(path)).copied()
     }
 }
 
@@ -254,12 +399,26 @@ impl Thumbnailer {
         cache: Option<Arc<Cache>>,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> (Self, Receiver<Done>) {
+        Self::with_network(threads, decoder, cache, Network::default(), notify)
+    }
+
+    /// [`Thumbnailer::new`], with network files told apart and read as
+    /// `network` says.
+    pub fn with_network(
+        threads: usize,
+        decoder: Arc<dyn Decoder>,
+        cache: Option<Arc<Cache>>,
+        network: Network,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) -> (Self, Receiver<Done>) {
         let (done, answers) = crossbeam_channel::unbounded();
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 generation: 0,
                 hits: VecDeque::new(),
                 queue: VecDeque::new(),
+                remote: VecDeque::new(),
+                remote_busy: 0,
                 in_flight: HashSet::new(),
                 stores: VecDeque::new(),
                 storing: 0,
@@ -268,6 +427,8 @@ impl Thumbnailer {
             wake: Condvar::new(),
             decoder,
             cache,
+            network,
+            roots: Mutex::new(HashMap::new()),
             done,
             notify: Box::new(notify),
         });
@@ -290,27 +451,38 @@ impl Thumbnailer {
     /// in `requests` are not queued again. Cached ones go first; checking
     /// the cache here only looks in memory.
     pub fn submit(&self, requests: Vec<Request>) -> u64 {
-        let cached: Vec<bool> = requests
+        // Hits never read the file; misses on a known network drive wait in
+        // their own queue. Both looked up in memory only.
+        let places: Vec<Place> = requests
             .iter()
             .map(|r| {
-                self.shared
+                let hit = self
+                    .shared
                     .cache
                     .as_ref()
                     .zip(Key::of(r))
-                    .is_some_and(|(c, k)| c.contains(&k))
+                    .is_some_and(|(c, k)| c.contains(&k));
+                if hit {
+                    Place::Hit
+                } else if self.shared.known_remote(&r.path) == Some(true) {
+                    Place::Remote
+                } else {
+                    Place::Queue
+                }
             })
             .collect();
         let mut state = self.shared.lock();
         state.generation += 1;
         state.hits.clear();
         state.queue.clear();
+        state.remote.clear();
         let mut seen = HashSet::new();
-        for (r, hit) in requests.into_iter().zip(cached) {
+        for (r, place) in requests.into_iter().zip(places) {
             if !state.in_flight.contains(&r) && seen.insert(r.clone()) {
-                if hit {
-                    state.hits.push_back(r);
-                } else {
-                    state.queue.push_back(r);
+                match place {
+                    Place::Hit => state.hits.push_back(r),
+                    Place::Queue => state.queue.push_back(r),
+                    Place::Remote => state.remote.push_back(r),
                 }
             }
         }
@@ -332,7 +504,7 @@ impl Thumbnailer {
     /// Requests waiting for a worker.
     pub fn waiting(&self) -> usize {
         let state = self.shared.lock();
-        state.hits.len() + state.queue.len()
+        state.hits.len() + state.queue.len() + state.remote.len()
     }
 
     /// Whether every request is answered and every cache write done.
@@ -340,6 +512,7 @@ impl Thumbnailer {
         let state = self.shared.lock();
         state.hits.is_empty()
             && state.queue.is_empty()
+            && state.remote.is_empty()
             && state.stores.is_empty()
             && state.in_flight.is_empty()
             && state.storing == 0
@@ -353,6 +526,7 @@ impl Drop for Thumbnailer {
             state.stop = true;
             state.hits.clear();
             state.queue.clear();
+            state.remote.clear();
             // Unstored pictures are only lost cache entries.
             state.stores.clear();
         }
@@ -364,8 +538,17 @@ impl Drop for Thumbnailer {
     }
 }
 
+enum Place {
+    Hit,
+    Queue,
+    Remote,
+}
+
 enum Job {
-    Answer(Request, u64),
+    /// Answer it; `true` when it is a network file.
+    Answer(Request, u64, bool),
+    /// Find out whether its drive is a network one first.
+    Classify(Request, u64),
     Store(Key, Image),
 }
 
@@ -377,9 +560,31 @@ fn work(shared: &Shared) {
                 if state.stop {
                     return;
                 }
-                if let Some(r) = state.hits.pop_front().or_else(|| state.queue.pop_front()) {
+                if let Some(r) = state.hits.pop_front() {
                     state.in_flight.insert(r.clone());
-                    break Job::Answer(r, state.generation);
+                    break Job::Answer(r, state.generation, false);
+                }
+                if let Some(r) = state.queue.pop_front() {
+                    match shared.known_remote(&r.path) {
+                        Some(false) => {
+                            state.in_flight.insert(r.clone());
+                            break Job::Answer(r, state.generation, false);
+                        }
+                        Some(true) => {
+                            state.remote.push_back(r);
+                            continue;
+                        }
+                        // Not marked in flight while asking: a submit in the
+                        // meantime queues it again if still wanted.
+                        None => break Job::Classify(r, state.generation),
+                    }
+                }
+                if state.remote_busy < MAX_REMOTE {
+                    if let Some(r) = state.remote.pop_front() {
+                        state.in_flight.insert(r.clone());
+                        state.remote_busy += 1;
+                        break Job::Answer(r, state.generation, true);
+                    }
                 }
                 if let Some((key, image)) = state.stores.pop_front() {
                     state.storing += 1;
@@ -389,8 +594,26 @@ fn work(shared: &Shared) {
             }
         };
         match job {
-            Job::Answer(request, generation) => {
-                if !serve(shared, &request, generation) {
+            Job::Classify(request, generation) => {
+                let root = root_of(&request.path);
+                let remote = (shared.network.is_remote)(&root);
+                shared.roots().insert(root, remote);
+                let mut state = shared.lock();
+                // Replaced meanwhile: the new submit has it if it is wanted.
+                if state.generation == generation {
+                    // Back in front: picked up again as local or remote.
+                    state.queue.push_front(request);
+                }
+                drop(state);
+                shared.wake.notify_one();
+            }
+            Job::Answer(request, generation, remote) => {
+                let alive = serve(shared, &request, generation, remote);
+                if remote {
+                    shared.lock().remote_busy -= 1;
+                    shared.wake.notify_one();
+                }
+                if !alive {
                     return; // nobody is listening any more
                 }
             }
@@ -399,6 +622,32 @@ fn work(shared: &Shared) {
                 shared.lock().storing -= 1;
             }
         }
+    }
+}
+
+/// Runs the decoder for `request`: on this worker, or for a network file in
+/// the network pool, with its timeout.
+fn read(
+    shared: &Shared,
+    request: &Request,
+    remote: bool,
+    cached_only: bool,
+) -> Result<Image, Error> {
+    let decoder = Arc::clone(&shared.decoder);
+    let (path, edge) = (request.path.clone(), request.edge);
+    let run = move || {
+        if cached_only {
+            decoder.cached_only(&path, edge)
+        } else {
+            decoder.decode(&path, edge)
+        }
+    };
+    if remote {
+        // The share is the kind: one that hangs is skipped from then on.
+        let kind = root_of(&request.path).to_string_lossy().into_owned();
+        shared.network.pool.run(&kind, run)?
+    } else {
+        run()
     }
 }
 
@@ -421,7 +670,7 @@ fn store(shared: &Shared, key: &Key, image: &Image) {
 
 /// Answers one request (exactly once), and queues a decoded picture the
 /// cache keeps for storing. Returns false when the answer channel is closed.
-fn serve(shared: &Shared, request: &Request, generation: u64) -> bool {
+fn serve(shared: &Shared, request: &Request, generation: u64, remote: bool) -> bool {
     let send = |result: Result<Thumb, Error>, from_cache: bool| {
         // No longer "on the way" once sent: asked for again after this, it
         // is worked on again (even while its BC7 copy is still being stored).
@@ -445,9 +694,12 @@ fn serve(shared: &Shared, request: &Request, generation: u64) -> bool {
         }
     }
     if request.cloud {
-        return send(Err(Error::Cloud), false);
+        // Only what is on this computer already, and not kept: it may be a
+        // smaller picture scaled up.
+        let answer = read(shared, request, remote, true).map(Thumb::from);
+        return send(answer, false);
     }
-    let image = match shared.decoder.decode(&request.path, request.edge) {
+    let image = match read(shared, request, remote, false) {
         Ok(image) => image,
         Err(e) => return send(Err(e), false),
     };
@@ -615,6 +867,145 @@ mod tests {
         let done = answers.recv_timeout(WAIT).unwrap();
         assert_eq!(done.request, r);
         assert_eq!(done.result, Err(Error::Cloud));
+    }
+
+    /// Never reads files; has a 2x2 picture "in Windows' cache" for any.
+    struct CachedOnly;
+
+    impl Decoder for CachedOnly {
+        fn decode(&self, path: &Path, _edge: u32) -> Result<Image, Error> {
+            panic!("{} was read", path.display());
+        }
+
+        fn cached_only(&self, _path: &Path, _edge: u32) -> Result<Image, Error> {
+            Ok(Image {
+                width: 2,
+                height: 2,
+                rgba: vec![255; 16],
+            })
+        }
+    }
+
+    #[test]
+    fn cloud_files_get_only_what_is_already_here_and_it_is_not_kept() {
+        let dir = std::env::temp_dir().join(format!("crowbar-cloud-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Arc::new(Cache::open(&dir, 1 << 20).unwrap());
+        let (t, answers) =
+            Thumbnailer::new(2, Arc::new(CachedOnly), Some(Arc::clone(&cache)), || {});
+        let r = Request {
+            cloud: true,
+            ..req("OneDrive/photo.jpg")
+        };
+        t.submit(vec![r]);
+        let done = answers.recv_timeout(WAIT).unwrap();
+        assert_eq!(done.result.map(|t| (t.width, t.height)), Ok((2, 2)));
+        assert!(!done.from_cache);
+        while !t.idle() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(cache.len(), 0);
+        drop(t);
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn network(timeout: Duration) -> Network {
+        Network {
+            is_remote: Box::new(|root| root == Path::new("net")),
+            pool: Timed::new("test-network", MAX_REMOTE, timeout, Apartment::Multi),
+        }
+    }
+
+    #[test]
+    fn network_files_take_at_most_two_workers() {
+        let (d, open, starts) = gated();
+        let (t, answers) = Thumbnailer::with_network(
+            6,
+            Arc::clone(&d) as Arc<dyn Decoder>,
+            None,
+            network(WAIT),
+            || {},
+        );
+        let names = ["net/1", "net/2", "net/3", "net/4", "a", "b"];
+        t.submit(names.iter().map(|n| req(n)).collect());
+        // Every gate is shut: what started is what got a worker.
+        let mut started: Vec<PathBuf> =
+            (0..4).map(|_| starts.recv_timeout(WAIT).unwrap()).collect();
+        assert!(starts.recv_timeout(Duration::from_millis(200)).is_err());
+        started.sort();
+        let net = started.iter().filter(|p| p.starts_with("net")).count();
+        assert_eq!(net, MAX_REMOTE, "{started:?}");
+        assert!(started.contains(&"a".into()) && started.contains(&"b".into()));
+        for _ in 0..names.len() {
+            open.send(()).unwrap();
+        }
+        let mut got: Vec<PathBuf> = (0..names.len())
+            .map(|_| answers.recv_timeout(WAIT).unwrap().request.path)
+            .collect();
+        got.sort();
+        let mut want: Vec<PathBuf> = names.iter().map(PathBuf::from).collect();
+        want.sort();
+        assert_eq!(got, want);
+        assert_eq!(d.calls.load(Ordering::SeqCst), names.len());
+    }
+
+    /// Network files hang (for 2 s); local ones answer at once.
+    struct HungShare;
+
+    impl Decoder for HungShare {
+        fn decode(&self, path: &Path, _edge: u32) -> Result<Image, Error> {
+            if path.starts_with("net") {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            Ok(Image {
+                width: 1,
+                height: 1,
+                rgba: vec![0; 4],
+            })
+        }
+    }
+
+    #[test]
+    fn a_hung_share_times_out_and_is_skipped_after() {
+        let (t, answers) = Thumbnailer::with_network(
+            2,
+            Arc::new(HungShare),
+            None,
+            network(Duration::from_millis(100)),
+            || {},
+        );
+        let start = std::time::Instant::now();
+        t.submit(vec![req("net/1")]);
+        let done = answers.recv_timeout(WAIT).unwrap();
+        assert_eq!(done.result, Err(Error::TimedOut));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        // That share is now skipped at once; local files still work.
+        t.submit(vec![req("net/2"), req("a")]);
+        let mut got: Vec<(PathBuf, bool)> = (0..2)
+            .map(|_| {
+                let d = answers.recv_timeout(WAIT).unwrap();
+                (d.request.path, d.result.is_ok())
+            })
+            .collect();
+        got.sort();
+        assert_eq!(got, [("a".into(), true), ("net/2".into(), false)]);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn roots_and_network_drives() {
+        assert_eq!(root_of(Path::new(r"C:\a\b.jpg")), PathBuf::from(r"C:\"));
+        assert_eq!(
+            root_of(Path::new(r"\\server\share\a\b.jpg")),
+            PathBuf::from(r"\\server\share\")
+        );
+        assert!(is_remote_root(&root_of(Path::new(r"\\server\share\a.jpg"))));
+        assert!(is_remote_root(&root_of(Path::new(
+            r"\\?\UNC\server\share\a.jpg"
+        ))));
+        assert!(!is_remote_root(&root_of(Path::new(r"C:\Windows\a.jpg"))));
     }
 
     #[test]

@@ -160,6 +160,93 @@ fn pad(rgba: &[u8], w: u32, h: u32, pw: u32, ph: u32) -> Vec<u8> {
     out
 }
 
+/// Drops `files` from Windows' file cache: opening a file unbuffered makes
+/// the file system write back and drop its cached pages, so the next read
+/// comes from the disk. No admin needed.
+fn evict(files: &[PathBuf]) -> Result<(), String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+    for f in files {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_NO_BUFFERING)
+            .open(f)
+            .map_err(|e| format!("{}: {e}", f.display()))?;
+    }
+    Ok(())
+}
+
+/// `--thumbs-cold <folder> [--runs N]`: the app's pool (no disk cache) on
+/// files read from the disk itself: they are dropped from Windows' file
+/// cache before each run. Shows what a spinning disk costs.
+pub fn cold(folder: &Path, runs: usize, limit: usize) -> Result<(), String> {
+    let files = images(folder, limit)?;
+    let bytes: u64 = files
+        .iter()
+        .filter_map(|f| std::fs::metadata(f).ok())
+        .map(|m| m.len())
+        .sum();
+    let root = crowbar_thumbs::root_of(&files[0]);
+    let threads = crowbar_thumbs::default_threads();
+    println!(
+        "{} images, {:.0} MB, on {} ({:?}); {threads} workers, at most {} on a spinning disk",
+        files.len(),
+        bytes as f64 / 1e6,
+        root.display(),
+        crowbar_thumbs::classify_root(&root),
+        crowbar_thumbs::MAX_SPINNING
+    );
+    let requests: Vec<crowbar_thumbs::Request> = files
+        .iter()
+        .map(|f| crowbar_thumbs::Request {
+            path: f.clone(),
+            edge: THUMB,
+            size: 0,
+            modified: None,
+            cloud: false,
+        })
+        .collect();
+    let (mut firsts, mut alls) = (Vec::new(), Vec::new());
+    for run in 0..runs {
+        evict(&files)?;
+        let (pool, answers) = crowbar_thumbs::Thumbnailer::new(
+            threads,
+            crowbar_thumbs::default_decoder(),
+            None,
+            || {},
+        );
+        let t = Instant::now();
+        pool.submit(requests.clone());
+        let mut first = None;
+        for _ in 0..requests.len() {
+            let done = answers
+                .recv_timeout(Duration::from_secs(120))
+                .map_err(|_| "crowbar-thumbs: no answer within 120 s".to_string())?;
+            done.result
+                .map_err(|e| format!("{}: {e}", done.request.path.display()))?;
+            first.get_or_insert(t.elapsed());
+        }
+        let all = t.elapsed();
+        let first = first.unwrap_or(all);
+        println!(
+            "  run {}: first after {}, all after {} ({:.1} images/s, {:.1} MB/s)",
+            run + 1,
+            ms(first),
+            ms(all),
+            files.len() as f64 / all.as_secs_f64(),
+            bytes as f64 / 1e6 / all.as_secs_f64()
+        );
+        firsts.push(first);
+        alls.push(all);
+    }
+    println!(
+        "  median: first after {}, all after {}",
+        ms(median(firsts)),
+        ms(median(alls))
+    );
+    Ok(())
+}
+
 pub fn run(folder: &Path, runs: usize, limit: usize) -> Result<(), String> {
     let files = images(folder, limit)?;
     let threads = rayon::current_num_threads();

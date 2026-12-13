@@ -537,10 +537,39 @@ none); then it scrolls one page a frame, thumbnails streaming in:
   first, never one drawn this frame.
 - The screenshots' p99 is the frames that upload a page of new thumbnails
   (12 frames: p99 is the slowest).
-- **Hard disk, cold:** the fixture sits on a hard disk (E:). Read cold, the
-  first screen took **24 s**: 11 workers reading 6 MB files at once make the
-  disk seek between them. With the files in Windows' file cache it is the
-  675 ms above. Fewer readers per spinning disk is a follow-up.
+- **Hard disk, cold: 25.6 s → 3.0 s.** The fixture sits on a hard disk
+  (E:, a 7200 rpm Toshiba DT01ACA100), and the first screen is 55
+  thumbnails. Read cold, 11 workers reading 6 MB files at once made the disk
+  seek between them: 25.6 s (median of 4). Now a disk that reports a seek
+  penalty (`IOCTL_STORAGE_QUERY_PROPERTY`, asked once per drive, no admin)
+  gets one reader at a time. That reader reads the whole file in 1 MB blocks
+  (up to 64 MB), so Windows' file cache holds it. Then it hands the disk to
+  the next file and decodes from memory: **3.0 s** (median of 5). With the
+  files already in the file cache, "ready" is 0.95 s before and after
+  (this setup: a fresh `LOCALAPPDATA` per run, so an empty thumbnail cache).
+  Cold reads come from opening each photo unbuffered first, which makes
+  Windows drop its cached copy. Runs right after a `cargo build` are left
+  out: the build writes to the same disk.
+
+  `crowbar-bench --thumbs-cold E:\crowbar-photos --runs 3`: the pool on all
+  80 photos, file cache dropped before each run, no thumbnail cache. Median
+  of 3:
+
+  | Readers on the hard disk | All 80 answered | First answer | Read rate |
+  |---|---|---|---|
+  | 11 (no cap, before) | 26.0 s | 825 ms | 19 MB/s |
+  | 3 (decode while reading) | 21.5 s | 347 ms | 23 MB/s |
+  | 2 (decode while reading) | 18.2 s | 309 ms | 27 MB/s |
+  | 1 (decode while reading) | 11.9 s | 67 ms | 42 MB/s |
+  | 3, read whole then decode | 5.5 s | 112 ms | 90 MB/s |
+  | 2, read whole then decode | 5.4 s | 79 ms | 92 MB/s |
+  | **1, read whole then decode** | **4.4 s** | **86 ms** | **114 MB/s** |
+
+  A cap alone helps only so much: one reader that also decodes keeps the
+  disk idle for its ~90 ms of decoding per photo. Even two whole-file readers
+  seek between their files. Files over 64 MB, or ones that cannot be read
+  whole, keep the reader's place while they decode. Local SSDs are not
+  capped and nothing is read twice there.
 
 ## Open questions
 

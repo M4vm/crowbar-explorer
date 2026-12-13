@@ -15,6 +15,8 @@
 //!                                               below <folder> (admin)
 //!   crowbar-bench --thumbs <folder> [--runs N] decode, downscale and BC7-encode the
 //!                                               images in <folder> every way (Windows)
+//!   crowbar-bench --thumbs-cold <folder> [--runs N]  the thumbnail pool on <folder>'s images
+//!                                               read from the disk, not the file cache (Windows)
 //!   crowbar-bench --thumbs-sources <folder>     time each thumbnail source (pictures, video,
 //!                                               shell) on the files in <folder> (Windows)
 //!   crowbar-bench --make-fixture <folder> <N>   create N empty files to test with
@@ -41,6 +43,12 @@ fn main() -> ExitCode {
         Some("--make-fixture-photos") => make_photos(&args[1..]),
         Some("--thumbs-sources") => match args.get(1) {
             Some(folder) => thumbs_sources(Path::new(folder)),
+            None => Err(usage()),
+        },
+        Some("--thumbs-cold") => match args.get(1) {
+            Some(folder) => {
+                parse_runs(&args[2..], 3).and_then(|runs| thumbs_cold(Path::new(folder), runs))
+            }
             None => Err(usage()),
         },
         Some("--thumbs") => match args.get(1) {
@@ -107,6 +115,7 @@ fn usage() -> String {
      crowbar-bench --save <folder> [--runs N]\n  \
      crowbar-bench --search <folder> [--runs N]\n  \
      crowbar-bench --thumbs <folder> [--runs N]\n  \
+     crowbar-bench --thumbs-cold <folder> [--runs N]\n  \
      crowbar-bench --thumbs-sources <folder>\n  \
      crowbar-bench --make-fixture <folder> <count>\n  \
      crowbar-bench --make-fixture-photos <folder> <count>"
@@ -736,6 +745,16 @@ const THUMB_IMAGES: usize = 200;
 #[cfg(windows)]
 fn thumbs(folder: &Path, runs: usize) -> Result<(), String> {
     thumbs::run(folder, runs, THUMB_IMAGES)
+}
+
+#[cfg(windows)]
+fn thumbs_cold(folder: &Path, runs: usize) -> Result<(), String> {
+    thumbs::cold(folder, runs, THUMB_IMAGES)
+}
+
+#[cfg(not(windows))]
+fn thumbs_cold(_folder: &Path, _runs: usize) -> Result<(), String> {
+    Err("--thumbs-cold needs Windows (WIC)".into())
 }
 
 #[cfg(windows)]

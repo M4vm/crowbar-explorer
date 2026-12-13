@@ -512,6 +512,36 @@ time through the app's decoder (WIC, then Media Foundation, then the shell):
 - Pictures through the cache pool are unchanged: screenshots 1,672 images/s
   without the cache, 1,619/s cold to screen, 9,345/s warm.
 
+### Grid view (5e)
+
+**The grid scrolls as smoothly as the details view (p99 2.9 ms against 1.9
+ms on System32), and a folder seen before shows its first screen of
+thumbnails 56–106 ms after Crowbar starts.**
+
+`crowbar <folder> --scroll-bench --no-vsync [--grid]`, 1280 x 800 window,
+large icons (96 pt, 8 tiles across). "Ready" is from start to listed,
+sorted and, in the grid, every visible thumbnail drawn (or known to have
+none); then it scrolls one page a frame, thumbnails streaming in:
+
+| Folder | View | Ready after | Frame p50 | Frame p99 | App p99 |
+|---|---|---|---|---|---|
+| System32 (5,140 items) | details | 51 ms | 1.28 ms | 1.74–1.92 ms | 1.21 ms |
+| System32 (5,140 items) | grid | 53 ms | 1.40 ms | 2.68–2.88 ms | 1.94 ms |
+| Screenshots (461 PNG), empty cache | grid | 183 ms | | | |
+| Screenshots (461 PNG), cached | grid | 106 ms | 3.08 ms | 6.62 ms | 5.65 ms |
+| Fixture (80 × 12 MP JPEG), empty cache | grid | 675 ms | | | |
+| Fixture (80 × 12 MP JPEG), cached | grid | 56 ms | | | |
+
+- Textures: BC7 straight from the cache (64 KB at 256 px), RGBA for fresh
+  decodes until they are cached; 256 MB budget, the longest unseen freed
+  first, never one drawn this frame.
+- The screenshots' p99 is the frames that upload a page of new thumbnails
+  (12 frames: p99 is the slowest).
+- **Hard disk, cold:** the fixture sits on a hard disk (E:). Read cold, the
+  first screen took **24 s**: 11 workers reading 6 MB files at once make the
+  disk seek between them. With the files in Windows' file cache it is the
+  675 ms above. Fewer readers per spinning disk is a follow-up.
+
 ## Open questions
 
 - **First batch on big real folders.** `std` delivers its first 512 entries 2 ms
@@ -568,6 +598,7 @@ cargo run --release -p crowbar-bench -- --make-fixture-photos E:\crowbar-photos 
 cargo run --release -p crowbar-bench -- --thumbs E:\crowbar-photos --runs 2
 $env:WGPU_BACKEND = "vulkan"; cargo run --release -p crowbar-bench -- --thumbs E:\crowbar-photos --runs 2
 cargo run --release -p crowbar-bench -- --thumbs-sources $env:USERPROFILE\Downloads
+cargo run --release -p crowbar-app -- C:\Windows\System32 --scroll-bench --no-vsync --grid
 ```
 
 In the app, F12 shows the same two numbers for the last 300 frames drawn, and

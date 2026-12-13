@@ -121,6 +121,10 @@ pub struct ScrollBench {
     frame: Vec<f32>,
     app: Vec<f32>,
     started: Option<Instant>,
+    /// When the app started, and how long until it was ready to scroll
+    /// (listed, sorted, and in the grid the first screen of thumbnails).
+    opened: Instant,
+    ready_after: Option<std::time::Duration>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,6 +159,8 @@ impl ScrollBench {
             frame: Vec::new(),
             app: Vec::new(),
             started: None,
+            opened: Instant::now(),
+            ready_after: None,
         }
     }
 
@@ -171,6 +177,7 @@ impl ScrollBench {
     ) -> BenchStep {
         match self.state {
             BenchState::Waiting if ready && rows > 0 => {
+                self.ready_after = Some(self.opened.elapsed());
                 self.state = BenchState::WarmUp(Self::WARM_UP_FRAMES);
                 BenchStep::ScrollTo(0)
             }
@@ -221,8 +228,9 @@ impl ScrollBench {
                     format!(", slowest is frame {}", i + 1)
                 })
         };
+        let ready = self.ready_after.map_or(0.0, |d| d.as_secs_f64() * 1e3);
         format!(
-            "scroll-bench: {rows} rows, {page} rows per frame, {took:.1} s\n{}{}\n{}{}",
+            "scroll-bench: {rows} rows, {page} rows per frame, {took:.1} s; ready {ready:.0} ms after start\n{}{}\n{}{}",
             line(
                 "frame (eframe cpu_usage)",
                 Summary::of(self.frame.iter().copied())

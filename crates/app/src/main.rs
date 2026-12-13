@@ -1,6 +1,6 @@
 //! Crowbar Explorer: a GPU-rendered file explorer.
 //!
-//! Usage: `crowbar [folder] [--no-vsync] [--scroll-bench]`
+//! Usage: `crowbar [folder] [--no-vsync] [--scroll-bench] [--grid]`
 //!
 //! `--scroll-bench` lists and sorts the folder, scrolls it from top to bottom
 //! one page per frame in a fixed-size window, prints frame-time percentiles and
@@ -19,6 +19,7 @@ mod search;
 mod selection;
 mod shell;
 mod sort;
+mod thumbs;
 mod ui;
 mod window_icon;
 
@@ -31,17 +32,23 @@ struct Args {
     start: PathBuf,
     no_vsync: bool,
     scroll_bench: bool,
+    /// Start in the thumbnail grid (`--grid`).
+    grid: bool,
 }
 
 fn main() -> anyhow::Result<()> {
     let args = parse_args(std::env::args_os().skip(1))?;
     let ui_font = load_ui_font();
     let options = native_options(&args);
-    let (start, bench) = (args.start, args.scroll_bench);
+    let (start, bench, grid) = (args.start, args.scroll_bench, args.grid);
     eframe::run_native(
         "Crowbar Explorer",
         options,
-        Box::new(move |cc| Ok(Box::new(app::CrowbarApp::new(cc, start, ui_font, bench)?))),
+        Box::new(move |cc| {
+            Ok(Box::new(app::CrowbarApp::new(
+                cc, start, ui_font, bench, grid,
+            )?))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("cannot open the window: {e}"))
 }
@@ -50,12 +57,14 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
     let mut start = None;
     let mut no_vsync = false;
     let mut scroll_bench = false;
+    let mut grid = false;
     for arg in args {
         match arg.to_str() {
             Some("--no-vsync") => no_vsync = true,
             Some("--scroll-bench") => scroll_bench = true,
+            Some("--grid") => grid = true,
             Some("--help" | "-h") => {
-                bail!("usage: crowbar [folder] [--no-vsync] [--scroll-bench]")
+                bail!("usage: crowbar [folder] [--no-vsync] [--scroll-bench] [--grid]")
             }
             Some(flag) if flag.starts_with("--") => bail!("unknown option {flag}"),
             _ if start.is_none() => start = Some(PathBuf::from(arg)),
@@ -76,6 +85,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
         start,
         no_vsync,
         scroll_bench,
+        grid,
     })
 }
 

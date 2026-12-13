@@ -22,8 +22,10 @@ use crate::refresh::RefreshTimer;
 use crate::search::{Scope, Searcher, Source};
 use crate::selection::{find_flat, Mods, Rows, Selection, TypeAhead};
 use crate::sort::{SortKey, SortWorker};
+use crate::thumbs::Thumbs;
 use crate::ui;
 use crate::ui::address::{AddressBar, NavCommand, NavState};
+use crate::ui::grid;
 use crate::ui::rename::Rename;
 use crate::ui::search_box::{SearchAsk, SearchBox};
 use crate::ui::status::IndexAsk;
@@ -36,6 +38,33 @@ use egui::{
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
+
+/// How the list is drawn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum View {
+    Details,
+    /// Thumbnail tiles, the picture this many points square.
+    Grid(f32),
+}
+
+impl View {
+    /// One Ctrl+scroll step: bigger tiles for `zoom_in`, else smaller; the
+    /// smallest tiles go back to details, and details zooms into tiles.
+    pub fn zoomed(self, zoom_in: bool) -> View {
+        let edges = grid::EDGES;
+        match (self, zoom_in) {
+            (View::Details, true) => View::Grid(edges[0]),
+            (View::Details, false) => View::Details,
+            (View::Grid(edge), true) => {
+                View::Grid(edges.iter().copied().find(|&e| e > edge).unwrap_or(edge))
+            }
+            (View::Grid(edge), false) => match edges.iter().rev().copied().find(|&e| e < edge) {
+                Some(e) => View::Grid(e),
+                None => View::Details,
+            },
+        }
+    }
+}
 
 /// Whether the open folder updates by itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +143,14 @@ pub struct CrowbarApp {
     saved: Option<(FolderModel, Selection)>,
     /// An admin prompt for the helper is open; its outcome arrives here.
     installing: Option<crossbeam_channel::Receiver<std::io::Result<Option<u32>>>>,
+    view: View,
+    /// Items per row as last drawn (1 in details), for the arrow keys.
+    columns: usize,
+    /// Ctrl+scroll zoom gathered until it makes one step.
+    zoom: f32,
+    thumbs: Thumbs,
+    /// Every thumbnail on screen is drawn (or has none): for the benchmark.
+    thumbs_settled: bool,
 }
 
 /// Room for the scope toggle and the search box at the toolbar's right end.
@@ -125,6 +162,7 @@ impl CrowbarApp {
         start: PathBuf,
         ui_font: Option<Vec<u8>>,
         scroll_bench: bool,
+        grid: bool,
     ) -> std::io::Result<Self> {
         install_fonts(&cc.egui_ctx, ui_font);
         let lister: Arc<dyn Lister> = Arc::from(default_lister());
@@ -154,6 +192,16 @@ impl CrowbarApp {
         let searcher = Searcher::start(elevated, Arc::clone(&lister), move || {
             notify.request_repaint()
         });
+        let thumbs = match &cc.wgpu_render_state {
+            Some(state) => {
+                let notify = cc.egui_ctx.clone();
+                let gpu = crate::thumbs::Gpu::new(state);
+                Thumbs::new(Some(Box::new(gpu)), move || {
+                    crate::thumbs::start_pool(move || notify.request_repaint())
+                })
+            }
+            None => Thumbs::off(),
+        };
         Ok(Self {
             lister,
             folder,
@@ -197,6 +245,15 @@ impl CrowbarApp {
             query: None,
             saved: None,
             installing: None,
+            view: if grid {
+                View::Grid(grid::LARGE)
+            } else {
+                View::Details
+            },
+            columns: 1,
+            zoom: 1.0,
+            thumbs,
+            thumbs_settled: true,
         })
     }
 
@@ -425,12 +482,14 @@ impl CrowbarApp {
     /// items there should show), or when that item is gone.
     fn anchored_offset(&self, new: &FolderModel) -> Option<f32> {
         let view = self.viewport.filter(|v| v.offset > 0.0 && v.stride > 0.0)?;
-        let row = (view.offset / view.stride) as usize;
-        let within = view.offset - row as f32 * view.stride;
+        let columns = view.columns.max(1);
+        let line = (view.offset / view.stride) as usize;
+        let within = view.offset - line as f32 * view.stride;
+        let row = line * columns;
         let flat = (row < self.folder.len()).then(|| self.folder.flat(row))?;
         let name = self.folder.flat_name(flat)?;
-        let new_row = new.row_of(find_flat(new, name, flat)?);
-        (new_row != row).then_some(new_row as f32 * view.stride + within)
+        let new_line = new.row_of(find_flat(new, name, flat)?) / columns;
+        (new_line != line).then_some(new_line as f32 * view.stride + within)
     }
 
     /// Starts a due refresh, and swaps a settled one in.
@@ -526,7 +585,51 @@ impl CrowbarApp {
         } else if pressed(ui, Modifiers::NONE, Key::F5) {
             Some(NavCommand::Refresh)
         } else {
+            if let Some(view) = view_key(ui) {
+                self.set_view(view);
+            }
             None
+        }
+    }
+
+    /// Switches the view, keeping the focused item (or the first one shown)
+    /// in sight.
+    fn set_view(&mut self, view: View) {
+        if view == self.view {
+            return;
+        }
+        let first_shown = self
+            .viewport
+            .map(|v| (v.offset / v.stride.max(1.0)).ceil() as usize * v.columns.max(1));
+        let keep = self
+            .selection
+            .focus_row(&self.folder)
+            .or(first_shown)
+            .unwrap_or(0);
+        self.view = view;
+        // The new layout puts it on another row: measured afresh.
+        self.viewport = None;
+        self.scroll = if keep == 0 {
+            Scroll::Top
+        } else {
+            Scroll::Anchor(keep)
+        };
+    }
+
+    /// Ctrl+scroll: one view step per notch.
+    fn zoom_keys(&mut self, ui: &egui::Ui) {
+        if self.typing() {
+            return;
+        }
+        let delta = ui.input(|i| i.zoom_delta());
+        if delta == 1.0 {
+            return;
+        }
+        self.zoom *= delta;
+        if self.zoom > 1.05 || self.zoom < 1.0 / 1.05 {
+            let zoom_in = self.zoom > 1.0;
+            self.zoom = 1.0;
+            self.set_view(self.view.zoomed(zoom_in));
         }
     }
 
@@ -554,9 +657,13 @@ impl CrowbarApp {
                         shift: modifiers.shift,
                     };
                     let page = self.page_rows;
+                    let across = self.columns.max(1);
+                    let grid = matches!(self.view, View::Grid(_));
                     let target = match key {
-                        Key::ArrowDown => Some(focus.map_or(0, |r| r + 1)),
-                        Key::ArrowUp => Some(focus.map_or(0, |r| r.saturating_sub(1))),
+                        Key::ArrowDown => Some(focus.map_or(0, |r| r + across)),
+                        Key::ArrowUp => Some(focus.map_or(0, |r| r.saturating_sub(across))),
+                        Key::ArrowRight if grid => Some(focus.map_or(0, |r| r + 1)),
+                        Key::ArrowLeft if grid => Some(focus.map_or(0, |r| r.saturating_sub(1))),
                         Key::PageDown => Some(focus.map_or(0, |r| r + page)),
                         Key::PageUp => Some(focus.map_or(0, |r| r.saturating_sub(page))),
                         Key::Home => Some(0),
@@ -600,6 +707,7 @@ impl eframe::App for CrowbarApp {
         self.times.begin(previous_frame);
         let now = Instant::now();
         self.folder.poll();
+        self.thumbs.poll();
         if let Some(pending) = &mut self.pending {
             pending.poll();
         }
@@ -658,6 +766,7 @@ impl eframe::App for CrowbarApp {
             command = Some(c);
         }
         self.selection_keys(ui);
+        self.zoom_keys(ui);
         egui::Panel::top("address").show(ui, |ui| {
             ui.add_space(4.0);
             let state = NavState {
@@ -705,6 +814,10 @@ impl eframe::App for CrowbarApp {
                     message,
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(view) = ui::status::view_buttons(ui, self.view) {
+                        self.set_view(view);
+                    }
+                    ui.separator();
                     let (source, volumes) = (self.searcher.source(), self.searcher.volumes());
                     let busy = self.installing.is_some();
                     index_ask = ui::status::index(ui, &source, &volumes, busy);
@@ -742,7 +855,23 @@ impl eframe::App for CrowbarApp {
                 drop_on,
             };
             let (folder, selection) = (&self.folder, &self.selection);
-            let out = ui::table::show(ui, folder, selection, scroll, self.viewport, marks);
+            let out = match self.view {
+                View::Details => {
+                    ui::table::show(ui, folder, selection, scroll, self.viewport, marks)
+                }
+                View::Grid(edge) => grid::show(
+                    ui,
+                    folder,
+                    selection,
+                    scroll,
+                    self.viewport,
+                    marks,
+                    &mut self.thumbs,
+                    edge,
+                ),
+            };
+            self.want_thumbnails(&out);
+            self.columns = out.columns;
             if let Some(end) = out.rename_end {
                 self.end_rename(end);
             }
@@ -797,6 +926,29 @@ impl eframe::App for CrowbarApp {
 }
 
 impl CrowbarApp {
+    /// Asks for the grid's visible thumbnails, then the next page's; in
+    /// details, nothing (what still waits is dropped).
+    fn want_thumbnails(&mut self, out: &ui::table::TableOutput) {
+        if !matches!(self.view, View::Grid(_)) || !self.thumbs.is_on() {
+            self.thumbs.want(std::iter::empty());
+            self.thumbs_settled = true;
+            return;
+        }
+        let visible = out.visible.clone();
+        let on_screen = visible.len();
+        let ahead = visible.end..(visible.end + visible.len()).min(self.folder.len());
+        let folder = &self.folder;
+        let wanted: Vec<_> = visible
+            .chain(ahead)
+            .filter_map(|row| folder.row(row))
+            .filter_map(|(_, entry)| grid::request(folder, entry, out.thumb_edge))
+            .collect();
+        // Folders take no request: count the visible files only.
+        let files = visible_files(folder, out.visible.clone());
+        self.thumbs_settled = on_screen > 0 && self.thumbs.settled(wanted.iter().take(files));
+        self.thumbs.want(wanted);
+    }
+
     /// One frame of `--scroll-bench`.
     fn bench_step(&mut self, ctx: &egui::Context, previous_frame: Option<f32>) {
         let Some(bench) = &mut self.bench else {
@@ -816,7 +968,9 @@ impl CrowbarApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        let ready = listed && self.folder.fully_sorted() && self.viewport.is_some();
+        // In the grid, also the first screen of thumbnails.
+        let ready =
+            listed && self.folder.fully_sorted() && self.viewport.is_some() && self.thumbs_settled;
         let (rows, page) = (self.folder.len(), self.page_rows);
         match bench.step(
             ready,
@@ -856,6 +1010,11 @@ impl CrowbarApp {
                     ui.label(format!("last {} frames (F12)", FrameTimes::WINDOW));
                     ui.label(line("frame", self.times.frame.summary()));
                     ui.label(line("app  ", self.times.app.summary()));
+                    let (count, bytes) = self.thumbs.usage();
+                    ui.label(format!(
+                        "thumbs {count} on the GPU, {:.1} MB",
+                        bytes as f64 / (1 << 20) as f64
+                    ));
                     if let Some(build) = self.menu_build {
                         ui.label(format!(
                             "menu   built in {:.1} ms",
@@ -865,6 +1024,43 @@ impl CrowbarApp {
                 });
             });
     }
+}
+
+/// Explorer's view keys, Ctrl+Shift+1/2/3/6: extra large, large and medium
+/// icons, details. Matched by the key's place: with Shift held, the key
+/// itself reads "!" or "@" (and something else on other layouts).
+fn view_key(ui: &egui::Ui) -> Option<View> {
+    ui.input_mut(|i| {
+        let mut found = None;
+        i.events.retain(|e| match e {
+            egui::Event::Key {
+                key,
+                physical_key,
+                pressed: true,
+                modifiers,
+                ..
+            } if modifiers.command && modifiers.shift && !modifiers.alt => {
+                let view = match physical_key.unwrap_or(*key) {
+                    Key::Num1 => View::Grid(grid::EXTRA_LARGE),
+                    Key::Num2 => View::Grid(grid::LARGE),
+                    Key::Num3 => View::Grid(grid::MEDIUM),
+                    Key::Num6 => View::Details,
+                    _ => return true,
+                };
+                found = Some(view);
+                false
+            }
+            _ => true,
+        });
+        found
+    })
+}
+
+/// How many of the items in `rows` are files (they get thumbnails).
+fn visible_files(folder: &FolderModel, rows: std::ops::Range<usize>) -> usize {
+    rows.filter_map(|row| folder.row(row))
+        .filter(|(_, entry)| !entry.is_dir)
+        .count()
 }
 
 fn open_folder(
@@ -974,4 +1170,21 @@ fn install_fonts(ctx: &egui::Context, ui_font: Option<Vec<u8>>) {
             .text_styles
             .insert(TextStyle::Heading, FontId::proportional(18.0));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoom_steps_through_tile_sizes_and_details() {
+        assert_eq!(View::Details.zoomed(true), View::Grid(48.0));
+        assert_eq!(View::Details.zoomed(false), View::Details);
+        assert_eq!(View::Grid(48.0).zoomed(true), View::Grid(64.0));
+        assert_eq!(View::Grid(48.0).zoomed(false), View::Details);
+        assert_eq!(View::Grid(96.0).zoomed(false), View::Grid(80.0));
+        assert_eq!(View::Grid(256.0).zoomed(true), View::Grid(256.0));
+        // A size between steps goes to the next one.
+        assert_eq!(View::Grid(100.0).zoomed(true), View::Grid(128.0));
+    }
 }

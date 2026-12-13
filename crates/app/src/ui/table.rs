@@ -49,6 +49,12 @@ pub struct TableOutput {
     pub viewport: Option<Viewport>,
     /// The rename field closed.
     pub rename_end: Option<RenameEnd>,
+    /// Items per row: 1 in the table, the tiles across in the grid.
+    pub columns: usize,
+    /// The items drawn (grid only: they get thumbnails).
+    pub visible: std::ops::Range<usize>,
+    /// The thumbnail size the grid asked for, in pixels.
+    pub thumb_edge: u32,
 }
 
 /// Per-row state from the file commands.
@@ -71,13 +77,15 @@ pub struct Viewport {
     pub height: f32,
     /// Distance between the tops of two rows, in points.
     pub stride: f32,
+    /// Items per row (1 in the table).
+    pub columns: usize,
 }
 
 impl Viewport {
     /// The offset that shows `row` while scrolling as little as possible, or
     /// `None` if it is already fully visible.
     pub fn offset_to_show(&self, row: usize) -> Option<f32> {
-        let top = row as f32 * self.stride;
+        let top = (row / self.columns.max(1)) as f32 * self.stride;
         let bottom = top + self.stride;
         if top < self.offset {
             Some(top)
@@ -99,6 +107,8 @@ pub enum Scroll {
     Offset(f32),
     /// Just enough to show this display row (the keyboard moved the focus).
     Row(usize),
+    /// This display row at the top (the view changed: keep the same items).
+    Anchor(usize),
 }
 
 /// Draws the table for `folder` with `selection` highlighted. `last` is the
@@ -117,28 +127,11 @@ pub fn show(
     let results = folder.is_results();
     let columns: &[(sort::Column, &str)] = if results { &RESULT_COLUMNS } else { &COLUMNS };
     let drop_on = marks.drop_on;
-    let mut out = TableOutput::default();
-    // The modifiers held at the click itself, not at the end of the frame: a
-    // quick Shift-click can press and release Shift within one frame.
-    let modifiers = ui.input(|i| {
-        i.events
-            .iter()
-            .rev()
-            .find_map(|e| match e {
-                egui::Event::PointerButton {
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    modifiers,
-                    ..
-                } => Some(*modifiers),
-                _ => None,
-            })
-            .unwrap_or(i.modifiers)
-    });
-    let mods = Mods {
-        ctrl: modifiers.command,
-        shift: modifiers.shift,
+    let mut out = TableOutput {
+        columns: 1,
+        ..TableOutput::default()
     };
+    let mods = click_mods(ui);
     let focus = selection.focus();
     let focus_stroke = Stroke::new(1.0, ui.visuals().selection.stroke.color);
     out.page_rows = match last {
@@ -156,9 +149,10 @@ pub fn show(
         Scroll::Keep => {}
         Scroll::Top => table = table.vertical_scroll_offset(0.0),
         Scroll::Offset(offset) => table = table.vertical_scroll_offset(offset),
+        Scroll::Anchor(row) => table = table.scroll_to_row(row, Some(Align::TOP)),
         // Set the offset directly. egui's animated scroll_to_row overshoots
         // when asked again before its animation ends (key repeat, typing).
-        Scroll::Row(row) => match last {
+        Scroll::Row(row) => match last.filter(|v| v.columns == 1) {
             Some(v) => {
                 if let Some(offset) = v.offset_to_show(row) {
                     table = table.vertical_scroll_offset(offset);
@@ -260,6 +254,7 @@ pub fn show(
                         offset: index as f32 * rect.height() + (clip.top() - rect.top()),
                         height: clip.height(),
                         stride: rect.height(),
+                        columns: 1,
                     });
                 }
                 // The rename field takes its own clicks.
@@ -284,6 +279,30 @@ pub fn show(
             });
         });
     out
+}
+
+/// The modifiers held at the last click itself, not at the end of the
+/// frame: a quick Shift-click can press and release Shift within one frame.
+pub(crate) fn click_mods(ui: &Ui) -> Mods {
+    let modifiers = ui.input(|i| {
+        i.events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                    ..
+                } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or(i.modifiers)
+    });
+    Mods {
+        ctrl: modifiers.command,
+        shift: modifiers.shift,
+    }
 }
 
 /// The focused row's outline, drawn one cell at a time so each piece is
@@ -362,7 +381,7 @@ fn name_label(ui: &mut Ui, entry: &Entry, dimmed: bool) {
 }
 
 /// A small outline folder or page, until real shell icons arrive (Phase 5).
-fn paint_icon(ui: &Ui, rect: Rect, is_dir: bool, color: Color32) {
+pub(crate) fn paint_icon(ui: &Ui, rect: Rect, is_dir: bool, color: Color32) {
     let p = ui.painter();
     let stroke = Stroke::new(1.2, color);
     let r = rect.shrink(rect.width() * 0.12);

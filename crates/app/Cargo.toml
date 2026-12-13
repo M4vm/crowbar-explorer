@@ -15,6 +15,7 @@ anyhow = "1.0.105"
 crossbeam-channel = "0.5.17"
 crowbar-fs-engine.workspace = true
 crowbar-index.workspace = true
+crowbar-thumbs.workspace = true
 eframe = "0.38.0"
 egui = "0.38.0"
 egui_extras = "0.38.0"

@@ -215,6 +215,58 @@ fn ms(d: Duration) -> String {
     format!("{:.1} ms", d.as_secs_f64() * 1e3)
 }
 
+/// The view buttons at the status bar's right end, as in Explorer: details
+/// and large icons. Returns the one clicked. Laid out right to left.
+pub fn view_buttons(ui: &mut egui::Ui, view: crate::app::View) -> Option<crate::app::View> {
+    use crate::app::View;
+    let grid = matches!(view, View::Grid(_));
+    let mut clicked = None;
+    let buttons = [
+        (
+            true,
+            "Large icons (Ctrl+Shift+2)",
+            View::Grid(crate::ui::grid::LARGE),
+        ),
+        (false, "Details (Ctrl+Shift+6)", View::Details),
+    ];
+    for (is_grid, tip, target) in buttons {
+        let size = egui::Vec2::splat(ui.text_style_height(&egui::TextStyle::Body) + 4.0);
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        let on = is_grid == grid;
+        let visuals = ui.style().interact_selectable(&response, on);
+        if on || response.hovered() {
+            ui.painter().rect_filled(rect, 2.0, visuals.weak_bg_fill);
+        }
+        paint_view_icon(ui, rect.shrink(4.0), is_grid, visuals.fg_stroke.color);
+        if response.on_hover_text(tip).clicked() && !on {
+            clicked = Some(target);
+        }
+    }
+    clicked
+}
+
+/// Four squares for the grid; three lines for details.
+fn paint_view_icon(ui: &egui::Ui, r: egui::Rect, grid: bool, color: egui::Color32) {
+    let p = ui.painter();
+    if grid {
+        let half = (r.width() - 2.0) / 2.0;
+        for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            let min = r.min + egui::vec2(x * (half + 2.0), y * (half + 2.0));
+            p.rect_filled(
+                egui::Rect::from_min_size(min, egui::Vec2::splat(half)),
+                1.0,
+                color,
+            );
+        }
+    } else {
+        let stroke = egui::Stroke::new(1.5, color);
+        for i in 0..3 {
+            let y = r.top() + 1.0 + i as f32 * (r.height() - 2.0) / 2.0;
+            p.hline(r.x_range(), y, stroke);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

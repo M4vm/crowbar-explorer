@@ -145,6 +145,10 @@ After v1, in order:
      preview panes in `settings.txt`, read on a thread while the window opens and
      written on one when they change (the tabs' reader and writer, now shared in
      `keep.rs`). Not read by `--scroll-bench`; flags set a run only
+  4. The window remembered: **done**. Its place through Windows' own
+     `GetWindowPlacement` / `SetWindowPlacement`, set while the window is still
+     hidden (eframe shows it after the first frame), so it opens where it was
+     with no jump; the nav and preview panes' widths
 
 ## UI
 

@@ -44,7 +44,7 @@ command palette, fuzzy search (CPU vs GPU measured first), saved searches ·
 v1.2 copy queue, "who's locking this file?" (Restart Manager), batch rename, archives as
 folders · v1.3 tabs + split panes (semantic search dropped).
 
-**Current phase: v1.4 steps 1–3 done (Windows' menus and dialogs dark in dark mode, selection box; the mockup's look: menus, search drop-down, folded copy line; settings remembered between runs); v1.3 done (tabs + split panes, then tabs remembered, dragged, middle-click and copy/move to the other pane; GPU semantic search dropped); next not decided; v1.2 done (copy queue, "who's locking this file?", batch rename, archives as folders); v1.1 done.** Update this line when a phase is done. (Phase 1–5 results: docs/BENCHMARKS.md.)
+**Current phase: v1.4 steps 1–3 done (Windows' menus and dialogs dark in dark mode, selection box; the mockup's look: menus, search drop-down, folded copy line; settings and the window's place remembered between runs); v1.3 done (tabs + split panes, then tabs remembered, dragged, middle-click and copy/move to the other pane; GPU semantic search dropped); next not decided; v1.2 done (copy queue, "who's locking this file?", batch rename, archives as folders); v1.1 done.** Update this line when a phase is done. (Phase 1–5 results: docs/BENCHMARKS.md.)
 
 ## Commands
 

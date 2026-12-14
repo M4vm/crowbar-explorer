@@ -152,6 +152,9 @@ pub struct CrowbarApp {
     session: crate::session::SessionSaver,
     /// The settings, kept for the next run as they change.
     settings: crate::settings::SettingsSaver,
+    /// The nav and preview panes' widths, as last drawn.
+    nav_width: f32,
+    preview_width: f32,
     /// The command bar's open tab.
 
     /// Files changed lately, for the nav pane.
@@ -189,6 +192,9 @@ impl CrowbarApp {
             verify_copies: self.copy_queue.as_ref().is_some_and(|q| q.verify()),
             nav_pane: self.nav_pane,
             preview_pane: self.preview,
+            nav_width: self.nav_width,
+            preview_width: self.preview_width,
+            window: crate::shell::placement::get(self.hwnd),
         }
     }
 
@@ -201,6 +207,15 @@ impl CrowbarApp {
         }
         self.nav_pane = s.nav_pane;
         self.preview = s.preview_pane;
+        self.nav_width = s.nav_width;
+        self.preview_width = s.preview_width;
+        // The window is still hidden: placed now, it opens where it was.
+        if let Some(window) = &s.window {
+            crate::shell::placement::set(self.hwnd, window);
+            if window.maximized {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
+        }
     }
 
     /// From now on the settings are kept for the next run, as they change.
@@ -321,6 +336,8 @@ impl CrowbarApp {
             }),
             session: crate::session::SessionSaver::start(None),
             settings: crate::settings::SettingsSaver::start(None),
+            nav_width: crate::settings::NAV_WIDTH,
+            preview_width: crate::settings::PREVIEW_WIDTH,
             menus_dark: None,
             places: crate::places::PlacesWatch::start({
                 let notify = cc.egui_ctx.clone();
@@ -1053,10 +1070,10 @@ impl eframe::App for CrowbarApp {
             let pane = egui::Frame::side_top_panel(ui.style())
                 .fill(crate::theme::content_fill(ui.visuals()))
                 .inner_margin(0.0);
-            egui::Panel::left("nav")
+            let shown_nav = egui::Panel::left("nav")
                 .frame(pane)
                 .resizable(true)
-                .default_size(240.0)
+                .default_size(self.nav_width)
                 .min_size(140.0)
                 .max_size(420.0)
                 .show(ui, |ui| {
@@ -1083,16 +1100,17 @@ impl eframe::App for CrowbarApp {
                         None => {}
                     }
                 });
+            self.nav_width = shown_nav.response.rect.width();
         }
         self.preview_want = None;
         if self.preview {
             let side = egui::Frame::side_top_panel(ui.style())
                 .fill(crate::theme::side_fill(ui.visuals()))
                 .inner_margin(egui::Margin::symmetric(16, 12));
-            egui::Panel::right("preview")
+            let shown_preview = egui::Panel::right("preview")
                 .frame(side)
                 .resizable(true)
-                .default_size(270.0)
+                .default_size(self.preview_width)
                 .min_size(200.0)
                 .max_size(800.0)
                 .show(ui, |ui| {
@@ -1103,6 +1121,7 @@ impl eframe::App for CrowbarApp {
                     self.preview_want =
                         ui::preview::show(ui, &self.pane.folder, &self.pane.selection, art);
                 });
+            self.preview_width = shown_preview.response.rect.width();
         }
         let content =
             egui::Frame::central_panel(ui.style()).fill(crate::theme::content_fill(ui.visuals()));

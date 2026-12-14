@@ -8,6 +8,7 @@
 
 pub mod clipboard;
 pub mod context_menu;
+pub mod dark;
 pub mod dragdrop;
 pub mod elevate;
 #[cfg(windows)]

@@ -1,5 +1,6 @@
-//! The copy queue, docked above the status bar: each copy or move with its
-//! progress, speed and time left, and Pause/Resume, Cancel and Dismiss.
+//! The copy queue, docked above the status bar: folded, one line for the
+//! job running (progress, speed, time left, Pause, Show queue); opened,
+//! each copy or move with Pause/Resume, Cancel and Dismiss.
 
 use std::time::Duration;
 
@@ -24,6 +25,7 @@ pub enum QueueAsk {
     ClearEnded,
     Verify(bool),
     Hide,
+    Show,
 }
 
 /// Rows shown before the list scrolls.
@@ -40,8 +42,8 @@ pub fn show(ui: &mut Ui, jobs: &[JobView], verify: bool) -> Option<QueueAsk> {
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .button(command_bar::icon(ui, '\u{E70D}', "Hide"))
-                .on_hover_text("Hide the queue (it goes on; the status bar shows it)")
+                .button("Hide queue  \u{25BE}")
+                .on_hover_text("Fold the queue to one line (it goes on)")
                 .clicked()
             {
                 ask = Some(QueueAsk::Hide);
@@ -248,6 +250,78 @@ fn progress_text(job: &JobView) -> String {
     parts.join("  \u{B7}  ")
 }
 
+/// The folded queue: one line for the job running (or the last one ended).
+pub fn line(ui: &mut Ui, jobs: &[JobView]) -> Option<QueueAsk> {
+    let mut ask = None;
+    let running: Vec<&JobView> = jobs.iter().filter(|j| !j.phase.ended()).collect();
+    let shown = running.first().copied().or(jobs.last());
+    let job = shown?;
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 16.0;
+        ui.label(crate::ui::strong(ui, title(job)));
+        let ended = job.phase.ended();
+        if !ended {
+            let (bar, _) = ui.allocate_exact_size(egui::vec2(220.0, 6.0), egui::Sense::hover());
+            let visuals = ui.visuals();
+            ui.painter()
+                .rect_filled(bar, 3.0, crate::theme::control_line(visuals));
+            let mut done = bar;
+            done.set_width(bar.width() * job.fraction().clamp(0.0, 1.0) as f32);
+            let ink = if job.paused {
+                visuals.weak_text_color()
+            } else {
+                visuals.selection.stroke.color
+            };
+            ui.painter().rect_filled(done, 3.0, ink);
+            ui.label(short_progress(job));
+            let (word, a) = if job.paused {
+                ("Resume", QueueAsk::Resume(job.id))
+            } else {
+                ("Pause", QueueAsk::Pause(job.id))
+            };
+            if ui.add(egui::Button::new(word).frame(false)).clicked() {
+                ask = Some(a);
+            }
+        } else {
+            ui.weak(summary(job));
+        }
+        if running.len() > 1 {
+            ui.weak(format!("+{} waiting", running.len() - 1));
+        }
+        if ui
+            .add(egui::Button::new("Show queue  \u{25B4}").frame(false))
+            .clicked()
+        {
+            ask = Some(QueueAsk::Show);
+        }
+        if running.is_empty()
+            && ui
+                .add(egui::Button::new("Clear").frame(false))
+                .on_hover_text("Clear the finished jobs")
+                .clicked()
+        {
+            ask = Some(QueueAsk::ClearEnded);
+        }
+    });
+    ask
+}
+
+/// "64% · 412 MB/s · 9 s left", for the folded queue.
+fn short_progress(job: &JobView) -> String {
+    let mut parts = vec![format!("{:.0}%", job.fraction() * 100.0)];
+    if job.phase == CopyPhase::Counting {
+        parts = vec!["Counting".into()];
+    } else if job.phase == CopyPhase::Waiting {
+        parts = vec!["Waiting".into()];
+    } else if job.paused {
+        parts.push("paused".into());
+    } else if let (Some(rate), Some(eta)) = (job.rate(), job.eta()) {
+        parts.push(format!("{}/s", format::total(rate as u64)));
+        parts.push(format!("{} left", duration(eta)));
+    }
+    parts.join(" \u{B7} ")
+}
+
 /// "1,234 files, 3.0 GB in 42 s, all verified".
 fn summary(job: &JobView) -> String {
     let files = if job.files_done < job.files_total {
@@ -312,28 +386,6 @@ pub fn duration(d: Duration) -> String {
         60..3600 => format!("{} min", s.div_ceil(60)),
         _ => format!("{} h {} min", s / 3600, (s % 3600) / 60),
     }
-}
-
-/// The status bar's reminder while the queue is hidden: "Copying 42%".
-pub fn status_text(jobs: &[JobView]) -> Option<String> {
-    let running: Vec<&JobView> = jobs.iter().filter(|j| !j.phase.ended()).collect();
-    if running.is_empty() {
-        return (!jobs.is_empty()).then(|| "Copy queue".to_owned());
-    }
-    let (done, total) = running.iter().fold((0.0, 0u64), |(d, t), j| {
-        (d + j.fraction() * j.bytes_total as f64, t + j.bytes_total)
-    });
-    let share = if total > 0 {
-        (done * 100.0 / total as f64) as u64
-    } else {
-        0
-    };
-    let verb = if running.iter().any(|j| j.kind == CopyKind::Move) {
-        "Moving"
-    } else {
-        "Copying"
-    };
-    Some(format!("{verb} {share}%"))
 }
 
 #[cfg(test)]
@@ -421,11 +473,14 @@ mod tests {
     }
 
     #[test]
-    fn the_status_bar_sums_what_runs() {
-        assert_eq!(status_text(&[]), None);
-        let a = job(CopyKind::Copy, CopyPhase::Copying, &[r"C:\a"]);
-        assert_eq!(status_text(&[a]).as_deref(), Some("Copying 40%"));
-        let done = job(CopyKind::Copy, CopyPhase::Done, &[r"C:\a"]);
-        assert_eq!(status_text(&[done]).as_deref(), Some("Copy queue"));
+    fn the_folded_line_is_short() {
+        let mut j = job(CopyKind::Copy, CopyPhase::Copying, &[r"C:\a"]);
+        let text = short_progress(&j);
+        assert!(text.starts_with("40% \u{B7} "), "{text}");
+        assert!(text.ends_with("6 s left"), "{text}");
+        j.paused = true;
+        assert_eq!(short_progress(&j), "40% \u{B7} paused");
+        j.phase = CopyPhase::Counting;
+        assert_eq!(short_progress(&j), "Counting");
     }
 }

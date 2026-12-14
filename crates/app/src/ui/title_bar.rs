@@ -13,7 +13,7 @@ use egui::{
 };
 
 /// The row's height, in points.
-pub const HEIGHT: f32 = 32.0;
+pub const HEIGHT: f32 = 40.0;
 const BUTTON_WIDTH: f32 = 46.0;
 /// The logo's side, in points.
 const LOGO: f32 = 18.0;
@@ -25,7 +25,7 @@ const EDGE: f32 = 5.0;
 const TABS_LEFT: f32 = 40.0;
 /// A tab's width at most and at least, the "+" button's, and room kept to
 /// drag the window by.
-const TAB_MAX: f32 = 220.0;
+const TAB_MAX: f32 = 190.0;
 const TAB_MIN: f32 = 36.0;
 const NEW_TAB: f32 = 32.0;
 const DRAG_ROOM: f32 = 48.0;
@@ -277,7 +277,7 @@ fn draw_tabs(
     } else {
         ("\u{2715}".to_owned(), FontId::proportional(10.0))
     };
-    let top = rect.top() + 4.0;
+    let top = rect.top() + 7.0;
     let mut x = left;
     let mut drag_ask = None;
     // The tab being dragged and the slot it would take.
@@ -319,9 +319,14 @@ fn draw_tabs(
             _ => (at, ui.painter().clone()),
         };
         let is_active = i == active;
+        // The pointer anywhere on the tab, its x included: `hovered()` turns
+        // false once the x (a widget on top) has the pointer, which hid the x
+        // of a tab not shown just as it was about to be clicked.
+        let under = ui.rect_contains_pointer(at);
+        // The shown tab takes the command bar's colour, so it runs into it.
         let fill = if is_active || dragged {
-            visuals.widgets.inactive.weak_bg_fill
-        } else if response.hovered() {
+            visuals.panel_fill
+        } else if under {
             visuals.widgets.hovered.weak_bg_fill.gamma_multiply(0.6)
         } else {
             Color32::TRANSPARENT
@@ -329,26 +334,24 @@ fn draw_tabs(
         painter.rect_filled(
             at,
             egui::CornerRadius {
-                nw: 6,
-                ne: 6,
+                nw: 8,
+                ne: 8,
                 sw: 0,
                 se: 0,
             },
             fill,
         );
-        if is_active {
-            let line = Rect::from_min_max(
-                egui::pos2(at.left() + 8.0, at.bottom() - 2.0),
-                egui::pos2(at.right() - 8.0, at.bottom()),
-            );
-            painter.rect_filled(line, 1.0, accent);
-        }
-        // The x, on the shown tab and under the pointer.
+        let folder = Rect::from_center_size(
+            egui::pos2(at.left() + 20.0, at.center().y),
+            Vec2::new(16.0, 13.0),
+        );
+        paint_folder(&painter, folder, crate::theme::FOLDER_YELLOW);
+        // The x, on every tab (wide enough).
         let close = Rect::from_center_size(
             egui::pos2(at.right() - 14.0, at.center().y),
             Vec2::splat(18.0),
         );
-        let show_close = (is_active || response.hovered()) && at.width() > 60.0;
+        let show_close = at.width() > 80.0;
         let mut close_clicked = false;
         if show_close {
             let r = ui.interact(close, Id::unique(("tab close", i)), Sense::click());
@@ -360,7 +363,11 @@ fn draw_tabs(
                 Align2::CENTER_CENTER,
                 &close_glyph,
                 close_font.clone(),
-                text,
+                if is_active || under {
+                    text
+                } else {
+                    text.gamma_multiply(0.6)
+                },
             );
             close_clicked = r.on_hover_text("Close tab (Ctrl+W)").clicked();
         }
@@ -375,12 +382,12 @@ fn draw_tabs(
             if is_active {
                 text
             } else {
-                text.gamma_multiply(0.8)
+                text.gamma_multiply(0.75)
             },
             f32::INFINITY,
         );
         let room = Rect::from_min_max(
-            egui::pos2(at.left() + 10.0, at.top()),
+            egui::pos2(folder.right() + 8.0, at.top()),
             egui::pos2(text_right, at.bottom()),
         );
         let pos = egui::pos2(room.left(), at.center().y - galley.size().y / 2.0);
@@ -407,9 +414,9 @@ fn draw_tabs(
         ask = drag_ask;
     }
     if x + NEW_TAB <= right {
-        let at = Rect::from_min_size(
-            egui::pos2(x + 2.0, top + 2.0),
-            Vec2::new(NEW_TAB - 4.0, 24.0),
+        let at = Rect::from_center_size(
+            egui::pos2(x + NEW_TAB / 2.0, (top + rect.bottom()) / 2.0),
+            Vec2::splat(NEW_TAB - 4.0),
         );
         let r = ui
             .interact(at, Id::unique("new tab"), Sense::click())
@@ -433,6 +440,14 @@ fn draw_tabs(
         }
     }
     ask
+}
+
+/// A filled folder: a tab on the back, the body in front.
+pub fn paint_folder(painter: &egui::Painter, r: Rect, color: Color32) {
+    let tab = Rect::from_min_size(r.min, Vec2::new(r.width() * 0.45, r.height() * 0.4));
+    let body = Rect::from_min_max(egui::pos2(r.left(), r.top() + r.height() * 0.2), r.max);
+    painter.rect_filled(tab, 1.5, color.gamma_multiply(0.85));
+    painter.rect_filled(body, 1.5, color);
 }
 
 /// Which way an edge or corner at `pos` resizes a window filling `screen`,
@@ -539,6 +554,66 @@ pub fn round_corners(_hwnd: isize) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs frames of the tab row with the pointer at `at`, pressing and
+    /// letting go on the last two; what the row asked for, last first.
+    fn click_tabs_at(at: egui::Pos2, active: usize) -> Option<TabAsk> {
+        let ctx = egui::Context::default();
+        let tabs: Vec<TabLabel> = (0..3)
+            .map(|i| TabLabel {
+                title: format!("tab {i}"),
+                tip: String::new(),
+            })
+            .collect();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 40.0));
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let frames = [
+            vec![egui::Event::PointerMoved(at)],
+            vec![],
+            vec![],
+            vec![button(true)],
+            vec![button(false)],
+        ];
+        let mut last = None;
+        for (n, events) in frames.into_iter().enumerate() {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                time: Some(n as f64 * 0.016),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                if let Some(ask) = draw_tabs(ui, screen, 1100.0, &tabs, active, Color32::WHITE) {
+                    last = Some(ask);
+                }
+            });
+            out.textures_delta.clear(); // no GPU here
+        }
+        last
+    }
+
+    #[test]
+    fn the_x_closes_a_tab_that_is_not_shown() {
+        let left = TABS_LEFT;
+        let width = tab_width(3, left, 1100.0);
+        // The x of each tab: 14 px in from its right edge, mid-height.
+        let x_of = |i: usize| egui::pos2(left + width * (i as f32 + 1.0) - 2.0 - 14.0, 22.0);
+        assert_eq!(click_tabs_at(x_of(1), 0), Some(TabAsk::Close(1)));
+        assert_eq!(click_tabs_at(x_of(2), 0), Some(TabAsk::Close(2)));
+        assert_eq!(
+            click_tabs_at(x_of(0), 0),
+            Some(TabAsk::Close(0)),
+            "the shown one"
+        );
+        // Elsewhere on the tab: shown, not closed.
+        let middle = egui::pos2(left + width * 1.5, 22.0);
+        assert_eq!(click_tabs_at(middle, 0), Some(TabAsk::Show(1)));
+    }
 
     #[test]
     fn the_middle_button_maximizes_or_restores() {

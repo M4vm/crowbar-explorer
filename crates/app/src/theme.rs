@@ -51,6 +51,12 @@ struct Neutrals {
     content: Color32,
     /// Bars and panes around it.
     chrome: Color32,
+    /// The title row (tabs), a shade off the bars under it.
+    title: Color32,
+    /// The preview pane and the copy queue.
+    side: Color32,
+    /// The lines between the list's rows.
+    row_line: Color32,
     /// Menus and pop-ups.
     flyout: Color32,
     /// Text fields.
@@ -69,12 +75,15 @@ struct Neutrals {
 }
 
 const DARK: Neutrals = Neutrals {
-    content: Color32::from_rgb(0x19, 0x19, 0x19),
-    chrome: Color32::from_rgb(0x20, 0x20, 0x20),
-    flyout: Color32::from_rgb(0x2C, 0x2C, 0x2C),
-    field: Color32::from_rgb(0x2B, 0x2B, 0x2B),
+    content: Color32::from_rgb(0x1F, 0x1F, 0x1F),
+    chrome: Color32::from_rgb(0x1F, 0x1F, 0x1F),
+    title: Color32::from_rgb(0x1A, 0x1A, 0x1A),
+    side: Color32::from_rgb(0x1C, 0x1C, 0x1C),
+    row_line: Color32::from_rgb(0x2A, 0x2A, 0x2A),
+    flyout: Color32::from_rgb(0x22, 0x22, 0x22),
+    field: Color32::from_rgb(0x1F, 0x1F, 0x1F),
     line: Color32::from_rgb(0x33, 0x33, 0x33),
-    control_line: Color32::from_rgb(0x3D, 0x3D, 0x3D),
+    control_line: Color32::from_rgb(0x48, 0x48, 0x48),
     hover: Color32::from_rgb(0x2D, 0x2D, 0x2D),
     row_hover: Color32::from_rgb(0x26, 0x26, 0x26),
     pressed: Color32::from_rgb(0x29, 0x29, 0x29),
@@ -88,7 +97,10 @@ const DARK: Neutrals = Neutrals {
 
 const LIGHT: Neutrals = Neutrals {
     content: Color32::WHITE,
-    chrome: Color32::from_rgb(0xF3, 0xF3, 0xF3),
+    chrome: Color32::WHITE,
+    title: Color32::from_rgb(0xEE, 0xEE, 0xEE),
+    side: Color32::from_rgb(0xF7, 0xF7, 0xF7),
+    row_line: Color32::from_rgb(0xF0, 0xF0, 0xF0),
     flyout: Color32::from_rgb(0xF9, 0xF9, 0xF9),
     field: Color32::WHITE,
     line: Color32::from_rgb(0xE5, 0xE5, 0xE5),
@@ -182,12 +194,12 @@ pub fn visuals(theme: Theme, accent: &Accent) -> Visuals {
         widget.expansion = 0.0;
     }
 
-    // The selection is the accent, toned down so the names stay readable.
-    let strength = match theme {
-        Theme::Dark => 0.45,
-        Theme::Light => 0.22,
+    // The selection is the accent, toned down so the names stay readable:
+    // its darker shade over the dark list, as Windows 11 does.
+    v.selection.bg_fill = match theme {
+        Theme::Dark => mix(n.content, accent.dark[0], 0.42),
+        Theme::Light => mix(n.content, accent.base, 0.22),
     };
-    v.selection.bg_fill = mix(n.content, accent.base, strength);
     v.selection.stroke = Stroke::new(1.0, ink);
     v.table.hovered_row_fill = Some(n.row_hover);
     v
@@ -202,6 +214,47 @@ pub fn content_fill(visuals: &Visuals) -> Color32 {
     };
     neutrals(theme).content
 }
+
+fn theme_of(visuals: &Visuals) -> Theme {
+    if visuals.dark_mode {
+        Theme::Dark
+    } else {
+        Theme::Light
+    }
+}
+
+/// The title row's background (tabs not shown).
+pub fn title_fill(visuals: &Visuals) -> Color32 {
+    neutrals(theme_of(visuals)).title
+}
+
+/// The preview pane's and the copy queue's background.
+pub fn side_fill(visuals: &Visuals) -> Color32 {
+    neutrals(theme_of(visuals)).side
+}
+
+/// The line under each row of the list.
+pub fn row_line(visuals: &Visuals) -> Color32 {
+    neutrals(theme_of(visuals)).row_line
+}
+
+/// The outline of the address and search boxes and the framed buttons.
+pub fn control_line(visuals: &Visuals) -> Color32 {
+    neutrals(theme_of(visuals)).control_line
+}
+
+/// The item picked with the keys in a drop-down: a grey with a touch of
+/// the accent, quieter than the selection.
+pub fn pick_fill(visuals: &Visuals) -> Color32 {
+    mix(
+        neutrals(theme_of(visuals)).line,
+        visuals.selection.bg_fill,
+        0.45,
+    )
+}
+
+/// Folders drawn by the app itself (tabs, drop-down): Explorer's yellow.
+pub const FOLDER_YELLOW: Color32 = Color32::from_rgb(0xF5, 0xC6, 0x42);
 
 /// Folder-size bars: the accent, see-through.
 pub fn bar_fill(visuals: &Visuals) -> Color32 {

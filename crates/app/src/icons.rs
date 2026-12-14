@@ -193,18 +193,6 @@ impl Icons {
         self.lookup(Kind::of(entry), size)
     }
 
-    /// The shell's icon for a folder or drive itself (Downloads, Pictures
-    /// and drives have their own), with the plain folder icon until then.
-    pub fn of_path(&mut self, path: &Path, size: Size) -> Option<TextureId> {
-        if let Some(name) = path.file_name() {
-            if let Some(id) = self.material(name, true, None, size) {
-                return Some(id);
-            }
-        }
-        self.lookup(Kind::Own(path.to_path_buf()), size)
-            .or_else(|| self.lookup(Kind::Folder, size))
-    }
-
     /// The type icon for a file called `name` (from its extension alone).
     pub fn of_name(&mut self, name: &std::ffi::OsStr, size: Size) -> Option<TextureId> {
         if let Some(id) = self.material(name, false, None, size) {

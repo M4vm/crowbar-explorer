@@ -60,6 +60,11 @@ pub struct TableOutput {
     pub visible: std::ops::Range<usize>,
     /// The thumbnail size the grid asked for, in pixels.
     pub thumb_edge: u32,
+    /// Where the items lie, for a selection box.
+    pub space: Option<crate::ui::marquee::Space>,
+    /// A left-button drag started on a row away from its name (details):
+    /// a selection box, as in Explorer, not a drag of the files.
+    pub box_start: bool,
 }
 
 /// Per-row state from the file commands.
@@ -157,12 +162,19 @@ pub fn show(
     .max(1);
     // Selectable labels would swallow clicks meant for rows and headers.
     ui.style_mut().interaction.selectable_labels = false;
-    // Stripes separate the rows; without lines a row's stride is its height.
+    // A thin line under each row (painted here, so a row's stride stays its
+    // height), as in the reference look; no stripes.
     ui.visuals_mut().table.row_stroke = Stroke::NONE;
+    let lines = ui.painter().clone();
+    let row_line = Stroke::new(1.0, crate::theme::row_line(&visuals));
+    let header_line = Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color);
+    let half_gap = ui.spacing().item_spacing.x / 2.0;
     // The first widths fit a narrow list (a split pane) as well; after that
     // they are the user's.
     let wide = if results { 260.0 + 320.0 } else { 380.0 } + 150.0 + 130.0 + 90.0;
-    let fit = (ui.available_width() / wide).clamp(0.5, 1.0);
+    // The gaps between columns, and the scroll bar, take room too.
+    let gaps = 5.0 * ui.spacing().item_spacing.x + 16.0;
+    let fit = ((ui.available_width() - gaps) / wide).clamp(0.5, 1.0);
     let mut table = TableBuilder::new(ui);
     match scroll {
         Scroll::Keep => {}
@@ -183,7 +195,7 @@ pub fn show(
     table = table
         // Results and folders remember their column widths apart.
         .id_salt(if results { "results" } else { "details" })
-        .striped(true)
+        .striped(false)
         .resizable(true)
         // Clicks only, not FOCUSABLE (which Sense::click() adds): egui keeps
         // every focusable widget's Id in a cache that only arrow-key focus
@@ -207,7 +219,11 @@ pub fn show(
         .column(Column::remainder().at_least(70.0))
         .header(row_height, |mut header| {
             for &(column, title) in columns {
-                let (_, response) = header.col(|ui| header_cell(ui, column, title, key));
+                let (_, response) = header.col(|ui| {
+                    let cell = ui.max_rect().expand2(Vec2::new(half_gap, 0.0));
+                    lines.hline(cell.x_range(), cell.bottom() + 2.0, header_line);
+                    header_cell(ui, column, title, key);
+                });
                 if response.clicked() {
                     out.sort_clicked = Some(column);
                 }
@@ -222,10 +238,14 @@ pub fn show(
                 first_drawn = first_drawn.min(index);
                 last_drawn = last_drawn.max(index + 1);
                 row.set_selected(selection.contains(flat) || drop_on == Some(flat));
+                // The icon and name: a drag from there moves the files.
+                let mut name_rect = Rect::NOTHING;
                 let mut renaming = marks.rename.as_deref_mut().filter(|r| r.flat == flat);
                 let dimmed = entry.hidden || marks.cut.is_some_and(|cut| cut.contains(flat));
+                // The focus ring only where the fill does not already show it.
+                let ringed = focus == Some(flat) && !selection.contains(flat);
                 let edges = |ui: &Ui, first: bool, last: bool| {
-                    if focus == Some(flat) {
+                    if ringed {
                         paint_focus_edges(ui, focus_stroke, first, last);
                     }
                 };
@@ -252,7 +272,7 @@ pub fn show(
                                 out.rename_end = Some(end);
                             }
                         }
-                        None => name_label(ui, entry, dimmed),
+                        None => name_rect = square.union(name_label(ui, entry, dimmed)),
                     }
                 });
                 if results {
@@ -293,6 +313,21 @@ pub fn show(
                 let response = row.response();
                 // The first row actually laid out tells where the body is.
                 let rect = response.rect;
+                lines.with_clip_rect(body_clip).hline(
+                    rect.x_range(),
+                    rect.bottom() - 0.5,
+                    row_line,
+                );
+                if out.space.is_none() && rect.is_finite() {
+                    out.space = Some(crate::ui::marquee::Space {
+                        origin: Pos2::new(rect.left(), rect.top() - index as f32 * rect.height()),
+                        clip: body_clip,
+                        kind: crate::ui::marquee::Kind::Rows {
+                            stride: rect.height(),
+                        },
+                        items: folder.len(),
+                    });
+                }
                 if out.viewport.is_none() && rect.is_finite() {
                     let clip = body_clip;
                     out.viewport = Some(Viewport {
@@ -316,7 +351,12 @@ pub fn show(
                     out.middle_on = Some(flat);
                 }
                 if response.drag_started_by(egui::PointerButton::Primary) && renaming.is_none() {
-                    out.drag_from = Some(index);
+                    let pressed = ui_press_origin(&response);
+                    if pressed.is_some_and(|p| name_rect.contains(p)) {
+                        out.drag_from = Some(index);
+                    } else {
+                        out.box_start = true;
+                    }
                 }
                 if entry.is_dir && rect.is_finite() {
                     out.folder_rows.push((flat, rect));
@@ -405,7 +445,7 @@ fn header_cell(ui: &mut Ui, column: sort::Column, title: &str, key: SortKey) {
         Layout::left_to_right(Align::Center)
     };
     ui.with_layout(layout, |ui| {
-        ui.strong(title);
+        ui.label(egui::RichText::new(title).color(ui.visuals().weak_text_color()));
         if key.column == column {
             let size = Vec2::new(10.0, ui.text_style_height(&egui::TextStyle::Body));
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
@@ -437,15 +477,21 @@ fn paint_arrow(ui: &Ui, rect: Rect, ascending: bool) {
 }
 
 /// The name, dimmed for hidden and cut items.
-fn name_label(ui: &mut Ui, entry: &Entry, dimmed: bool) {
+/// Draws the name; where it went.
+fn name_label(ui: &mut Ui, entry: &Entry, dimmed: bool) -> Rect {
     // Display only: the OsString in `entry` is what navigation uses.
     let name = crate::search::leaf(&entry.name);
     let label = egui::Label::new(name.to_string_lossy()).truncate();
     if dimmed {
-        ui.add_enabled(false, label);
+        ui.add_enabled(false, label).rect
     } else {
-        ui.add(label);
+        ui.add(label).rect
     }
+}
+
+/// Where the button went down for the drag `response` started.
+fn ui_press_origin(response: &egui::Response) -> Option<Pos2> {
+    response.ctx.input(|i| i.pointer.press_origin())
 }
 
 /// A small outline folder or page, while the shell's icon is being made

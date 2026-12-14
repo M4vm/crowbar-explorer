@@ -1,4 +1,5 @@
-//! The slim command bar: Home, Share and View tabs, one row of buttons each.
+//! The slim command bar: Home, Share and View menus, the everyday file
+//! commands, and on the right the command palette and the dual-pane switch.
 //!
 //! Icons come from Windows' own icon font (Segoe Fluent Icons on Windows 11,
 //! Segoe MDL2 Assets on Windows 10) when it was loaded; buttons are text
@@ -29,40 +30,16 @@ pub fn have_icons() -> bool {
 
 /// Glyphs of Segoe Fluent Icons / Segoe MDL2 Assets (same code points).
 pub mod glyph {
-    pub const NEW_FOLDER: char = '\u{E8F4}';
     pub const CUT: char = '\u{E8C6}';
     pub const COPY: char = '\u{E8C8}';
-    pub const PASTE: char = '\u{E77F}';
-    pub const RENAME: char = '\u{E8AC}';
-    pub const DELETE: char = '\u{E74D}';
-    pub const PROPERTIES: char = '\u{E946}';
-    pub const SELECT_ALL: char = '\u{E8B3}';
-    pub const SHARE: char = '\u{E72D}';
-    pub const LINK: char = '\u{E71B}';
-    pub const DETAILS: char = '\u{E8FD}';
-    pub const LARGE_ICONS: char = '\u{E80A}';
-    pub const MEDIUM_ICONS: char = '\u{ECA5}';
-    pub const EXTRA_LARGE_ICONS: char = '\u{E91B}';
-    pub const NAV_PANE: char = '\u{E90C}';
-    pub const PREVIEW_PANE: char = '\u{E90D}';
-    pub const COLOR: char = '\u{E790}';
     pub const BACK: char = '\u{E72B}';
     pub const FORWARD: char = '\u{E72A}';
     pub const UP: char = '\u{E74A}';
-    pub const REFRESH: char = '\u{E72C}';
-    pub const SAVE: char = '\u{E74E}';
     pub const SEARCH: char = '\u{E721}';
-    pub const LOCK: char = '\u{E72E}';
-    pub const EXTRACT: char = '\u{E896}';
-    pub const MOVE_TO: char = '\u{E8DE}';
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Tab {
-    #[default]
-    Home,
-    Share,
-    View,
+    pub const PALETTE: char = '\u{E756}';
+    pub const DUAL_PANE: char = '\u{E89A}';
+    pub const STAR: char = '\u{E735}';
+    pub const HISTORY: char = '\u{E81C}';
 }
 
 /// What a button asks for.
@@ -94,6 +71,10 @@ pub enum Ask {
     ToOtherPane {
         moving: bool,
     },
+    /// Open the command palette.
+    Palette,
+    /// Split the view in two panes, or back to one (F3).
+    DualPane,
 }
 
 /// What can be used right now.
@@ -137,9 +118,13 @@ pub fn enabled(ask: &Ask, state: &State) -> bool {
         // Out of an archive only by copying the selection (Ctrl+C).
         Ask::ToOtherPane { .. } => any && state.split && writable,
         Ask::SaveSearch => state.searching && !state.search_saved,
-        Ask::SelectAll | Ask::View(_) | Ask::NavPane | Ask::PreviewPane | Ask::MaterialIcons => {
-            true
-        }
+        Ask::SelectAll
+        | Ask::View(_)
+        | Ask::NavPane
+        | Ask::PreviewPane
+        | Ask::MaterialIcons
+        | Ask::Palette
+        | Ask::DualPane => true,
     }
 }
 
@@ -186,170 +171,221 @@ pub fn icon(ui: &Ui, glyph: char, fallback: &str) -> egui::WidgetText {
 }
 
 /// Draws the bar; what was clicked, if anything.
-pub fn show(ui: &mut Ui, tab: &mut Tab, state: &State) -> Option<Ask> {
+pub fn show(ui: &mut Ui, state: &State) -> Option<Ask> {
     let mut ask = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
-        ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
-        for (each, name) in [
-            (Tab::Home, "Home"),
-            (Tab::Share, "Share"),
-            (Tab::View, "View"),
-        ] {
-            let selected = *tab == each;
-            let text = egui::RichText::new(name);
-            let text = if selected { text.strong() } else { text };
-            if ui.add(egui::Button::new(text).selected(selected)).clicked() {
-                *tab = each;
+        ui.spacing_mut().button_padding = egui::vec2(10.0, 7.0);
+        ui.add_space(4.0);
+        let menu = |name: &str| format!("{name}  \u{25BE}");
+        ui.menu_button(menu("Home"), |ui| {
+            if let Some(a) = home_menu(ui, state) {
+                ask = Some(a);
             }
-        }
-        ui.add_space(6.0);
+        });
+        ui.menu_button(menu("Share"), |ui| {
+            let items = [
+                (Ask::Share, "Share", "Windows' share window"),
+                (Ask::CopyPath, "Copy path", "Ctrl+Shift+C"),
+            ];
+            for (what, name, keys) in items {
+                if menu_item(ui, state, what, name, keys) {
+                    ask = Some(what);
+                }
+            }
+        });
+        ui.menu_button(menu("View"), |ui| {
+            if let Some(a) = view_menu(ui, state) {
+                ask = Some(a);
+            }
+        });
+        ui.add_space(4.0);
         ui.separator();
-        ui.add_space(6.0);
-        let mut button = |ui: &mut Ui, glyph: char, name: &str, what: Ask, tip: &str| {
+        ui.add_space(4.0);
+        let mut button = |ui: &mut Ui, name: &str, what: Ask, tip: &str| {
             let on = enabled(&what, state);
-            let b = egui::Button::new(label(ui, glyph, name));
-            if ui.add_enabled(on, b).on_hover_text(tip).clicked() {
+            if ui
+                .add_enabled(on, egui::Button::new(name))
+                .on_hover_text(tip)
+                .clicked()
+            {
                 ask = Some(what);
             }
         };
-        match tab {
-            Tab::Home => {
-                button(ui, glyph::NEW_FOLDER,
-                    "New folder",
-                    Ask::NewFolder,
-                    "Ctrl+Shift+N",
-                );
-                ui.separator();
-                button(ui, glyph::CUT, "Cut", Ask::Cut, "Ctrl+X");
-                button(ui, glyph::COPY, "Copy", Ask::Copy, "Ctrl+C");
-                button(ui, glyph::PASTE,
-                    "Paste",
-                    Ask::Paste,
-                    "Ctrl+V",
-                );
-                button(ui, glyph::RENAME, "Rename", Ask::Rename, "F2");
-                button(ui, glyph::DELETE, "Delete", Ask::Delete, "Del");
-                ui.separator();
-                button(ui, glyph::PROPERTIES,
-                    "Properties",
-                    Ask::Properties,
-                    "Alt+Enter",
-                );
-                button(ui, glyph::SELECT_ALL,
-                    "Select all",
-                    Ask::SelectAll,
-                    "Ctrl+A",
-                );
-                button(ui, glyph::LOCK,
-                    "Who's using it",
-                    Ask::WhoUses,
-                    "The programs that have the selection open, to close them",
-                );
-                if state.split {
-                    ui.separator();
-                    button(ui, glyph::COPY,
-                        "Copy to other pane",
-                        Ask::ToOtherPane { moving: false },
-                        "Shift+F5",
-                    );
-                    button(ui, glyph::MOVE_TO,
-                        "Move to other pane",
-                        Ask::ToOtherPane { moving: true },
-                        "Shift+F6",
-                    );
-                }
-                if state.in_archive || state.archive_selected {
-                    button(ui, glyph::EXTRACT,
-                        "Extract all",
-                        Ask::ExtractAll,
-                        "Unpack the archive into a new folder beside it",
-                    );
-                }
-                if state.searching {
-                    ui.separator();
-                    button(ui, glyph::SAVE,
-                        "Save search",
-                        Ask::SaveSearch,
-                        if state.search_saved {
-                            "This search is in the navigation pane"
-                        } else {
-                            "Keep this search in the navigation pane (Ctrl+S)"
-                        },
-                    );
-                }
-            }
-            Tab::Share => {
-                button(ui, glyph::SHARE,
-                    "Share",
-                    Ask::Share,
-                    "Windows' share window",
-                );
-                button(ui, glyph::LINK,
-                    "Copy path",
-                    Ask::CopyPath,
-                    "Ctrl+Shift+C",
-                );
-            }
-            Tab::View => {
-                let views = [
-                    (
-                        View::Grid(grid::EXTRA_LARGE),
-                        glyph::EXTRA_LARGE_ICONS,
-                        "Extra large icons",
-                    ),
-                    (View::Grid(grid::LARGE), glyph::LARGE_ICONS, "Large icons"),
-                    (
-                        View::Grid(grid::MEDIUM),
-                        glyph::MEDIUM_ICONS,
-                        "Medium icons",
-                    ),
-                    (View::Details, glyph::DETAILS, "Details"),
-                ];
-                for (view, g, name) in views {
-                    let b = egui::Button::new(label(ui, g, name)).selected(state.view == view);
-                    if ui.add(b).clicked() {
-                        ask = Some(Ask::View(view));
-                    }
-                }
-                ui.separator();
-                let panes = [
-                    (
-                        state.nav_pane,
-                        glyph::NAV_PANE,
-                        "Navigation pane",
-                        Ask::NavPane,
-                        "",
-                    ),
-                    (
-                        state.preview_pane,
-                        glyph::PREVIEW_PANE,
-                        "Preview pane",
-                        Ask::PreviewPane,
-                        "Alt+P",
-                    ),
-                    (
-                        state.material_icons,
-                        glyph::COLOR,
-                        "Material icons",
-                        Ask::MaterialIcons,
-                        "Icons for each file type and folder name (Material Icon Theme); off: Windows' icons",
-                    ),
-                ];
-                for (on, g, name, what, tip) in panes {
-                    let b = egui::Button::new(label(ui, g, name)).selected(on);
-                    let r = ui.add(b);
-                    let r = if tip.is_empty() {
-                        r
-                    } else {
-                        r.on_hover_text(tip)
-                    };
-                    if r.clicked() {
-                        ask = Some(what);
-                    }
-                }
-            }
+        button(ui, "New folder", Ask::NewFolder, "Ctrl+Shift+N");
+        button(ui, "Cut", Ask::Cut, "Ctrl+X");
+        button(ui, "Copy", Ask::Copy, "Ctrl+C");
+        button(ui, "Paste", Ask::Paste, "Ctrl+V");
+        button(ui, "Rename", Ask::Rename, "F2");
+        button(ui, "Delete", Ask::Delete, "Del");
+        // What only makes sense now, after the everyday commands.
+        if state.in_archive || state.archive_selected {
+            button(
+                ui,
+                "Extract all",
+                Ask::ExtractAll,
+                "Unpack the archive into a new folder beside it",
+            );
         }
+        if state.searching {
+            let tip = if state.search_saved {
+                "This search is in the navigation pane"
+            } else {
+                "Keep this search in the navigation pane (Ctrl+S)"
+            };
+            button(ui, "Save search", Ask::SaveSearch, tip);
+        }
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.add_space(4.0);
+            let framed = |ui: &mut Ui, g: char, name: &str, keys: &str, on: bool| {
+                let text = keyed_label(ui, g, name, keys);
+                let stroke = egui::Stroke::new(1.0, crate::theme::control_line(ui.visuals()));
+                ui.add(egui::Button::new(text).stroke(stroke).selected(on))
+            };
+            let split = framed(ui, glyph::DUAL_PANE, "Dual pane", "F3", state.split)
+                .on_hover_text("Two folders side by side");
+            if split.clicked() {
+                ask = Some(Ask::DualPane);
+            }
+            let palette = framed(ui, glyph::PALETTE, "Command palette", "Ctrl+P", false)
+                .on_hover_text("Every command, by name");
+            if palette.clicked() {
+                ask = Some(Ask::Palette);
+            }
+        });
     });
+    ask
+}
+
+/// `glyph`, `label`, then `keys` in the weak colour.
+fn keyed_label(ui: &Ui, glyph: char, label: &str, keys: &str) -> egui::WidgetText {
+    let mut job = match self::label(ui, glyph, label) {
+        egui::WidgetText::LayoutJob(job) => (*job).clone(),
+        _ => LayoutJob::default(),
+    };
+    job.append(
+        keys,
+        8.0,
+        TextFormat {
+            font_id: TextStyle::Body.resolve(ui.style()),
+            color: ui.visuals().weak_text_color(),
+            valign: Align::Center,
+            ..Default::default()
+        },
+    );
+    job.into()
+}
+
+/// One command in a menu, its keys on the right; true when picked.
+fn menu_item(ui: &mut Ui, state: &State, what: Ask, name: &str, keys: &str) -> bool {
+    let on = enabled(&what, state);
+    let picked = ui
+        .add_enabled(on, egui::Button::new(name).shortcut_text(keys))
+        .clicked();
+    if picked {
+        ui.close();
+    }
+    picked
+}
+
+fn home_menu(ui: &mut Ui, state: &State) -> Option<Ask> {
+    let mut ask = None;
+    let mut item = |ui: &mut Ui, what: Ask, name: &str, keys: &str| {
+        if menu_item(ui, state, what, name, keys) {
+            ask = Some(what);
+        }
+    };
+    item(ui, Ask::NewFolder, "New folder", "Ctrl+Shift+N");
+    ui.separator();
+    item(ui, Ask::Cut, "Cut", "Ctrl+X");
+    item(ui, Ask::Copy, "Copy", "Ctrl+C");
+    item(ui, Ask::Paste, "Paste", "Ctrl+V");
+    item(ui, Ask::Rename, "Rename", "F2");
+    item(ui, Ask::BatchRename, "Rename by rules", "");
+    item(ui, Ask::Delete, "Delete", "Del");
+    ui.separator();
+    item(ui, Ask::Properties, "Properties", "Alt+Enter");
+    item(ui, Ask::SelectAll, "Select all", "Ctrl+A");
+    item(ui, Ask::WhoUses, "Who's using it", "");
+    if state.split {
+        ui.separator();
+        item(
+            ui,
+            Ask::ToOtherPane { moving: false },
+            "Copy to other pane",
+            "Shift+F5",
+        );
+        item(
+            ui,
+            Ask::ToOtherPane { moving: true },
+            "Move to other pane",
+            "Shift+F6",
+        );
+    }
+    if state.in_archive || state.archive_selected {
+        ui.separator();
+        item(ui, Ask::ExtractAll, "Extract all", "");
+    }
+    if state.searching {
+        ui.separator();
+        item(ui, Ask::SaveSearch, "Save search", "Ctrl+S");
+    }
+    ask
+}
+
+fn view_menu(ui: &mut Ui, state: &State) -> Option<Ask> {
+    let mut ask = None;
+    let views = [
+        (
+            View::Grid(grid::EXTRA_LARGE),
+            "Extra large icons",
+            "Ctrl+Shift+1",
+        ),
+        (View::Grid(grid::LARGE), "Large icons", "Ctrl+Shift+2"),
+        (View::Grid(grid::MEDIUM), "Medium icons", "Ctrl+Shift+3"),
+        (View::Details, "Details", "Ctrl+Shift+6"),
+    ];
+    for (view, name, keys) in views {
+        let b = egui::Button::new(name)
+            .shortcut_text(keys)
+            .selected(state.view == view);
+        if ui.add(b).clicked() {
+            ask = Some(Ask::View(view));
+            ui.close();
+        }
+    }
+    ui.separator();
+    let panes = [
+        (state.nav_pane, "Navigation pane", Ask::NavPane, ""),
+        (
+            state.preview_pane,
+            "Preview pane",
+            Ask::PreviewPane,
+            "Alt+P",
+        ),
+        (state.split, "Dual pane", Ask::DualPane, "F3"),
+        (
+            state.material_icons,
+            "Material icons",
+            Ask::MaterialIcons,
+            "",
+        ),
+    ];
+    for (on, name, what, keys) in panes {
+        let b = egui::Button::new(name).shortcut_text(keys).selected(on);
+        let r = ui.add(b);
+        let r = if what == Ask::MaterialIcons {
+            r.on_hover_text(
+                "Icons for each file type and folder name (Material Icon Theme); off: Windows' icons",
+            )
+        } else {
+            r
+        };
+        if r.clicked() {
+            ask = Some(what);
+            ui.close();
+        }
+    }
     ask
 }

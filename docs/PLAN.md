@@ -126,6 +126,21 @@ After v1, in order:
      folder keeps them). Drag a tab to move it; a middle click or right-click → Open
      in new tab opens a folder behind; Shift+F5 / Shift+F6 copy or move the selection
      into the other pane through the copy queue
+- **v1.4** (not planned as a whole; steps as asked)
+  1. Dark menus + selection box: **done**. Windows' right-click menu, its submenus and
+     the shell's dialogs (confirm, progress) follow the app's dark or light look
+     (uxtheme's `SetPreferredAppMode` + `FlushMenuThemes`, ordinals 135/136, as
+     Explorer does; nothing if they are missing). A press on empty space, or on a
+     details row away from its name, draws a box that selects what it touches (Ctrl
+     toggles, Shift adds), kept in content coordinates so the list scrolls under it
+  2. The mockup's look: **done**. One grey for the bars and the list, a darker title
+     row whose shown tab runs into the command bar, folders on tabs; Home/Share/View
+     menus and text buttons, Command palette and Dual pane on the right; outlined
+     address and search boxes, the scope inside the search box; a drop-down of quick
+     matches while typing (the folder's names in memory, all drives from the index,
+     saved searches), Enter for every result; lines between rows instead of stripes;
+     nav pane with stars, drive free space, Activity; preview with name and quiet
+     lines; the copy queue folded to one line; Segoe UI Semibold for emphasis
 
 ## UI
 

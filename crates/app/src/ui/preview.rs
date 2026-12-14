@@ -10,7 +10,7 @@ use crate::ui::grid::{self, Look};
 use crate::ui::Art;
 use crowbar_fs_engine::Entry;
 use crowbar_thumbs::Request;
-use egui::{Rect, RichText, Sense, Ui, Vec2};
+use egui::{Rect, RichText, Sense, TextStyle, Ui, Vec2};
 
 /// The decode size for a picture area of `px` pixels: one of two, so
 /// resizing the pane does not decode again on every frame.
@@ -50,7 +50,7 @@ pub fn show(
 
 fn one(ui: &mut Ui, folder: &FolderModel, entry: &Entry, art: Art<'_>) -> Option<Request> {
     let width = ui.available_width();
-    let side = width.min(ui.available_height() * 0.6).max(32.0);
+    let side = width.min(ui.available_height() * 0.45).max(32.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, side), Sense::hover());
     let square = Rect::from_center_size(rect.center(), Vec2::splat(side));
     let ppp = ui.ctx().pixels_per_point();
@@ -81,60 +81,53 @@ fn one(ui: &mut Ui, folder: &FolderModel, entry: &Entry, art: Art<'_>) -> Option
     };
     let visuals = ui.visuals().clone();
     grid::paint_picture(ui, square, look, &visuals, false);
-    ui.add_space(12.0);
+    ui.add_space(14.0);
     // Display only: the OsString in `entry` is what commands use.
     let name = crate::search::leaf(&entry.name).to_string_lossy();
-    ui.add(egui::Label::new(RichText::new(name).heading()).wrap());
-    ui.weak(format::type_name(entry));
-    ui.add_space(8.0);
-    egui::Grid::new("preview-details")
-        .num_columns(2)
-        .spacing([12.0, 4.0])
-        .show(ui, |ui| {
-            let mut row = |label: &str, value: String| {
-                ui.weak(label);
-                ui.add(egui::Label::new(value).wrap());
-                ui.end_row();
-            };
-            if !entry.is_dir {
-                row(
-                    "Size",
-                    format!(
-                        "{} ({} bytes)",
-                        format::size(entry),
-                        format::thousands(entry.size)
-                    ),
-                );
-            } else if folder.totals().is_some() && !entry.link {
-                // The folder's total, from the index.
-                row(
-                    "Size",
-                    format!(
-                        "{} ({} bytes)",
-                        format::total(entry.size),
-                        format::thousands(entry.size)
-                    ),
-                );
-            }
-            row("Date modified", format::modified(entry));
-            if folder.is_results() {
-                let parent = crate::search::parent(&entry.name).to_string_lossy();
-                row("Folder", parent.into_owned());
-            }
-            let mut notes = Vec::new();
-            if entry.cloud {
-                notes.push("online only");
-            }
-            if entry.hidden {
-                notes.push("hidden");
-            }
-            if entry.link {
-                notes.push("link");
-            }
-            if !notes.is_empty() {
-                row("State", notes.join(", "));
-            }
-        });
+    let size = TextStyle::Body.resolve(ui.style()).size + 2.0;
+    ui.add(egui::Label::new(RichText::new(name).font(crate::ui::semibold(size))).wrap());
+    ui.add_space(6.0);
+    ui.spacing_mut().item_spacing.y = 6.0;
+    let kind = format::type_name(entry);
+    let bytes = if !entry.is_dir {
+        Some(format::size(entry))
+    } else if folder.totals().is_some() && !entry.link {
+        Some(format::total(entry.size))
+    } else {
+        None
+    };
+    let first = match bytes {
+        Some(b) => format!("{kind} \u{B7} {b}"),
+        None => kind.to_string(),
+    };
+    let line = |ui: &mut Ui, text: String| {
+        let weak = ui.visuals().weak_text_color();
+        ui.add(egui::Label::new(RichText::new(text).color(weak)).wrap());
+    };
+    line(ui, first);
+    line(ui, format!("Modified {}", format::modified(entry)));
+    // Display only.
+    let place = if folder.is_results() {
+        crate::search::parent(&entry.name)
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        folder.path().display().to_string()
+    };
+    line(ui, place);
+    let mut notes = Vec::new();
+    if entry.cloud {
+        notes.push("online only");
+    }
+    if entry.hidden {
+        notes.push("hidden");
+    }
+    if entry.link {
+        notes.push("link");
+    }
+    if !notes.is_empty() {
+        line(ui, notes.join(", "));
+    }
     large
 }
 

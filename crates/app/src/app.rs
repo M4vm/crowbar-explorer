@@ -145,11 +145,13 @@ pub struct CrowbarApp {
     accent: crate::theme::AccentWatch,
     /// Quick access and the drives, for the nav pane.
     places: crate::places::PlacesWatch,
+    /// Whether Windows' menus and dialogs were last set dark (none: not yet).
+    menus_dark: Option<bool>,
     /// The tabs, kept for the next run as they change (only in a window
     /// started without a folder: see `keep_tabs`).
     session: crate::session::SessionSaver,
     /// The command bar's open tab.
-    tab: ui::command_bar::Tab,
+
     /// Files changed lately, for the nav pane.
     recent: crate::recent::RecentWatch,
     /// The command palette (Ctrl+P).
@@ -274,12 +276,11 @@ impl CrowbarApp {
             installing: None,
             thumbs,
             icons: Icons::new(&cc.egui_ctx),
-            preview: false,
+            preview: true,
             preview_want: None,
             thumbs_settled: true,
             bench_waits_for_sizes: wait_sizes,
             accent,
-            tab: ui::command_bar::Tab::default(),
             recent: crate::recent::RecentWatch::default(),
             palette: crate::palette::Palette::default(),
             nav_pane: true,
@@ -288,6 +289,7 @@ impl CrowbarApp {
                 move || notify.request_repaint()
             }),
             session: crate::session::SessionSaver::start(None),
+            menus_dark: None,
             places: crate::places::PlacesWatch::start({
                 let notify = cc.egui_ctx.clone();
                 move || notify.request_repaint()
@@ -340,6 +342,7 @@ impl CrowbarApp {
         self.pane.selection = Selection::default();
         self.pane.type_ahead.reset();
         self.pane.scroll = Scroll::Top;
+        self.pane.suggest.close();
         self.reset_commands();
     }
 
@@ -850,6 +853,12 @@ impl eframe::App for CrowbarApp {
         if let Some(accent) = self.accent.changed() {
             crate::theme::apply(ctx, &accent);
         }
+        // Windows' menus and dialogs follow the app's light or dark look.
+        let dark = ctx.global_style().visuals.dark_mode;
+        if self.menus_dark != Some(dark) {
+            crate::shell::dark::set(dark);
+            self.menus_dark = Some(dark);
+        }
         self.thumbs.poll();
         self.icons.poll();
         // The focused pane's: menus, drags and drops act on it.
@@ -914,7 +923,7 @@ impl eframe::App for CrowbarApp {
             .exact_size(ui::title_bar::HEIGHT)
             .resizable(false)
             .show_separator_line(false)
-            .frame(egui::Frame::NONE.fill(ui.visuals().panel_fill))
+            .frame(egui::Frame::NONE.fill(crate::theme::title_fill(ui.visuals())))
             .show(ui, |ui| {
                 let labels = self.tab_labels();
                 ui::title_bar::show(ui, &mut self.logo, &labels, self.active)
@@ -931,24 +940,25 @@ impl eframe::App for CrowbarApp {
             };
             self.tab_command(&ctx, key);
         }
-        egui::Panel::top("commands").show(ui, |ui| {
-            ui.add_space(3.0);
+        let bar = egui::Frame::NONE
+            .fill(ui.visuals().panel_fill)
+            .inner_margin(egui::Margin::symmetric(6, 6));
+        egui::Panel::top("commands").frame(bar).show(ui, |ui| {
             let state = self.bar_state();
-            if let Some(ask) = ui::command_bar::show(ui, &mut self.tab, &state) {
+            if let Some(ask) = ui::command_bar::show(ui, &state) {
                 if let Some(c) = self.command_bar(&ctx, ask) {
                     command = Some(c);
                 }
             }
-            ui.add_space(3.0);
         });
         // One address row over everything; a split has one in each pane.
         if !self.tab().split() {
             egui::Panel::top("address").show(ui, |ui| {
-                ui.add_space(4.0);
+                ui.add_space(7.0);
                 if let Some(c) = self.toolbar(ui, &ctx, SEARCH_WIDTH) {
                     command = Some(c);
                 }
-                ui.add_space(4.0);
+                ui.add_space(7.0);
             });
         }
         let mut index_ask = None;
@@ -957,11 +967,11 @@ impl eframe::App for CrowbarApp {
             .as_ref()
             .map(crowbar_fs_engine::CopyQueue::jobs)
             .unwrap_or_default();
-        let queue_reminder = (!self.queue_open)
-            .then(|| ui::queue::status_text(&jobs))
-            .flatten();
-        let mut show_queue = false;
-        egui::Panel::bottom("status").show(ui, |ui| {
+        let status = egui::Frame::NONE
+            .fill(ui.visuals().panel_fill)
+            .inner_margin(egui::Margin::symmetric(12, 4));
+        let selected_bytes = self.selected_bytes();
+        egui::Panel::bottom("status").frame(status).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let message = self.message.as_deref();
                 let busy = self.extractions.busy();
@@ -969,43 +979,34 @@ impl eframe::App for CrowbarApp {
                     ui,
                     &self.pane.folder,
                     self.pane.selection.count(),
+                    selected_bytes,
                     &self.pane.watch,
                     message,
                     busy.as_deref(),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if let Some(view) = ui::status::view_buttons(ui, self.pane.view) {
-                        self.set_view(view);
-                    }
-                    if ui::status::preview_button(ui, self.preview) {
-                        self.preview = !self.preview;
-                    }
-                    ui.separator();
                     let (source, volumes) = (self.searcher.source(), self.searcher.volumes());
                     let busy = self.installing.is_some();
                     index_ask = ui::status::index(ui, &source, &volumes, busy);
-                    if let Some(text) = &queue_reminder {
-                        ui.separator();
-                        if ui
-                            .button(text)
-                            .on_hover_text("Show the copy queue")
-                            .clicked()
-                        {
-                            show_queue = true;
-                        }
-                    }
                 });
             });
         });
-        if show_queue {
-            self.queue_open = true;
-        }
-        if self.queue_open && !jobs.is_empty() {
+        if !jobs.is_empty() {
             let mut ask = None;
             let verify = self.copy_queue.as_ref().is_some_and(|q| q.verify());
-            egui::Panel::bottom("copy queue").show(ui, |ui| {
-                ask = ui::queue::show(ui, &jobs, verify);
-            });
+            let docked = egui::Frame::NONE
+                .fill(crate::theme::side_fill(ui.visuals()))
+                .inner_margin(egui::Margin::symmetric(12, 8));
+            let open = self.queue_open;
+            egui::Panel::bottom("copy queue")
+                .frame(docked)
+                .show(ui, |ui| {
+                    ask = if open {
+                        ui::queue::show(ui, &jobs, verify)
+                    } else {
+                        ui::queue::line(ui, &jobs)
+                    };
+                });
             if let Some(ask) = ask {
                 self.queue_ask(&ctx, ask, &jobs);
             }
@@ -1022,7 +1023,7 @@ impl eframe::App for CrowbarApp {
             egui::Panel::left("nav")
                 .frame(pane)
                 .resizable(true)
-                .default_size(210.0)
+                .default_size(240.0)
                 .min_size(140.0)
                 .max_size(420.0)
                 .show(ui, |ui| {
@@ -1052,9 +1053,13 @@ impl eframe::App for CrowbarApp {
         }
         self.preview_want = None;
         if self.preview {
+            let side = egui::Frame::side_top_panel(ui.style())
+                .fill(crate::theme::side_fill(ui.visuals()))
+                .inner_margin(egui::Margin::symmetric(16, 12));
             egui::Panel::right("preview")
+                .frame(side)
                 .resizable(true)
-                .default_size(300.0)
+                .default_size(270.0)
                 .min_size(200.0)
                 .max_size(800.0)
                 .show(ui, |ui| {
@@ -1170,30 +1175,168 @@ impl CrowbarApp {
         let place = folder_name(current);
         let mut search = None;
         let search_box = &mut self.pane.search_box;
+        let dropdown = self.pane.suggest.is_open();
         let nav = self
             .pane
             .address
             .show(ui, current, &state, search_width, |ui| {
                 let width = ui.available_width().min(search_width);
-                search = search_box.show(ui, &place, width);
+                search = search_box.show(ui, &place, width, dropdown);
             });
-        let command = nav;
+        let mut command = nav;
         match search {
-            Some(SearchAsk::Text(_) | SearchAsk::Scope) => self.search_changed(ctx, Instant::now()),
+            Some(SearchAsk::Text(text)) => {
+                if text.trim().is_empty() {
+                    self.pane.suggest.close();
+                    // A blank box ends the search shown.
+                    if self.pane.query.is_some() {
+                        self.end_search(ctx);
+                    }
+                } else {
+                    self.update_suggest(ctx, &text);
+                }
+            }
+            Some(SearchAsk::Scope) => {
+                if self.pane.query.is_some() {
+                    self.search_changed(ctx, Instant::now());
+                }
+            }
             Some(SearchAsk::Clear) => {
+                self.pane.suggest.close();
                 self.end_search(ctx);
             }
-            Some(SearchAsk::ToResults)
-                if self.pane.selection.count() == 0 && self.pane.folder.len() > 0 =>
-            {
-                self.pane
-                    .selection
-                    .move_to(&self.pane.folder, 0, Mods::default());
-                self.pane.scroll = Scroll::Row(0);
+            Some(SearchAsk::Down) if dropdown => {
+                let picked = self.pane.suggest.step(1);
+                self.show_picked(picked);
             }
-            Some(SearchAsk::ToResults) | None => {}
+            Some(SearchAsk::Up) => {
+                let picked = self.pane.suggest.step(-1);
+                self.show_picked(picked);
+            }
+            Some(SearchAsk::Enter) => match self.pane.suggest.picked() {
+                Some(item) => command = self.open_suggested(ctx, item),
+                None => {
+                    self.pane.suggest.close();
+                    if !self.pane.search_box.text().trim().is_empty() {
+                        self.search_changed(ctx, Instant::now());
+                    }
+                }
+            },
+            Some(SearchAsk::Down) => self.focus_results(),
+            None => {}
+        }
+        // The drop-down, under the box; a press anywhere else closes it.
+        self.pane.suggest.poll();
+        if let Some(under) = self.pane.search_box.rect() {
+            let (clicked, area) = ui::suggest::show(ui, under, &mut self.pane.suggest);
+            if let Some(item) = clicked {
+                command = self.open_suggested(ctx, item).or(command);
+            } else if let Some(area) = area {
+                let pressed = ui.input(|i| {
+                    i.pointer
+                        .any_pressed()
+                        .then(|| i.pointer.interact_pos())
+                        .flatten()
+                });
+                if pressed.is_some_and(|p| !area.contains(p) && !under.contains(p)) {
+                    self.pane.suggest.close();
+                }
+            }
         }
         command
+    }
+
+    /// The size of the selected files, for the status bar; left out past
+    /// 5,000 items, so a big selection costs nothing per frame.
+    fn selected_bytes(&self) -> Option<u64> {
+        let count = self.pane.selection.count();
+        if count == 0 || count > 5_000 {
+            return None;
+        }
+        let mut bytes = 0;
+        let mut files = 0;
+        for entry in self
+            .pane
+            .selection
+            .flats()
+            .filter_map(|flat| self.pane.folder.get(flat))
+        {
+            if !entry.is_dir {
+                bytes += entry.size;
+                files += 1;
+            }
+        }
+        (files > 0).then_some(bytes)
+    }
+
+    /// The first result gets the keys (Down from the search box).
+    fn focus_results(&mut self) {
+        if self.pane.selection.count() == 0 && self.pane.folder.len() > 0 {
+            self.pane
+                .selection
+                .move_to(&self.pane.folder, 0, Mods::default());
+            self.pane.scroll = Scroll::Row(0);
+        }
+    }
+
+    /// Matches `text` again for the drop-down: in the folder shown (the one
+    /// under the results, while results are shown).
+    fn update_suggest(&mut self, ctx: &egui::Context, text: &str) {
+        let folder = match &self.pane.saved {
+            Some((folder, _)) => Some(folder),
+            None => (!self.pane.folder.is_results()).then_some(&self.pane.folder),
+        };
+        let notify = ctx.clone();
+        self.pane.suggest.update(
+            text,
+            folder,
+            self.saved_searches.list(),
+            &self.searcher,
+            move || notify.request_repaint(),
+        );
+    }
+
+    /// A match picked with the keys: one of the folder's is selected in the
+    /// list too, while the list shows the folder.
+    fn show_picked(&mut self, picked: Option<ui::suggest::Item>) {
+        if let Some(ui::suggest::Item::Here(flat)) = picked {
+            if !self.pane.folder.is_results() && flat < self.pane.folder.len() {
+                self.pane.selection.select_only([flat], flat);
+                self.pane.scroll = Scroll::Row(self.pane.folder.row_of(flat));
+            }
+        }
+    }
+
+    /// Opens a match from the drop-down.
+    fn open_suggested(
+        &mut self,
+        ctx: &egui::Context,
+        item: ui::suggest::Item,
+    ) -> Option<NavCommand> {
+        self.pane.suggest.close();
+        match item {
+            ui::suggest::Item::Here(flat) => {
+                // Back to the folder (if results were shown), the item selected.
+                self.end_search(ctx);
+                self.pane.search_box.clear();
+                if flat < self.pane.folder.len() {
+                    self.pane.selection.select_only([flat], flat);
+                    self.pane.scroll = Scroll::Row(self.pane.folder.row_of(flat));
+                }
+                None
+            }
+            ui::suggest::Item::Everywhere(path) => {
+                self.end_search(ctx);
+                self.pane.search_box.clear();
+                self.reveal(&path)
+            }
+            ui::suggest::Item::Saved(i) => {
+                if let Some(search) = self.saved_searches.list().get(i).cloned() {
+                    self.open_saved(ctx, search);
+                }
+                None
+            }
+        }
     }
 
     /// The pane's list (details or tiles), filling `ui`; what a
@@ -1217,7 +1360,7 @@ impl CrowbarApp {
         let background = ui.interact(
             ui.max_rect(),
             ui.scope_id().with("table-background"),
-            egui::Sense::CLICK,
+            egui::Sense::CLICK | egui::Sense::DRAG,
         );
         let scroll = std::mem::replace(&mut self.pane.scroll, Scroll::Keep);
         let drop_on = self.drop_on();
@@ -1257,6 +1400,8 @@ impl CrowbarApp {
         if let Some(end) = out.rename_end {
             self.end_rename(end);
         }
+        let box_start = out.box_start || background.drag_started_by(egui::PointerButton::Primary);
+        self.marquee(ui, box_start, out.space);
         // Explorer: a plain click on empty space clears the selection.
         let plain = ui.input(|i| !i.modifiers.command && !i.modifiers.shift);
         if background.clicked() && out.clicked.is_none() && plain {
@@ -1297,6 +1442,76 @@ impl CrowbarApp {
             self.open_flat_behind(ui.ctx(), flat);
         }
         out.activated.and_then(|flat| self.activate(flat))
+    }
+
+    /// The selection box: started by a drag from empty space (or a row
+    /// away from its name), it selects what it touches until the button is
+    /// let go, and scrolls the list when the pointer goes past its edges.
+    fn marquee(&mut self, ui: &egui::Ui, start: bool, space: Option<ui::marquee::Space>) {
+        let Some(space) = space else {
+            self.pane.marquee = None;
+            return;
+        };
+        let (down, pressed_at, pointer, modifiers) = ui.input(|i| {
+            (
+                i.pointer.primary_down(),
+                i.pointer.press_origin(),
+                i.pointer.latest_pos(),
+                i.modifiers,
+            )
+        });
+        if start && self.pane.marquee.is_none() && self.pane.rename.is_none() {
+            if let Some(at) = pressed_at {
+                self.pane.marquee = Some(ui::marquee::Marquee {
+                    start: space.to_content(at),
+                    base: self.pane.selection.clone(),
+                    mods: Mods {
+                        ctrl: modifiers.command,
+                        shift: modifiers.shift,
+                    },
+                });
+                self.pane.type_ahead.reset();
+            }
+        }
+        let Some(marquee) = &self.pane.marquee else {
+            return;
+        };
+        let (true, Some(pointer)) = (down, pointer) else {
+            self.pane.marquee = None;
+            return;
+        };
+        let area = egui::Rect::from_two_pos(marquee.start, space.to_content(pointer));
+        self.pane.selection = crate::selection::Selection::boxed(
+            &marquee.base,
+            &self.pane.folder,
+            space.items_in(area),
+            marquee.mods,
+        );
+        let visuals = ui.visuals();
+        let on_screen = egui::Rect::from_two_pos(space.to_screen(marquee.start), pointer);
+        let painter = ui.painter().with_clip_rect(space.clip);
+        painter.rect_filled(
+            on_screen,
+            0.0,
+            visuals.selection.bg_fill.gamma_multiply(0.35),
+        );
+        painter.rect_stroke(
+            on_screen,
+            0.0,
+            egui::Stroke::new(1.0, visuals.selection.stroke.color),
+            egui::StrokeKind::Inside,
+        );
+        // As far per second at any frame rate (the step is per 60th).
+        let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.1);
+        let step = space.edge_scroll(pointer.y) * dt * 60.0;
+        if step != 0.0 {
+            if let Some(v) = self.pane.viewport {
+                self.pane.scroll = Scroll::Offset((v.offset + step).max(0.0));
+            }
+        }
+        // Keep drawing while the button is held: the box follows the pointer
+        // and the list keeps scrolling with it still.
+        ui.ctx().request_repaint();
     }
 
     /// A split tab: the two panes side by side, each with its own address
@@ -1608,6 +1823,17 @@ fn install_fonts(ctx: &egui::Context, loaded: crate::Fonts) {
             .entry(FontFamily::Proportional)
             .or_default()
             .insert(0, "Segoe UI".into());
+    }
+    if let Some(bytes) = loaded.semibold {
+        let name = ui::SEMIBOLD;
+        fonts
+            .font_data
+            .insert(name.into(), Arc::new(FontData::from_owned(bytes)));
+        // Glyphs it lacks come from the regular face.
+        let mut family = vec![name.to_owned()];
+        family.extend(fonts.families[&FontFamily::Proportional].iter().cloned());
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+        ui::semibold_installed();
     }
     if let Some(bytes) = loaded.icons {
         let name = ui::command_bar::ICON_FAMILY;

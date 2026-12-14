@@ -62,6 +62,8 @@ pub(super) struct Pane {
     pub(super) focus_rect: Option<egui::Rect>,
     pub(super) list_origin: Option<egui::Pos2>,
     pub(super) search_box: SearchBox,
+    /// The search box's drop-down of quick matches.
+    pub(super) suggest: ui::suggest::Suggest,
     /// The search shown, or about to be: its text and scope.
     pub(super) query: Option<(String, Scope)>,
     /// The folder put aside while results are shown, and its selection.
@@ -76,6 +78,8 @@ pub(super) struct Pane {
     /// A file to select once its folder (just opened) lists it, and when to
     /// stop waiting.
     pub(super) select_after: Option<(PathBuf, Vec<std::ffi::OsString>, Instant)>,
+    /// A selection box being drawn.
+    pub(super) marquee: Option<ui::marquee::Marquee>,
 }
 
 impl Pane {
@@ -110,6 +114,7 @@ impl Pane {
             focus_rect: None,
             list_origin: None,
             search_box: SearchBox::default(),
+            suggest: ui::suggest::Suggest::default(),
             query: None,
             saved: None,
             view,
@@ -117,6 +122,7 @@ impl Pane {
             zoom: 1.0,
             sizes: crate::sizes::SizesWatch::default(),
             select_after: None,
+            marquee: None,
         }
     }
 
@@ -522,6 +528,7 @@ impl CrowbarApp {
     /// (a rename, a menu or drag about to open) is dropped.
     pub(super) fn leave_pane(&mut self) {
         self.pane.rename = None;
+        self.pane.marquee = None;
         self.menu = None;
         self.drag = None;
     }

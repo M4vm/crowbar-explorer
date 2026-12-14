@@ -1,5 +1,6 @@
-//! The nav pane: Quick access, the drives with usage bars, saved searches,
-//! and the files changed lately (from the index).
+//! The nav pane: Quick access, the drives with usage bars and free space,
+//! saved searches, and under Activity the files changed lately (from the
+//! index), folded until asked for.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -64,7 +65,7 @@ pub fn show(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             heading(ui, "Quick access");
             for place in &places.quick {
                 let row = Row {
@@ -72,15 +73,15 @@ pub fn show(
                     tip: place.path.display().to_string(),
                     here: same_path(&place.path, current),
                     space: None,
-                    icon: icons.of_path(&place.path, size),
-                    glyph: None,
+                    icon: None,
+                    glyph: Some(glyph::STAR),
                     side: None,
                 };
                 if let Some(p) = folder_click(ui, row, &place.path) {
                     pick = Some(p);
                 }
             }
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             heading(ui, "This PC");
             for drive in &places.drives {
                 let tip = match drive.space {
@@ -96,7 +97,7 @@ pub fn show(
                     tip,
                     here: same_path(&drive.root, current),
                     space: drive.space,
-                    icon: icons.of_path(&drive.root, size),
+                    icon: None,
                     glyph: None,
                     side: None,
                 };
@@ -105,7 +106,7 @@ pub fn show(
                 }
             }
             if !saved.is_empty() {
-                ui.add_space(10.0);
+                ui.add_space(8.0);
                 heading(ui, "Saved searches");
                 for (i, search) in saved.iter().enumerate() {
                     let here = shown.search.is_some_and(|(text, scope)| {
@@ -115,14 +116,14 @@ pub fn show(
                     let row = Row {
                         name: &search.text,
                         tip: format!(
-                            "{}\nRight-click to remove it from the list",
+                            "{}, {place}\nRight-click to remove it from the list",
                             search.describe()
                         ),
                         here,
                         space: None,
                         icon: None,
                         glyph: Some(glyph::SEARCH),
-                        side: Some(&place),
+                        side: None,
                     };
                     let response = row_response(ui, row);
                     if response.clicked() {
@@ -136,9 +137,30 @@ pub fn show(
                     });
                 }
             }
-            if !recent.is_empty() {
-                ui.add_space(10.0);
-                heading(ui, "Recent changes");
+            ui.add_space(8.0);
+            heading(ui, "Activity");
+            // Recent changes: one row, its files under it once opened.
+            let open_id = ui.make_persistent_id("recent changes open");
+            let open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+            let row = Row {
+                name: "Recent changes",
+                tip: if recent.is_empty() {
+                    "Files changed lately on the indexed drives (none yet)".to_owned()
+                } else if open {
+                    "Hide the files changed lately".to_owned()
+                } else {
+                    "Show the files changed lately".to_owned()
+                },
+                here: false,
+                space: None,
+                icon: None,
+                glyph: Some(glyph::HISTORY),
+                side: Some(if open { "\u{25B4}" } else { "\u{25BE}" }),
+            };
+            if item(ui, row) {
+                ui.data_mut(|d| d.insert_temp(open_id, !open));
+            }
+            if open {
                 let now = SystemTime::now();
                 for change in recent {
                     let Some(name) = change.path.file_name() else {
@@ -165,13 +187,12 @@ pub fn show(
 }
 
 fn heading(ui: &mut Ui, text: &str) {
-    let height = ui.text_style_height(&TextStyle::Body) + 8.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
     ui.painter().text(
-        Pos2::new(rect.left() + 12.0, rect.center().y),
+        Pos2::new(rect.left() + 14.0, rect.center().y),
         Align2::LEFT_CENTER,
         text,
-        FontId::proportional(ui.text_style_height(&TextStyle::Small).max(11.0) + 1.0),
+        TextStyle::Body.resolve(ui.style()),
         ui.visuals().weak_text_color(),
     );
 }
@@ -213,7 +234,8 @@ fn folder_click(ui: &mut Ui, row: Row<'_>, path: &std::path::Path) -> Option<Pic
 /// Draws `row`; its response, with the tooltip.
 fn row_response(ui: &mut Ui, row: Row<'_>) -> egui::Response {
     let body = ui.text_style_height(&TextStyle::Body);
-    let height = body + if row.space.is_some() { 16.0 } else { 10.0 };
+    // A drive: its name, the bar, then the free space.
+    let height = if row.space.is_some() { 60.0 } else { 30.0 };
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
     let visuals = ui.visuals().clone();
@@ -224,37 +246,39 @@ fn row_response(ui: &mut Ui, row: Row<'_>) -> egui::Response {
     } else {
         Color32::TRANSPARENT
     };
-    let inner = rect.shrink2(Vec2::new(4.0, 1.0));
+    let inner = rect.shrink2(Vec2::new(7.0, 1.0));
     ui.painter().rect_filled(inner, 4.0, fill);
 
     // The name row sits at the top of a drive's row, the bar below it.
     let line_height = if row.space.is_some() {
-        body + 6.0
+        26.0
     } else {
         inner.height()
     };
     let line = Rect::from_min_size(inner.min, Vec2::new(inner.width(), line_height));
     let icon_rect = Rect::from_center_size(
-        Pos2::new(line.left() + 10.0 + body / 2.0, line.center().y),
+        Pos2::new(line.left() + 7.0 + body / 2.0, line.center().y),
         Vec2::splat(body),
     );
-    match (row.glyph.filter(|_| command_bar::have_icons()), row.icon) {
+    let text_left = match (row.glyph.filter(|_| command_bar::have_icons()), row.icon) {
         (Some(g), _) => {
             ui.painter().text(
                 icon_rect.center(),
                 Align2::CENTER_CENTER,
                 g,
-                FontId::new(body * 0.9, egui::FontFamily::Name(ICON_FAMILY.into())),
+                FontId::new(body * 0.75, egui::FontFamily::Name(ICON_FAMILY.into())),
                 visuals.text_color(),
             );
+            icon_rect.right() + 6.0
         }
         (None, Some(id)) => {
             let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
             ui.painter().image(id, icon_rect, uv, Color32::WHITE);
+            icon_rect.right() + 6.0
         }
-        (None, None) => super::table::paint_icon(ui, icon_rect, true, visuals.text_color()),
-    }
-    let text_left = icon_rect.right() + 8.0;
+        // Drives: no icon, as in the reference look.
+        (None, None) => line.left() + 7.0,
+    };
     let mut text_right = inner.right() - 6.0;
     if let Some(side) = row.side {
         let galley = one_line(ui, side, 80.0, visuals.weak_text_color());
@@ -274,20 +298,32 @@ fn row_response(ui: &mut Ui, row: Row<'_>) -> egui::Response {
 
     if let Some(space) = row.space {
         let bar = Rect::from_min_max(
-            Pos2::new(text_left, line.bottom() + 1.0),
-            Pos2::new(inner.right() - 10.0, line.bottom() + 5.0),
+            Pos2::new(text_left, line.bottom() + 2.0),
+            Pos2::new(inner.right() - 14.0, line.bottom() + 8.0),
         );
         let used = space.used();
-        let track = visuals.widgets.hovered.bg_stroke.color;
+        let track = crate::theme::control_line(&visuals);
         let ink = if used >= NEARLY_FULL {
             visuals.error_fg_color
         } else {
             visuals.selection.stroke.color
         };
-        ui.painter().rect_filled(bar, 2.0, track);
+        ui.painter().rect_filled(bar, 3.0, track);
         let mut full = bar;
         full.set_width(bar.width() * used);
-        ui.painter().rect_filled(full, 2.0, ink);
+        ui.painter().rect_filled(full, 3.0, ink);
+        let free = format!(
+            "{} free of {}",
+            format::total(space.free),
+            format::total(space.total)
+        );
+        ui.painter().text(
+            Pos2::new(text_left, bar.bottom() + 10.0),
+            Align2::LEFT_CENTER,
+            free,
+            TextStyle::Small.resolve(ui.style()),
+            visuals.weak_text_color(),
+        );
     }
 
     response.on_hover_text(row.tip)

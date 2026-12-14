@@ -812,6 +812,40 @@ others list in the background. Each frame the tab state is compared with what wa
 kept (a few paths) and written on a thread when it changes; `--scroll-bench` keeps
 nothing.
 
+## Selection box and dark menus (v1.4)
+
+`crowbar fixtures\100k --scroll-bench --no-vsync [--grid]`, the build before (main,
+7834e3f) and after run in turn, 3 times each:
+
+| | details p50 | p99 | grid p50 | p99 |
+|---|---|---|---|---|
+| before | 1.19–1.20 ms | 2.10–2.15 ms | 1.04 ms | 1.89–1.99 ms |
+| after | 1.20–1.22 ms | 2.10–2.37 ms | 1.02–1.03 ms | 1.82–1.95 ms |
+
+The same within noise. Each drawn row now keeps its icon and name rectangle (to tell a
+file drag from a box) and the list reports where its items lie; the box itself only
+costs while it is drawn: the rows it covers come from arithmetic on the row or tile
+stride, not from a walk over the listing. The dark menus are one call into uxtheme when
+the theme changes.
+
+## The mockup's look (v1.4)
+
+The build before (961e87e) and after run in turn, 3 times each, this machine busier
+than for the table above. After has the preview pane open (on at the start now) and
+a taller address row (19 rows a frame instead of 20):
+
+| | ready (C:\Windows) | 100k scroll p50 | p99 |
+|---|---|---|---|
+| before | 50–53 ms | 1.77–1.81 ms | 2.46–2.59 ms |
+| after | 54–58 ms | 1.63–1.66 ms | 2.27–2.42 ms |
+
+- Ready is about 4 ms later: Segoe UI Semibold (about 1 MB) is read with the other
+  fonts before the window opens, and the preview pane is drawn from the first frame.
+- Scrolling is a little faster: lines between rows cost less than stripes.
+- The search drop-down matches the folder's names in memory once per keystroke (a
+  byte scan, no allocation for ASCII names); all drives is one index query, dropped
+  after its first 3 results. The first answer took 62–68 ms here.
+
 ## Archives as folders (v1.2)
 
 `crowbar-bench --archive <file>`: the archive's index read from nothing (what opening

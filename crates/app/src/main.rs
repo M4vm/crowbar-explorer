@@ -24,6 +24,7 @@ mod batch_rename;
 mod folder;
 mod format;
 mod icons;
+mod keep;
 mod locks;
 mod material;
 mod nav;
@@ -36,6 +37,7 @@ mod saved;
 mod search;
 mod selection;
 mod session;
+mod settings;
 mod shell;
 mod sizes;
 mod sort;
@@ -77,6 +79,13 @@ fn main() -> anyhow::Result<()> {
     let accent = theme::AccentWatch::spawn();
     let args = parse_args(std::env::args_os().skip(1))?;
     let keep_tabs = args.restore;
+    // The settings: read unless benchmarking (runs stay comparable), kept
+    // unless a flag set one for this run only.
+    let settings_load = (!args.scroll_bench)
+        .then(settings::default_file)
+        .flatten()
+        .map(settings::SettingsLoad::spawn);
+    let keep_settings = !args.scroll_bench && args.theme.is_none() && !args.windows_icons;
     // Read while the window opens, too.
     let restore = args
         .restore
@@ -98,9 +107,6 @@ fn main() -> anyhow::Result<()> {
         "Crowbar Explorer",
         options,
         Box::new(move |cc| {
-            if let Some(theme) = theme {
-                cc.egui_ctx.set_theme(theme);
-            }
             let restored = restore.and_then(|r| r.take(std::time::Duration::from_millis(50)));
             // The first pane opens where the restored tabs had the keys.
             let start = restored
@@ -109,6 +115,17 @@ fn main() -> anyhow::Result<()> {
                 .map(|p| p.to_path_buf())
                 .unwrap_or(start);
             let mut app = app::CrowbarApp::new(cc, start, fonts, bench, grid, wait_sizes, accent)?;
+            let settings = settings_load.and_then(|s| s.take(std::time::Duration::from_millis(50)));
+            if let Some(settings) = &settings {
+                app.apply_settings(&cc.egui_ctx, settings);
+            }
+            if keep_settings {
+                app.keep_settings(&cc.egui_ctx);
+            }
+            // Flags win over what was kept, for this run.
+            if let Some(theme) = theme {
+                cc.egui_ctx.set_theme(theme);
+            }
             if let Some(session) = restored {
                 app.restore_tabs(&cc.egui_ctx, session);
             }

@@ -150,6 +150,8 @@ pub struct CrowbarApp {
     /// The tabs, kept for the next run as they change (only in a window
     /// started without a folder: see `keep_tabs`).
     session: crate::session::SessionSaver,
+    /// The settings, kept for the next run as they change.
+    settings: crate::settings::SettingsSaver,
     /// The command bar's open tab.
 
     /// Files changed lately, for the nav pane.
@@ -177,6 +179,35 @@ impl CrowbarApp {
     /// Windows' icons instead of the Material ones (`--windows-icons`).
     pub fn use_windows_icons(&mut self) {
         self.icons.set_material(false);
+    }
+
+    /// The settings as they are now.
+    fn settings_state(&self, ctx: &egui::Context) -> crate::settings::Settings {
+        crate::settings::Settings {
+            theme: crate::settings::Theme::of(ctx.options(|o| o.theme_preference)),
+            material_icons: self.icons.material_on(),
+            verify_copies: self.copy_queue.as_ref().is_some_and(|q| q.verify()),
+            nav_pane: self.nav_pane,
+            preview_pane: self.preview,
+        }
+    }
+
+    /// The settings kept from the last run.
+    pub fn apply_settings(&mut self, ctx: &egui::Context, s: &crate::settings::Settings) {
+        ctx.set_theme(s.theme.preference());
+        self.icons.set_material(s.material_icons);
+        if let Some(queue) = &self.copy_queue {
+            queue.set_verify(s.verify_copies);
+        }
+        self.nav_pane = s.nav_pane;
+        self.preview = s.preview_pane;
+    }
+
+    /// From now on the settings are kept for the next run, as they change.
+    pub fn keep_settings(&mut self, ctx: &egui::Context) {
+        self.settings = crate::settings::SettingsSaver::start(crate::settings::default_file());
+        // Written only once something changes.
+        self.settings.known(self.settings_state(ctx));
     }
 
     pub fn new(
@@ -289,6 +320,7 @@ impl CrowbarApp {
                 move || notify.request_repaint()
             }),
             session: crate::session::SessionSaver::start(None),
+            settings: crate::settings::SettingsSaver::start(None),
             menus_dark: None,
             places: crate::places::PlacesWatch::start({
                 let notify = cc.egui_ctx.clone();
@@ -847,8 +879,9 @@ impl eframe::App for CrowbarApp {
         self.times.begin(previous_frame);
         let now = Instant::now();
         if ctx.input(|i| i.viewport().close_requested()) {
-            // The last tabs are on disk before the window goes.
+            // The last tabs and settings are on disk before the window goes.
             self.session.finish();
+            self.settings.finish();
         }
         if let Some(accent) = self.accent.changed() {
             crate::theme::apply(ctx, &accent);
@@ -1152,6 +1185,10 @@ impl eframe::App for CrowbarApp {
         if self.session.is_on() {
             let state = self.session_state();
             self.session.save(state);
+        }
+        if self.settings.is_on() {
+            let state = self.settings_state(&ctx);
+            self.settings.save(state);
         }
         self.last_app_ms = self.times.end().map(|d| d.as_secs_f32() * 1e3);
     }

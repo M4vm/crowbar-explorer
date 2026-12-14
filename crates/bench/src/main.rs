@@ -23,6 +23,8 @@
 //!   crowbar-bench --rename <folder> [--apply] [--runs N]  batch rename preview of every
 //!                                               item in <folder>; with --apply, renames them
 //!                                               all and back (use a fixture)
+//!   crowbar-bench --archive <file> [--runs N]   read a ZIP or TAR's index and list its top
+//!   crowbar-bench --make-fixture-zip <file> <N> a ZIP of N small files in 100 folders
 //!   crowbar-bench --make-fixture <folder> <N>   create N empty files to test with
 //!   crowbar-bench --make-fixture-photos <folder> <N>  create N 12 MP test photos (Windows)
 //!
@@ -46,119 +48,129 @@ mod thumbs;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let result =
-        match args.first().map(String::as_str) {
-            Some("--make-fixture") => make_fixture(&args[1..]),
-            Some("--make-fixture-photos") => make_photos(&args[1..]),
-            Some("--thumbs-sources") => match args.get(1) {
-                Some(folder) => thumbs_sources(Path::new(folder)),
-                None => Err(usage()),
-            },
-            Some("--thumbs-cold") => match args.get(1) {
-                Some(folder) => {
-                    parse_runs(&args[2..], 3).and_then(|runs| thumbs_cold(Path::new(folder), runs))
-                }
-                None => Err(usage()),
-            },
-            Some("--thumbs") => match args.get(1) {
-                Some(folder) => {
-                    parse_runs(&args[2..], 3).and_then(|runs| thumbs(Path::new(folder), runs))
-                }
-                None => Err(usage()),
-            },
-            Some("--walk") => match args.get(1) {
-                Some(folder) => {
-                    parse_runs(&args[2..], 3).and_then(|runs| walk(Path::new(folder), runs))
-                }
-                None => Err(usage()),
-            },
-            Some("--index") => match args.get(1).filter(|a| !a.starts_with("--")) {
-                Some(drive) => parse_runs(&args[2..], 3)
-                    .and_then(|runs| index(std::slice::from_ref(drive), runs)),
-                None => parse_runs(&args[1..], 3)
-                    .and_then(|runs| index(&crowbar_index::fixed_ntfs_volumes(), runs)),
-            },
-            Some("--sizes") => match args.get(1).filter(|a| !a.starts_with("--")) {
-                Some(drive) => parse_runs(&args[2..], 3)
-                    .and_then(|runs| sizes(std::slice::from_ref(drive), runs)),
-                None => parse_runs(&args[1..], 3)
-                    .and_then(|runs| sizes(&crowbar_index::fixed_ntfs_volumes(), runs)),
-            },
-            Some("--journal") => match args.get(1) {
-                Some(folder) => {
-                    parse_runs(&args[2..], 21).and_then(|runs| journal(Path::new(folder), runs))
-                }
-                None => Err(usage()),
-            },
-            Some("--save") => match args.get(1) {
-                Some(folder) => {
-                    parse_runs(&args[2..], 3).and_then(|runs| save_load(Path::new(folder), runs))
-                }
-                None => Err(usage()),
-            },
-            Some("--search") => match args.get(1) {
-                Some(folder) => {
-                    parse_runs(&args[2..], 5).and_then(|runs| search(Path::new(folder), runs))
-                }
-                None => Err(usage()),
-            },
-            Some("--locks") => {
-                let paths: Vec<PathBuf> = args[1..]
-                    .iter()
-                    .take_while(|a| !a.starts_with("--"))
-                    .map(PathBuf::from)
-                    .collect();
-                let rest = &args[1 + paths.len()..];
-                if paths.is_empty() {
-                    Err(usage())
-                } else {
-                    parse_runs(rest, 5).and_then(|runs| locks(&paths, runs))
-                }
+    let result = match args.first().map(String::as_str) {
+        Some("--make-fixture") => make_fixture(&args[1..]),
+        Some("--make-fixture-photos") => make_photos(&args[1..]),
+        Some("--thumbs-sources") => match args.get(1) {
+            Some(folder) => thumbs_sources(Path::new(folder)),
+            None => Err(usage()),
+        },
+        Some("--thumbs-cold") => match args.get(1) {
+            Some(folder) => {
+                parse_runs(&args[2..], 3).and_then(|runs| thumbs_cold(Path::new(folder), runs))
             }
-            Some("--rename") => match args.get(1) {
-                Some(folder) => {
-                    let apply = args.get(2).is_some_and(|a| a == "--apply");
-                    let rest = &args[if apply { 3 } else { 2 }..];
-                    parse_runs(rest, 5).and_then(|runs| rename(Path::new(folder), apply, runs))
-                }
-                None => Err(usage()),
-            },
-            #[cfg(windows)]
-            Some("--copy") => {
-                let paths: Vec<&String> = args[1..]
-                    .iter()
-                    .take_while(|a| !a.starts_with("--"))
-                    .collect();
-                let rest = &args[1 + paths.len()..];
-                match paths.as_slice() {
-                    [work] => parse_runs(rest, 3)
-                        .and_then(|runs| copy::run(Path::new(work.as_str()), None, runs)),
-                    [work, dest] => parse_runs(rest, 3).and_then(|runs| {
-                        copy::run(
-                            Path::new(work.as_str()),
-                            Some(Path::new(dest.as_str())),
-                            runs,
-                        )
-                    }),
-                    _ => Err(usage()),
-                }
+            None => Err(usage()),
+        },
+        Some("--thumbs") => match args.get(1) {
+            Some(folder) => {
+                parse_runs(&args[2..], 3).and_then(|runs| thumbs(Path::new(folder), runs))
             }
-            #[cfg(windows)]
-            Some("--fuzzy") => match args.get(1).filter(|a| !a.starts_with("--")) {
-                Some(drive) => parse_runs(&args[2..], 5).and_then(|runs| fuzzy::run(drive, runs)),
-                None => parse_runs(&args[1..], 5).and_then(|runs| fuzzy::run("C:\\", runs)),
-            },
-            Some("--watch") => match args.get(1) {
-                Some(folder) => {
-                    parse_runs(&args[2..], 21).and_then(|runs| watch(Path::new(folder), runs))
-                }
-                None => Err(usage()),
-            },
-            Some(folder) if !folder.starts_with("--") => {
-                parse_runs(&args[1..], 5).and_then(|runs| run(Path::new(folder), runs))
+            None => Err(usage()),
+        },
+        Some("--walk") => match args.get(1) {
+            Some(folder) => {
+                parse_runs(&args[2..], 3).and_then(|runs| walk(Path::new(folder), runs))
             }
+            None => Err(usage()),
+        },
+        Some("--index") => match args.get(1).filter(|a| !a.starts_with("--")) {
+            Some(drive) => {
+                parse_runs(&args[2..], 3).and_then(|runs| index(std::slice::from_ref(drive), runs))
+            }
+            None => parse_runs(&args[1..], 3)
+                .and_then(|runs| index(&crowbar_index::fixed_ntfs_volumes(), runs)),
+        },
+        Some("--sizes") => match args.get(1).filter(|a| !a.starts_with("--")) {
+            Some(drive) => {
+                parse_runs(&args[2..], 3).and_then(|runs| sizes(std::slice::from_ref(drive), runs))
+            }
+            None => parse_runs(&args[1..], 3)
+                .and_then(|runs| sizes(&crowbar_index::fixed_ntfs_volumes(), runs)),
+        },
+        Some("--journal") => match args.get(1) {
+            Some(folder) => {
+                parse_runs(&args[2..], 21).and_then(|runs| journal(Path::new(folder), runs))
+            }
+            None => Err(usage()),
+        },
+        Some("--save") => match args.get(1) {
+            Some(folder) => {
+                parse_runs(&args[2..], 3).and_then(|runs| save_load(Path::new(folder), runs))
+            }
+            None => Err(usage()),
+        },
+        Some("--search") => match args.get(1) {
+            Some(folder) => {
+                parse_runs(&args[2..], 5).and_then(|runs| search(Path::new(folder), runs))
+            }
+            None => Err(usage()),
+        },
+        Some("--locks") => {
+            let paths: Vec<PathBuf> = args[1..]
+                .iter()
+                .take_while(|a| !a.starts_with("--"))
+                .map(PathBuf::from)
+                .collect();
+            let rest = &args[1 + paths.len()..];
+            if paths.is_empty() {
+                Err(usage())
+            } else {
+                parse_runs(rest, 5).and_then(|runs| locks(&paths, runs))
+            }
+        }
+        Some("--archive") => match args.get(1) {
+            Some(file) => parse_runs(&args[2..], 5).and_then(|runs| archive(Path::new(file), runs)),
+            None => Err(usage()),
+        },
+        Some("--make-fixture-zip") => match (args.get(1), args.get(2).and_then(|n| n.parse().ok()))
+        {
+            (Some(file), Some(n)) => make_zip(Path::new(file), n),
             _ => Err(usage()),
-        };
+        },
+        Some("--rename") => match args.get(1) {
+            Some(folder) => {
+                let apply = args.get(2).is_some_and(|a| a == "--apply");
+                let rest = &args[if apply { 3 } else { 2 }..];
+                parse_runs(rest, 5).and_then(|runs| rename(Path::new(folder), apply, runs))
+            }
+            None => Err(usage()),
+        },
+        #[cfg(windows)]
+        Some("--copy") => {
+            let paths: Vec<&String> = args[1..]
+                .iter()
+                .take_while(|a| !a.starts_with("--"))
+                .collect();
+            let rest = &args[1 + paths.len()..];
+            match paths.as_slice() {
+                [work] => parse_runs(rest, 3)
+                    .and_then(|runs| copy::run(Path::new(work.as_str()), None, runs)),
+                [work, dest] => parse_runs(rest, 3).and_then(|runs| {
+                    copy::run(
+                        Path::new(work.as_str()),
+                        Some(Path::new(dest.as_str())),
+                        runs,
+                    )
+                }),
+                _ => Err(usage()),
+            }
+        }
+        #[cfg(windows)]
+        Some("--fuzzy") => match args.get(1).filter(|a| !a.starts_with("--")) {
+            Some(drive) => parse_runs(&args[2..], 5).and_then(|runs| fuzzy::run(drive, runs)),
+            None => parse_runs(&args[1..], 5).and_then(|runs| fuzzy::run("C:\\", runs)),
+        },
+        Some("--watch") => match args.get(1) {
+            Some(folder) => {
+                parse_runs(&args[2..], 21).and_then(|runs| watch(Path::new(folder), runs))
+            }
+            None => Err(usage()),
+        },
+        Some(folder) if !folder.starts_with("--") => {
+            parse_runs(&args[1..], 5).and_then(|runs| run(Path::new(folder), runs))
+        }
+        _ => Err(usage()),
+    };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
@@ -179,6 +191,8 @@ fn usage() -> String {
      crowbar-bench --copy <work folder> [dest folder] [--runs N]\n  \
      crowbar-bench --locks <file or folder>... [--runs N]\n  \
      crowbar-bench --rename <folder> [--apply] [--runs N]\n  \
+     crowbar-bench --archive <file> [--runs N]\n  \
+     crowbar-bench --make-fixture-zip <file> <count>\n  \
      crowbar-bench --thumbs <folder> [--runs N]\n  \
      crowbar-bench --thumbs-cold <folder> [--runs N]\n  \
      crowbar-bench --thumbs-sources <folder>\n  \
@@ -320,6 +334,66 @@ fn rename(folder: &Path, apply: bool, runs: usize) -> Result<(), String> {
             n / m.as_secs_f64()
         );
     }
+    Ok(())
+}
+
+/// An archive's index read from nothing (first open) and its top listed,
+/// then listed again from the kept index (each later folder). Medians.
+fn archive(file: &Path, runs: usize) -> Result<(), String> {
+    use crowbar_fs_engine::archive;
+    let (mut first, mut again) = (Vec::new(), Vec::new());
+    let mut items = 0;
+    let mut totals = (0, 0);
+    for _ in 0..runs {
+        archive::forget_all();
+        let t = Instant::now();
+        let index = archive::index(file)
+            .map_err(|e| format!("{}: {e}", file.display()))?
+            .ok_or("not an archive file")?;
+        totals = index.totals();
+        let top = archive::list(file)
+            .ok_or("not an archive")?
+            .map_err(|e| e.to_string())?;
+        first.push(t.elapsed());
+        items = top.len();
+        let t = Instant::now();
+        let _ = archive::list(file);
+        again.push(t.elapsed());
+    }
+    println!(
+        "{}: {} files, {:.1} MB unpacked; {items} items at the top",
+        file.display(),
+        totals.0,
+        totals.1 as f64 / 1e6
+    );
+    println!(
+        "{:<30} {:>8.1} ms",
+        "index read + top listed",
+        ms(median(first))
+    );
+    println!(
+        "{:<30} {:>8.3} ms",
+        "listed again (kept index)",
+        ms(median(again))
+    );
+    Ok(())
+}
+
+/// A ZIP of `n` small files spread over 100 folders, deflated.
+#[allow(clippy::disallowed_methods)] // Creates the fixture.
+fn make_zip(file: &Path, n: usize) -> Result<(), String> {
+    use std::io::Write;
+    let out = std::fs::File::create(file).map_err(|e| e.to_string())?;
+    let mut zip = zip::ZipWriter::new(std::io::BufWriter::new(out));
+    let opts = zip::write::SimpleFileOptions::default();
+    for i in 0..n {
+        zip.start_file(format!("folder_{:03}/file_{i:07}.txt", i % 100), opts)
+            .map_err(|e| e.to_string())?;
+        zip.write_all(format!("file {i}\n").as_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+    zip.finish().map_err(|e| e.to_string())?;
+    println!("wrote {n} files into {}", file.display());
     Ok(())
 }
 

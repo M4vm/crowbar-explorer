@@ -86,7 +86,7 @@ After v1, in order:
      Save search while results are shown; a click opens the search again in its
      folder or on all drives; right-click removes it. Read and written on a thread of
      its own (`saved-searches.txt` in %LOCALAPPDATA%), never on the UI thread
-- **v1.2 file handling**:
+- **v1.2 file handling** (done):
   1. Copy queue (pause/resume/verify): **done**. Paste and drop copy or move through
      a queue docked at the bottom, one job at a time, on a thread of its own:
      `CopyFileExW` per file (small files 4 at a time, 1 on a hard disk), pause and
@@ -105,7 +105,12 @@ After v1, in order:
      and `{name}`; live preview on a worker thread with the problems marked (taken,
      duplicate, invalid, reserved); renames that swap or chain go through temporary
      names, never overwriting; Undo in the window (docs/BENCHMARKS.md, "Batch rename")
-  4. Archives as folders
+  4. Archives as folders: **done**. ZIP (deflate, deflate64, LZMA, XZ) through the `zip`
+     crate, TAR and .tar.gz/.tgz through `tar` + `flate2`; an archive-aware `Lister`, so
+     paths go on inside an archive and the breadcrumb, history and sorting just work.
+     Read-only: open extracts to a temporary folder, Copy extracts then uses the
+     clipboard, Extract all makes a folder beside it. The index is read once and kept
+     for 8 archives (docs/BENCHMARKS.md, "Archives as folders"). Not 7z or RAR
 - **v1.3**: tabs + split panes, GPU semantic search
 
 ## UI

@@ -53,6 +53,7 @@ pub mod glyph {
     pub const SAVE: char = '\u{E74E}';
     pub const SEARCH: char = '\u{E721}';
     pub const LOCK: char = '\u{E72E}';
+    pub const EXTRACT: char = '\u{E896}';
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -86,6 +87,8 @@ pub enum Ask {
     WhoUses,
     /// Rename the selection by rules.
     BatchRename,
+    /// Unpack the archive shown, or the archives selected, beside them.
+    ExtractAll,
 }
 
 /// What can be used right now.
@@ -104,24 +107,26 @@ pub struct State {
     /// Search results are shown, and whether that search is saved.
     pub searching: bool,
     pub search_saved: bool,
+    /// The folder shown is an archive (or in one): read-only.
+    pub in_archive: bool,
+    /// An archive file is among the selected items.
+    pub archive_selected: bool,
 }
 
 /// Whether `ask` can be used now: the buttons and the command palette
 /// agree.
 pub fn enabled(ask: &Ask, state: &State) -> bool {
     let any = state.selected > 0;
+    let writable = !state.in_archive;
     match ask {
-        Ask::NewFolder => state.in_folder,
-        Ask::Cut
-        | Ask::Copy
-        | Ask::Rename
-        | Ask::Delete
-        | Ask::Share
-        | Ask::CopyPath
-        | Ask::WhoUses
-        | Ask::BatchRename => any,
-        Ask::Paste => state.in_folder && state.can_paste,
-        Ask::Properties => any || state.in_folder,
+        Ask::NewFolder => state.in_folder && writable,
+        Ask::Cut | Ask::Rename | Ask::Delete | Ask::Share | Ask::WhoUses | Ask::BatchRename => {
+            any && writable
+        }
+        Ask::Copy | Ask::CopyPath => any,
+        Ask::Paste => state.in_folder && state.can_paste && writable,
+        Ask::Properties => (any || state.in_folder) && writable,
+        Ask::ExtractAll => state.in_archive || state.archive_selected,
         Ask::SaveSearch => state.searching && !state.search_saved,
         Ask::SelectAll | Ask::View(_) | Ask::NavPane | Ask::PreviewPane | Ask::MaterialIcons => {
             true
@@ -232,6 +237,13 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, state: &State) -> Option<Ask> {
                     Ask::WhoUses,
                     "The programs that have the selection open, to close them",
                 );
+                if state.in_archive || state.archive_selected {
+                    button(ui, glyph::EXTRACT,
+                        "Extract all",
+                        Ask::ExtractAll,
+                        "Unpack the archive into a new folder beside it",
+                    );
+                }
                 if state.searching {
                     ui.separator();
                     button(ui, glyph::SAVE,

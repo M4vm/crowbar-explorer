@@ -11,6 +11,7 @@
 //! an engine thread (`crates/app/clippy.toml` enforces this).
 
 mod app;
+mod archives;
 mod atlas;
 mod batch_rename;
 mod folder;

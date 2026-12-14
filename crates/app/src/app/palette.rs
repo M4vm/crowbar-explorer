@@ -40,6 +40,7 @@ impl CrowbarApp {
             ask("Share", "", Ask::Share),
             ask("Copy path", "Ctrl+Shift+C", Ask::CopyPath),
             ask("Who's using it (file in use)", "", Ask::WhoUses),
+            ask("Extract all (unzip)", "", Ask::ExtractAll),
             ask("Save this search", "Ctrl+S", Ask::SaveSearch),
             nav(
                 "Back",
@@ -168,6 +169,8 @@ impl CrowbarApp {
             search_saved: self
                 .current_search()
                 .is_some_and(|s| self.saved_searches.contains(&s)),
+            in_archive: self.in_archive(),
+            archive_selected: !self.selected_archives(64).is_empty(),
         }
     }
 

@@ -15,6 +15,7 @@ pub fn show(
     selected: usize,
     watch: &WatchStatus,
     message: Option<&str>,
+    busy: Option<&str>,
 ) {
     let n = folder.len();
     match folder.search_total() {
@@ -70,10 +71,23 @@ pub fn show(
                 ui.colored_label(ui.visuals().error_fg_color, err);
             }
         }
-        if let WatchStatus::Off(why) = watch {
+        match watch {
+            WatchStatus::Off(why) => {
+                ui.separator();
+                ui.weak("Not watching (F5 to refresh)")
+                    .on_hover_text(format!("Changes do not show up by themselves: {why}"));
+            }
+            WatchStatus::Archive => {
+                ui.separator();
+                ui.weak("Archive: read-only")
+                    .on_hover_text("Open or copy items to work with them, or use Extract all");
+            }
+            WatchStatus::Starting | WatchStatus::Watching => {}
+        }
+        if let Some(busy) = busy {
             ui.separator();
-            ui.weak("Not watching (F5 to refresh)")
-                .on_hover_text(format!("Changes do not show up by themselves: {why}"));
+            ui.spinner();
+            ui.label(busy);
         }
         if let Some(message) = message {
             ui.separator();

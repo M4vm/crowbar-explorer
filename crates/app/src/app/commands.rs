@@ -7,6 +7,7 @@
 //! created is selected once a refresh shows it.
 
 use super::CrowbarApp;
+use crate::archives::{Finished, Purpose};
 use crate::search::{leaf, parent};
 use crate::selection::{find_flat, Mods, Rows, Selection};
 use crate::shell::clipboard::{self, Effect, Files};
@@ -17,7 +18,7 @@ use crate::ui::command_bar::Ask;
 use crate::ui::queue::QueueAsk;
 use crate::ui::rename::{validate, Rename, RenameEnd};
 use crate::ui::table::Scroll;
-use crowbar_fs_engine::{CopyKind, CopyPhase, FileOps, JobId, JobView, Op, OpEvent, OpId};
+use crowbar_fs_engine::{archive, CopyKind, CopyPhase, FileOps, JobId, JobView, Op, OpEvent, OpId};
 use egui::{Event, Key, Modifiers};
 use std::ffi::OsString;
 use std::io;
@@ -137,6 +138,7 @@ impl CrowbarApp {
             Ask::SaveSearch => self.save_search(),
             Ask::WhoUses => self.who_uses(ctx, self.selected_paths()),
             Ask::BatchRename => self.batch_rename(ctx),
+            Ask::ExtractAll => self.extract_all(),
             Ask::MaterialIcons => {
                 let on = !self.icons.material_on();
                 self.icons.set_material(on);
@@ -148,6 +150,9 @@ impl CrowbarApp {
     /// Runs the shell menu's `verb` for the selection, or for the folder
     /// when nothing is selected, without showing the menu.
     fn shell_verb(&mut self, verb: &str, what: &str) {
+        if self.read_only(what) {
+            return;
+        }
         let items = self.selection.count() > 0;
         if !items && self.folder.is_results() {
             return;
@@ -206,6 +211,104 @@ impl CrowbarApp {
     }
 
     /// Commands that need a folder say so in search results.
+    /// The folder shown is an archive or in one (not search results).
+    pub(super) fn in_archive(&self) -> bool {
+        !self.folder.is_results() && archive::is_inside(self.folder.path())
+    }
+
+    /// Inside an archive nothing changes: says so. True when refused.
+    fn read_only(&mut self, what: &str) -> bool {
+        if self.in_archive() {
+            self.message = Some(format!("{what}: an archive is read-only"));
+            return true;
+        }
+        false
+    }
+
+    /// The selected archive files, at most `limit` looked at.
+    pub(super) fn selected_archives(&self, limit: usize) -> Vec<PathBuf> {
+        self.selection
+            .flats()
+            .take(limit)
+            .filter_map(|flat| self.folder.get(flat))
+            .filter(|e| !e.is_dir && archive::kind_of(&e.name).is_some())
+            .map(|e| self.folder.path().join(&e.name))
+            .collect()
+    }
+
+    /// Extracts `paths` (in the archive shown) for `purpose`.
+    fn extract(&mut self, purpose: Purpose, paths: Vec<PathBuf>) {
+        let Some((archive, _)) = archive::split(self.folder.path()) else {
+            return;
+        };
+        let items: Vec<PathBuf> = paths
+            .iter()
+            .filter_map(|p| p.strip_prefix(&archive).ok().map(Path::to_path_buf))
+            .collect();
+        let what = match paths.as_slice() {
+            // Display only.
+            [one] => one
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            many => format!("{} items", crate::format::thousands(many.len() as u64)),
+        };
+        if !items.is_empty() {
+            self.message = None;
+            self.extractions.start(purpose, archive, items, what);
+        }
+    }
+
+    /// Extract all: the archive shown, or each archive selected, into a new
+    /// folder beside it.
+    fn extract_all(&mut self) {
+        let archives = match archive::split(self.folder.path()) {
+            Some((archive, _)) if self.in_archive() => vec![archive],
+            _ => self.selected_archives(usize::MAX),
+        };
+        for archive in archives {
+            // Display only.
+            let what = archive
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.extractions
+                .start(Purpose::All, archive, Vec::new(), what);
+        }
+    }
+
+    /// Acts on a finished extraction: opens, puts on the clipboard, or goes
+    /// to the new folder.
+    pub(super) fn extracted(&mut self, finished: Finished) -> Option<NavCommand> {
+        let made = match finished.result {
+            Ok(made) => made,
+            Err(e) if e == "stopped" => return None,
+            Err(e) => {
+                self.message = Some(format!("Cannot extract: {e}"));
+                return None;
+            }
+        };
+        match finished.purpose {
+            Purpose::Open => {
+                for item in made {
+                    self.submit(Op::Open { item });
+                }
+                None
+            }
+            Purpose::Copy => {
+                if let Err(e) = clipboard::put_files(self.hwnd, &made, Effect::Copy) {
+                    self.message = Some(format!("Cannot use the clipboard: {e}"));
+                }
+                self.cut = None;
+                None
+            }
+            Purpose::All => {
+                let folder = made.into_iter().next()?;
+                Some(NavCommand::Go(folder))
+            }
+        }
+    }
+
     fn needs_folder(&mut self, what: &str) -> bool {
         if self.folder.is_results() {
             self.message = Some(format!("{what} works in a folder, not in search results"));
@@ -251,6 +354,9 @@ impl CrowbarApp {
     /// Right-click on display row `row`: an unselected row becomes the
     /// selection; the menu is for the selection, focused on that row.
     pub(super) fn row_menu(&mut self, ctx: &egui::Context, row: usize, extended: bool) {
+        if self.read_only("The right-click menu") {
+            return;
+        }
         let flat = self.folder.flat(row);
         let mods = if self.selection.contains(flat) {
             Mods {
@@ -276,6 +382,9 @@ impl CrowbarApp {
 
     /// Right-click on empty space: the folder's own menu.
     pub(super) fn background_menu(&mut self, ctx: &egui::Context, extended: bool) {
+        if self.read_only("The right-click menu") {
+            return;
+        }
         self.selection.clear();
         self.type_ahead.reset();
         let at = context_menu::cursor_pos();
@@ -293,6 +402,9 @@ impl CrowbarApp {
     /// Shift+F10 or the menu key: at the focused row for a selection, else at
     /// the top of the list for the folder.
     fn keyboard_menu(&mut self, ctx: &egui::Context) {
+        if self.read_only("The right-click menu") {
+            return;
+        }
         let items = self.selection.count() > 0;
         let point = match (items, self.focus_rect) {
             (true, Some(rect)) => rect.left_bottom() + egui::vec2(24.0, 0.0),
@@ -384,6 +496,9 @@ impl CrowbarApp {
     /// A drag started on a row: an unselected row becomes the selection,
     /// then the selection is dragged.
     pub(super) fn row_drag(&mut self, ctx: &egui::Context, row: usize) {
+        if self.read_only("Dragging out") {
+            return;
+        }
         let flat = self.folder.flat(row);
         if !self.selection.contains(flat) {
             self.selection.move_to(&self.folder, row, Mods::default());
@@ -462,8 +577,15 @@ impl CrowbarApp {
     pub(super) fn activate(&mut self, flat: usize) -> Option<NavCommand> {
         let entry = self.folder.get(flat)?;
         let path = self.folder.path().join(&entry.name);
-        if entry.is_dir {
+        // An archive opens as a folder (not one inside another archive:
+        // that one is extracted and opened with its program).
+        let is_archive = archive::kind_of(&entry.name).is_some() && !self.in_archive();
+        if entry.is_dir || is_archive {
             return Some(NavCommand::Go(path));
+        }
+        if self.in_archive() {
+            self.extract(Purpose::Open, vec![path]);
+            return None;
         }
         self.submit(Op::Open { item: path });
         None
@@ -491,6 +613,10 @@ impl CrowbarApp {
             ));
             return None;
         }
+        if self.in_archive() {
+            self.extract(Purpose::Open, files);
+            return None;
+        }
         for item in files {
             self.submit(Op::Open { item });
         }
@@ -499,6 +625,9 @@ impl CrowbarApp {
 
     /// The batch rename window for the selection, in the order shown.
     pub(super) fn batch_rename(&mut self, ctx: &egui::Context) {
+        if self.read_only("Rename") {
+            return;
+        }
         let mut flats: Vec<usize> = self.selection.flats().collect();
         flats.sort_by_key(|&flat| self.folder.row_of(flat));
         let items: Vec<crowbar_fs_engine::rename::Item> = flats
@@ -521,6 +650,9 @@ impl CrowbarApp {
 
     /// Opens the "Who's using it?" window for `paths`.
     pub(super) fn who_uses(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        if self.read_only("Who's using it") {
+            return;
+        }
         if !paths.is_empty() {
             self.locks = Some(crate::locks::Locks::open(paths, ctx));
         }
@@ -537,6 +669,9 @@ impl CrowbarApp {
 
     /// Del: to the Recycle Bin. Shift+Del: permanently. The shell confirms.
     fn delete(&mut self, recycle: bool) {
+        if self.read_only("Delete") {
+            return;
+        }
         let items = self.selected_paths();
         if !items.is_empty() {
             self.submit(Op::Delete { items, recycle });
@@ -547,6 +682,9 @@ impl CrowbarApp {
     /// F2 with one item: its name in place; with more: the batch rename
     /// window.
     fn start_rename(&mut self, ctx: &egui::Context) {
+        if self.read_only("Rename") {
+            return;
+        }
         if self.selection.count() > 1 {
             self.batch_rename(ctx);
             return;
@@ -602,6 +740,9 @@ impl CrowbarApp {
 
     /// Ctrl+Shift+N: "New folder" (numbered if taken), then rename it.
     fn new_folder(&mut self) {
+        if self.read_only("New folder") {
+            return;
+        }
         if self.needs_folder("New folder") {
             return;
         }
@@ -619,6 +760,15 @@ impl CrowbarApp {
         if paths.is_empty() {
             return;
         }
+        // From an archive: extracted first, then on the clipboard.
+        if self.in_archive() {
+            if effect == Effect::Move {
+                self.read_only("Cut");
+            } else {
+                self.extract(Purpose::Copy, paths);
+            }
+            return;
+        }
         self.message = None;
         match clipboard::put_files(self.hwnd, &paths, effect) {
             Ok(sequence) => {
@@ -633,6 +783,9 @@ impl CrowbarApp {
 
     /// Ctrl+V: copies or moves the clipboard's files into this folder.
     fn paste(&mut self) {
+        if self.read_only("Paste") {
+            return;
+        }
         if self.needs_folder("Paste") {
             return;
         }

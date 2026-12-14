@@ -778,6 +778,28 @@ In the app (index in this process): E:\project, 11 folders, 10 badged,
 answered in 3.5–3.9 ms; WinSxS scroll p50 1.43–1.44 / p99 1.68–2.07 ms
 (1.48 / 1.97 ms before).
 
+## Archives as folders (v1.2)
+
+`crowbar-bench --archive <file>`: the archive's index read from nothing (what opening
+it costs) and its top listed, then a folder listed again from the kept index (what
+every later folder in it costs). Median of 5.
+
+| archive | files | index read + top listed | listed again |
+|---|---|---|---|
+| `fixtures\100k.zip` (E:, 14 MB, 100 folders) | 100,000 | 129 ms | 0.10 ms |
+| 7 files, 3 folders | 7 | 0.2 ms | 0.06 ms |
+
+- The ZIP's central directory is read for the index (`by_index_data`); no file's
+  data is touched until it is opened or copied.
+- 100k: 236 ms at first; 165 ms after folders were found by a hash lookup instead
+  of scanning the parent's items; 129 ms after each ZIP time (local wall-clock time,
+  converted with `TzSpecificLocalTimeToSystemTime`) was converted once per distinct
+  value. The rest is the `zip` crate parsing 100,000 directory entries.
+- It all runs on the listing thread: the UI keeps drawing. A `.tar.gz` has no
+  directory: listing it reads it through once.
+- Idle, nothing changed: C:\Windows ready 50–51 ms; `fixtures\100k` scroll p99
+  1.66–1.81 ms.
+
 ## Batch rename (v1.2)
 
 `crowbar-bench --rename <folder> [--apply]`: the preview of every item in the folder
@@ -1136,6 +1158,8 @@ cargo run --release -p crowbar-bench -- --search C:\Windows
 cargo run --release -p crowbar-bench -- --locks <file or folder>... --runs 5
 cargo run --release -p crowbar-bench -- --rename fixtures\100k
 cargo run --release -p crowbar-bench -- --rename fixtures\5k --apply --runs 3
+cargo run --release -p crowbar-bench -- --make-fixture-zip fixtures\100k.zip 100000
+cargo run --release -p crowbar-bench -- --archive fixtures\100k.zip
 # v1.2 copy queue (makes 1.2 GB of sources in <work>\copy-source once):
 cargo run --release -p crowbar-bench -- --copy <work folder> [dest folder] --runs 3
 # v1.1 command palette:

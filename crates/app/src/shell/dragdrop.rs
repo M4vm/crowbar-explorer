@@ -336,7 +336,9 @@ mod imp {
                 moving: allowed.0 & DROPEFFECT_MOVE.0 != 0,
             };
             // No folder (search results' background): nowhere to drop.
-            let into = Some(&dest).filter(|d| !d.as_os_str().is_empty());
+            // Nor into an archive: read-only here.
+            let into = Some(&dest)
+                .filter(|d| !d.as_os_str().is_empty() && !crowbar_fs_engine::archive::is_inside(d));
             let dropped = into.and(paths.first()).and_then(|first| {
                 let kind = choose(keys, allowed, same_volume(first, &dest))?;
                 let op = drop_op(&paths, &dest, kind)?;

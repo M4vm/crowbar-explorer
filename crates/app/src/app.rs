@@ -75,6 +75,8 @@ pub enum WatchStatus {
     Watching,
     /// Not watching, and why (F5 still refreshes).
     Off(String),
+    /// Inside an archive: nothing to watch, and read-only.
+    Archive,
 }
 
 pub struct CrowbarApp {
@@ -127,6 +129,8 @@ pub struct CrowbarApp {
     locks: Option<crate::locks::Locks>,
     /// The batch rename window, while open.
     batch_rename: Option<crate::batch_rename::BatchRename>,
+    /// Items being extracted from archives.
+    extractions: crate::archives::Extractions,
     /// The last command's error, until the next command.
     message: Option<String>,
     /// A right-click menu to show next frame.
@@ -212,7 +216,9 @@ impl CrowbarApp {
     ) -> std::io::Result<Self> {
         install_fonts(&cc.egui_ctx, fonts);
         crate::theme::apply(&cc.egui_ctx, &accent.first(&cc.egui_ctx));
-        let lister: Arc<dyn Lister> = Arc::from(default_lister());
+        // Archives list as folders.
+        let lister: Arc<dyn Lister> =
+            Arc::new(crowbar_fs_engine::archive::WithArchives(default_lister()));
         let ctx = cc.egui_ctx.clone();
         let sort = SortWorker::spawn(move || ctx.request_repaint())?;
         let folder = open_folder(&cc.egui_ctx, &lister, start.clone(), SortKey::default());
@@ -286,6 +292,7 @@ impl CrowbarApp {
             queue_watch: Vec::new(),
             locks: None,
             batch_rename: None,
+            extractions: crate::archives::Extractions::new(&cc.egui_ctx),
             message,
             menu: None,
             menu_build: None,
@@ -978,12 +985,14 @@ impl eframe::App for CrowbarApp {
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
                 let message = self.message.as_deref();
+                let busy = self.extractions.busy();
                 ui::status::show(
                     ui,
                     &self.folder,
                     self.selection.count(),
                     &self.watch,
                     message,
+                    busy.as_deref(),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(view) = ui::status::view_buttons(ui, self.view) {
@@ -1187,6 +1196,11 @@ impl eframe::App for CrowbarApp {
                 }
             }
         }
+        for finished in self.extractions.poll() {
+            if let Some(c) = self.extracted(finished) {
+                command = Some(c);
+            }
+        }
         let mut renamed = Vec::new();
         if let Some(batch) = &mut self.batch_rename {
             batch.update();
@@ -1223,7 +1237,8 @@ impl CrowbarApp {
     /// Asks for the visible thumbnails (tiles, or the small ones in details
     /// rows), then the next page's.
     fn want_thumbnails(&mut self, out: &ui::table::TableOutput) {
-        if !self.thumbs.is_on() {
+        // Inside an archive nothing is read for pictures.
+        if !self.thumbs.is_on() || self.in_archive() {
             self.thumbs.want(std::iter::empty());
             self.thumbs_settled = true;
             return;
@@ -1397,6 +1412,9 @@ fn open_folder(
 
 /// Starts watching `path`; a watcher that cannot even start is reported as off.
 fn start_watch(ctx: &egui::Context, path: &std::path::Path) -> (Option<Watcher>, WatchStatus) {
+    if crowbar_fs_engine::archive::is_inside(path) {
+        return (None, WatchStatus::Archive);
+    }
     let ctx = ctx.clone();
     match watch_folder(path.to_path_buf(), move || ctx.request_repaint()) {
         Ok(watcher) => (Some(watcher), WatchStatus::Starting),

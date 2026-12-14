@@ -22,7 +22,8 @@
 //! folder and open on its own thread, through the Windows shell; [`CopyQueue`]
 //! copies and moves with pause, resume and verify. [`locks`] finds the
 //! programs using a file. [`rename`] renames many items by rules (regular
-//! expressions, counters, case), with a preview.
+//! expressions, counters, case), with a preview. [`archive`] lists ZIP and
+//! TAR files as folders and extracts from them.
 
 use std::ffi::OsString;
 use std::io;
@@ -31,6 +32,7 @@ use std::time::SystemTime;
 
 pub use std::ops::ControlFlow;
 
+pub mod archive;
 mod disk;
 #[cfg(windows)]
 mod find_first;

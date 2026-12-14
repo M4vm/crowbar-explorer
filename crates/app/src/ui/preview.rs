@@ -68,7 +68,9 @@ fn one(ui: &mut Ui, folder: &FolderModel, entry: &Entry, art: Art<'_>) -> Option
     }
     let icon = match thumb {
         Some(_) => None,
-        None => art.icons.get(entry, icons::Size::for_px(side * ppp)),
+        None => art
+            .icons
+            .get(folder, entry, icons::Size::for_px(side * ppp)),
     };
     let look = Look {
         thumb,

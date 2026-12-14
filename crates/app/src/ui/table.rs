@@ -227,7 +227,7 @@ pub fn show(
                         grid::request(folder, entry, thumb_size).and_then(|r| art.thumbs.get(&r));
                     let icon = match thumb {
                         Some(_) => None,
-                        None => art.icons.get(entry, icon_size),
+                        None => art.icons.get(folder, entry, icon_size),
                     };
                     let look = grid::Look {
                         thumb,

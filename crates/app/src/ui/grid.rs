@@ -188,7 +188,7 @@ pub fn show(
             let thumb = request(folder, entry, size).and_then(|r| art.thumbs.get(&r));
             let icon = match thumb {
                 Some(_) => None,
-                None => art.icons.get(entry, icon_size),
+                None => art.icons.get(folder, entry, icon_size),
             };
             let dimmed = entry.hidden || marks.cut.is_some_and(|cut| cut.contains(flat));
             let look = Look {

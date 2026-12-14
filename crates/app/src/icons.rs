@@ -1,14 +1,25 @@
 //! File type icons from the shell (the ones Explorer shows), one per type
 //! and size, made on a thread of their own and kept for the session.
 //!
-//! Icons come from the type alone (`SHGFI_USEFILEATTRIBUTES`): the file is
-//! never opened, so this is safe for cloud files and network drives. Files
-//! with their own icon (programs, shortcuts) get their type's icon.
+//! Most icons come from the type alone (`SHGFI_USEFILEATTRIBUTES`): the file
+//! is never opened. Types whose files carry their own icon (programs,
+//! shortcuts, icon files: [`OWN`]) are asked for per file, on a second
+//! thread so a slow file never holds up type icons. Cloud files and files on
+//! network drives are never opened: they keep their type's icon, which also
+//! stands in while a file's own icon is being made.
 
+use crate::folder::FolderModel;
 use crossbeam_channel::{Receiver, Sender};
 use crowbar_fs_engine::Entry;
 use egui::{ColorImage, TextureHandle, TextureId, TextureOptions};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// Extensions whose files each have an icon of their own, as in Explorer.
+const OWN: [&str; 7] = ["exe", "lnk", "ico", "cur", "url", "cpl", "scr"];
+
+/// Per-file icons kept before the oldest finished ones are dropped.
+const OWN_CAP: usize = 1024;
 
 /// The shell's icon sizes, in pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -38,25 +49,37 @@ impl Size {
     }
 }
 
-/// What an icon depends on: folder, or the lower-case extension ("" for none).
+/// What an icon depends on: folder, the lower-case extension ("" for none),
+/// or the file itself for the types in [`OWN`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Kind {
     Folder,
     Extension(String),
+    Own(PathBuf),
 }
 
 impl Kind {
+    /// The type's icon: never depends on the file.
     pub fn of(entry: &Entry) -> Kind {
         if entry.is_dir {
             return Kind::Folder;
         }
         // Display only: the name decides the type, nothing more.
         let leaf = crate::search::leaf(&entry.name);
-        let ext = std::path::Path::new(leaf)
+        let ext = Path::new(leaf)
             .extension()
             .map(|e| e.to_string_lossy().to_lowercase())
             .unwrap_or_default();
         Kind::Extension(ext)
+    }
+
+    /// The file's own icon when its type has one per file and its data is
+    /// on this disk; otherwise none.
+    fn own(folder: &Path, entry: &Entry) -> Option<Kind> {
+        let Kind::Extension(ext) = Kind::of(entry) else {
+            return None;
+        };
+        (!entry.cloud && OWN.contains(&ext.as_str())).then(|| Kind::Own(folder.join(&entry.name)))
     }
 }
 
@@ -74,36 +97,31 @@ enum Slot {
     None,
 }
 
+type Answer = (Kind, Size, Option<Pixels>);
+
 pub struct Icons {
     ctx: egui::Context,
+    /// Type icons.
     asks: Option<Sender<(Kind, Size)>>,
-    answers: Receiver<(Kind, Size, Option<Pixels>)>,
+    /// Per-file icons: these open the file, so they get a thread of their own.
+    own_asks: Option<Sender<(Kind, Size)>>,
+    answers: Receiver<Answer>,
     known: HashMap<(Kind, Size), Slot>,
+    /// Per-file entries in `known`, oldest first.
+    own_order: Vec<(Kind, Size)>,
 }
 
 impl Icons {
-    /// Starts the icon thread; `ctx` repaints when icons arrive.
+    /// Starts the icon threads; `ctx` repaints when icons arrive.
     pub fn new(ctx: &egui::Context) -> Self {
-        let (asks, work) = crossbeam_channel::unbounded::<(Kind, Size)>();
         let (send, answers) = crossbeam_channel::unbounded();
-        let notify = ctx.clone();
-        let spawned = std::thread::Builder::new()
-            .name("crowbar-icons".into())
-            .spawn(move || {
-                let _com = imp::Com::init();
-                for (kind, size) in work {
-                    let pixels = imp::icon(&kind, size);
-                    if send.send((kind, size, pixels)).is_err() {
-                        return;
-                    }
-                    notify.request_repaint();
-                }
-            });
         Self {
             ctx: ctx.clone(),
-            asks: spawned.ok().map(|_| asks),
+            asks: spawn("crowbar-icons", send.clone(), ctx.clone()),
+            own_asks: spawn("crowbar-file-icons", send, ctx.clone()),
             answers,
             known: HashMap::new(),
+            own_order: Vec::new(),
         }
     }
 
@@ -122,27 +140,82 @@ impl Icons {
         }
     }
 
-    /// The icon for `entry`'s type, once it is made (asked for the first time
-    /// it is wanted).
-    pub fn get(&mut self, entry: &Entry, size: Size) -> Option<TextureId> {
-        let key = (Kind::of(entry), size);
+    /// The icon for `entry` in `folder`, once it is made (asked for the first
+    /// time it is wanted): its own icon for the types in [`OWN`], with the
+    /// type's icon until then or when it has none.
+    pub fn get(&mut self, folder: &FolderModel, entry: &Entry, size: Size) -> Option<TextureId> {
+        if let Some(own) = Kind::own(folder.path(), entry) {
+            if let Some(id) = self.lookup(own, size) {
+                return Some(id);
+            }
+        }
+        self.lookup(Kind::of(entry), size)
+    }
+
+    fn lookup(&mut self, kind: Kind, size: Size) -> Option<TextureId> {
+        let key = (kind, size);
         match self.known.get(&key) {
             Some(Slot::Ready(texture)) => Some(texture.id()),
             Some(Slot::Asked | Slot::None) => None,
             None => {
-                if let Some(asks) = &self.asks {
+                let own = matches!(key.0, Kind::Own(_));
+                let asks = if own { &self.own_asks } else { &self.asks };
+                if let Some(asks) = asks {
                     let _ = asks.send(key.clone());
+                }
+                if own {
+                    self.forget_old_own();
+                    self.own_order.push(key.clone());
                 }
                 self.known.insert(key, Slot::Asked);
                 None
             }
         }
     }
+
+    /// Keeps at most [`OWN_CAP`] per-file icons: drops the oldest finished
+    /// ones (pending ones stay, so their answer is not asked for twice).
+    fn forget_old_own(&mut self) {
+        if self.own_order.len() < OWN_CAP {
+            return;
+        }
+        let known = &mut self.known;
+        let mut excess = self.own_order.len() + 1 - OWN_CAP / 2;
+        self.own_order.retain(|key| {
+            if excess == 0 || matches!(known.get(key), Some(Slot::Asked)) {
+                return true;
+            }
+            known.remove(key);
+            excess -= 1;
+            false
+        });
+    }
+}
+
+/// Starts one icon thread, answering on `send`; None if it cannot start.
+fn spawn(name: &str, send: Sender<Answer>, notify: egui::Context) -> Option<Sender<(Kind, Size)>> {
+    let (asks, work) = crossbeam_channel::unbounded::<(Kind, Size)>();
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let _com = imp::Com::init();
+            for (kind, size) in work {
+                let pixels = imp::icon(&kind, size);
+                if send.send((kind, size, pixels)).is_err() {
+                    return;
+                }
+                notify.request_repaint();
+            }
+        })
+        .ok()
+        .map(|_| asks)
 }
 
 #[cfg(windows)]
 mod imp {
     use super::{Kind, Pixels, Size};
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
     use windows::core::PCWSTR;
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
@@ -152,8 +225,9 @@ mod imp {
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
     use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
     use windows::Win32::UI::Shell::{
-        SHGetFileInfoW, SHGetImageList, SHFILEINFOW, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES,
-        SHIL_EXTRALARGE, SHIL_JUMBO, SHIL_LARGE, SHIL_SMALL,
+        SHGetFileInfoW, SHGetImageList, SHFILEINFOW, SHGFI_ICON, SHGFI_OVERLAYINDEX,
+        SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHIL_EXTRALARGE, SHIL_JUMBO, SHIL_LARGE,
+        SHIL_SMALL,
     };
     use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 
@@ -178,14 +252,84 @@ mod imp {
     }
 
     pub fn icon(kind: &Kind, size: Size) -> Option<Pixels> {
-        let index = system_index(kind)?;
-        let pixels = from_list(index, size)?;
+        // The shell's icon lists are shared by the process. Made from two
+        // threads at once, a list can come out without the first icons; a
+        // file's icon is also only added to lists that already exist. So all
+        // four are made once, before any icon is asked for.
+        static LISTS: std::sync::Once = std::sync::Once::new();
+        LISTS.call_once(|| {
+            let _ = system_index(&Kind::Folder);
+            for size in [Size::S16, Size::S32, Size::S48, Size::S256] {
+                // SAFETY: a plain COM call.
+                let _ = unsafe { SHGetImageList::<IImageList>(list_of(size) as i32) };
+            }
+        });
+        let pixels = draw(kind, size)?;
         // Types without a 256 px icon come as a small one in the corner of
         // the jumbo square: the 48 px one looks better.
         if size == Size::S256 && in_corner(&pixels, 48) {
-            return from_list(index, Size::S48);
+            return draw(kind, Size::S48);
         }
         Some(pixels)
+    }
+
+    fn list_of(size: Size) -> u32 {
+        match size {
+            Size::S16 => SHIL_SMALL,
+            Size::S32 => SHIL_LARGE,
+            Size::S48 => SHIL_EXTRALARGE,
+            Size::S256 => SHIL_JUMBO,
+        }
+    }
+
+    fn draw(kind: &Kind, size: Size) -> Option<Pixels> {
+        let (index, overlay) = match kind {
+            Kind::Own(path) => file_index(path)?,
+            _ => (system_index(kind)?, 0),
+        };
+        // SAFETY: a plain COM call.
+        let list: IImageList = unsafe { SHGetImageList(list_of(size) as i32) }.ok()?;
+        from_list(&list, index, overlay)
+    }
+
+    /// A file's own icon (and overlay, such as a shortcut's arrow) in the
+    /// shell's icon lists. This reads the file, so never for files on network
+    /// drives, or with paths the shell cannot take (over `MAX_PATH`).
+    fn file_index(path: &Path) -> Option<(i32, u32)> {
+        if crowbar_thumbs::is_remote_root(&crowbar_thumbs::root_of(path)) {
+            return None;
+        }
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        // The shell does not take `\\?\` paths; short ones work without it.
+        const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+        if wide.starts_with(&VERBATIM) {
+            wide.drain(..4);
+        }
+        if wide.len() >= 260
+            || wide.contains(&0)
+            || wide.starts_with(&[b'U' as u16, b'N' as u16, b'C' as u16])
+        {
+            return None;
+        }
+        wide.push(0);
+        let mut info = SHFILEINFOW::default();
+        // SAFETY: a NUL-terminated path and an info struct of the size given;
+        // the icon SHGFI_ICON makes is ours and destroyed below.
+        let ok = unsafe {
+            SHGetFileInfoW(
+                PCWSTR(wide.as_ptr()),
+                FILE_ATTRIBUTE_NORMAL,
+                Some(&mut info),
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_SYSICONINDEX | SHGFI_ICON | SHGFI_OVERLAYINDEX,
+            )
+        };
+        if !info.hIcon.is_invalid() {
+            // SAFETY: made by SHGetFileInfoW for us, not used after this.
+            let _ = unsafe { DestroyIcon(info.hIcon) };
+        }
+        // The low 24 bits are the icon, the top 8 its overlay.
+        (ok != 0).then_some((info.iIcon & 0x00FF_FFFF, (info.iIcon as u32) >> 24))
     }
 
     /// The type's place in the shell's icon lists, from its name alone.
@@ -194,6 +338,7 @@ mod imp {
             Kind::Folder => ("folder".to_owned(), FILE_ATTRIBUTE_DIRECTORY),
             Kind::Extension(e) if e.is_empty() => ("file".to_owned(), FILE_ATTRIBUTE_NORMAL),
             Kind::Extension(e) => (format!("file.{e}"), FILE_ATTRIBUTE_NORMAL),
+            Kind::Own(_) => return None,
         };
         let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
         let mut info = SHFILEINFOW::default();
@@ -211,18 +356,12 @@ mod imp {
         (ok != 0).then_some(info.iIcon)
     }
 
-    fn from_list(index: i32, size: Size) -> Option<Pixels> {
-        let list = match size {
-            Size::S16 => SHIL_SMALL,
-            Size::S32 => SHIL_LARGE,
-            Size::S48 => SHIL_EXTRALARGE,
-            Size::S256 => SHIL_JUMBO,
-        };
-        // SAFETY: plain COM calls; the icon is ours and destroyed below.
-        let icon = unsafe {
-            let list: IImageList = SHGetImageList(list as i32).ok()?;
-            list.GetIcon(index, ILD_TRANSPARENT.0).ok()?
-        };
+    /// Icon `index` from `list`, with overlay image `overlay` (0 for none)
+    /// drawn on it.
+    fn from_list(list: &IImageList, index: i32, overlay: u32) -> Option<Pixels> {
+        // SAFETY: a plain COM call; the icon is ours and destroyed below.
+        // INDEXTOOVERLAYMASK: the overlay goes in bits 8-11.
+        let icon = unsafe { list.GetIcon(index, ILD_TRANSPARENT.0 | (overlay & 0xF) << 8) }.ok()?;
         let pixels = pixels(icon);
         // SAFETY: the icon came from GetIcon and is not used after this.
         let _ = unsafe { DestroyIcon(icon) };
@@ -364,6 +503,23 @@ mod imp {
             let big = icon(&Kind::Folder, Size::S256).unwrap();
             assert!(big.width == 256 || big.width == 48, "{}", big.width);
         }
+
+        #[test]
+        fn programs_have_their_own_icons() {
+            let _com = Com::init();
+            let Some(windows) = std::env::var_os("SystemRoot") else {
+                return;
+            };
+            let program = std::path::Path::new(&windows).join("explorer.exe");
+            let own = icon(&Kind::Own(program), Size::S32).expect("explorer.exe");
+            let generic = icon(&Kind::Extension("exe".into()), Size::S32).expect("exe");
+            assert_eq!((own.width, own.height), (32, 32));
+            assert_ne!(own.rgba, generic.rgba, "explorer.exe drew the generic icon");
+            // Missing files and network paths have none (the type icon stays).
+            let gone = std::path::Path::new(&windows).join("no-such-program-crowbar.exe");
+            assert!(icon(&Kind::Own(gone), Size::S32).is_none());
+            assert!(file_index(std::path::Path::new(r"\\server\share\a.exe")).is_none());
+        }
     }
 }
 
@@ -420,6 +576,25 @@ mod tests {
         assert_eq!(
             Kind::of(&entry(r"C:\some.dir\notes.txt", false)),
             Kind::Extension("txt".into())
+        );
+    }
+
+    #[test]
+    fn only_some_local_types_use_the_file() {
+        let folder = Path::new(r"C:\Apps");
+        assert_eq!(
+            Kind::own(folder, &entry("Tool.EXE", false)),
+            Some(Kind::Own(PathBuf::from(r"C:\Apps\Tool.EXE")))
+        );
+        assert!(Kind::own(folder, &entry("a.lnk", false)).is_some());
+        assert_eq!(Kind::own(folder, &entry("a.txt", false)), None);
+        assert_eq!(Kind::own(folder, &entry("bin.exe", true)), None);
+        let mut cloud = entry("setup.exe", false);
+        cloud.cloud = true;
+        assert_eq!(
+            Kind::own(folder, &cloud),
+            None,
+            "cloud files are never opened"
         );
     }
 

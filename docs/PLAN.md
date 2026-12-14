@@ -66,12 +66,17 @@ After v1, in order:
   1. Instant folder sizes, with size bars in the details view: **done** (sizes from
      each file's MFT record, 1.5 s for C:; numbers in BENCHMARKS, "Folder sizes from
      the index"). Pipe protocol 2: the service is reinstalled
-  2. Look (3–4 days): nav pane (Quick access, drives with usage bars, Recent changes),
-     slim Home/Share/View command bar, follows Windows light/dark mode and accent colour
-  3. Command palette, Ctrl+P (1 day)
-  4. Fuzzy name search: measure CPU vs GPU on the full index first, then build the
+  2. Look: **done**: nav pane (Quick access, drives with usage bars, Recent changes),
+     slim Home/Share/View command bar, follows Windows light/dark mode and accent
+     colour (numbers in BENCHMARKS, "The look"). Pipe protocol 3: the service is
+     reinstalled
+  3. Project badges on folders (1 day): a folder holding `Cargo.toml`, `package.json`,
+     `.git` and the like gets a small badge, found from the index's names (no disk
+     reads)
+  4. Command palette, Ctrl+P (1 day)
+  5. Fuzzy name search: measure CPU vs GPU on the full index first, then build the
      faster one
-  5. Saved searches as folders, shown in the nav pane
+  6. Saved searches as folders, shown in the nav pane
 - **v1.2 file handling**: better copy queue (pause/resume/verify), "who's locking this
   file?" (Restart Manager API), batch rename with regex, archives as folders
 - **v1.3**: tabs + split panes, GPU semantic search

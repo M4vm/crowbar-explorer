@@ -714,6 +714,32 @@ same binary, alternating, 3 runs each (frame, eframe's cpu_usage):
 
 The bars cost 0.07 ms a frame at the median (one rectangle per row).
 
+## The look (v1.1)
+
+**Same speed with the nav pane, command bar and theme.** Release build,
+`crowbar-app <folder> --scroll-bench --no-vsync`, this machine (dark mode,
+Windows' blue accent):
+
+| | ready after start, C:\Windows | WinSxS scroll p50 | p99 |
+|---|---|---|---|
+| before (folder sizes, `main`) | 44–49 ms | 1.37–1.42 ms | 1.80–1.92 ms |
+| + theme and accent | 45–48 ms | 1.37–1.42 ms | 1.80–1.92 ms |
+| + nav pane | 47–50 ms | 1.46–1.52 ms | 1.93–2.06 ms |
+| + command bar | 46–49 ms | 1.44–1.48 ms | 1.85–2.31 ms |
+| + Recent changes, through the service | 44–50 ms | 1.48 ms | 1.97 ms |
+
+- **Accent colour:** WinRT's `UISettings` takes 5.5–5.8 ms to start in a
+  fresh process, so it is read on its own thread from the first line of
+  `main`, while the window is made; the first frame waits for it at most
+  200 ms and has never had to. Changes arrive through `ColorValuesChanged`.
+- **Nav pane:** known folders and drives are read on a thread; drive space
+  every 30 s, the drive list every 3 s; network drives get 2 s each, then
+  are left behind. The pane costs about 0.08 ms a frame at the median.
+- **Recent changes:** the index notes each file closed after a write,
+  create or rename (last 256 per drive, in memory: empty after the service
+  restarts). `crowbar-helper recent --limit 8` answers in 0.08–0.10 ms over
+  the pipe; the app asks every 5 s.
+
 ## Process memory
 
 `--scroll-bench` ends with a memory line: the process's private bytes now
@@ -880,6 +906,9 @@ cargo test --release -p crowbar-app searches_a_running_helper -- --ignored --noc
 # v1.1 folder sizes, elevated:
 cargo run --release -p crowbar-bench -- --sizes C: --runs 3
 cargo run --release -p crowbar-app -- C:\Windows\WinSxS --scroll-bench --no-vsync --wait-sizes
+# v1.1 look (the service installed):
+cargo run --release -p crowbar-app -- C:\Windows --scroll-bench --no-vsync
+cargo run --release -p crowbar-helper -- recent --limit 8
 # Phase 5:
 cargo run --release -p crowbar-bench -- --make-fixture-photos E:\crowbar-photos 80
 cargo run --release -p crowbar-bench -- --thumbs E:\crowbar-photos --runs 2

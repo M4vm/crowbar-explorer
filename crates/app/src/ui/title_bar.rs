@@ -319,9 +319,13 @@ fn draw_tabs(
             _ => (at, ui.painter().clone()),
         };
         let is_active = i == active;
+        // The pointer anywhere on the tab, its x included: `hovered()` turns
+        // false once the x (a widget on top) has the pointer, which hid the x
+        // of a tab not shown just as it was about to be clicked.
+        let under = ui.rect_contains_pointer(at);
         let fill = if is_active || dragged {
             visuals.widgets.inactive.weak_bg_fill
-        } else if response.hovered() {
+        } else if under {
             visuals.widgets.hovered.weak_bg_fill.gamma_multiply(0.6)
         } else {
             Color32::TRANSPARENT
@@ -348,7 +352,7 @@ fn draw_tabs(
             egui::pos2(at.right() - 14.0, at.center().y),
             Vec2::splat(18.0),
         );
-        let show_close = (is_active || response.hovered()) && at.width() > 60.0;
+        let show_close = (is_active || under) && at.width() > 60.0;
         let mut close_clicked = false;
         if show_close {
             let r = ui.interact(close, Id::unique(("tab close", i)), Sense::click());
@@ -539,6 +543,66 @@ pub fn round_corners(_hwnd: isize) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs frames of the tab row with the pointer at `at`, pressing and
+    /// letting go on the last two; what the row asked for, last first.
+    fn click_tabs_at(at: egui::Pos2, active: usize) -> Option<TabAsk> {
+        let ctx = egui::Context::default();
+        let tabs: Vec<TabLabel> = (0..3)
+            .map(|i| TabLabel {
+                title: format!("tab {i}"),
+                tip: String::new(),
+            })
+            .collect();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 40.0));
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let frames = [
+            vec![egui::Event::PointerMoved(at)],
+            vec![],
+            vec![],
+            vec![button(true)],
+            vec![button(false)],
+        ];
+        let mut last = None;
+        for (n, events) in frames.into_iter().enumerate() {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                time: Some(n as f64 * 0.016),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                if let Some(ask) = draw_tabs(ui, screen, 1100.0, &tabs, active, Color32::WHITE) {
+                    last = Some(ask);
+                }
+            });
+            out.textures_delta.clear(); // no GPU here
+        }
+        last
+    }
+
+    #[test]
+    fn the_x_closes_a_tab_that_is_not_shown() {
+        let left = TABS_LEFT;
+        let width = tab_width(3, left, 1100.0);
+        // The x of each tab: 14 px in from its right edge, mid-height.
+        let x_of = |i: usize| egui::pos2(left + width * (i as f32 + 1.0) - 2.0 - 14.0, 22.0);
+        assert_eq!(click_tabs_at(x_of(1), 0), Some(TabAsk::Close(1)));
+        assert_eq!(click_tabs_at(x_of(2), 0), Some(TabAsk::Close(2)));
+        assert_eq!(
+            click_tabs_at(x_of(0), 0),
+            Some(TabAsk::Close(0)),
+            "the shown one"
+        );
+        // Elsewhere on the tab: shown, not closed.
+        let middle = egui::pos2(left + width * 1.5, 22.0);
+        assert_eq!(click_tabs_at(middle, 0), Some(TabAsk::Show(1)));
+    }
 
     #[test]
     fn the_middle_button_maximizes_or_restores() {

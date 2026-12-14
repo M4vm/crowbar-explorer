@@ -11,8 +11,12 @@
 //!   Windows' own thumbnail cache already has).
 //! - Decoders run on these workers only, never on the UI thread.
 //! - Files on network drives are decoded by at most [`MAX_REMOTE`] workers
-//!   at a time, each with a timeout ([`Network`]), so a slow share never
+//!   at a time, each with a timeout ([`Drives`]), so a slow share never
 //!   holds up local thumbnails.
+//! - Files on spinning hard disks are read by at most [`MAX_SPINNING`]
+//!   workers at a time, each file whole before it is decoded: more readers,
+//!   or a decoder's small reads between bits of decoding, make the disk
+//!   seek. Decoding still runs on every worker.
 //!
 //! With a [`Cache`], a request goes: cache (answered as BC7, never reading
 //! the file) → decoder → answered at once as RGBA → BC7 encoded and stored
@@ -255,21 +259,39 @@ pub const MAX_REMOTE: usize = 2;
 /// How long a network file may take once its decode has started.
 pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How network files are told apart and read.
-pub struct Network {
-    /// Whether a root (the path's first component: `C:\`, `\\server\share`)
-    /// is on a network drive. Asked once per root, on a worker.
-    pub is_remote: Box<dyn Fn(&Path) -> bool + Send + Sync>,
-    /// Runs their decodes with a timeout; a share that times out is
-    /// skipped for the rest of the session.
-    pub pool: Arc<Timed>,
+/// Workers reading files on spinning hard disks at once, at most (all such
+/// disks together). Measured on 80 x 12 MP JPEGs read cold from a 7200 rpm
+/// disk: docs/BENCHMARKS.md, "Grid view (5e)".
+pub const MAX_SPINNING: usize = 1;
+
+/// The kind of drive a root is on: it decides how many workers read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Drive {
+    /// A local drive without a seek penalty (SSD), or one that cannot be
+    /// asked: every worker may read it.
+    Local,
+    /// A local drive with a seek penalty (a spinning hard disk): at most
+    /// [`MAX_SPINNING`] workers.
+    Spinning,
+    /// A network drive: at most [`MAX_REMOTE`] workers, each with a timeout.
+    Network,
 }
 
-impl Default for Network {
+/// How drives are told apart, and network files read.
+pub struct Drives {
+    /// The kind of drive a root (the path's first component: `C:\`,
+    /// `\\server\share`) is on. Asked once per root, on a worker.
+    pub classify: Box<dyn Fn(&Path) -> Drive + Send + Sync>,
+    /// Runs network decodes with a timeout; a share that times out is
+    /// skipped for the rest of the session.
+    pub network: Arc<Timed>,
+}
+
+impl Default for Drives {
     fn default() -> Self {
         Self {
-            is_remote: Box::new(is_remote_root),
-            pool: Timed::new(
+            classify: Box::new(classify_root),
+            network: Timed::new(
                 "thumbs-network",
                 MAX_REMOTE,
                 NETWORK_TIMEOUT,
@@ -280,7 +302,7 @@ impl Default for Network {
 }
 
 /// The first component of `path`: its drive or share, as a key.
-fn root_of(path: &Path) -> PathBuf {
+pub fn root_of(path: &Path) -> PathBuf {
     match path.components().next() {
         Some(Component::Prefix(p)) => {
             let mut root = PathBuf::from(p.as_os_str());
@@ -289,6 +311,18 @@ fn root_of(path: &Path) -> PathBuf {
         }
         Some(c) => PathBuf::from(c.as_os_str()),
         None => PathBuf::new(),
+    }
+}
+
+/// The kind of drive `root` (from [`root_of`]) is on. Network first: a
+/// mapped drive letter is never asked about seeking.
+pub fn classify_root(root: &Path) -> Drive {
+    if is_remote_root(root) {
+        Drive::Network
+    } else if is_spinning_root(root) {
+        Drive::Spinning
+    } else {
+        Drive::Local
     }
 }
 
@@ -324,6 +358,92 @@ fn drive_is_remote(letter: u8) -> bool {
     unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_REMOTE }
 }
 
+/// Whether `root` (from [`root_of`]) is a drive letter on a disk that
+/// reports a seek penalty: a spinning hard disk. False when it cannot be
+/// asked (shares, volume GUID paths, other systems).
+pub fn is_spinning_root(root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        match root.components().next() {
+            Some(Component::Prefix(p)) => match p.kind() {
+                Prefix::Disk(d) | Prefix::VerbatimDisk(d) => drive_seeks(d),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = root;
+        false
+    }
+}
+
+/// Asks the volume `\\.\X:` whether its disk incurs a seek penalty. A
+/// storage property query needs no access rights, so the volume is opened
+/// with none: no admin needed.
+#[cfg(windows)]
+fn drive_seeks(letter: u8) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::Ioctl::{
+        PropertyStandardQuery, StorageDeviceSeekPenaltyProperty, DEVICE_SEEK_PENALTY_DESCRIPTOR,
+        IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_PROPERTY_QUERY,
+    };
+    use windows::Win32::System::IO::DeviceIoControl;
+
+    let volume: Vec<u16> = [b'\\', b'\\', b'.', b'\\', letter, b':', 0]
+        .iter()
+        .map(|&c| u16::from(c))
+        .collect();
+    // SAFETY: a NUL-terminated path alive across the call; no security
+    // attributes or template.
+    let opened = unsafe {
+        CreateFileW(
+            PCWSTR(volume.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+    };
+    let Ok(handle) = opened else {
+        return false;
+    };
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+    let mut returned = 0u32;
+    // SAFETY: both buffers are locals of the sizes given, alive across the
+    // call; the handle is open and the call is synchronous (no OVERLAPPED).
+    let asked = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some(std::ptr::from_ref(&query).cast()),
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            Some(std::ptr::from_mut(&mut answer).cast()),
+            size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32,
+            Some(&mut returned),
+            None,
+        )
+    };
+    // SAFETY: the handle came from CreateFileW above and is closed once.
+    let _ = unsafe { CloseHandle(handle) };
+    asked.is_ok()
+        && returned as usize >= size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>()
+        && answer.IncursSeekPenalty != 0
+}
+
 /// Worker threads for decoding: all cores but one, so the UI thread keeps one.
 pub fn default_threads() -> usize {
     std::thread::available_parallelism()
@@ -332,20 +452,55 @@ pub fn default_threads() -> usize {
         .max(1)
 }
 
+/// Files on drives that only a few workers may read at once.
+struct Capped {
+    waiting: VecDeque<Request>,
+    /// Workers holding a reader's place now ([`Slot`]).
+    busy: usize,
+    max: usize,
+}
+
+impl Capped {
+    fn new(max: usize) -> Self {
+        Self {
+            waiting: VecDeque::new(),
+            busy: 0,
+            max,
+        }
+    }
+
+    /// The next file, if one more worker may read this kind of drive; it is
+    /// counted busy until [`Capped::finish`].
+    fn take(&mut self) -> Option<Request> {
+        if self.busy >= self.max {
+            return None;
+        }
+        let r = self.waiting.pop_front()?;
+        self.busy += 1;
+        Some(r)
+    }
+
+    fn finish(&mut self) {
+        self.busy -= 1;
+    }
+}
+
 struct State {
     generation: u64,
     /// Requests the cache has: served before any decoding.
     hits: VecDeque<Request>,
-    /// Local files, and files whose drive is not known yet.
+    /// Files on local SSDs, and files whose drive is not known yet.
     queue: VecDeque<Request>,
-    /// Files on network drives, taken while fewer than [`MAX_REMOTE`] are
-    /// being decoded.
-    remote: VecDeque<Request>,
-    /// Network files being decoded now.
-    remote_busy: usize,
+    /// Files on spinning hard disks, at most [`MAX_SPINNING`] read at once.
+    spinning: Capped,
+    /// Files on network drives, at most [`MAX_REMOTE`] read at once.
+    remote: Capped,
     /// Being decoded now. A new request equal to one of these is not queued
     /// again: its answer is already on the way.
     in_flight: HashSet<Request>,
+    /// Roots a worker is asking about now. Requests on them stay where they
+    /// are in the queue meanwhile, so the order asked for is kept.
+    classifying: HashSet<PathBuf>,
     /// Decoded pictures waiting for their BC7 encode and cache write. Taken
     /// only when nothing waits to be decoded, so storing never slows down
     /// what is on screen. Kept across generations: it is finished work.
@@ -355,14 +510,37 @@ struct State {
     stop: bool,
 }
 
+impl State {
+    /// The capped queue for `drive`, if it has one.
+    fn capped(&mut self, drive: Drive) -> Option<&mut Capped> {
+        match drive {
+            Drive::Local => None,
+            Drive::Spinning => Some(&mut self.spinning),
+            Drive::Network => Some(&mut self.remote),
+        }
+    }
+
+    /// Drops every request still waiting to be decoded.
+    fn clear_waiting(&mut self) {
+        self.hits.clear();
+        self.queue.clear();
+        self.spinning.waiting.clear();
+        self.remote.waiting.clear();
+    }
+
+    fn waiting(&self) -> usize {
+        self.hits.len() + self.queue.len() + self.spinning.waiting.len() + self.remote.waiting.len()
+    }
+}
+
 struct Shared {
     state: Mutex<State>,
     wake: Condvar,
     decoder: Arc<dyn Decoder>,
     cache: Option<Arc<Cache>>,
-    network: Network,
-    /// Roots known to be on a network drive (true) or local (false).
-    roots: Mutex<HashMap<PathBuf, bool>>,
+    drives: Drives,
+    /// The kind of drive each root seen so far is on.
+    roots: Mutex<HashMap<PathBuf, Drive>>,
     done: Sender<Done>,
     notify: Box<dyn Fn() + Send + Sync>,
 }
@@ -374,13 +552,22 @@ impl Shared {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn roots(&self) -> MutexGuard<'_, HashMap<PathBuf, bool>> {
+    fn roots(&self) -> MutexGuard<'_, HashMap<PathBuf, Drive>> {
         self.roots.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Whether `path` is on a network drive, if its root is known yet.
-    fn known_remote(&self, path: &Path) -> Option<bool> {
+    /// The kind of drive `path` is on, if its root is known yet.
+    fn known_drive(&self, path: &Path) -> Option<Drive> {
         self.roots().get(&root_of(path)).copied()
+    }
+
+    /// Asks what kind of drive `root` is on, once, and wakes the workers
+    /// waiting on the answer.
+    fn classify(&self, root: PathBuf) {
+        let drive = (self.drives.classify)(&root);
+        self.roots().insert(root.clone(), drive);
+        self.lock().classifying.remove(&root);
+        self.wake.notify_all();
     }
 }
 
@@ -399,16 +586,16 @@ impl Thumbnailer {
         cache: Option<Arc<Cache>>,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> (Self, Receiver<Done>) {
-        Self::with_network(threads, decoder, cache, Network::default(), notify)
+        Self::with_drives(threads, decoder, cache, Drives::default(), notify)
     }
 
-    /// [`Thumbnailer::new`], with network files told apart and read as
-    /// `network` says.
-    pub fn with_network(
+    /// [`Thumbnailer::new`], with drives told apart and network files read
+    /// as `drives` says.
+    pub fn with_drives(
         threads: usize,
         decoder: Arc<dyn Decoder>,
         cache: Option<Arc<Cache>>,
-        network: Network,
+        drives: Drives,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> (Self, Receiver<Done>) {
         let (done, answers) = crossbeam_channel::unbounded();
@@ -417,9 +604,10 @@ impl Thumbnailer {
                 generation: 0,
                 hits: VecDeque::new(),
                 queue: VecDeque::new(),
-                remote: VecDeque::new(),
-                remote_busy: 0,
+                spinning: Capped::new(MAX_SPINNING),
+                remote: Capped::new(MAX_REMOTE),
                 in_flight: HashSet::new(),
+                classifying: HashSet::new(),
                 stores: VecDeque::new(),
                 storing: 0,
                 stop: false,
@@ -427,7 +615,7 @@ impl Thumbnailer {
             wake: Condvar::new(),
             decoder,
             cache,
-            network,
+            drives,
             roots: Mutex::new(HashMap::new()),
             done,
             notify: Box::new(notify),
@@ -451,8 +639,8 @@ impl Thumbnailer {
     /// in `requests` are not queued again. Cached ones go first; checking
     /// the cache here only looks in memory.
     pub fn submit(&self, requests: Vec<Request>) -> u64 {
-        // Hits never read the file; misses on a known network drive wait in
-        // their own queue. Both looked up in memory only.
+        // Hits never read the file; misses on a known spinning or network
+        // drive wait in its own queue. Both looked up in memory only.
         let places: Vec<Place> = requests
             .iter()
             .map(|r| {
@@ -464,25 +652,27 @@ impl Thumbnailer {
                     .is_some_and(|(c, k)| c.contains(&k));
                 if hit {
                     Place::Hit
-                } else if self.shared.known_remote(&r.path) == Some(true) {
-                    Place::Remote
                 } else {
-                    Place::Queue
+                    match self.shared.known_drive(&r.path) {
+                        Some(drive @ (Drive::Spinning | Drive::Network)) => Place::Capped(drive),
+                        Some(Drive::Local) | None => Place::Queue,
+                    }
                 }
             })
             .collect();
         let mut state = self.shared.lock();
         state.generation += 1;
-        state.hits.clear();
-        state.queue.clear();
-        state.remote.clear();
+        state.clear_waiting();
         let mut seen = HashSet::new();
         for (r, place) in requests.into_iter().zip(places) {
             if !state.in_flight.contains(&r) && seen.insert(r.clone()) {
                 match place {
                     Place::Hit => state.hits.push_back(r),
                     Place::Queue => state.queue.push_back(r),
-                    Place::Remote => state.remote.push_back(r),
+                    Place::Capped(drive) => match state.capped(drive) {
+                        Some(capped) => capped.waiting.push_back(r),
+                        None => state.queue.push_back(r),
+                    },
                 }
             }
         }
@@ -503,16 +693,13 @@ impl Thumbnailer {
 
     /// Requests waiting for a worker.
     pub fn waiting(&self) -> usize {
-        let state = self.shared.lock();
-        state.hits.len() + state.queue.len() + state.remote.len()
+        self.shared.lock().waiting()
     }
 
     /// Whether every request is answered and every cache write done.
     pub fn idle(&self) -> bool {
         let state = self.shared.lock();
-        state.hits.is_empty()
-            && state.queue.is_empty()
-            && state.remote.is_empty()
+        state.waiting() == 0
             && state.stores.is_empty()
             && state.in_flight.is_empty()
             && state.storing == 0
@@ -524,9 +711,7 @@ impl Drop for Thumbnailer {
         {
             let mut state = self.shared.lock();
             state.stop = true;
-            state.hits.clear();
-            state.queue.clear();
-            state.remote.clear();
+            state.clear_waiting();
             // Unstored pictures are only lost cache entries.
             state.stores.clear();
         }
@@ -541,14 +726,15 @@ impl Drop for Thumbnailer {
 enum Place {
     Hit,
     Queue,
-    Remote,
+    /// A spinning or network drive.
+    Capped(Drive),
 }
 
 enum Job {
-    /// Answer it; `true` when it is a network file.
-    Answer(Request, u64, bool),
-    /// Find out whether its drive is a network one first.
-    Classify(Request, u64),
+    /// Answer it, read from this kind of drive.
+    Answer(Request, u64, Drive),
+    /// Find out what kind of drive this root is.
+    Classify(PathBuf),
     Store(Key, Image),
 }
 
@@ -560,31 +746,42 @@ fn work(shared: &Shared) {
                 if state.stop {
                     return;
                 }
+                // A cache hit reads no file: no drive is asked for it.
                 if let Some(r) = state.hits.pop_front() {
                     state.in_flight.insert(r.clone());
-                    break Job::Answer(r, state.generation, false);
+                    break Job::Answer(r, state.generation, Drive::Local);
                 }
-                if let Some(r) = state.queue.pop_front() {
-                    match shared.known_remote(&r.path) {
-                        Some(false) => {
+                if let Some(r) = state.queue.front() {
+                    let root = root_of(&r.path);
+                    match shared.known_drive(&root) {
+                        Some(drive) => {
+                            let Some(r) = state.queue.pop_front() else {
+                                continue;
+                            };
+                            if let Some(capped) = state.capped(drive) {
+                                capped.waiting.push_back(r);
+                                continue;
+                            }
                             state.in_flight.insert(r.clone());
-                            break Job::Answer(r, state.generation, false);
+                            break Job::Answer(r, state.generation, Drive::Local);
                         }
-                        Some(true) => {
-                            state.remote.push_back(r);
-                            continue;
+                        // The request stays in front while its root is asked
+                        // about; the queue behind it waits (one quick ask).
+                        None if state.classifying.insert(root.clone()) => {
+                            break Job::Classify(root);
                         }
-                        // Not marked in flight while asking: a submit in the
-                        // meantime queues it again if still wanted.
-                        None => break Job::Classify(r, state.generation),
+                        None => {}
                     }
                 }
-                if state.remote_busy < MAX_REMOTE {
-                    if let Some(r) = state.remote.pop_front() {
-                        state.in_flight.insert(r.clone());
-                        state.remote_busy += 1;
-                        break Job::Answer(r, state.generation, true);
-                    }
+                let taken = [Drive::Spinning, Drive::Network]
+                    .into_iter()
+                    .find_map(|drive| {
+                        let r = state.capped(drive)?.take()?;
+                        Some((r, drive))
+                    });
+                if let Some((r, drive)) = taken {
+                    state.in_flight.insert(r.clone());
+                    break Job::Answer(r, state.generation, drive);
                 }
                 if let Some((key, image)) = state.stores.pop_front() {
                     state.storing += 1;
@@ -594,25 +791,15 @@ fn work(shared: &Shared) {
             }
         };
         match job {
-            Job::Classify(request, generation) => {
-                let root = root_of(&request.path);
-                let remote = (shared.network.is_remote)(&root);
-                shared.roots().insert(root, remote);
-                let mut state = shared.lock();
-                // Replaced meanwhile: the new submit has it if it is wanted.
-                if state.generation == generation {
-                    // Back in front: picked up again as local or remote.
-                    state.queue.push_front(request);
-                }
-                drop(state);
-                shared.wake.notify_one();
-            }
-            Job::Answer(request, generation, remote) => {
-                let alive = serve(shared, &request, generation, remote);
-                if remote {
-                    shared.lock().remote_busy -= 1;
-                    shared.wake.notify_one();
-                }
+            Job::Classify(root) => shared.classify(root),
+            Job::Answer(request, generation, drive) => {
+                let mut slot = Slot {
+                    shared,
+                    drive,
+                    held: drive != Drive::Local,
+                };
+                let alive = serve(shared, &request, generation, &mut slot);
+                drop(slot);
                 if !alive {
                     return; // nobody is listening any more
                 }
@@ -625,14 +812,93 @@ fn work(shared: &Shared) {
     }
 }
 
+/// A worker's place among a capped drive's readers ([`Capped::take`]),
+/// given back once: when the file is read, or at the latest when dropped.
+struct Slot<'a> {
+    shared: &'a Shared,
+    drive: Drive,
+    held: bool,
+}
+
+impl Slot<'_> {
+    fn release(&mut self) {
+        if std::mem::take(&mut self.held) {
+            if let Some(capped) = self.shared.lock().capped(self.drive) {
+                capped.finish();
+            }
+            self.shared.wake.notify_one();
+        }
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Files on a spinning disk up to this size are read whole before decoding
+/// (see [`warm`]); larger ones keep their reader's place while decoding.
+pub const MAX_WARM: u64 = 64 << 20;
+
+/// Reads `path` from start to end in large blocks, so Windows' file cache
+/// holds it and the decoder that follows reads memory, not the disk. One
+/// sequential read is what a spinning disk does fastest; a decoder's own
+/// small reads, between bits of decoding, are not.
+///
+/// False (nothing or part read) for a file larger than `max`, a cloud-only
+/// one (never read: it would download), or one that cannot be read; the
+/// decoder then reads it itself, and reports any error.
+fn warm(path: &Path, max: u64) -> bool {
+    use std::io::Read;
+    #[cfg(windows)]
+    if wic::check(path).is_err() {
+        return false;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Larger read-ahead. std shares the file for reading, writing and
+        // deleting, so the user's own programs are never locked out.
+        const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+        options.custom_flags(FILE_FLAG_SEQUENTIAL_SCAN);
+    }
+    let Ok(mut file) = options.open(path) else {
+        return false;
+    };
+    if file
+        .metadata()
+        .map_or(true, |m| !m.is_file() || m.len() > max)
+    {
+        return false;
+    }
+    let mut block = vec![0u8; 1 << 20];
+    loop {
+        match file.read(&mut block) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+}
+
 /// Runs the decoder for `request`: on this worker, or for a network file in
-/// the network pool, with its timeout.
+/// the network pool, with its timeout. A file on a spinning disk is read
+/// whole first if it is small enough, and its reader's place given back
+/// before the decode, so the next file is read while this one decodes.
 fn read(
     shared: &Shared,
     request: &Request,
-    remote: bool,
+    slot: &mut Slot<'_>,
     cached_only: bool,
 ) -> Result<Image, Error> {
+    let drive = slot.drive;
+    if drive == Drive::Spinning && !cached_only && warm(&request.path, MAX_WARM) {
+        slot.release();
+    }
     let decoder = Arc::clone(&shared.decoder);
     let (path, edge) = (request.path.clone(), request.edge);
     let run = move || {
@@ -642,13 +908,15 @@ fn read(
             decoder.decode(&path, edge)
         }
     };
-    if remote {
+    let image = if drive == Drive::Network {
         // The share is the kind: one that hangs is skipped from then on.
         let kind = root_of(&request.path).to_string_lossy().into_owned();
-        shared.network.pool.run(&kind, run)?
+        shared.drives.network.run(&kind, run)?
     } else {
         run()
-    }
+    };
+    slot.release();
+    image
 }
 
 /// Encodes `image` to BC7 (where there is an encoder) and writes it to the cache.
@@ -670,7 +938,7 @@ fn store(shared: &Shared, key: &Key, image: &Image) {
 
 /// Answers one request (exactly once), and queues a decoded picture the
 /// cache keeps for storing. Returns false when the answer channel is closed.
-fn serve(shared: &Shared, request: &Request, generation: u64, remote: bool) -> bool {
+fn serve(shared: &Shared, request: &Request, generation: u64, slot: &mut Slot<'_>) -> bool {
     let send = |result: Result<Thumb, Error>, from_cache: bool| {
         // No longer "on the way" once sent: asked for again after this, it
         // is worked on again (even while its BC7 copy is still being stored).
@@ -696,10 +964,10 @@ fn serve(shared: &Shared, request: &Request, generation: u64, remote: bool) -> b
     if request.cloud {
         // Only what is on this computer already, and not kept: it may be a
         // smaller picture scaled up.
-        let answer = read(shared, request, remote, true).map(Thumb::from);
+        let answer = read(shared, request, slot, true).map(Thumb::from);
         return send(answer, false);
     }
-    let image = match read(shared, request, remote, false) {
+    let image = match read(shared, request, slot, false) {
         Ok(image) => image,
         Err(e) => return send(Err(e), false),
     };
@@ -910,33 +1178,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn network(timeout: Duration) -> Network {
-        Network {
-            is_remote: Box::new(|root| root == Path::new("net")),
-            pool: Timed::new("test-network", MAX_REMOTE, timeout, Apartment::Multi),
+    /// "net/..." is on a network drive, "hdd/..." on a spinning disk,
+    /// anything else on an SSD.
+    fn drives(timeout: Duration) -> Drives {
+        Drives {
+            classify: Box::new(|root| match root.to_str() {
+                Some("net") => Drive::Network,
+                Some("hdd") => Drive::Spinning,
+                _ => Drive::Local,
+            }),
+            network: Timed::new("test-network", MAX_REMOTE, timeout, Apartment::Multi),
         }
     }
 
-    #[test]
-    fn network_files_take_at_most_two_workers() {
+    /// Submits `names` to `threads` workers whose decodes all wait at the
+    /// gate; returns the paths that got a worker, sorted, then opens the
+    /// gate and checks every name is answered once.
+    fn started_while_gated(threads: usize, names: &[&str]) -> Vec<PathBuf> {
         let (d, open, starts) = gated();
-        let (t, answers) = Thumbnailer::with_network(
-            6,
+        let (t, answers) = Thumbnailer::with_drives(
+            threads,
             Arc::clone(&d) as Arc<dyn Decoder>,
             None,
-            network(WAIT),
+            drives(WAIT),
             || {},
         );
-        let names = ["net/1", "net/2", "net/3", "net/4", "a", "b"];
         t.submit(names.iter().map(|n| req(n)).collect());
-        // Every gate is shut: what started is what got a worker.
-        let mut started: Vec<PathBuf> =
-            (0..4).map(|_| starts.recv_timeout(WAIT).unwrap()).collect();
-        assert!(starts.recv_timeout(Duration::from_millis(200)).is_err());
+        let mut started = Vec::new();
+        while let Ok(p) = starts.recv_timeout(Duration::from_millis(300)) {
+            started.push(p);
+        }
         started.sort();
-        let net = started.iter().filter(|p| p.starts_with("net")).count();
-        assert_eq!(net, MAX_REMOTE, "{started:?}");
-        assert!(started.contains(&"a".into()) && started.contains(&"b".into()));
         for _ in 0..names.len() {
             open.send(()).unwrap();
         }
@@ -948,6 +1220,135 @@ mod tests {
         want.sort();
         assert_eq!(got, want);
         assert_eq!(d.calls.load(Ordering::SeqCst), names.len());
+        started
+    }
+
+    fn on(started: &[PathBuf], root: &str) -> usize {
+        started.iter().filter(|p| p.starts_with(root)).count()
+    }
+
+    #[test]
+    fn network_files_take_at_most_two_workers() {
+        let started = started_while_gated(6, &["net/1", "net/2", "net/3", "net/4", "a", "b"]);
+        assert_eq!(on(&started, "net"), MAX_REMOTE, "{started:?}");
+        assert!(started.contains(&"a".into()) && started.contains(&"b".into()));
+    }
+
+    // The "hdd/..." files do not exist, so they are never read whole first
+    // ([`warm`]): each keeps its reader's place while it decodes.
+
+    #[test]
+    fn a_spinning_disk_takes_one_worker_while_ssd_files_flow() {
+        let names = [
+            "hdd/1", "hdd/2", "hdd/3", "hdd/4", "hdd/5", "a", "b", "c", "d",
+        ];
+        // More workers than files: only the cap holds the disk's files back.
+        let started = started_while_gated(names.len() + 2, &names);
+        assert_eq!(on(&started, "hdd"), MAX_SPINNING, "{started:?}");
+        for n in ["a", "b", "c", "d"] {
+            assert!(started.contains(&n.into()), "{n} waited: {started:?}");
+        }
+    }
+
+    #[test]
+    fn spinning_and_network_caps_are_separate() {
+        // More workers than both caps and the SSD file together.
+        let names = ["hdd/1", "hdd/2", "hdd/3", "net/1", "net/2", "net/3", "a"];
+        let started = started_while_gated(names.len() + 2, &names);
+        assert_eq!(on(&started, "hdd"), MAX_SPINNING, "{started:?}");
+        assert_eq!(on(&started, "net"), MAX_REMOTE, "{started:?}");
+        assert!(started.contains(&"a".into()));
+    }
+
+    #[test]
+    fn a_spinning_disk_reads_in_the_order_asked() {
+        let (d, open, starts) = gated();
+        let (t, answers) = Thumbnailer::with_drives(
+            4,
+            Arc::clone(&d) as Arc<dyn Decoder>,
+            None,
+            drives(WAIT),
+            || {},
+        );
+        let names = ["hdd/1", "hdd/2", "hdd/3", "hdd/4", "hdd/5"];
+        t.submit(names.iter().map(|n| req(n)).collect());
+        // Let one through at a time: the next one starts in order.
+        let mut order = Vec::new();
+        for _ in 0..names.len() {
+            order.push(starts.recv_timeout(WAIT).unwrap());
+            open.send(()).unwrap();
+        }
+        for _ in 0..names.len() {
+            answers.recv_timeout(WAIT).unwrap();
+        }
+        // With a cap above one, the first ones start together, in any order.
+        order[..MAX_SPINNING].sort();
+        assert_eq!(order, names.map(PathBuf::from));
+    }
+
+    /// A folder of its own, removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("crowbar-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn small_files_on_a_spinning_disk_are_read_whole_then_decoded_together() {
+        let dir = TempDir::new("spinning");
+        let files: Vec<PathBuf> = (0..4).map(|i| dir.0.join(format!("{i}.jpg"))).collect();
+        for f in &files {
+            std::fs::write(f, [7u8; 3000]).unwrap();
+        }
+        let (d, open, starts) = gated();
+        let everything_spins = Drives {
+            classify: Box::new(|_| Drive::Spinning),
+            ..drives(WAIT)
+        };
+        let (t, answers) = Thumbnailer::with_drives(
+            6,
+            Arc::clone(&d) as Arc<dyn Decoder>,
+            None,
+            everything_spins,
+            || {},
+        );
+        t.submit(files.iter().map(|f| req(&f.to_string_lossy())).collect());
+        // Read one at a time, but each gives its place back once read: all
+        // four decode at once, every gate still shut.
+        let mut started: Vec<PathBuf> = (0..files.len())
+            .map(|_| starts.recv_timeout(WAIT).unwrap())
+            .collect();
+        started.sort();
+        assert_eq!(started, files);
+        for _ in 0..files.len() {
+            open.send(()).unwrap();
+        }
+        for _ in 0..files.len() {
+            assert!(answers.recv_timeout(WAIT).unwrap().result.is_ok());
+        }
+    }
+
+    #[test]
+    fn only_small_readable_files_are_read_whole() {
+        let dir = TempDir::new("warm");
+        let file = dir.0.join("a.jpg");
+        std::fs::write(&file, vec![1u8; 3 << 20]).unwrap();
+        assert!(warm(&file, MAX_WARM));
+        assert!(warm(&file, 3 << 20));
+        assert!(!warm(&file, (3 << 20) - 1));
+        assert!(!warm(&dir.0.join("missing.jpg"), MAX_WARM));
+        assert!(!warm(&dir.0, MAX_WARM));
     }
 
     /// Network files hang (for 2 s); local ones answer at once.
@@ -968,11 +1369,11 @@ mod tests {
 
     #[test]
     fn a_hung_share_times_out_and_is_skipped_after() {
-        let (t, answers) = Thumbnailer::with_network(
+        let (t, answers) = Thumbnailer::with_drives(
             2,
             Arc::new(HungShare),
             None,
-            network(Duration::from_millis(100)),
+            drives(Duration::from_millis(100)),
             || {},
         );
         let start = std::time::Instant::now();
@@ -1006,6 +1407,32 @@ mod tests {
             r"\\?\UNC\server\share\a.jpg"
         ))));
         assert!(!is_remote_root(&root_of(Path::new(r"C:\Windows\a.jpg"))));
+        let share = root_of(Path::new(r"\\server\share\a.jpg"));
+        assert_eq!(classify_root(&share), Drive::Network);
+        // Only drive letters are asked about seeking; one with no volume
+        // cannot be opened and counts as not spinning.
+        assert!(!is_spinning_root(&share));
+        assert!(!is_spinning_root(Path::new(r"\\?\Volume{0}\")));
+        let unused = (b'D'..=b'Z')
+            .map(|l| format!("{}:\\", l as char))
+            .find(|r| !Path::new(r).exists());
+        if let Some(root) = unused {
+            assert!(!is_spinning_root(Path::new(&root)));
+        }
+    }
+
+    /// Prints what every drive letter here is: `cargo test -p crowbar-thumbs
+    /// drives_here -- --ignored --nocapture`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "depends on this computer's disks"]
+    fn drives_here() {
+        for l in b'A'..=b'Z' {
+            let root = format!("{}:\\", l as char);
+            if Path::new(&root).exists() {
+                println!("{root} {:?}", classify_root(Path::new(&root)));
+            }
+        }
     }
 
     #[test]

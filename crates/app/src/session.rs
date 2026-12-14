@@ -2,9 +2,8 @@
 //!
 //! Kept in `%LOCALAPPDATA%\Crowbar Explorer\tabs.txt`: each tab's panes
 //! (folder, view, sort), which pane has the keys and which tab is shown.
-//! Read on a thread while the window opens ([`SessionLoad::spawn`]); written
-//! on a thread of its own, the newest state only, as it changes
-//! ([`SessionSaver`]). The file is plain text, one line a pane:
+//! Read and written on threads by `keep` ([`SessionLoad`], [`SessionSaver`]).
+//! The file is plain text, one line a pane:
 //!
 //! ```text
 //! crowbar-tabs 1
@@ -19,16 +18,11 @@
 //! A path that is not valid Unicode is left out (it could not be written
 //! back exactly); a tab left with no pane is left out with it.
 
+use crate::keep::Kept;
 use crate::sort::{Column, SortKey};
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 const HEADER: &str = "crowbar-tabs 1";
-/// Changes this close together are written once.
-const SETTLE: Duration = Duration::from_millis(500);
-/// How long closing the app waits for the last write.
-const LAST_WRITE: Duration = Duration::from_secs(1);
 
 /// One pane: where it is and how it shows it.
 #[derive(Debug, Clone, PartialEq)]
@@ -64,139 +58,24 @@ impl Session {
 
 /// Where the tabs are kept; none without %LOCALAPPDATA%.
 pub fn default_file() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .map(|d| PathBuf::from(d).join("Crowbar Explorer").join("tabs.txt"))
+    crate::keep::file_of(<Session as Kept>::NAME)
 }
 
-/// The file being read.
-pub struct SessionLoad {
-    loaded: Receiver<Option<Session>>,
-}
-
-impl SessionLoad {
-    /// Starts reading `file` on a thread. Call it first thing, so the read
-    /// overlaps opening the window.
-    pub fn spawn(file: PathBuf) -> SessionLoad {
-        let (send, loaded) = crossbeam_channel::bounded(1);
-        let _ = std::thread::Builder::new()
-            .name("crowbar-tabs-read".into())
-            .spawn(move || {
-                let _ = send.send(read(&file));
-            });
-        SessionLoad { loaded }
-    }
-
-    /// The tabs read, waiting at most `wait`; none if the file is missing,
-    /// not ours, empty, or not read in time.
-    pub fn take(self, wait: Duration) -> Option<Session> {
-        self.loaded.recv_timeout(wait).ok().flatten()
-    }
-}
-
+/// The tabs file being read.
+pub type SessionLoad = crate::keep::Load<Session>;
 /// Writes the tabs as they change, on a thread.
-pub struct SessionSaver {
-    write: Option<Sender<Session>>,
-    done: Option<Receiver<()>>,
-    last: Option<Session>,
-}
+pub type SessionSaver = crate::keep::Saver<Session>;
 
-impl SessionSaver {
-    /// Writes to `file` (none: nothing is kept).
-    pub fn start(file: Option<PathBuf>) -> SessionSaver {
-        let off = SessionSaver {
-            write: None,
-            done: None,
-            last: None,
-        };
-        let Some(file) = file else {
-            return off;
-        };
-        let (write, writes) = crossbeam_channel::unbounded::<Session>();
-        let (done_tx, done) = crossbeam_channel::bounded(1);
-        let spawned = std::thread::Builder::new()
-            .name("crowbar-tabs-write".into())
-            .spawn(move || {
-                while let Ok(mut session) = writes.recv() {
-                    // Let a burst of changes (a few tabs opened) settle.
-                    loop {
-                        match writes.recv_timeout(SETTLE) {
-                            Ok(newer) => session = newer,
-                            Err(RecvTimeoutError::Timeout) => break,
-                            Err(RecvTimeoutError::Disconnected) => break,
-                        }
-                    }
-                    if let Err(e) = write_file(&file, &session) {
-                        eprintln!("tabs: {}: {e}", file.display());
-                    }
-                }
-                let _ = done_tx.send(());
-            });
-        match spawned {
-            Ok(_) => SessionSaver {
-                write: Some(write),
-                done: Some(done),
-                last: None,
-            },
-            Err(_) => off,
-        }
+impl Kept for Session {
+    const NAME: &'static str = "tabs";
+
+    fn format(&self) -> String {
+        format(self)
     }
 
-    /// Whether anything is kept (a file, and a thread writing it).
-    pub fn is_on(&self) -> bool {
-        self.write.is_some()
+    fn parse(text: &str) -> Option<Self> {
+        parse(text)
     }
-
-    /// Keeps `session` unless it is what was kept last.
-    pub fn save(&mut self, session: Session) {
-        if self.last.as_ref() == Some(&session) {
-            return;
-        }
-        if let Some(write) = &self.write {
-            let _ = write.send(session.clone());
-        }
-        self.last = Some(session);
-    }
-}
-
-impl SessionSaver {
-    /// Closing: writes the last change now and waits (at most a second)
-    /// for it. Nothing is kept after this.
-    pub fn finish(&mut self) {
-        self.write = None;
-        if let Some(done) = self.done.take() {
-            let _ = done.recv_timeout(LAST_WRITE);
-        }
-    }
-}
-
-impl Drop for SessionSaver {
-    fn drop(&mut self) {
-        self.finish();
-    }
-}
-
-// On the "crowbar-tabs-read" thread, never the UI thread.
-#[allow(clippy::disallowed_methods)]
-fn read(file: &Path) -> Option<Session> {
-    parse(&std::fs::read_to_string(file).ok()?)
-}
-
-// On the "crowbar-tabs-write" thread, never the UI thread.
-#[allow(clippy::disallowed_methods)]
-fn write_file(file: &Path, session: &Session) -> std::io::Result<()> {
-    use std::io::Write;
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut temp = file.as_os_str().to_owned();
-    temp.push(".tmp");
-    let temp = PathBuf::from(temp);
-    {
-        let mut f = std::fs::File::create(&temp)?;
-        f.write_all(format(session).as_bytes())?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&temp, file)
 }
 
 fn column_name(column: Column) -> &'static str {
@@ -328,6 +207,7 @@ pub fn parse(text: &str) -> Option<Session> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn pane(folder: &str, grid: Option<f32>, column: Column, ascending: bool) -> PaneState {
         PaneState {

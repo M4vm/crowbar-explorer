@@ -141,6 +141,10 @@ After v1, in order:
      saved searches), Enter for every result; lines between rows instead of stripes;
      nav pane with stars, drive free space, Activity; preview with name and quiet
      lines; the copy queue folded to one line; Segoe UI Semibold for emphasis
+  3. Settings remembered: **done**. Theme, Material icons, Verify copies, nav and
+     preview panes in `settings.txt`, read on a thread while the window opens and
+     written on one when they change (the tabs' reader and writer, now shared in
+     `keep.rs`). Not read by `--scroll-bench`; flags set a run only
 
 ## UI
 

@@ -1,0 +1,235 @@
+//! The settings, remembered between runs.
+//!
+//! Kept in `%LOCALAPPDATA%\Crowbar Explorer\settings.txt`, read and written
+//! on threads by `keep` ([`SettingsLoad`], [`SettingsSaver`]). Plain text,
+//! one setting a line:
+//!
+//! ```text
+//! crowbar-settings 1
+//! theme<tab>system
+//! material-icons<tab>on
+//! verify-copies<tab>off
+//! nav-pane<tab>on
+//! preview-pane<tab>on
+//! ```
+//!
+//! A setting missing or not understood keeps its default, so a file from an
+//! older or newer build still reads.
+
+use crate::keep::Kept;
+use std::path::PathBuf;
+
+const HEADER: &str = "crowbar-settings 1";
+
+/// Light, dark, or as Windows is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Theme {
+    pub fn of(preference: egui::ThemePreference) -> Theme {
+        match preference {
+            egui::ThemePreference::System => Theme::System,
+            egui::ThemePreference::Light => Theme::Light,
+            egui::ThemePreference::Dark => Theme::Dark,
+        }
+    }
+
+    pub fn preference(self) -> egui::ThemePreference {
+        match self {
+            Theme::System => egui::ThemePreference::System,
+            Theme::Light => egui::ThemePreference::Light,
+            Theme::Dark => egui::ThemePreference::Dark,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Theme::System => "system",
+            Theme::Light => "light",
+            Theme::Dark => "dark",
+        }
+    }
+
+    fn named(name: &str) -> Option<Theme> {
+        Some(match name {
+            "system" => Theme::System,
+            "light" => Theme::Light,
+            "dark" => Theme::Dark,
+            _ => return None,
+        })
+    }
+}
+
+/// Every setting kept.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings {
+    pub theme: Theme,
+    /// Material Icon Theme's icons, or Windows' own.
+    pub material_icons: bool,
+    /// Each copy is read back and compared.
+    pub verify_copies: bool,
+    pub nav_pane: bool,
+    pub preview_pane: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            theme: Theme::System,
+            material_icons: true,
+            verify_copies: false,
+            nav_pane: true,
+            preview_pane: true,
+        }
+    }
+}
+
+/// Where the settings are kept; none without %LOCALAPPDATA%.
+pub fn default_file() -> Option<PathBuf> {
+    crate::keep::file_of(<Settings as Kept>::NAME)
+}
+
+/// The settings file being read.
+pub type SettingsLoad = crate::keep::Load<Settings>;
+/// Writes the settings as they change, on a thread.
+pub type SettingsSaver = crate::keep::Saver<Settings>;
+
+fn on_off(on: bool) -> &'static str {
+    if on {
+        "on"
+    } else {
+        "off"
+    }
+}
+
+fn flag(value: &str) -> Option<bool> {
+    match value {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+
+impl Kept for Settings {
+    const NAME: &'static str = "settings";
+
+    fn format(&self) -> String {
+        format!(
+            "{HEADER}\n\
+             theme\t{}\n\
+             material-icons\t{}\n\
+             verify-copies\t{}\n\
+             nav-pane\t{}\n\
+             preview-pane\t{}\n",
+            self.theme.name(),
+            on_off(self.material_icons),
+            on_off(self.verify_copies),
+            on_off(self.nav_pane),
+            on_off(self.preview_pane),
+        )
+    }
+
+    /// None unless it is our file; inside it, what is not understood keeps
+    /// its default.
+    fn parse(text: &str) -> Option<Self> {
+        let mut lines = text.lines();
+        if lines.next()?.trim_end() != HEADER {
+            return None;
+        }
+        let mut s = Settings::default();
+        for line in lines {
+            let Some((key, value)) = line.trim_end().split_once('\t') else {
+                continue;
+            };
+            match key {
+                "theme" => {
+                    if let Some(t) = Theme::named(value) {
+                        s.theme = t;
+                    }
+                }
+                "material-icons" => s.material_icons = flag(value).unwrap_or(s.material_icons),
+                "verify-copies" => s.verify_copies = flag(value).unwrap_or(s.verify_copies),
+                "nav-pane" => s.nav_pane = flag(value).unwrap_or(s.nav_pane),
+                "preview-pane" => s.preview_pane = flag(value).unwrap_or(s.preview_pane),
+                _ => {}
+            }
+        }
+        Some(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn changed() -> Settings {
+        Settings {
+            theme: Theme::Light,
+            material_icons: false,
+            verify_copies: true,
+            nav_pane: false,
+            preview_pane: false,
+        }
+    }
+
+    #[test]
+    fn settings_come_back_as_they_were_kept() {
+        for s in [Settings::default(), changed()] {
+            let text = s.format();
+            assert!(text.starts_with("crowbar-settings 1\n"));
+            assert_eq!(Settings::parse(&text), Some(s));
+        }
+    }
+
+    #[test]
+    fn what_is_missing_or_odd_keeps_its_default() {
+        assert_eq!(Settings::parse(""), None);
+        assert_eq!(Settings::parse("crowbar-tabs 1\ntheme\tdark\n"), None);
+        let s = Settings::parse(
+            "crowbar-settings 1\n\
+             theme\tpurple\n\
+             material-icons\tmaybe\n\
+             verify-copies\ton\n\
+             colour\tred\n\
+             nonsense\n",
+        )
+        .expect("our file");
+        assert_eq!(
+            s,
+            Settings {
+                verify_copies: true,
+                ..Settings::default()
+            }
+        );
+        // Windows line ends.
+        let s = Settings::parse("crowbar-settings 1\r\ntheme\tdark\r\n").expect("our file");
+        assert_eq!(s.theme, Theme::Dark);
+    }
+
+    #[test]
+    fn themes_map_both_ways() {
+        for t in [Theme::System, Theme::Light, Theme::Dark] {
+            assert_eq!(Theme::of(t.preference()), t);
+        }
+    }
+
+    #[test]
+    fn the_saver_writes_and_the_loader_reads() {
+        let dir = std::env::temp_dir().join(format!("crowbar-settings-{}", std::process::id()));
+        let file = dir.join("settings.txt");
+        let mut saver = SettingsSaver::start(Some(file.clone()));
+        saver.save(Settings::default());
+        saver.save(changed());
+        drop(saver); // waits for the last write
+        let loaded = SettingsLoad::spawn(file).take(Duration::from_secs(5));
+        assert_eq!(loaded, Some(changed()));
+        #[allow(clippy::disallowed_methods)] // test clean-up
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

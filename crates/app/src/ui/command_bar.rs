@@ -179,11 +179,13 @@ pub fn show(ui: &mut Ui, state: &State) -> Option<Ask> {
         ui.add_space(4.0);
         let menu = |name: &str| format!("{name}  \u{25BE}");
         ui.menu_button(menu("Home"), |ui| {
+            roomy(ui);
             if let Some(a) = home_menu(ui, state) {
                 ask = Some(a);
             }
         });
         ui.menu_button(menu("Share"), |ui| {
+            roomy(ui);
             let items = [
                 (Ask::Share, "Share", "Windows' share window"),
                 (Ask::CopyPath, "Copy path", "Ctrl+Shift+C"),
@@ -195,6 +197,7 @@ pub fn show(ui: &mut Ui, state: &State) -> Option<Ask> {
             }
         });
         ui.menu_button(menu("View"), |ui| {
+            roomy(ui);
             if let Some(a) = view_menu(ui, state) {
                 ask = Some(a);
             }
@@ -277,6 +280,19 @@ fn keyed_label(ui: &Ui, glyph: char, label: &str, keys: &str) -> egui::WidgetTex
     job.into()
 }
 
+/// A menu's rows: tall enough to aim at, with a gap between them.
+fn roomy(ui: &mut Ui) {
+    let spacing = ui.spacing_mut();
+    spacing.button_padding = egui::vec2(12.0, 8.0);
+    spacing.item_spacing.y = 3.0;
+    ui.set_min_width(240.0);
+}
+
+/// A line between groups of a menu, with room on both sides.
+fn group_line(ui: &mut Ui) {
+    ui.add(egui::Separator::default().spacing(14.0));
+}
+
 /// One command in a menu, its keys on the right; true when picked.
 fn menu_item(ui: &mut Ui, state: &State, what: Ask, name: &str, keys: &str) -> bool {
     let on = enabled(&what, state);
@@ -297,19 +313,19 @@ fn home_menu(ui: &mut Ui, state: &State) -> Option<Ask> {
         }
     };
     item(ui, Ask::NewFolder, "New folder", "Ctrl+Shift+N");
-    ui.separator();
+    group_line(ui);
     item(ui, Ask::Cut, "Cut", "Ctrl+X");
     item(ui, Ask::Copy, "Copy", "Ctrl+C");
     item(ui, Ask::Paste, "Paste", "Ctrl+V");
     item(ui, Ask::Rename, "Rename", "F2");
     item(ui, Ask::BatchRename, "Rename by rules", "");
     item(ui, Ask::Delete, "Delete", "Del");
-    ui.separator();
+    group_line(ui);
     item(ui, Ask::Properties, "Properties", "Alt+Enter");
     item(ui, Ask::SelectAll, "Select all", "Ctrl+A");
     item(ui, Ask::WhoUses, "Who's using it", "");
     if state.split {
-        ui.separator();
+        group_line(ui);
         item(
             ui,
             Ask::ToOtherPane { moving: false },
@@ -324,11 +340,11 @@ fn home_menu(ui: &mut Ui, state: &State) -> Option<Ask> {
         );
     }
     if state.in_archive || state.archive_selected {
-        ui.separator();
+        group_line(ui);
         item(ui, Ask::ExtractAll, "Extract all", "");
     }
     if state.searching {
-        ui.separator();
+        group_line(ui);
         item(ui, Ask::SaveSearch, "Save search", "Ctrl+S");
     }
     ask
@@ -355,7 +371,7 @@ fn view_menu(ui: &mut Ui, state: &State) -> Option<Ask> {
             ui.close();
         }
     }
-    ui.separator();
+    group_line(ui);
     let panes = [
         (state.nav_pane, "Navigation pane", Ask::NavPane, ""),
         (

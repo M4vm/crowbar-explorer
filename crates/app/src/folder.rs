@@ -13,6 +13,11 @@
 //! column is clicked. Their `path()` is empty, so `path().join(name)` is still
 //! each item's full path, and the shell treats the empty path as the desktop.
 //!
+//! A network folder that stops answering is given up on
+//! ([`NETWORK_PATIENCE`] with no batch): the model fails with a message, and
+//! the listing thread is left to exit once its stuck call returns. Any folder
+//! that keeps the UI waiting says so after [`SAY_WAITING_AFTER`].
+//!
 //! Folder sizes come from the index ([`FolderModel::set_folder_sizes`]): each
 //! folder entry's `size` becomes its total, so sorting by Size needs nothing
 //! new. Until then (and without an index) folders have no size.
@@ -30,6 +35,12 @@ use std::time::{Duration, Instant};
 
 /// How often the list is re-sorted while entries are still arriving.
 pub const RESORT_EVERY: Duration = Duration::from_millis(100);
+
+/// A network folder that sends nothing for this long is given up on.
+pub const NETWORK_PATIENCE: Duration = Duration::from_secs(15);
+
+/// After this long with no rows, the list says what it is waiting for.
+pub const SAY_WAITING_AFTER: Duration = Duration::from_secs(2);
 
 /// New search results replace the shown ones when the search ends, or after
 /// this long if they have rows by then.
@@ -56,6 +67,10 @@ pub struct FolderModel {
     listing: Option<Listing>,
     /// When the model was made; a fallback when the listing has no stamp.
     started: Instant,
+    /// How long the listing may go without sending anything (network
+    /// folders), and when it last sent something.
+    patience: Option<Duration>,
+    last_heard: Instant,
     /// Measured by the listing thread (see `Listing::first_batch_after`), so
     /// the window opening at startup is not counted.
     first_rows_after: Option<Duration>,
@@ -114,7 +129,20 @@ impl FolderModel {
         lister: Arc<dyn Lister>,
         notify: impl Fn() + Send + 'static,
     ) -> Self {
+        let patience = is_network(&path).then_some(NETWORK_PATIENCE);
+        Self::open_patient(path, key, lister, notify, patience)
+    }
+
+    /// As [`open`](Self::open), giving up after `patience` with nothing sent.
+    fn open_patient(
+        path: PathBuf,
+        key: SortKey,
+        lister: Arc<dyn Lister>,
+        notify: impl Fn() + Send + 'static,
+        patience: Option<Duration>,
+    ) -> Self {
         let mut model = Self::empty(path.clone(), key);
+        model.patience = patience;
         match list_in_background(lister, path, notify) {
             Ok(listing) => model.listing = Some(listing),
             Err(e) => model.state = LoadState::Failed(format!("cannot start listing: {e}")),
@@ -133,6 +161,8 @@ impl FolderModel {
             state: LoadState::Loading,
             listing: None,
             started: Instant::now(),
+            patience: None,
+            last_heard: Instant::now(),
             first_rows_after: None,
             done_after: None,
             listed_at: None,
@@ -197,9 +227,69 @@ impl FolderModel {
             return;
         };
         let events: Vec<ListEvent> = listing.events().try_iter().collect();
+        let now = Instant::now();
+        if !events.is_empty() {
+            self.last_heard = now;
+        }
         for event in events {
             self.apply(event);
         }
+        self.give_up_if_silent(now);
+    }
+
+    /// A network folder silent for its whole patience: failed, and its
+    /// listing dropped (the thread stops once its call returns).
+    fn give_up_if_silent(&mut self, now: Instant) {
+        let Some(patience) = self.patience else {
+            return;
+        };
+        if self.state != LoadState::Loading || self.listing.is_none() {
+            return;
+        }
+        if now.duration_since(self.last_heard) >= patience {
+            self.listing = None;
+            self.state = LoadState::Failed(format!(
+                "{} did not answer in {} s",
+                root_name(&self.path),
+                patience.as_secs()
+            ));
+        }
+    }
+
+    /// While a listing keeps the UI waiting: how long it has gone with no
+    /// rows, once that is [`SAY_WAITING_AFTER`] or more.
+    pub fn waiting_for(&self, now: Instant) -> Option<Duration> {
+        if self.state != LoadState::Loading || self.len > 0 || self.search.is_some() {
+            return None;
+        }
+        let waited = now.duration_since(self.started);
+        (waited >= SAY_WAITING_AFTER).then_some(waited)
+    }
+
+    /// When the UI should look again although nothing arrives: to count the
+    /// seconds waited and to give up on time. None when nothing waits.
+    pub fn wake_in(&self, now: Instant) -> Option<Duration> {
+        if self.state != LoadState::Loading || self.listing.is_none() {
+            return None;
+        }
+        let tick = Duration::from_secs(1);
+        let say = SAY_WAITING_AFTER.saturating_sub(now.duration_since(self.started));
+        let give_up = self
+            .patience
+            .map(|p| p.saturating_sub(now.duration_since(self.last_heard)));
+        let mut wake = if self.len == 0 { tick } else { Duration::MAX };
+        if !say.is_zero() {
+            wake = wake.min(say);
+        }
+        if let Some(g) = give_up {
+            wake = wake.min(g);
+        }
+        (wake != Duration::MAX).then_some(wake)
+    }
+
+    /// The drive or share of the folder, for messages.
+    pub fn root_name(&self) -> String {
+        root_name(&self.path)
     }
 
     fn apply(&mut self, event: ListEvent) {
@@ -483,6 +573,26 @@ impl Rows for FolderModel {
     }
 }
 
+/// Whether `path` is on a network share or a drive letter mapped to one.
+/// A share path is known from its text; a letter asks Windows about the
+/// mapping (`GetDriveTypeW`), which does not reach the server.
+fn is_network(path: &Path) -> bool {
+    crowbar_thumbs::is_remote_root(&crowbar_thumbs::root_of(path))
+}
+
+/// The drive or share `path` is on, for display.
+fn root_name(path: &Path) -> String {
+    let root = crowbar_thumbs::root_of(path);
+    let shown = root.display().to_string();
+    let shown = shown
+        .strip_prefix(r"\\?\UNC\")
+        .map_or(shown.clone(), |s| format!(r"\\{s}"));
+    let shown = shown
+        .strip_prefix(r"\\?\")
+        .map_or(shown.clone(), str::to_owned);
+    shown.trim_end_matches('\\').to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,6 +635,87 @@ mod tests {
             is_dir: true,
             ..entry(name)
         }
+    }
+
+    /// A listing stuck in a call that does not return, as on a share that
+    /// stopped answering; `go` lets it end.
+    struct Stuck {
+        go: crossbeam_channel::Receiver<()>,
+    }
+
+    impl Lister for Stuck {
+        fn name(&self) -> &str {
+            "stuck"
+        }
+
+        fn list(
+            &self,
+            _dir: &Path,
+            _sink: &mut crowbar_fs_engine::Sink<'_>,
+        ) -> std::io::Result<()> {
+            let _ = self.go.recv();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_silent_network_folder_is_given_up_on() {
+        let (go, wait) = crossbeam_channel::bounded(1);
+        let mut m = FolderModel::open_patient(
+            PathBuf::from(r"\\server\share\docs"),
+            SortKey::default(),
+            Arc::new(Stuck { go: wait }),
+            || {},
+            Some(Duration::from_millis(50)),
+        );
+        let now = Instant::now();
+        m.poll();
+        assert_eq!(m.state(), &LoadState::Loading);
+        assert!(m
+            .wake_in(now)
+            .is_some_and(|d| d <= Duration::from_millis(50)));
+        std::thread::sleep(Duration::from_millis(80));
+        m.poll();
+        let LoadState::Failed(why) = m.state() else {
+            panic!("still {:?}", m.state());
+        };
+        assert!(why.contains("did not answer in"), "{why}");
+        #[cfg(windows)]
+        assert!(why.starts_with(r"\\server\share did not"), "{why}");
+        assert_eq!(m.wake_in(Instant::now()), None, "nothing left to wait for");
+        let _ = go.send(()); // the stuck thread ends
+    }
+
+    #[test]
+    fn a_slow_folder_says_it_is_waiting() {
+        let mut m = model();
+        let start = m.started;
+        assert_eq!(m.waiting_for(start + Duration::from_secs(1)), None);
+        assert_eq!(
+            m.waiting_for(start + Duration::from_secs(3)),
+            Some(Duration::from_secs(3))
+        );
+        m.apply(ListEvent::Batch(vec![entry("a")]));
+        assert_eq!(
+            m.waiting_for(start + Duration::from_secs(3)),
+            None,
+            "rows came"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn roots_are_named_plainly() {
+        assert_eq!(
+            root_name(Path::new(r"\\server\share\a\b")),
+            r"\\server\share"
+        );
+        assert_eq!(
+            root_name(Path::new(r"\\?\UNC\server\share\a")),
+            r"\\server\share"
+        );
+        assert_eq!(root_name(Path::new(r"C:\Windows")), "C:");
+        assert_eq!(root_name(Path::new(r"\\?\D:\x")), "D:");
     }
 
     #[test]

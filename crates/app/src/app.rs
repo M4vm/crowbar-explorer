@@ -152,6 +152,9 @@ pub struct CrowbarApp {
     session: crate::session::SessionSaver,
     /// The settings, kept for the next run as they change.
     settings: crate::settings::SettingsSaver,
+    /// The nav and preview panes' widths, as last drawn.
+    nav_width: f32,
+    preview_width: f32,
     /// The command bar's open tab.
 
     /// Files changed lately, for the nav pane.
@@ -189,6 +192,9 @@ impl CrowbarApp {
             verify_copies: self.copy_queue.as_ref().is_some_and(|q| q.verify()),
             nav_pane: self.nav_pane,
             preview_pane: self.preview,
+            nav_width: self.nav_width,
+            preview_width: self.preview_width,
+            window: crate::shell::placement::get(self.hwnd),
         }
     }
 
@@ -201,6 +207,15 @@ impl CrowbarApp {
         }
         self.nav_pane = s.nav_pane;
         self.preview = s.preview_pane;
+        self.nav_width = s.nav_width;
+        self.preview_width = s.preview_width;
+        // The window is still hidden: placed now, it opens where it was.
+        if let Some(window) = &s.window {
+            crate::shell::placement::set(self.hwnd, window);
+            if window.maximized {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
+        }
     }
 
     /// From now on the settings are kept for the next run, as they change.
@@ -321,6 +336,8 @@ impl CrowbarApp {
             }),
             session: crate::session::SessionSaver::start(None),
             settings: crate::settings::SettingsSaver::start(None),
+            nav_width: crate::settings::NAV_WIDTH,
+            preview_width: crate::settings::PREVIEW_WIDTH,
             menus_dark: None,
             places: crate::places::PlacesWatch::start({
                 let notify = cc.egui_ctx.clone();
@@ -549,7 +566,16 @@ impl CrowbarApp {
             (self.pane.watcher, self.pane.watch) = start_watch(ctx, self.pane.folder.path());
         }
         self.pane.gap_checked = true;
-        self.pane.refresh.now(Instant::now());
+        // A folder that could not be listed at all is listed again in
+        // place, so the wait shows (a refresh would list it out of sight).
+        let failed = matches!(self.pane.folder.state(), LoadState::Failed(_));
+        if failed && self.pane.folder.len() == 0 && self.pane.query.is_none() {
+            let path = self.pane.folder.path().to_path_buf();
+            self.pane.folder = open_folder(ctx, &self.lister, path, self.pane.folder.sort_key());
+            self.pane.pending = None;
+        } else {
+            self.pane.refresh.now(Instant::now());
+        }
         ctx.request_repaint();
     }
 
@@ -662,6 +688,13 @@ impl CrowbarApp {
         pane.folder.poll();
         if let Some(pending) = &mut pane.pending {
             pending.poll();
+        }
+        // A listing that sends nothing wakes nobody: look again to count
+        // the wait, and to give up on a silent network folder in time.
+        for model in std::iter::once(&pane.folder).chain(pane.pending.as_ref()) {
+            if let Some(due) = model.wake_in(now) {
+                ctx.request_repaint_after(due);
+            }
         }
         for slot in results.iter_mut() {
             let Some(id) = slot.as_ref().map(|r| r.folder_id) else {
@@ -1053,10 +1086,10 @@ impl eframe::App for CrowbarApp {
             let pane = egui::Frame::side_top_panel(ui.style())
                 .fill(crate::theme::content_fill(ui.visuals()))
                 .inner_margin(0.0);
-            egui::Panel::left("nav")
+            let shown_nav = egui::Panel::left("nav")
                 .frame(pane)
                 .resizable(true)
-                .default_size(240.0)
+                .default_size(self.nav_width)
                 .min_size(140.0)
                 .max_size(420.0)
                 .show(ui, |ui| {
@@ -1083,16 +1116,17 @@ impl eframe::App for CrowbarApp {
                         None => {}
                     }
                 });
+            self.nav_width = shown_nav.response.rect.width();
         }
         self.preview_want = None;
         if self.preview {
             let side = egui::Frame::side_top_panel(ui.style())
                 .fill(crate::theme::side_fill(ui.visuals()))
                 .inner_margin(egui::Margin::symmetric(16, 12));
-            egui::Panel::right("preview")
+            let shown_preview = egui::Panel::right("preview")
                 .frame(side)
                 .resizable(true)
-                .default_size(270.0)
+                .default_size(self.preview_width)
                 .min_size(200.0)
                 .max_size(800.0)
                 .show(ui, |ui| {
@@ -1103,6 +1137,7 @@ impl eframe::App for CrowbarApp {
                     self.preview_want =
                         ui::preview::show(ui, &self.pane.folder, &self.pane.selection, art);
                 });
+            self.preview_width = shown_preview.response.rect.width();
         }
         let content =
             egui::Frame::central_panel(ui.style()).fill(crate::theme::content_fill(ui.visuals()));
@@ -1382,8 +1417,26 @@ impl CrowbarApp {
         let area = ui.max_rect();
         // Nothing listed at all: say why in the list area, not just the status bar.
         if let (LoadState::Failed(err), 0) = (self.pane.folder.state(), self.pane.folder.len()) {
-            ui.centered_and_justified(|ui| {
+            let err = err.clone();
+            let mut again = false;
+            ui.vertical_centered(|ui| {
+                ui.add_space((area.height() * 0.4 - 30.0).max(0.0));
                 ui.colored_label(ui.visuals().error_fg_color, err);
+                ui.add_space(10.0);
+                let line = crate::theme::control_line(ui.visuals());
+                let button = egui::Button::new("Try again").stroke(egui::Stroke::new(1.0, line));
+                again = ui.add(button).on_hover_text("F5").clicked();
+            });
+            return again.then_some(NavCommand::Refresh);
+        }
+        // Nothing yet, for a while: say what it waits for.
+        if let Some(waited) = self.pane.folder.waiting_for(Instant::now()) {
+            let root = self.pane.folder.root_name();
+            ui.vertical_centered(|ui| {
+                ui.add_space((area.height() * 0.4 - 30.0).max(0.0));
+                ui.spinner();
+                ui.add_space(8.0);
+                ui.weak(format!("Waiting for {root} \u{B7} {} s", waited.as_secs()));
             });
             return None;
         }

@@ -11,5 +11,6 @@ pub mod context_menu;
 pub mod dark;
 pub mod dragdrop;
 pub mod elevate;
+pub mod placement;
 #[cfg(windows)]
 mod win;

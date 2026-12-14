@@ -80,8 +80,9 @@ also when you change them. It works like Explorer:
 | More keys | Alt+Enter properties (of the selection, or the folder); Ctrl+Shift+C copies the selection's paths |
 | Icons | Material Icon Theme's icons: one per file type (about 1,400 extensions and 2,000 file names) and per folder name (`src`, `docs`, `node_modules`...); programs, shortcuts and types it does not know keep Windows' icon. A folder holding a project shows it: Rust (`Cargo.toml`), Node (`package.json`), Python, Go, Java, Unity, Godot, Git as their own folder icons; .NET, C++, Visual Studio and Roblox (Rojo) as a mark in the corner. Found from the index's names, nothing read from disk. View → Material icons turns them off |
 | Folder sizes | the Size column shows each folder's total and a bar, from the index (helper installed, or run as administrator); sort by Size to find what takes the space |
+| Network folders | listed on a thread like any other; after 2 s with nothing to show the list says what it waits for ("Waiting for \\\\server\\share · 5 s"), and a share that sends nothing for 15 s is given up on with a message and a Try again button (F5). The window never waits on the network |
 | F12 | frame times and the last right-click menu's build time |
-| Settings | remembered between runs, whatever folder the app opens on: the theme (palette → Theme), Material icons, Verify copies, and whether the navigation and preview panes are shown. Kept in `%LOCALAPPDATA%\Crowbar Explorer\settings.txt`; `--theme` and `--windows-icons` apply to that run only |
+| Settings | remembered between runs, whatever folder the app opens on: the theme (palette → Theme), Material icons, Verify copies, whether the navigation and preview panes are shown and how wide they are, and where the window was (size, place, maximized; a window left on a monitor that is gone comes back on screen). Kept in `%LOCALAPPDATA%\Crowbar Explorer\settings.txt`; `--theme` and `--windows-icons` apply to that run only |
 
 ## Search and the index helper
 

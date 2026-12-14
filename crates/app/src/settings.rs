@@ -11,12 +11,19 @@
 //! verify-copies<tab>off
 //! nav-pane<tab>on
 //! preview-pane<tab>on
+//! nav-width<tab>240
+//! preview-width<tab>270
+//! window<tab>120<tab>80<tab>1220<tab>800<tab>normal
 //! ```
+//!
+//! The window line is Windows' placement (`shell::placement`): the restored
+//! rectangle in physical pixels, then `normal` or `maximized`.
 //!
 //! A setting missing or not understood keeps its default, so a file from an
 //! older or newer build still reads.
 
 use crate::keep::Kept;
+use crate::shell::placement::Placement;
 use std::path::PathBuf;
 
 const HEADER: &str = "crowbar-settings 1";
@@ -75,7 +82,15 @@ pub struct Settings {
     pub verify_copies: bool,
     pub nav_pane: bool,
     pub preview_pane: bool,
+    /// The panes' widths, in points.
+    pub nav_width: f32,
+    pub preview_width: f32,
+    /// Where the window was; none: Windows' default place.
+    pub window: Option<Placement>,
 }
+
+pub const NAV_WIDTH: f32 = 240.0;
+pub const PREVIEW_WIDTH: f32 = 270.0;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -85,6 +100,9 @@ impl Default for Settings {
             verify_copies: false,
             nav_pane: true,
             preview_pane: true,
+            nav_width: NAV_WIDTH,
+            preview_width: PREVIEW_WIDTH,
+            window: None,
         }
     }
 }
@@ -107,6 +125,31 @@ fn on_off(on: bool) -> &'static str {
     }
 }
 
+/// A width from the file: a finite number of points in a sane range.
+fn width(value: &str) -> Option<f32> {
+    let w = value.parse::<f32>().ok()?;
+    (w.is_finite() && (100.0..=2000.0).contains(&w)).then_some(w)
+}
+
+fn window_of(value: &str) -> Option<Placement> {
+    let mut f = value.split('\t');
+    let mut n = || f.next()?.parse::<i32>().ok();
+    let (left, top, right, bottom) = (n()?, n()?, n()?, n()?);
+    let maximized = match f.next()? {
+        "maximized" => true,
+        "normal" => false,
+        _ => return None,
+    };
+    let p = Placement {
+        left,
+        top,
+        right,
+        bottom,
+        maximized,
+    };
+    p.is_sane().then_some(p)
+}
+
 fn flag(value: &str) -> Option<bool> {
     match value {
         "on" => Some(true),
@@ -119,19 +162,34 @@ impl Kept for Settings {
     const NAME: &'static str = "settings";
 
     fn format(&self) -> String {
-        format!(
+        let mut text = format!(
             "{HEADER}\n\
              theme\t{}\n\
              material-icons\t{}\n\
              verify-copies\t{}\n\
              nav-pane\t{}\n\
-             preview-pane\t{}\n",
+             preview-pane\t{}\n\
+             nav-width\t{}\n\
+             preview-width\t{}\n",
             self.theme.name(),
             on_off(self.material_icons),
             on_off(self.verify_copies),
             on_off(self.nav_pane),
             on_off(self.preview_pane),
-        )
+            self.nav_width.round(),
+            self.preview_width.round(),
+        );
+        if let Some(w) = &self.window {
+            text.push_str(&format!(
+                "window\t{}\t{}\t{}\t{}\t{}\n",
+                w.left,
+                w.top,
+                w.right,
+                w.bottom,
+                if w.maximized { "maximized" } else { "normal" }
+            ));
+        }
+        text
     }
 
     /// None unless it is our file; inside it, what is not understood keeps
@@ -156,6 +214,9 @@ impl Kept for Settings {
                 "verify-copies" => s.verify_copies = flag(value).unwrap_or(s.verify_copies),
                 "nav-pane" => s.nav_pane = flag(value).unwrap_or(s.nav_pane),
                 "preview-pane" => s.preview_pane = flag(value).unwrap_or(s.preview_pane),
+                "nav-width" => s.nav_width = width(value).unwrap_or(s.nav_width),
+                "preview-width" => s.preview_width = width(value).unwrap_or(s.preview_width),
+                "window" => s.window = window_of(value).or(s.window),
                 _ => {}
             }
         }
@@ -175,6 +236,15 @@ mod tests {
             verify_copies: true,
             nav_pane: false,
             preview_pane: false,
+            nav_width: 300.0,
+            preview_width: 410.0,
+            window: Some(Placement {
+                left: -1800,
+                top: 40,
+                right: -200,
+                bottom: 1000,
+                maximized: true,
+            }),
         }
     }
 
@@ -196,6 +266,9 @@ mod tests {
              theme\tpurple\n\
              material-icons\tmaybe\n\
              verify-copies\ton\n\
+             nav-width\t5\n\
+             preview-width\tNaN\n\
+             window\t0\t0\t10\t10\tnormal\n\
              colour\tred\n\
              nonsense\n",
         )

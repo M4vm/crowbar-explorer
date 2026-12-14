@@ -45,7 +45,7 @@ mod imp {
     const USAGE: &str =
         "usage: crowbar-helper install [--user SID] | uninstall | run [--user SID] \
                          [--index-dir DIR | --memory] [--drives C:,E:] | status | search TEXT... \
-                         [--in FOLDER] [--limit N]";
+                         [--in FOLDER] [--limit N] | recent [--limit N]";
 
     pub fn main() -> Result<()> {
         let args: Vec<String> = std::env::args().skip(1).collect();
@@ -59,6 +59,7 @@ mod imp {
             "service" => crate::service::dispatch(),
             "status" => status(),
             "search" => search(rest),
+            "recent" => recent(rest),
             _ => bail!(USAGE),
         }
     }
@@ -135,6 +136,31 @@ mod imp {
                 v.detail
             );
         }
+        Ok(())
+    }
+
+    /// Lists the files changed lately, newest first, and how long that took.
+    fn recent(args: &[String]) -> Result<()> {
+        let limit: u32 = value(args, "--limit")?.map_or(Ok(20), str::parse)?;
+        let client = connect()?;
+        let t = Instant::now();
+        client.send(&Request::Recent { id: 1, limit })?;
+        let items = loop {
+            match client.recv()? {
+                Response::Recent { items, .. } => break items,
+                Response::Error { message, .. } => bail!(message),
+                _ => {}
+            }
+        };
+        let took = t.elapsed();
+        for item in &items {
+            println!("{}", String::from_utf8_lossy(&item.path));
+        }
+        println!(
+            "{} changes in {:.2} ms",
+            items.len(),
+            took.as_secs_f64() * 1000.0
+        );
         Ok(())
     }
 

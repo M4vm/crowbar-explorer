@@ -398,7 +398,7 @@ screenshots/s, and the grid scrolls with p99 frames of 3–7 ms.** Summary
 | From the disk cache | 7,900–9,200/s (0.11–0.13 ms each) | 5c |
 | First screen ready, cached | System32 grid 53–70 ms, photos 56–83 ms, screenshots 106–136 ms | 5e, 5g |
 | First screen ready, empty cache | screenshots 183 ms, photos 675 ms (files in Windows' file cache) | 5e |
-| Photos read cold from a hard disk | 24 s; 3.0 s with one reader per spinning disk (branch `claude/elated-heyrovsky-2e1a86`, not merged yet) | 5e |
+| Photos read cold from a hard disk | 25.6 s → 3.0 s: one reader per spinning disk, reading whole files | 5e |
 | Grid scroll, frame p99 | System32 2.7–3.5 ms, screenshots 3.0–3.4 ms with atlas pages (5.0–6.6 ms before; goal: under 7 ms) | 5e, 5g, 5i |
 | Details scroll with row thumbnails, frame p99 | System32 3.4–4.3 ms (1.8–2.7 ms with outline icons) | 5f |
 | Video memory for thumbnails | 2.5 MB for 444 screenshot tiles at 96 px (BC7), 4.4 MB of atlas slots for 462; budget 256 MB | 5g, 5i |

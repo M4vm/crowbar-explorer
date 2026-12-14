@@ -166,6 +166,11 @@ pub struct CrowbarApp {
     places: crate::places::PlacesWatch,
     /// The command bar's open tab.
     tab: ui::command_bar::Tab,
+    /// Files changed lately, for the nav pane.
+    recent: crate::recent::RecentWatch,
+    /// A file to select once its folder (just opened) lists it, and when to
+    /// stop waiting.
+    select_after: Option<(PathBuf, std::ffi::OsString, Instant)>,
     nav_pane: bool,
 }
 
@@ -280,6 +285,8 @@ impl CrowbarApp {
             bench_waits_for_sizes: wait_sizes,
             accent,
             tab: ui::command_bar::Tab::default(),
+            recent: crate::recent::RecentWatch::default(),
+            select_after: None,
             nav_pane: true,
             places: crate::places::PlacesWatch::start({
                 let notify = cc.egui_ctx.clone();
@@ -774,6 +781,8 @@ impl eframe::App for CrowbarApp {
         }
         self.step_refresh(ctx, now);
         self.sizes.step(&mut self.folder, &self.searcher, ctx, now);
+        self.recent.step(&self.searcher, ctx, now);
+        self.select_waiting(now);
         self.bench_step(ctx, previous_frame);
     }
 
@@ -899,8 +908,20 @@ impl eframe::App for CrowbarApp {
                 .max_size(420.0)
                 .show(ui, |ui| {
                     let current = self.history.current();
-                    if let Some(path) = ui::nav_pane::show(ui, &places, current, &mut self.icons) {
-                        command = Some(NavCommand::Go(path));
+                    let recent = self.recent.items();
+                    match ui::nav_pane::show(ui, &places, recent, current, &mut self.icons) {
+                        Some(ui::nav_pane::Pick::Folder(path)) => {
+                            command = Some(NavCommand::Go(path));
+                        }
+                        Some(ui::nav_pane::Pick::File(path)) => {
+                            if let (Some(folder), Some(name)) = (path.parent(), path.file_name()) {
+                                let until = Instant::now() + std::time::Duration::from_secs(5);
+                                self.select_after =
+                                    Some((folder.to_path_buf(), name.to_owned(), until));
+                                command = Some(NavCommand::Go(folder.to_path_buf()));
+                            }
+                        }
+                        None => {}
                     }
                 });
         }

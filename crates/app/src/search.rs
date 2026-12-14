@@ -235,6 +235,28 @@ impl Searcher {
         answer
     }
 
+    /// Asks the index for files changed lately on every drive, newest first,
+    /// with their change time (100 ns since 1601), on a thread of its own.
+    pub fn recent_changes(
+        &self,
+        limit: u32,
+        notify: impl Fn() + Send + 'static,
+    ) -> Receiver<Result<Vec<(PathBuf, i64)>, String>> {
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        let inner = Arc::clone(&self.inner);
+        let source = self.source();
+        let spawned = std::thread::Builder::new()
+            .name("crowbar-recent".into())
+            .spawn(move || {
+                let _ = reply.send(recent_of(&inner, source, limit));
+                notify();
+            });
+        if spawned.is_err() {
+            return crossbeam_channel::never();
+        }
+        answer
+    }
+
     /// Starts a search. Dropping the returned run cancels it.
     pub fn search(
         &self,
@@ -494,6 +516,36 @@ fn sizes_of(inner: &Arc<Inner>, source: Source, path: &Path) -> Result<FolderSiz
             .map(|f| (os_string(&f.name), f.size))
             .collect(),
     })
+}
+
+/// Asks the source for recent changes (see [`Searcher::recent_changes`]).
+fn recent_of(
+    inner: &Arc<Inner>,
+    source: Source,
+    limit: u32,
+) -> Result<Vec<(PathBuf, i64)>, String> {
+    let items = match source {
+        #[cfg(windows)]
+        Source::Helper => {
+            let hub = inner
+                .hub
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+                .ok_or("the index helper is not connected")?;
+            hub::recent(&hub, limit)?
+        }
+        Source::InProcess => inner
+            .engine
+            .get()
+            .ok_or("the index is not started")?
+            .recent_changes(limit as usize),
+        _ => return Err("no index".into()),
+    };
+    Ok(items
+        .into_iter()
+        .map(|c| (PathBuf::from(os_string(&c.path)), c.time))
+        .collect())
 }
 
 /// The drive letter and file reference of a folder, for an index scope.
@@ -779,12 +831,14 @@ mod hub {
     const SIZES_TIMEOUT: Duration = Duration::from_secs(5);
 
     type SizesAnswer = Result<(u64, Vec<FolderSize>), String>;
+    type RecentAnswer = Result<Vec<crowbar_index::proto::RecentChange>, String>;
 
     pub struct Hub {
         client: Arc<Client>,
         requests: Sender<Request>,
         sinks: Mutex<HashMap<u32, Sender<Found>>>,
         sizes: Mutex<HashMap<u32, Sender<SizesAnswer>>>,
+        recent: Mutex<HashMap<u32, Sender<RecentAnswer>>>,
         next_id: AtomicU32,
     }
 
@@ -800,6 +854,21 @@ mod hub {
         fn sizes(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Sender<SizesAnswer>>> {
             self.sizes.lock().unwrap_or_else(PoisonError::into_inner)
         }
+
+        fn recent(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Sender<RecentAnswer>>> {
+            self.recent.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+
+    /// Asks the helper for recent changes and waits for the answer.
+    pub fn recent(hub: &Hub, limit: u32) -> RecentAnswer {
+        let id = hub.next_id.fetch_add(1, Ordering::Relaxed);
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        hub.recent().insert(id, reply);
+        let _ = hub.requests.send(Request::Recent { id, limit });
+        let result = answer.recv_timeout(SIZES_TIMEOUT);
+        hub.recent().remove(&id);
+        result.unwrap_or_else(|_| Err("the index helper did not answer".into()))
     }
 
     /// Asks the helper for a folder's sizes and waits for the answer.
@@ -829,6 +898,7 @@ mod hub {
             requests,
             sinks: Mutex::new(HashMap::new()),
             sizes: Mutex::new(HashMap::new()),
+            recent: Mutex::new(HashMap::new()),
             next_id: AtomicU32::new(1),
         });
         // Writer: requests in order, and a status request every few seconds.
@@ -889,6 +959,13 @@ mod hub {
                         let _ = sink.send(Found::Done(Err(message)));
                     } else if let Some(sink) = hub.sizes().remove(&id) {
                         let _ = sink.send(Err(message));
+                    } else if let Some(sink) = hub.recent().remove(&id) {
+                        let _ = sink.send(Err(message));
+                    }
+                }
+                Ok(Response::Recent { id, items }) => {
+                    if let Some(sink) = hub.recent().remove(&id) {
+                        let _ = sink.send(Ok(items));
                     }
                 }
                 Ok(Response::Sizes { id, total, folders }) => {
@@ -903,6 +980,9 @@ mod hub {
                         let _ = sink.send(Found::Done(Err(lost.clone())));
                     }
                     for (_, sink) in hub.sizes().drain() {
+                        let _ = sink.send(Err(lost.clone()));
+                    }
+                    for (_, sink) in hub.recent().drain() {
                         let _ = sink.send(Err(lost.clone()));
                     }
                     *inner.hub.lock().unwrap_or_else(PoisonError::into_inner) = None;

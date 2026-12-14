@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 
 /// Bumped when a message changes; the app offers to update the helper when
 /// the versions differ. 2: folder sizes.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 /// The largest request the helper reads.
 pub const MAX_REQUEST: usize = 64 * 1024;
 /// The largest response the app reads.
@@ -41,6 +41,12 @@ pub enum Request {
     Sizes {
         id: u32,
         folder: Scope,
+    },
+    /// Files changed lately on every drive, newest first (answered with
+    /// `Recent`).
+    Recent {
+        id: u32,
+        limit: u32,
     },
 }
 
@@ -76,6 +82,19 @@ pub enum Response {
         total: u64,
         folders: Vec<FolderSize>,
     },
+    /// Answers `Recent`.
+    Recent {
+        id: u32,
+        items: Vec<RecentChange>,
+    },
+}
+
+/// A file changed lately: its full path (WTF-8) and when (100 ns units
+/// since 1601, as a `FILETIME`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentChange {
+    pub path: Vec<u8>,
+    pub time: i64,
 }
 
 /// A folder's name (WTF-8, see [`crate::to_utf16`]) and the total size of
@@ -156,6 +175,11 @@ impl Request {
                 w.push(folder.drive);
                 put_u64(&mut w, folder.frn);
             }
+            Request::Recent { id, limit } => {
+                w.push(6);
+                put_u32(&mut w, *id);
+                put_u32(&mut w, *limit);
+            }
         }
         w
     }
@@ -179,6 +203,10 @@ impl Request {
             5 => Request::Sizes {
                 id: r.u32()?,
                 folder: r.scope()?,
+            },
+            6 => Request::Recent {
+                id: r.u32()?,
+                limit: r.u32()?,
             },
             t => return Err(bad(format!("request tag {t}"))),
         };
@@ -241,6 +269,15 @@ impl Response {
                 for f in folders {
                     put_bytes(&mut w, &f.name);
                     put_u64(&mut w, f.size);
+                }
+            }
+            Response::Recent { id, items } => {
+                w.push(6);
+                put_u32(&mut w, *id);
+                put_u32(&mut w, items.len() as u32);
+                for item in items {
+                    put_bytes(&mut w, &item.path);
+                    put_u64(&mut w, item.time as u64);
                 }
             }
         }
@@ -313,6 +350,19 @@ impl Response {
                     });
                 }
                 Response::Sizes { id, total, folders }
+            }
+            6 => {
+                let id = r.u32()?;
+                // Each change takes at least 12 bytes.
+                let n = r.count(12)?;
+                let mut items = Vec::with_capacity(n);
+                for _ in 0..n {
+                    items.push(RecentChange {
+                        path: r.bytes()?.to_vec(),
+                        time: r.u64()? as i64,
+                    });
+                }
+                Response::Recent { id, items }
             }
             t => return Err(bad(format!("response tag {t}"))),
         };
@@ -460,6 +510,7 @@ mod tests {
                     frn: 7 << 48 | 99,
                 },
             },
+            Request::Recent { id: 6, limit: 8 },
         ]
     }
 
@@ -514,6 +565,23 @@ mod tests {
                 id: 6,
                 total: 0,
                 folders: Vec::new(),
+            },
+            Response::Recent {
+                id: 7,
+                items: vec![
+                    RecentChange {
+                        path: br"C:\Users\a\report.pdf".to_vec(),
+                        time: 134_000_000_000_000_000,
+                    },
+                    RecentChange {
+                        path: "E:\\Ünï.txt".as_bytes().to_vec(),
+                        time: -1,
+                    },
+                ],
+            },
+            Response::Recent {
+                id: 8,
+                items: Vec::new(),
             },
         ]
     }

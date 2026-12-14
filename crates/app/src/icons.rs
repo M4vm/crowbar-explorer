@@ -159,6 +159,16 @@ impl Icons {
             .or_else(|| self.lookup(Kind::Folder, size))
     }
 
+    /// The type icon for a file called `name` (from its extension alone).
+    pub fn of_name(&mut self, name: &std::ffi::OsStr, size: Size) -> Option<TextureId> {
+        // Display only: the name decides the type, nothing more.
+        let ext = Path::new(name)
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        self.lookup(Kind::Extension(ext), size)
+    }
+
     fn lookup(&mut self, kind: Kind, size: Size) -> Option<TextureId> {
         let key = (kind, size);
         match self.known.get(&key) {

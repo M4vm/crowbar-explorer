@@ -33,6 +33,13 @@ const USN_REASON_FILE_DELETE: u32 = 0x200;
 const USN_REASON_RENAME_OLD_NAME: u32 = 0x1000;
 const USN_REASON_RENAME_NEW_NAME: u32 = 0x2000;
 const USN_REASON_HARD_LINK_CHANGE: u32 = 0x1_0000;
+const USN_REASON_FILE_CREATE: u32 = 0x100;
+const USN_REASON_CLOSE: u32 = 0x8000_0000;
+const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
+/// How many recently changed files each volume remembers.
+const RECENT_CAP: usize = 256;
 /// No path has more levels: NTFS paths stop at 32,767 UTF-16 units, at least
 /// 2 per level. Stops path building on a parent loop in damaged data.
 const MAX_DEPTH: usize = 16_384;
@@ -105,6 +112,9 @@ pub struct VolumeIndex {
     /// Files whose data changed since [`Self::take_resized`]: their new size
     /// has to be asked of the file system (journal records carry none).
     resized: Vec<u64>,
+    /// Files written, made or renamed lately, as (reference number, time),
+    /// newest last; at most [`RECENT_CAP`]. Not saved.
+    recent: std::collections::VecDeque<(u64, i64)>,
 }
 
 impl VolumeIndex {
@@ -121,6 +131,7 @@ impl VolumeIndex {
             settled: false,
             sized: false,
             resized: Vec::new(),
+            recent: std::collections::VecDeque::new(),
         }
     }
 
@@ -198,6 +209,53 @@ impl VolumeIndex {
     /// Applying a record twice, or one the index already reflects, changes
     /// nothing, so records from while the volume was being read are safe.
     pub fn apply(&mut self, r: &UsnRecord<'_>) -> io::Result<Change> {
+        let change = self.apply_record(r)?;
+        if noteworthy(r) {
+            self.note_recent(r.frn, r.time);
+        }
+        Ok(change)
+    }
+
+    fn note_recent(&mut self, frn: u64, time: i64) {
+        if let Some(at) = self.recent.iter().position(|&(f, _)| f == frn) {
+            self.recent.remove(at);
+        }
+        if self.recent.len() == RECENT_CAP {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((frn, time));
+    }
+
+    /// Files written, made or renamed lately, newest first, with the time
+    /// of the change (100 ns since 1601). Files deleted since are left out.
+    pub fn recent(&self) -> impl Iterator<Item = (Slot, i64)> + '_ {
+        self.recent
+            .iter()
+            .rev()
+            .filter_map(|&(frn, time)| Some((self.slot_of(frn)?, time)))
+    }
+
+    /// Whether a folder above `slot` is hidden or a system folder (AppData,
+    /// ProgramData, the Recycle Bin).
+    pub fn under_hidden(&self, slot: Slot) -> bool {
+        let mut at = self.parent(slot);
+        for _ in 0..MAX_DEPTH {
+            let Some(s) = at else {
+                return false;
+            };
+            if s == self.root_slot {
+                return false;
+            }
+            let attrs = self.attributes(s).unwrap_or(0);
+            if attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0 {
+                return true;
+            }
+            at = self.parent(s);
+        }
+        false
+    }
+
+    fn apply_record(&mut self, r: &UsnRecord<'_>) -> io::Result<Change> {
         let record = r.frn & RECORD_MASK;
         if record < FIRST_USER_RECORD {
             return Ok(Change::None);
@@ -728,6 +786,21 @@ const MAX_NAME_BYTES: usize = 255 * 3;
 /// Makes room for `more` items. While building, Vec's own doubling (fast);
 /// once settled, steps of 1/32: a followed index would otherwise double its
 /// memory on the first new file (C: went from 134 to 248 MB).
+/// A change people would want to see in "Recent changes": a file (not a
+/// folder, not hidden, system or temporary) written, made or renamed, on
+/// the record that closes it (one per change, not one per write).
+fn noteworthy(r: &UsnRecord<'_>) -> bool {
+    let wanted = USN_REASON_DATA | USN_REASON_FILE_CREATE | USN_REASON_RENAME_NEW_NAME;
+    let skipped = FILE_ATTRIBUTE_DIRECTORY
+        | FILE_ATTRIBUTE_HIDDEN
+        | FILE_ATTRIBUTE_SYSTEM
+        | FILE_ATTRIBUTE_TEMPORARY;
+    r.reason & USN_REASON_CLOSE != 0
+        && r.reason & USN_REASON_FILE_DELETE == 0
+        && r.reason & wanted != 0
+        && r.attributes & skipped == 0
+}
+
 fn make_room<T>(v: &mut Vec<T>, more: usize, settled: bool) {
     if v.capacity() - v.len() >= more {
         return;
@@ -947,6 +1020,99 @@ mod tests {
                 .collect::<Vec<_>>(),
             [40, 41, 42]
         );
+    }
+
+    /// Applies a version 2 record whose time is `time`.
+    fn apply_at(
+        ix: &mut VolumeIndex,
+        time: i64,
+        frn: u64,
+        parent: u64,
+        reason: u32,
+        attrs: u32,
+        name: &str,
+    ) {
+        let buf = crate::record::build::v2(frn, parent, time, reason, attrs, name);
+        let record = crate::record::Records::new(&buf).next().unwrap().unwrap();
+        ix.apply(&record).unwrap();
+    }
+
+    #[test]
+    fn recent_changes_are_closed_files_newest_first() {
+        const EXTEND: u32 = 0x2;
+        const DELETE: u32 = 0x200;
+        let mut ix = tree();
+        let (docs, a, new) = (frn(30, 1), frn(40, 1), frn(50, 1));
+        let names = |ix: &VolumeIndex| -> Vec<(String, i64)> {
+            ix.recent()
+                .map(|(s, t)| (String::from_utf8_lossy(ix.name(s).unwrap()).into_owned(), t))
+                .collect()
+        };
+        apply_at(&mut ix, 10, new, docs, CREATE | CLOSE, 0, "new.txt");
+        // Writes without the closing record, folders, hidden and temporary
+        // files are not shown.
+        apply_at(&mut ix, 11, a, docs, EXTEND, 0, "a.txt");
+        apply_at(&mut ix, 11, frn(60, 1), docs, CREATE | CLOSE, DIR, "Folder");
+        apply_at(
+            &mut ix,
+            11,
+            frn(61, 1),
+            docs,
+            CREATE | CLOSE,
+            FILE_ATTRIBUTE_HIDDEN,
+            "h",
+        );
+        apply_at(
+            &mut ix,
+            11,
+            frn(62, 1),
+            docs,
+            CREATE | CLOSE,
+            FILE_ATTRIBUTE_TEMPORARY,
+            "t",
+        );
+        apply_at(&mut ix, 12, a, docs, EXTEND | CLOSE, 0, "a.txt");
+        assert_eq!(names(&ix), [("a.txt".into(), 12), ("new.txt".into(), 10)]);
+        // Changed again: moves to the front, once.
+        apply_at(&mut ix, 13, new, docs, EXTEND | CLOSE, 0, "new.txt");
+        assert_eq!(names(&ix), [("new.txt".into(), 13), ("a.txt".into(), 12)]);
+        // Deleted files are left out.
+        apply_at(&mut ix, 14, a, docs, DELETE | CLOSE, 0, "a.txt");
+        assert_eq!(names(&ix), [("new.txt".into(), 13)]);
+        // At most RECENT_CAP are kept.
+        for i in 0..RECENT_CAP as u64 + 10 {
+            apply_at(
+                &mut ix,
+                100 + i as i64,
+                frn(1000 + i, 1),
+                docs,
+                CREATE | CLOSE,
+                0,
+                "f",
+            );
+        }
+        assert_eq!(ix.recent().count(), RECENT_CAP);
+        assert_eq!(ix.recent().next().unwrap().1, 100 + RECENT_CAP as i64 + 9);
+    }
+
+    #[test]
+    fn files_under_hidden_folders_are_found() {
+        let mut b = Builder::new(r"C:\");
+        add(&mut b, frn(5, 5), frn(5, 5), DIR, ".");
+        add(&mut b, frn(20, 1), frn(5, 5), DIR, "Users");
+        add(
+            &mut b,
+            frn(30, 1),
+            frn(20, 1),
+            DIR | FILE_ATTRIBUTE_HIDDEN,
+            "AppData",
+        );
+        add(&mut b, frn(31, 1), frn(30, 1), DIR, "Local");
+        add(&mut b, frn(40, 1), frn(31, 1), 0, "cache.db");
+        add(&mut b, frn(41, 1), frn(20, 1), 0, "notes.txt");
+        let ix = b.finish(JournalPos::default());
+        assert!(ix.under_hidden(ix.slot_of(frn(40, 1)).unwrap()));
+        assert!(!ix.under_hidden(ix.slot_of(frn(41, 1)).unwrap()));
     }
 
     #[test]

@@ -18,6 +18,7 @@ mod icons;
 mod nav;
 mod perf;
 mod places;
+mod recent;
 mod refresh;
 mod search;
 mod selection;

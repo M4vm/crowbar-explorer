@@ -685,6 +685,28 @@ impl CrowbarApp {
         self.try_select(now);
     }
 
+    /// Selects the file picked in "Recent changes" once its folder lists it.
+    pub(super) fn select_waiting(&mut self, now: Instant) {
+        let Some((folder, name, until)) = &self.select_after else {
+            return;
+        };
+        if now > *until {
+            self.select_after = None;
+            return;
+        }
+        if self.folder.path() != folder.as_path() || self.folder.is_results() {
+            return;
+        }
+        let found = Selection::find_names(&self.folder, std::slice::from_ref(name));
+        let Some(&flat) = found.first() else {
+            return; // not listed yet
+        };
+        self.select_after = None;
+        self.selection.select_only([flat], flat);
+        self.scroll = Scroll::Row(self.folder.row_of(flat));
+        self.type_ahead.reset();
+    }
+
     /// Selects what the last operation created, once it ended and the list
     /// shows all of it (or the wait is over).
     pub(super) fn try_select(&mut self, now: Instant) {

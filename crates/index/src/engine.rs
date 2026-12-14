@@ -6,7 +6,7 @@
 //! [`SAVE_EVERY`] when something changed, and saves once more on shutdown.
 
 use crate::journal::{read, Shared};
-use crate::proto::{FolderSize, Item, Scope, VolumeState, VolumeStatus};
+use crate::proto::{FolderSize, Item, RecentChange, Scope, VolumeState, VolumeStatus};
 use crate::{follow, load, read_volume_sized, search, FollowEvent, Query, VolumeIndex};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -229,6 +229,31 @@ impl Engine {
         Ok((total, folders))
     }
 
+    /// Files changed lately on every indexed drive, newest first, at most
+    /// `limit` (and [`MAX_RECENT`]). What people do not mean by "recent
+    /// changes" is left out: see [`noise`].
+    pub fn recent_changes(&self, limit: usize) -> Vec<RecentChange> {
+        let limit = limit.min(MAX_RECENT);
+        let mut all = Vec::new();
+        for volume in &self.volumes {
+            let Some(index) = volume.index() else {
+                continue;
+            };
+            let ix = read(&index);
+            let found = ix
+                .recent()
+                .filter(|&(slot, _)| !ix.under_hidden(slot))
+                .filter_map(|(slot, time)| Some((ix.path_wtf8(slot)?, time)))
+                .filter(|(path, _)| !noise(path))
+                .take(limit)
+                .map(|(path, time)| RecentChange { path, time });
+            all.extend(found);
+        }
+        all.sort_by_key(|c| std::cmp::Reverse(c.time));
+        all.truncate(limit);
+        all
+    }
+
     /// Stops following and saves every changed index, waiting for that.
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -238,6 +263,72 @@ impl Engine {
             let _ = t.join();
         }
     }
+}
+
+/// Most changes [`Engine::recent_changes`] answers.
+pub const MAX_RECENT: usize = 64;
+
+/// Changes the system and programs make all the time, which would hide the
+/// user's own: Windows and the program folders, folders whose names start
+/// with a dot (`.git`, `.vscode`: programs' data), build output, logs,
+/// temporary and lock files. (Hidden folders such as AppData
+/// are left out by the caller.) `path` is WTF-8 with `\` separators.
+pub fn noise(path: &[u8]) -> bool {
+    const TOP: [&[u8]; 12] = [
+        b"windows",
+        b"program files",
+        b"program files (x86)",
+        b"programdata",
+        b"$recycle.bin",
+        b"system volume information",
+        b"recovery",
+        b"perflogs",
+        b"msocache",
+        b"intel",
+        b"nvidia",
+        b"amd",
+    ];
+    const ANYWHERE: [&[u8]; 5] = [
+        b"node_modules",
+        b"target",
+        b"obj",
+        b"__pycache__",
+        b"appdata",
+    ];
+    const ENDINGS: [&[u8]; 12] = [
+        b".tmp",
+        b".temp",
+        b".log",
+        b".etl",
+        b".lock",
+        b".pf",
+        b".db-journal",
+        b".db-wal",
+        b".db-shm",
+        b".ldb",
+        b".crdownload",
+        b".partial",
+    ];
+    let lower = path.to_ascii_lowercase();
+    let parts: Vec<&[u8]> = lower
+        .split(|&b| b == b'\\')
+        .filter(|p| !p.is_empty())
+        .collect();
+    let Some((name, folders)) = parts.split_last() else {
+        return true;
+    };
+    // parts[0] is the drive ("c:").
+    if folders.get(1).is_some_and(|top| TOP.contains(top)) {
+        return true;
+    }
+    if folders
+        .iter()
+        .skip(1)
+        .any(|f| f.starts_with(b".") || ANYWHERE.contains(f))
+    {
+        return true;
+    }
+    name.starts_with(b"~") || ENDINGS.iter().any(|e| name.ends_with(e))
 }
 
 impl Drop for Engine {
@@ -374,6 +465,70 @@ mod tests {
             .iter()
             .map(|i| String::from_utf8(i.path.clone()).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn noise_is_left_out_of_recent_changes() {
+        for path in [
+            r"C:\Windows\System32\x.dll",
+            r"C:\Program Files\App\app.exe",
+            r"C:\ProgramData\x.db",
+            r"E:\project\crowbar\target\release\crowbar.exe",
+            r"E:\project\site\node_modules\a\index.js",
+            r"E:\project\.git\index",
+            r"C:\Users\me\.claude\projects\a.jsonl",
+            r"C:\Users\me\AppData\Local\x.dat",
+            r"C:\Users\me\Documents\~$report.docx",
+            r"C:\Users\me\Documents\server.log",
+            r"C:\Users\me\Downloads\film.mkv.crdownload",
+        ] {
+            assert!(noise(path.as_bytes()), "{path}");
+        }
+        for path in [
+            r"C:\Users\me\Documents\report.docx",
+            r"E:\project\crowbar\src\main.rs",
+            r"C:\Users\me\Downloads\windows.iso",
+            r"D:\Targets\list.txt",
+        ] {
+            assert!(!noise(path.as_bytes()), "{path}");
+        }
+    }
+
+    #[test]
+    fn recent_changes_merge_every_drive_newest_first() {
+        const CREATE_CLOSE: u32 = 0x100 | 0x8000_0000;
+        let f = |r: u64| 1 << 48 | r;
+        let root = 5 | 5 << 48;
+        let change =
+            |ix: &mut VolumeIndex, time: i64, frn: u64, parent: u64, attrs: u32, name: &str| {
+                let buf = crate::record::build::v2(frn, parent, time, CREATE_CLOSE, attrs, name);
+                let record = crate::record::Records::new(&buf).next().unwrap().unwrap();
+                ix.apply(&record).unwrap();
+            };
+        let mut c = volume(
+            r"C:\",
+            &[(f(20), root, 0x10, "Docs"), (f(21), root, 0x12, "Hidden")],
+        );
+        change(&mut c, 30, f(40), f(20), 0x20, "c.txt");
+        change(&mut c, 10, f(41), f(20), 0x20, "a.txt");
+        change(&mut c, 50, f(42), f(21), 0x20, "secret.txt");
+        change(&mut c, 60, f(43), f(20), 0x20, "build.log");
+        let mut d = volume(r"D:\", &[]);
+        change(&mut d, 20, f(40), root, 0x20, "b.txt");
+        let engine = Engine::with_indexes(vec![c, d]);
+        let got: Vec<(String, i64)> = engine
+            .recent_changes(10)
+            .into_iter()
+            .map(|r| (String::from_utf8(r.path).unwrap(), r.time))
+            .collect();
+        let want = [
+            (r"C:\Docs\c.txt", 30),
+            (r"D:\b.txt", 20),
+            (r"C:\Docs\a.txt", 10),
+        ];
+        let want: Vec<(String, i64)> = want.iter().map(|&(p, t)| (p.to_owned(), t)).collect();
+        assert_eq!(got, want);
+        assert_eq!(engine.recent_changes(1).len(), 1);
     }
 
     #[test]

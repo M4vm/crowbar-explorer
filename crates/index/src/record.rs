@@ -20,6 +20,8 @@ pub struct UsnRecord<'a> {
     /// The parent folder's file reference number.
     pub parent: u64,
     pub usn: i64,
+    /// When the change was made: 100 ns units since 1601 (a `FILETIME`).
+    pub time: i64,
     /// `USN_REASON_*` flags (zero from `FSCTL_ENUM_USN_DATA`).
     pub reason: u32,
     pub attributes: u32,
@@ -92,11 +94,12 @@ fn parse_one(buf: &[u8]) -> io::Result<(Option<UsnRecord<'_>>, usize)> {
         )));
     }
     let rec = &buf[..len];
-    let (frn, parent, usn, reason, attributes, name_len, name_off, min) = match major {
+    let (frn, parent, usn, time, reason, attributes, name_len, name_off, min) = match major {
         2 => (
             read_u64(rec, 8)?,
             read_u64(rec, 16)?,
             read_i64(rec, 24)?,
+            read_i64(rec, 32)?,
             read_u32(rec, 40)?,
             read_u32(rec, 52)?,
             read_u16(rec, 56)?,
@@ -107,6 +110,7 @@ fn parse_one(buf: &[u8]) -> io::Result<(Option<UsnRecord<'_>>, usize)> {
             id_128(rec, 8)?,
             id_128(rec, 24)?,
             read_i64(rec, 40)?,
+            read_i64(rec, 48)?,
             read_u32(rec, 56)?,
             read_u32(rec, 68)?,
             read_u16(rec, 72)?,
@@ -128,6 +132,7 @@ fn parse_one(buf: &[u8]) -> io::Result<(Option<UsnRecord<'_>>, usize)> {
         frn,
         parent,
         usn,
+        time,
         reason,
         attributes,
         name: &rec[name_off..name_off + name_len],
@@ -177,7 +182,8 @@ fn read_i64(buf: &[u8], at: usize) -> io::Result<i64> {
 /// Builds USN records byte for byte, for tests here and in other modules.
 #[cfg(test)]
 pub(crate) mod build {
-    /// A version 2 record, padded to 8 bytes like the real ones.
+    /// A version 2 record, padded to 8 bytes like the real ones. Its time
+    /// is its `usn`, so tests order changes by it.
     pub fn v2(
         frn: u64,
         parent: u64,
@@ -194,6 +200,7 @@ pub(crate) mod build {
         r[8..16].copy_from_slice(&frn.to_le_bytes());
         r[16..24].copy_from_slice(&parent.to_le_bytes());
         r[24..32].copy_from_slice(&usn.to_le_bytes());
+        r[32..40].copy_from_slice(&usn.to_le_bytes());
         r[40..44].copy_from_slice(&reason.to_le_bytes());
         r[52..56].copy_from_slice(&attributes.to_le_bytes());
         r[56..58].copy_from_slice(&(name.len() as u16).to_le_bytes());

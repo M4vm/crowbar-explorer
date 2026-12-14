@@ -150,6 +150,12 @@ fn session(engine: &Engine, pipe: &Pipe, allowed: &str) -> io::Result<()> {
                         break Err(e);
                     }
                 }
+                Request::Recent { id, limit } => {
+                    let items = engine.recent_changes(limit as usize);
+                    if let Err(e) = send(pipe, &out, &Response::Recent { id, items }) {
+                        break Err(e);
+                    }
+                }
             }
         };
         lock().1.store(true, Ordering::Relaxed);
@@ -504,6 +510,28 @@ mod tests {
         let unsized_helper = Helper::start(engine(0));
         let c = unsized_helper.client();
         assert_eq!(sizes(&c, 1, root), Err("Drive C: has no sizes yet.".into()));
+    }
+
+    #[test]
+    fn recent_changes_over_the_pipe() {
+        let mut b = Builder::new(r"C:\");
+        b.add(frn(20), ROOT, 0x10, "Docs".encode_utf16()).unwrap();
+        let mut ix = b.finish(JournalPos::default());
+        // A file made in Docs at time 77.
+        let buf = crate::record::build::v2(frn(30), frn(20), 77, 0x8000_0100, 0x20, "new.txt");
+        let record = crate::record::Records::new(&buf).next().unwrap().unwrap();
+        ix.apply(&record).unwrap();
+        let helper = Helper::start(Arc::new(Engine::with_indexes(vec![ix])));
+        let c = helper.client();
+        c.send(&Request::Recent { id: 9, limit: 8 }).unwrap();
+        let items = loop {
+            if let Response::Recent { id: 9, items } = c.recv().unwrap() {
+                break items;
+            }
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].path, br"C:\Docs\new.txt".to_vec());
+        assert_eq!(items[0].time, 77);
     }
 
     #[test]

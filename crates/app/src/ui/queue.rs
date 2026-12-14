@@ -19,6 +19,8 @@ pub enum QueueAsk {
     /// Copy what failed again with Windows' own copy (it can ask for
     /// administrator rights).
     Retry(JobId),
+    /// The programs holding the files that were in use.
+    WhoUses(JobId),
     ClearEnded,
     Verify(bool),
     Hide,
@@ -111,6 +113,14 @@ fn job_row(ui: &mut Ui, job: &JobView) -> Option<QueueAsk> {
                         .clicked()
                 {
                     ask = Some(QueueAsk::Retry(id));
+                }
+                if job.problems.iter().any(|p| p.in_use)
+                    && ui
+                        .button("Who's using it")
+                        .on_hover_text("The programs that had files open, to close them")
+                        .clicked()
+                {
+                    ask = Some(QueueAsk::WhoUses(id));
                 }
             } else {
                 if ui
@@ -240,9 +250,19 @@ fn progress_text(job: &JobView) -> String {
 
 /// "1,234 files, 3.0 GB in 42 s, all verified".
 fn summary(job: &JobView) -> String {
+    let files = if job.files_done < job.files_total {
+        format!(
+            "{} of {} files",
+            format::thousands(job.files_done),
+            format::thousands(job.files_total)
+        )
+    } else if job.files_done == 1 {
+        "1 file".to_owned()
+    } else {
+        format!("{} files", format::thousands(job.files_done))
+    };
     let mut s = format!(
-        "{} files, {} in {}",
-        format::thousands(job.files_done),
+        "{files}, {} in {}",
         format::total(job.bytes_done),
         duration(job.active)
     );
@@ -261,7 +281,7 @@ fn summary(job: &JobView) -> String {
 
 fn problems(ui: &mut Ui, job: &JobView) {
     for p in job.problems.iter().take(12) {
-        ui.label(format!("{}: {}", p.path.display(), p.what));
+        ui.label(problem_text(p));
     }
     let more = job.problem_count.saturating_sub(12);
     if more > 0 {
@@ -273,6 +293,15 @@ fn problems(ui: &mut Ui, job: &JobView) {
             "Access denied: \"Retry with Windows\" can ask for administrator rights.",
         );
     }
+}
+
+/// "C:\\a\\b.pst: The process cannot access the file... (in use by Outlook)".
+fn problem_text(p: &crowbar_fs_engine::CopyProblem) -> String {
+    let mut s = format!("{}: {}", p.path.display(), p.what);
+    if !p.in_use_by.is_empty() {
+        s.push_str(&format!(" (in use by {})", p.in_use_by.join(", ")));
+    }
+    s
 }
 
 /// "42 s", "3 min", "1 h 5 min".
@@ -354,6 +383,34 @@ mod tests {
         assert!(text.starts_with("40%"), "{text}");
         assert!(text.contains("4 of 10 files"), "{text}");
         assert!(text.contains("6 s left"), "{text}");
+    }
+
+    #[test]
+    fn summaries_count_what_was_done() {
+        let mut j = job(CopyKind::Copy, CopyPhase::Done, &[r"C:\a"]);
+        assert!(
+            summary(&j).starts_with("4 of 10 files, "),
+            "{}",
+            summary(&j)
+        );
+        (j.files_done, j.files_total) = (1, 1);
+        assert!(summary(&j).starts_with("1 file, "), "{}", summary(&j));
+        (j.files_done, j.files_total) = (10, 10);
+        assert!(summary(&j).starts_with("10 files, "), "{}", summary(&j));
+    }
+
+    #[test]
+    fn files_in_use_name_their_programs() {
+        let mut p = crowbar_fs_engine::CopyProblem {
+            path: PathBuf::from(r"C:\mail.pst"),
+            what: "in use".into(),
+            denied: false,
+            in_use: true,
+            in_use_by: vec!["Outlook".into()],
+        };
+        assert_eq!(problem_text(&p), r"C:\mail.pst: in use (in use by Outlook)");
+        p.in_use_by.clear();
+        assert_eq!(problem_text(&p), r"C:\mail.pst: in use");
     }
 
     #[test]

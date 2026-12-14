@@ -778,6 +778,42 @@ In the app (index in this process): E:\project, 11 folders, 10 badged,
 answered in 3.5–3.9 ms; WinSxS scroll p50 1.43–1.44 / p99 1.68–2.07 ms
 (1.48 / 1.97 ms before).
 
+## Who's using it (v1.2)
+
+**A file: 7–80 ms. A folder of 5,000 files: 0.5 s. Under C:\Windows,
+about 8.5 ms a file**, so a big system folder takes minutes; the window
+shows progress and stops when closed. `crowbar-bench --locks <path>`,
+median of 5 (System32 once):
+
+| asked about | items | found | time |
+|---|---|---|---|
+| a file nobody holds (E:) | 1 | 0 | 7–16 ms |
+| `NTUSER.DAT` (held by Windows) | 1 | 2 (Registry, System) | 62–80 ms |
+| `fixtures\5k` (E:) | 5,001 | 0 | 0.46–0.50 s |
+| `C:\Windows\INF` | 1,549 | 0 | 12.2 s |
+| `C:\Windows\System32` | 20,000 (cap), 5,000 skipped | 230 | 6.0 min |
+
+- Restart Manager names the programs and says what kind they are, at
+  about 0.1 ms a file in a user's folders. Under C:\Windows it is 90x
+  slower (likely its check for Windows' protected files), and on
+  System32 some batches fail ("The handle is invalid"): files go in
+  batches of 500, one session each, so a failed batch skips only its
+  files and progress shows between batches.
+- Asking each file which processes hold it
+  (`FileProcessIdsUsingFileInformation`) was tried instead and is about
+  30 ms a call, in parallel or not (the kernel looks through every open
+  handle): 12.9 s for `fixtures\5k`, 4.0 s for `C:\Windows\INF`. It is
+  used for folders only, which Restart Manager does not take, at most 256
+  of them: 154 folders in 0.4 s. It finds a terminal whose current folder
+  is inside the one asked about.
+- Idle, it costs nothing: C:\Windows ready in 50–64 ms (55–65 before),
+  `fixtures\100k` scroll p99 1.65 ms.
+
+On screen: a hidden PowerShell holding a file without sharing was found
+(console, PID shown) and ended after the confirmation; a PowerShell with
+a window was brought to the front by Show and closed by Close, and the
+window looked again by itself 1.5 s later ("Nothing is using it now").
+
 ## Copy queue (v1.2)
 
 **Small files: 6–8x faster than Windows' copy (IFileOperation, as
@@ -1064,6 +1100,8 @@ cargo run --release -p crowbar-app -- C:\Windows\WinSxS --scroll-bench --no-vsyn
 # v1.1 fuzzy search, CPU vs GPU (elevated):
 cargo run --release -p crowbar-bench -- --fuzzy C:\
 cargo run --release -p crowbar-bench -- --search C:\Windows
+# v1.2 who's using it:
+cargo run --release -p crowbar-bench -- --locks <file or folder>... --runs 5
 # v1.2 copy queue (makes 1.2 GB of sources in <work>\copy-source once):
 cargo run --release -p crowbar-bench -- --copy <work folder> [dest folder] --runs 3
 # v1.1 command palette:

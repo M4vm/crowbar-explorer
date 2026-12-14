@@ -93,7 +93,13 @@ After v1, in order:
      cancel inside its progress callback, an optional read-back check of each copy.
      Faster than Windows' copy on both drives measured (docs/BENCHMARKS.md, "Copy
      queue")
-  2. "Who's locking this file?" (Restart Manager API)
+  2. "Who's locking this file?" (Restart Manager API): **done**. Right-click → Who's
+     using it?, Home bar, palette, and the copy queue's files in use. Restart Manager
+     names the programs holding files; folders are asked for the processes holding
+     them (`FileProcessIdsUsingFileInformation`), which finds a terminal open there.
+     Show, Close (WM_CLOSE) and End task (checked against the process's start time).
+     Off the UI thread, in batches with progress and Stop: under C:\Windows Restart
+     Manager takes about 8.5 ms a file (docs/BENCHMARKS.md, "Who's using it")
   3. Batch rename with regex
   4. Archives as folders
 - **v1.3**: tabs + split panes, GPU semantic search

@@ -15,6 +15,7 @@ mod atlas;
 mod folder;
 mod format;
 mod icons;
+mod locks;
 mod material;
 mod nav;
 mod palette;

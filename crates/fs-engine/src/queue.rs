@@ -39,6 +39,9 @@ const SMALL_THREADS: usize = 4;
 const CHUNK: usize = 1 << 20;
 /// Problems kept per job (the count goes on).
 const MAX_PROBLEMS: usize = 200;
+/// Files in use whose holders are looked up, at most, per job: each lookup
+/// asks every program (tens of milliseconds).
+const MAX_LOOKUPS: usize = 5;
 
 pub type JobId = u64;
 
@@ -76,6 +79,10 @@ pub struct Problem {
     /// Access was denied: Windows' own copy may manage (it can ask for
     /// administrator rights).
     pub denied: bool,
+    /// Another program has the file open (a sharing or lock violation).
+    pub in_use: bool,
+    /// The programs holding it, for the first few files in use.
+    pub in_use_by: Vec<String>,
 }
 
 /// What a job looks like now.
@@ -430,6 +437,16 @@ impl Job {
     }
 
     fn problem(&self, top: usize, path: &Path, e: &io::Error, notify: &Notify) {
+        // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
+        let in_use = matches!(e.raw_os_error(), Some(32 | 33));
+        let looked = self.progress().problems.iter().filter(|p| p.in_use).count();
+        let in_use_by = if in_use && looked < MAX_LOOKUPS {
+            crate::locks::who_uses(&[path.to_path_buf()])
+                .map(|f| f.lockers.into_iter().map(|l| l.name).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let mut p = self.progress();
         p.problem_count += 1;
         if p.problems.len() < MAX_PROBLEMS {
@@ -437,6 +454,8 @@ impl Job {
                 path: path.to_path_buf(),
                 what: e.to_string(),
                 denied: e.kind() == io::ErrorKind::PermissionDenied,
+                in_use,
+                in_use_by,
             });
         }
         if !p.failed.contains(&top) {
@@ -1278,6 +1297,31 @@ mod tests {
         assert_eq!(job.phase, Phase::Done);
         assert_eq!(job.failed_sources, [gone]);
         assert_eq!(read(&dest.join("a.txt")), b"alpha");
+        clean(&root);
+    }
+
+    /// A file another program holds without sharing is reported as in use,
+    /// with who holds it (here, this test).
+    #[cfg(windows)]
+    #[test]
+    fn files_in_use_name_who_holds_them() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = temp("in-use");
+        let src = tree(&root);
+        let dest = root.join("dest");
+        write(&dest.join("keep.txt"), b"x");
+        #[allow(clippy::disallowed_methods)] // Test setup.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(src.join("a.txt"))
+            .unwrap();
+        let q = CopyQueue::start(|| {}).unwrap();
+        let job = wait(&q, q.add(Kind::Copy, vec![src.join("a.txt")], dest.clone()));
+        let p = &job.problems[0];
+        assert!(p.in_use && !p.denied, "{p:?}");
+        assert_eq!(p.in_use_by.len(), 1, "{p:?}");
+        drop(held);
         clean(&root);
     }
 

@@ -3,6 +3,7 @@
 pub mod address;
 pub mod command_bar;
 pub mod grid;
+pub mod locks;
 pub mod nav_pane;
 pub mod palette;
 pub mod preview;

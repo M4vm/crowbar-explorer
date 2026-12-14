@@ -19,7 +19,9 @@
 //! [`watch_folder`] reports when a folder changes, so a UI can re-list it.
 //!
 //! [`FileOps`] runs copy, move, delete (Recycle Bin or permanent), rename, new
-//! folder and open on its own thread, through the Windows shell.
+//! folder and open on its own thread, through the Windows shell; [`CopyQueue`]
+//! copies and moves with pause, resume and verify. [`locks`] finds the
+//! programs using a file.
 
 use std::ffi::OsString;
 use std::io;
@@ -31,6 +33,7 @@ pub use std::ops::ControlFlow;
 mod disk;
 #[cfg(windows)]
 mod find_first;
+pub mod locks;
 #[cfg(windows)]
 mod ntquery;
 mod ops;

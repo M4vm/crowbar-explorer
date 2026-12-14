@@ -52,6 +52,7 @@ pub mod glyph {
     pub const REFRESH: char = '\u{E72C}';
     pub const SAVE: char = '\u{E74E}';
     pub const SEARCH: char = '\u{E721}';
+    pub const LOCK: char = '\u{E72E}';
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -81,6 +82,8 @@ pub enum Ask {
     MaterialIcons,
     /// Keep the search shown in the nav pane.
     SaveSearch,
+    /// The programs using the selection.
+    WhoUses,
 }
 
 /// What can be used right now.
@@ -107,7 +110,13 @@ pub fn enabled(ask: &Ask, state: &State) -> bool {
     let any = state.selected > 0;
     match ask {
         Ask::NewFolder => state.in_folder,
-        Ask::Cut | Ask::Copy | Ask::Rename | Ask::Delete | Ask::Share | Ask::CopyPath => any,
+        Ask::Cut
+        | Ask::Copy
+        | Ask::Rename
+        | Ask::Delete
+        | Ask::Share
+        | Ask::CopyPath
+        | Ask::WhoUses => any,
         Ask::Paste => state.in_folder && state.can_paste,
         Ask::Properties => any || state.in_folder,
         Ask::SaveSearch => state.searching && !state.search_saved,
@@ -214,6 +223,11 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, state: &State) -> Option<Ask> {
                     "Select all",
                     Ask::SelectAll,
                     "Ctrl+A",
+                );
+                button(ui, glyph::LOCK,
+                    "Who's using it",
+                    Ask::WhoUses,
+                    "The programs that have the selection open, to close them",
                 );
                 if state.searching {
                     ui.separator();

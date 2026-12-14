@@ -99,6 +99,19 @@ fn main() -> ExitCode {
                 }
                 None => Err(usage()),
             },
+            Some("--locks") => {
+                let paths: Vec<PathBuf> = args[1..]
+                    .iter()
+                    .take_while(|a| !a.starts_with("--"))
+                    .map(PathBuf::from)
+                    .collect();
+                let rest = &args[1 + paths.len()..];
+                if paths.is_empty() {
+                    Err(usage())
+                } else {
+                    parse_runs(rest, 5).and_then(|runs| locks(&paths, runs))
+                }
+            }
             #[cfg(windows)]
             Some("--copy") => {
                 let paths: Vec<&String> = args[1..]
@@ -153,6 +166,7 @@ fn usage() -> String {
      crowbar-bench --search <folder> [--runs N]\n  \
      crowbar-bench --fuzzy [drive] [--runs N]\n  \
      crowbar-bench --copy <work folder> [dest folder] [--runs N]\n  \
+     crowbar-bench --locks <file or folder>... [--runs N]\n  \
      crowbar-bench --thumbs <folder> [--runs N]\n  \
      crowbar-bench --thumbs-cold <folder> [--runs N]\n  \
      crowbar-bench --thumbs-sources <folder>\n  \
@@ -163,6 +177,41 @@ fn usage() -> String {
 
 /// `--runs N` from the arguments after the folder, or `default` without it.
 /// Anything else there is an error, not silently ignored.
+/// "Who's using it?": time to find the programs holding each path (a
+/// folder with what is inside it), median of `runs`.
+fn locks(paths: &[PathBuf], runs: usize) -> Result<(), String> {
+    println!(
+        "{:<44} {:>9} {:>8} {:>8} {:>9}",
+        "path", "checked", "skipped", "found", "median"
+    );
+    for path in paths {
+        let mut times = Vec::new();
+        let mut last = None;
+        for _ in 0..runs {
+            let t = Instant::now();
+            let found = crowbar_fs_engine::locks::who_uses(std::slice::from_ref(path))
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            times.push(t.elapsed());
+            last = Some(found);
+        }
+        times.sort();
+        let found = last.unwrap_or_default();
+        println!(
+            "{:<44} {:>8}{} {:>8} {:>8} {:>6.1} ms",
+            path.display().to_string(),
+            found.checked,
+            if found.capped { "+" } else { " " },
+            found.skipped,
+            found.lockers.len(),
+            times[times.len() / 2].as_secs_f64() * 1e3
+        );
+        for l in &found.lockers {
+            println!("    {} (PID {}, {:?})", l.name, l.pid, l.kind);
+        }
+    }
+    Ok(())
+}
+
 fn parse_runs(rest: &[String], default: usize) -> Result<usize, String> {
     match rest {
         [] => Ok(default),

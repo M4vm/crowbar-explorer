@@ -34,6 +34,7 @@ impl CrowbarApp {
             ask("Select all", "Ctrl+A", Ask::SelectAll),
             ask("Share", "", Ask::Share),
             ask("Copy path", "Ctrl+Shift+C", Ask::CopyPath),
+            ask("Who's using it (file in use)", "", Ask::WhoUses),
             ask("Save this search", "Ctrl+S", Ask::SaveSearch),
             nav(
                 "Back",

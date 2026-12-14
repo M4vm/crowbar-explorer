@@ -58,6 +58,8 @@ pub enum Choice {
     Cut,
     Paste,
     Refresh,
+    /// "Who's using it?", the app's own item.
+    WhoUses,
     /// The shell ran a command; its verb, when the handler names it.
     Ran(Option<String>),
 }
@@ -151,6 +153,7 @@ mod imp {
     /// Our own background items, above the shell's range.
     const ID_REFRESH: u32 = 0x8001;
     const ID_PASTE: u32 = 0x8002;
+    const ID_WHO_USES: u32 = 0x8003;
     /// Our subclass id while the menu is open.
     const SUBCLASS_ID: usize = 0x00C0_FFEE;
 
@@ -464,6 +467,18 @@ mod imp {
         }
         // SAFETY: fills our menu, after our items, with ids in FIRST..=LAST.
         unsafe { menu.QueryContextMenu(popup.0, ours, FIRST, LAST, flags) }.ok()?;
+        if matches!(request.target, Target::Items(_)) {
+            // SAFETY: a static NUL-terminated label, appended to our own menu.
+            unsafe {
+                AppendMenuW(popup.0, MF_SEPARATOR, 0, PCWSTR::null())?;
+                AppendMenuW(
+                    popup.0,
+                    MF_STRING,
+                    ID_WHO_USES as usize,
+                    windows::core::w!("Who's using it?"),
+                )?;
+            }
+        }
         let build = start.elapsed();
         let handlers = Handlers {
             v2: menu.cast().ok(),
@@ -499,6 +514,7 @@ mod imp {
             }
             Ok(ID_REFRESH) => Choice::Refresh,
             Ok(ID_PASTE) => Choice::Paste,
+            Ok(ID_WHO_USES) => Choice::WhoUses,
             _ => Choice::Nothing,
         };
         Ok(Outcome { choice, build })

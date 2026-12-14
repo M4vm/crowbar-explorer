@@ -132,6 +132,7 @@ impl CrowbarApp {
             Ask::NavPane => self.nav_pane = !self.nav_pane,
             Ask::PreviewPane => self.preview = !self.preview,
             Ask::SaveSearch => self.save_search(),
+            Ask::WhoUses => self.who_uses(ctx, self.selected_paths()),
             Ask::MaterialIcons => {
                 let on = !self.icons.material_on();
                 self.icons.set_material(on);
@@ -369,6 +370,7 @@ impl CrowbarApp {
                     // The shell did it (delete, new, send to...): a folder
                     // that is not watched shows the result too.
                     Choice::Ran(_) => self.refresh.changed(now),
+                    Choice::WhoUses => self.who_uses(ctx, self.selected_paths()),
                 }
             }
             Err(e) => self.message = Some(format!("Cannot show the menu: {e}")),
@@ -492,6 +494,13 @@ impl CrowbarApp {
     }
 
     /// The selected items' full paths.
+    /// Opens the "Who's using it?" window for `paths`.
+    pub(super) fn who_uses(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        if !paths.is_empty() {
+            self.locks = Some(crate::locks::Locks::open(paths, ctx));
+        }
+    }
+
     fn selected_paths(&self) -> Vec<PathBuf> {
         self.selection
             .flats()
@@ -699,7 +708,7 @@ impl CrowbarApp {
     }
 
     /// Carries out a click in the queue's panel.
-    pub(super) fn queue_ask(&mut self, ask: QueueAsk, jobs: &[JobView]) {
+    pub(super) fn queue_ask(&mut self, ctx: &egui::Context, ask: QueueAsk, jobs: &[JobView]) {
         let Some(queue) = &self.copy_queue else {
             return;
         };
@@ -711,6 +720,15 @@ impl CrowbarApp {
             QueueAsk::ClearEnded => queue.clear_ended(),
             QueueAsk::Verify(on) => queue.set_verify(on),
             QueueAsk::Hide => self.queue_open = false,
+            QueueAsk::WhoUses(id) => {
+                let paths: Vec<PathBuf> = jobs
+                    .iter()
+                    .filter(|j| j.id == id)
+                    .flat_map(|j| j.problems.iter().filter(|p| p.in_use))
+                    .map(|p| p.path.clone())
+                    .collect();
+                self.who_uses(ctx, paths);
+            }
             QueueAsk::Retry(id) => {
                 let Some(job) = jobs.iter().find(|j| j.id == id) else {
                     return;

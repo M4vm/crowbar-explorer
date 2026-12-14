@@ -123,6 +123,8 @@ pub struct CrowbarApp {
     queue_open: bool,
     /// Queue jobs not ended at the last look, and what to do when they end.
     queue_watch: Vec<commands::QueueWatch>,
+    /// The "Who's using it?" window, when open.
+    locks: Option<crate::locks::Locks>,
     /// The last command's error, until the next command.
     message: Option<String>,
     /// A right-click menu to show next frame.
@@ -277,6 +279,7 @@ impl CrowbarApp {
             .ok(),
             queue_open: false,
             queue_watch: Vec::new(),
+            locks: None,
             message,
             menu: None,
             menu_build: None,
@@ -666,7 +669,7 @@ impl CrowbarApp {
                 return None;
             }
         }
-        if self.palette.is_open() {
+        if self.palette.is_open() || self.locks.is_some() {
             return None;
         }
         // Search: Ctrl+F or Ctrl+E, also from inside the search box.
@@ -1000,7 +1003,7 @@ impl eframe::App for CrowbarApp {
                 ask = ui::queue::show(ui, &jobs, verify);
             });
             if let Some(ask) = ask {
-                self.queue_ask(ask, &jobs);
+                self.queue_ask(&ctx, ask, &jobs);
             }
         }
         if let Some(ask) = index_ask {
@@ -1156,6 +1159,15 @@ impl eframe::App for CrowbarApp {
             if let Some(entry) = ui::palette::show(&ctx, &mut self.palette, &entries) {
                 if let Some(c) = self.run_palette(&ctx, entry.action) {
                     command = Some(c);
+                }
+            }
+        }
+        if let Some(locks) = &mut self.locks {
+            let now = Instant::now();
+            locks.poll(now);
+            if let Some(ask) = ui::locks::show(&ctx, locks) {
+                if !locks.ask(ask, now) {
+                    self.locks = None;
                 }
             }
         }

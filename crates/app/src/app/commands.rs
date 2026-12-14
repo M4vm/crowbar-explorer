@@ -13,6 +13,7 @@ use crate::shell::clipboard::{self, Effect, Files};
 use crate::shell::context_menu::{self, Choice, Request, Target};
 use crate::shell::dragdrop::{self, same_path, Zone, ZoneRow};
 use crate::ui::address::NavCommand;
+use crate::ui::command_bar::Ask;
 use crate::ui::rename::{validate, Rename, RenameEnd};
 use crate::ui::table::Scroll;
 use crowbar_fs_engine::{FileOps, Op, OpEvent, OpId};
@@ -101,6 +102,86 @@ impl CrowbarApp {
         }
     }
 
+    /// A command bar button.
+    pub(super) fn command_bar(&mut self, ctx: &egui::Context, ask: Ask) -> Option<NavCommand> {
+        match ask {
+            Ask::NewFolder => self.new_folder(),
+            Ask::Cut => self.put_on_clipboard(Effect::Move),
+            Ask::Copy => self.put_on_clipboard(Effect::Copy),
+            Ask::Paste => self.paste(),
+            Ask::Rename => self.start_rename(),
+            Ask::Delete => self.delete(true),
+            Ask::Properties => self.shell_verb("properties", "Properties"),
+            Ask::SelectAll => self.selection.select_all(self.folder.len()),
+            Ask::Share => self.shell_verb("Windows.ModernShare", "Share"),
+            Ask::CopyPath => self.copy_paths(ctx),
+            Ask::View(view) => self.set_view(view),
+            Ask::NavPane => self.nav_pane = !self.nav_pane,
+            Ask::PreviewPane => self.preview = !self.preview,
+        }
+        None
+    }
+
+    /// Runs the shell menu's `verb` for the selection, or for the folder
+    /// when nothing is selected, without showing the menu.
+    fn shell_verb(&mut self, verb: &str, what: &str) {
+        let items = self.selection.count() > 0;
+        if !items && self.folder.is_results() {
+            return;
+        }
+        let (folder, names) = if items {
+            self.shell_items()
+        } else {
+            (self.folder.path().to_path_buf(), Vec::new())
+        };
+        // The folder itself: its parent's menu for it (the background menu
+        // has no Properties for the folder).
+        let (folder, names) = match (items, folder.parent(), folder.file_name()) {
+            (false, Some(parent), Some(name)) => (parent.to_path_buf(), vec![name.to_owned()]),
+            _ => (folder, names),
+        };
+        let target = if names.is_empty() {
+            Target::Background
+        } else {
+            Target::Items(&names)
+        };
+        let request = Request {
+            owner: self.hwnd,
+            folder: &folder,
+            target,
+            at: context_menu::cursor_pos(),
+            extended: false,
+            can_paste: false,
+        };
+        self.times.skip_frame();
+        if let Err(e) = context_menu::run_verb(&request, verb) {
+            self.message = Some(match e.kind() {
+                io::ErrorKind::NotFound => format!("{what} is not available here"),
+                _ => format!("{what}: {e}"),
+            });
+        }
+    }
+
+    /// Ctrl+Shift+C: the selected items' paths, quoted, one per line (as
+    /// Explorer's "Copy as path").
+    fn copy_paths(&mut self, ctx: &egui::Context) {
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let text: Vec<String> = paths
+            .iter()
+            .map(|p| format!("\"{}\"", plain_path(p).display()))
+            .collect();
+        ctx.copy_text(text.join("\r\n"));
+        let n = paths.len();
+        self.message = Some(if n == 1 {
+            "Copied the path".to_owned()
+        } else {
+            format!("Copied {n} paths")
+        });
+    }
+
     /// Commands that need a folder say so in search results.
     fn needs_folder(&mut self, what: &str) -> bool {
         if self.folder.is_results() {
@@ -126,6 +207,10 @@ impl CrowbarApp {
             self.start_rename();
         } else if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::N) {
             self.new_folder();
+        } else if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::C) {
+            self.copy_paths(ui.ctx());
+        } else if pressed(Modifiers::ALT, Key::Enter) {
+            self.shell_verb("properties", "Properties");
         } else if pressed(Modifiers::COMMAND, Key::C) || pressed(Modifiers::COMMAND, Key::Insert) {
             self.put_on_clipboard(Effect::Copy);
         } else if pressed(Modifiers::COMMAND, Key::X) {
@@ -749,6 +834,18 @@ pub(super) fn text_field_clipboard(
             _ => continue,
         };
         *event = replacement;
+    }
+}
+
+/// `path` without the `\\?\` prefix, as people write paths.
+fn plain_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        crowbar_fs_engine::shell_path(path)
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
     }
 }
 

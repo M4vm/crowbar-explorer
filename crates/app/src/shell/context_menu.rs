@@ -104,7 +104,17 @@ pub fn client_to_screen(_owner: isize, x: i32, y: i32) -> (i32, i32) {
 #[cfg(windows)]
 pub use crate::shell::win::{client_to_screen, cursor_pos};
 #[cfg(windows)]
-pub use imp::{show, warm_up};
+pub use imp::{run_verb, show, warm_up};
+
+/// Runs the menu's command named `verb` ("properties",
+/// "Windows.ModernShare") for `request.target` without showing the menu.
+#[cfg(not(windows))]
+pub fn run_verb(_request: &Request<'_>, _verb: &str) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "the shell menu needs Windows",
+    ))
+}
 
 /// Builds and drops a menu for `names` in `folder`, and for its background,
 /// on a background thread, so the shell extensions' DLLs are loaded before
@@ -124,10 +134,10 @@ mod imp {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
-        DefSubclassProc, IContextMenu, IContextMenu2, IContextMenu3, RemoveWindowSubclass,
-        SetWindowSubclass, CMF_CANRENAME, CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_CONTROL_DOWN,
-        CMIC_MASK_PTINVOKE, CMIC_MASK_SHIFT_DOWN, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX,
-        GCS_VERBW, SEE_MASK_UNICODE,
+        DefSubclassProc, IContextMenu, IContextMenu2, IContextMenu3, IShellFolder,
+        RemoveWindowSubclass, SetWindowSubclass, CMF_CANRENAME, CMF_EXTENDEDVERBS, CMF_NORMAL,
+        CMIC_MASK_CONTROL_DOWN, CMIC_MASK_PTINVOKE, CMIC_MASK_SHIFT_DOWN, CMINVOKECOMMANDINFO,
+        CMINVOKECOMMANDINFOEX, GCS_VERBW, SEE_MASK_UNICODE,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, DestroyMenu, TrackPopupMenuEx, HMENU, MF_GRAYED,
@@ -327,6 +337,76 @@ mod imp {
             });
     }
 
+    /// The shell's menu handler for `target` in `folder`.
+    fn handler(folder: &IShellFolder, owner: HWND, target: Target<'_>) -> io::Result<IContextMenu> {
+        Ok(match target {
+            Target::Items(names) => {
+                let ids = child_ids(folder, owner, names);
+                if ids.0.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "the items are gone",
+                    ));
+                }
+                let ptrs: Vec<*const ITEMIDLIST> = ids.0.iter().map(|&p| p as *const _).collect();
+                // SAFETY: the ids are children of `folder` and live until the end
+                // of this block; the handler copies what it keeps.
+                unsafe { folder.GetUIObjectOf(owner, &ptrs, None) }?
+            }
+            // SAFETY: a plain COM call on a live folder.
+            Target::Background => unsafe { folder.CreateViewObject(owner) }?,
+        })
+    }
+
+    /// The verbs of every command in `menu`, filled with `used` ids.
+    fn verbs_of(menu: &IContextMenu, used: u32) -> Vec<(u32, String)> {
+        (0..used)
+            .filter_map(|offset| verb(menu, offset).map(|v| (offset, v)))
+            .collect()
+    }
+
+    /// Fills `popup` with `menu`'s commands; how many ids they use.
+    fn fill(menu: &IContextMenu, popup: &Popup, flags: u32) -> io::Result<u32> {
+        // SAFETY: fills our own menu with ids in FIRST..=LAST.
+        let hr = unsafe { menu.QueryContextMenu(popup.0, 0, FIRST, LAST, flags) };
+        hr.ok()?;
+        // A success code's low word is the number of ids used.
+        Ok((hr.0 as u32) & 0xFFFF)
+    }
+
+    /// See the portable `run_verb` above.
+    pub fn run_verb(request: &Request<'_>, wanted: &str) -> io::Result<()> {
+        let _com = Com::init()?;
+        let owner = hwnd(request.owner);
+        let folder = shell_folder(request.folder)?;
+        let menu = handler(&folder, owner, request.target)?;
+        // SAFETY: creates a menu we own (destroyed by `Popup`).
+        let popup = Popup(unsafe { CreatePopupMenu() }?);
+        let used = fill(&menu, &popup, CMF_NORMAL)?;
+        let offset = verbs_of(&menu, used)
+            .into_iter()
+            .find(|(_, v)| v.eq_ignore_ascii_case(wanted))
+            .map(|(offset, _)| offset)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no {wanted} here")))?;
+        invoke(&menu, offset, request)
+    }
+
+    /// The verbs the menu for `names` in `folder` offers (for tests).
+    #[cfg(test)]
+    pub fn verbs(
+        folder: &std::path::Path,
+        names: &[std::ffi::OsString],
+    ) -> io::Result<Vec<String>> {
+        let _com = Com::init()?;
+        let owner = HWND::default();
+        let shell = shell_folder(folder)?;
+        let menu = handler(&shell, owner, Target::Items(names))?;
+        // SAFETY: creates a menu we own (destroyed by `Popup`).
+        let popup = Popup(unsafe { CreatePopupMenu() }?);
+        let used = fill(&menu, &popup, CMF_NORMAL)?;
+        Ok(verbs_of(&menu, used).into_iter().map(|(_, v)| v).collect())
+    }
+
     /// Shows the menu at `request.at` and runs or returns what was picked.
     pub fn show(request: &Request<'_>) -> io::Result<Outcome> {
         let start = Instant::now();
@@ -441,5 +521,17 @@ mod tests {
             "the shell deletes (Shift = permanent)"
         );
         assert_eq!(our_choice("properties"), None);
+    }
+
+    /// Properties and Share are found by verb, as the command bar runs them.
+    #[cfg(windows)]
+    #[test]
+    fn files_offer_properties_and_share() {
+        let windir = std::path::PathBuf::from(std::env::var_os("WINDIR").expect("WINDIR"));
+        let verbs = imp::verbs(&windir, &[OsString::from("notepad.exe")]).expect("menu");
+        eprintln!("{verbs:?}");
+        let has = |v: &str| verbs.iter().any(|x| x.eq_ignore_ascii_case(v));
+        assert!(has("properties"), "{verbs:?}");
+        assert!(has("Windows.ModernShare"), "{verbs:?}");
     }
 }

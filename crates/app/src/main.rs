@@ -54,7 +54,7 @@ fn main() -> anyhow::Result<()> {
     // First: it reads while the window opens.
     let accent = theme::AccentWatch::spawn();
     let args = parse_args(std::env::args_os().skip(1))?;
-    let ui_font = load_ui_font();
+    let fonts = load_fonts();
     let options = native_options(&args);
     let (start, bench, grid, wait_sizes, theme) = (
         args.start,
@@ -71,7 +71,7 @@ fn main() -> anyhow::Result<()> {
                 cc.egui_ctx.set_theme(theme);
             }
             Ok(Box::new(app::CrowbarApp::new(
-                cc, start, ui_font, bench, grid, wait_sizes, accent,
+                cc, start, fonts, bench, grid, wait_sizes, accent,
             )?))
         }),
     )
@@ -190,14 +190,28 @@ fn native_options(args: &Args) -> eframe::NativeOptions {
 /// event loop and the first frame, so it never stalls a frame.
 #[cfg(windows)]
 #[allow(clippy::disallowed_methods)]
-fn load_ui_font() -> Option<Vec<u8>> {
-    let windir = std::env::var_os("WINDIR")?;
-    std::fs::read(PathBuf::from(windir).join("Fonts").join("segoeui.ttf")).ok()
+fn load_fonts() -> Fonts {
+    let dir = std::env::var_os("WINDIR").map(|w| PathBuf::from(w).join("Fonts"));
+    let read = |name: &str| dir.as_ref().and_then(|d| std::fs::read(d.join(name)).ok());
+    Fonts {
+        ui: read("segoeui.ttf"),
+        // Segoe Fluent Icons (Windows 11), else Segoe MDL2 Assets (Windows 10).
+        icons: read("SegoeIcons.ttf").or_else(|| read("segmdl2.ttf")),
+    }
 }
 
 #[cfg(not(windows))]
-fn load_ui_font() -> Option<Vec<u8>> {
-    None
+fn load_fonts() -> Fonts {
+    Fonts {
+        ui: None,
+        icons: None,
+    }
+}
+
+/// Windows' fonts, read before the window opens (about 1.4 MB, cached).
+pub struct Fonts {
+    pub ui: Option<Vec<u8>>,
+    pub icons: Option<Vec<u8>>,
 }
 
 #[cfg(test)]

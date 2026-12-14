@@ -164,6 +164,9 @@ pub struct CrowbarApp {
     accent: crate::theme::AccentWatch,
     /// Quick access and the drives, for the nav pane.
     places: crate::places::PlacesWatch,
+    /// The command bar's open tab.
+    tab: ui::command_bar::Tab,
+    nav_pane: bool,
 }
 
 /// Room for the scope toggle and the search box at the toolbar's right end.
@@ -173,13 +176,13 @@ impl CrowbarApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         start: PathBuf,
-        ui_font: Option<Vec<u8>>,
+        fonts: crate::Fonts,
         scroll_bench: bool,
         grid: bool,
         wait_sizes: bool,
         mut accent: crate::theme::AccentWatch,
     ) -> std::io::Result<Self> {
-        install_fonts(&cc.egui_ctx, ui_font);
+        install_fonts(&cc.egui_ctx, fonts);
         crate::theme::apply(&cc.egui_ctx, &accent.first(&cc.egui_ctx));
         let lister: Arc<dyn Lister> = Arc::from(default_lister());
         let ctx = cc.egui_ctx.clone();
@@ -276,6 +279,8 @@ impl CrowbarApp {
             sizes: crate::sizes::SizesWatch::default(),
             bench_waits_for_sizes: wait_sizes,
             accent,
+            tab: ui::command_bar::Tab::default(),
+            nav_pane: true,
             places: crate::places::PlacesWatch::start({
                 let notify = cc.egui_ctx.clone();
                 move || notify.request_repaint()
@@ -801,6 +806,23 @@ impl eframe::App for CrowbarApp {
         }
         self.selection_keys(ui);
         self.zoom_keys(ui);
+        egui::Panel::top("commands").show(ui, |ui| {
+            ui.add_space(3.0);
+            let state = ui::command_bar::State {
+                selected: self.selection.count(),
+                can_paste: crate::shell::clipboard::has_files(),
+                in_folder: !self.folder.is_results(),
+                view: self.view,
+                nav_pane: self.nav_pane,
+                preview_pane: self.preview,
+            };
+            if let Some(ask) = ui::command_bar::show(ui, &mut self.tab, &state) {
+                if let Some(c) = self.command_bar(&ctx, ask) {
+                    command = Some(c);
+                }
+            }
+            ui.add_space(3.0);
+        });
         egui::Panel::top("address").show(ui, |ui| {
             ui.add_space(4.0);
             let state = NavState {
@@ -865,21 +887,23 @@ impl eframe::App for CrowbarApp {
             self.index_ask(&ctx, ask);
         }
         let places = self.places.get();
-        let pane = egui::Frame::side_top_panel(ui.style())
-            .fill(crate::theme::content_fill(ui.visuals()))
-            .inner_margin(0.0);
-        egui::Panel::left("nav")
-            .frame(pane)
-            .resizable(true)
-            .default_size(210.0)
-            .min_size(140.0)
-            .max_size(420.0)
-            .show(ui, |ui| {
-                let current = self.history.current();
-                if let Some(path) = ui::nav_pane::show(ui, &places, current, &mut self.icons) {
-                    command = Some(NavCommand::Go(path));
-                }
-            });
+        if self.nav_pane {
+            let pane = egui::Frame::side_top_panel(ui.style())
+                .fill(crate::theme::content_fill(ui.visuals()))
+                .inner_margin(0.0);
+            egui::Panel::left("nav")
+                .frame(pane)
+                .resizable(true)
+                .default_size(210.0)
+                .min_size(140.0)
+                .max_size(420.0)
+                .show(ui, |ui| {
+                    let current = self.history.current();
+                    if let Some(path) = ui::nav_pane::show(ui, &places, current, &mut self.icons) {
+                        command = Some(NavCommand::Go(path));
+                    }
+                });
+        }
         self.preview_want = None;
         if self.preview {
             egui::Panel::right("preview")
@@ -1245,9 +1269,9 @@ fn set_title(ctx: &egui::Context, folder: &FolderModel) {
 
 /// Segoe UI first when available; egui's own fonts and the system fallback
 /// (CJK, Arabic, ...) still cover what it lacks.
-fn install_fonts(ctx: &egui::Context, ui_font: Option<Vec<u8>>) {
+fn install_fonts(ctx: &egui::Context, loaded: crate::Fonts) {
     let mut fonts = FontDefinitions::default();
-    if let Some(bytes) = ui_font {
+    if let Some(bytes) = loaded.ui {
         fonts
             .font_data
             .insert("Segoe UI".into(), Arc::new(FontData::from_owned(bytes)));
@@ -1256,6 +1280,16 @@ fn install_fonts(ctx: &egui::Context, ui_font: Option<Vec<u8>>) {
             .entry(FontFamily::Proportional)
             .or_default()
             .insert(0, "Segoe UI".into());
+    }
+    if let Some(bytes) = loaded.icons {
+        let name = ui::command_bar::ICON_FAMILY;
+        fonts
+            .font_data
+            .insert(name.into(), Arc::new(FontData::from_owned(bytes)));
+        fonts
+            .families
+            .insert(FontFamily::Name(name.into()), vec![name.into()]);
+        ui::command_bar::icons_installed();
     }
     ctx.set_fonts(fonts);
     ctx.all_styles_mut(|style| {

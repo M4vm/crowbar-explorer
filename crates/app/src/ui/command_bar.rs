@@ -1,0 +1,273 @@
+//! The slim command bar: Home, Share and View tabs, one row of buttons each.
+//!
+//! Icons come from Windows' own icon font (Segoe Fluent Icons on Windows 11,
+//! Segoe MDL2 Assets on Windows 10) when it was loaded; buttons are text
+//! only without it.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use egui::text::{LayoutJob, TextFormat};
+use egui::{Align, Color32, FontFamily, FontId, TextStyle, Ui};
+
+use crate::app::View;
+use crate::ui::grid;
+
+/// The font family name the icon font is installed under.
+pub const ICON_FAMILY: &str = "icons";
+
+static HAVE_ICONS: AtomicBool = AtomicBool::new(false);
+
+/// Called once the icon font is installed.
+pub fn icons_installed() {
+    HAVE_ICONS.store(true, Ordering::Relaxed);
+}
+
+/// Glyphs of Segoe Fluent Icons / Segoe MDL2 Assets (same code points).
+pub mod glyph {
+    pub const NEW_FOLDER: char = '\u{E8F4}';
+    pub const CUT: char = '\u{E8C6}';
+    pub const COPY: char = '\u{E8C8}';
+    pub const PASTE: char = '\u{E77F}';
+    pub const RENAME: char = '\u{E8AC}';
+    pub const DELETE: char = '\u{E74D}';
+    pub const PROPERTIES: char = '\u{E946}';
+    pub const SELECT_ALL: char = '\u{E8B3}';
+    pub const SHARE: char = '\u{E72D}';
+    pub const LINK: char = '\u{E71B}';
+    pub const DETAILS: char = '\u{E8FD}';
+    pub const LARGE_ICONS: char = '\u{E80A}';
+    pub const MEDIUM_ICONS: char = '\u{ECA5}';
+    pub const EXTRA_LARGE_ICONS: char = '\u{E91B}';
+    pub const NAV_PANE: char = '\u{E90C}';
+    pub const PREVIEW_PANE: char = '\u{E90D}';
+    pub const BACK: char = '\u{E72B}';
+    pub const FORWARD: char = '\u{E72A}';
+    pub const UP: char = '\u{E74A}';
+    pub const REFRESH: char = '\u{E72C}';
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Tab {
+    #[default]
+    Home,
+    Share,
+    View,
+}
+
+/// What a button asks for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Ask {
+    NewFolder,
+    Cut,
+    Copy,
+    Paste,
+    Rename,
+    Delete,
+    Properties,
+    SelectAll,
+    Share,
+    CopyPath,
+    View(View),
+    NavPane,
+    PreviewPane,
+}
+
+/// What can be used right now.
+pub struct State {
+    /// Items are selected.
+    pub selected: usize,
+    /// The clipboard holds files.
+    pub can_paste: bool,
+    /// A folder is shown (not search results).
+    pub in_folder: bool,
+    pub view: View,
+    pub nav_pane: bool,
+    pub preview_pane: bool,
+}
+
+/// `glyph` then `label`, the glyph in the icon font; colours follow the
+/// button's state (placeholder colour).
+pub fn label(ui: &Ui, glyph: char, label: &str) -> egui::WidgetText {
+    let body = TextStyle::Body.resolve(ui.style());
+    let mut job = LayoutJob::default();
+    if HAVE_ICONS.load(Ordering::Relaxed) {
+        job.append(
+            &glyph.to_string(),
+            0.0,
+            TextFormat {
+                font_id: FontId::new(body.size, FontFamily::Name(ICON_FAMILY.into())),
+                color: Color32::PLACEHOLDER,
+                valign: Align::Center,
+                ..Default::default()
+            },
+        );
+    }
+    if !label.is_empty() {
+        let gap = if job.is_empty() { 0.0 } else { 7.0 };
+        job.append(
+            label,
+            gap,
+            TextFormat {
+                font_id: body,
+                color: Color32::PLACEHOLDER,
+                valign: Align::Center,
+                ..Default::default()
+            },
+        );
+    }
+    job.into()
+}
+
+/// An icon alone, or `fallback` text without the icon font.
+pub fn icon(ui: &Ui, glyph: char, fallback: &str) -> egui::WidgetText {
+    if HAVE_ICONS.load(Ordering::Relaxed) {
+        label(ui, glyph, "")
+    } else {
+        fallback.into()
+    }
+}
+
+/// Draws the bar; what was clicked, if anything.
+pub fn show(ui: &mut Ui, tab: &mut Tab, state: &State) -> Option<Ask> {
+    let mut ask = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
+        for (each, name) in [
+            (Tab::Home, "Home"),
+            (Tab::Share, "Share"),
+            (Tab::View, "View"),
+        ] {
+            let selected = *tab == each;
+            let text = egui::RichText::new(name);
+            let text = if selected { text.strong() } else { text };
+            if ui.add(egui::Button::new(text).selected(selected)).clicked() {
+                *tab = each;
+            }
+        }
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+        let mut button = |ui: &mut Ui, on: bool, glyph: char, name: &str, what: Ask, tip: &str| {
+            let b = egui::Button::new(label(ui, glyph, name));
+            if ui.add_enabled(on, b).on_hover_text(tip).clicked() {
+                ask = Some(what);
+            }
+        };
+        let any = state.selected > 0;
+        match tab {
+            Tab::Home => {
+                let f = state.in_folder;
+                button(
+                    ui,
+                    f,
+                    glyph::NEW_FOLDER,
+                    "New folder",
+                    Ask::NewFolder,
+                    "Ctrl+Shift+N",
+                );
+                ui.separator();
+                button(ui, any, glyph::CUT, "Cut", Ask::Cut, "Ctrl+X");
+                button(ui, any, glyph::COPY, "Copy", Ask::Copy, "Ctrl+C");
+                button(
+                    ui,
+                    f && state.can_paste,
+                    glyph::PASTE,
+                    "Paste",
+                    Ask::Paste,
+                    "Ctrl+V",
+                );
+                button(ui, any, glyph::RENAME, "Rename", Ask::Rename, "F2");
+                button(ui, any, glyph::DELETE, "Delete", Ask::Delete, "Del");
+                ui.separator();
+                let props = any || f;
+                button(
+                    ui,
+                    props,
+                    glyph::PROPERTIES,
+                    "Properties",
+                    Ask::Properties,
+                    "Alt+Enter",
+                );
+                button(
+                    ui,
+                    true,
+                    glyph::SELECT_ALL,
+                    "Select all",
+                    Ask::SelectAll,
+                    "Ctrl+A",
+                );
+            }
+            Tab::Share => {
+                button(
+                    ui,
+                    any,
+                    glyph::SHARE,
+                    "Share",
+                    Ask::Share,
+                    "Windows' share window",
+                );
+                button(
+                    ui,
+                    any,
+                    glyph::LINK,
+                    "Copy path",
+                    Ask::CopyPath,
+                    "Ctrl+Shift+C",
+                );
+            }
+            Tab::View => {
+                let views = [
+                    (
+                        View::Grid(grid::EXTRA_LARGE),
+                        glyph::EXTRA_LARGE_ICONS,
+                        "Extra large icons",
+                    ),
+                    (View::Grid(grid::LARGE), glyph::LARGE_ICONS, "Large icons"),
+                    (
+                        View::Grid(grid::MEDIUM),
+                        glyph::MEDIUM_ICONS,
+                        "Medium icons",
+                    ),
+                    (View::Details, glyph::DETAILS, "Details"),
+                ];
+                for (view, g, name) in views {
+                    let b = egui::Button::new(label(ui, g, name)).selected(state.view == view);
+                    if ui.add(b).clicked() {
+                        ask = Some(Ask::View(view));
+                    }
+                }
+                ui.separator();
+                let panes = [
+                    (
+                        state.nav_pane,
+                        glyph::NAV_PANE,
+                        "Navigation pane",
+                        Ask::NavPane,
+                        "",
+                    ),
+                    (
+                        state.preview_pane,
+                        glyph::PREVIEW_PANE,
+                        "Preview pane",
+                        Ask::PreviewPane,
+                        "Alt+P",
+                    ),
+                ];
+                for (on, g, name, what, tip) in panes {
+                    let b = egui::Button::new(label(ui, g, name)).selected(on);
+                    let r = ui.add(b);
+                    let r = if tip.is_empty() {
+                        r
+                    } else {
+                        r.on_hover_text(tip)
+                    };
+                    if r.clicked() {
+                        ask = Some(what);
+                    }
+                }
+            }
+        }
+    });
+    ask
+}

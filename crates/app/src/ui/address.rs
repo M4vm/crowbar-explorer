@@ -2,6 +2,7 @@
 //! mode for typing a path (click the empty part of the bar, Ctrl+L or Alt+D).
 
 use crate::nav::{crumbs, parse_typed_path};
+use crate::ui::command_bar::glyph;
 use egui::text::{CCursor, CCursorRange};
 use egui::{
     Button, Key, RichText, Sense, Stroke, TextEdit, TextStyle, TextWrapMode, Ui, Vec2, WidgetText,
@@ -62,23 +63,32 @@ impl AddressBar {
         let mut command = None;
         let height = ui.spacing().interact_size.y + 6.0;
         ui.horizontal(|ui| {
-            let button = |ui: &mut Ui, enabled: bool, glyph: &str, tip: &str| {
+            let button = |ui: &mut Ui, enabled: bool, glyph: (char, &str), tip: &str| {
+                let text = crate::ui::command_bar::icon(ui, glyph.0, glyph.1);
                 ui.add_enabled(
                     enabled,
-                    Button::new(glyph)
-                        .frame(false)
-                        .min_size(Vec2::splat(height)),
+                    Button::new(text).frame(false).min_size(Vec2::splat(height)),
                 )
                 .on_hover_text(tip)
                 .clicked()
             };
-            if button(ui, state.can_back, "\u{2190}", "Back (Alt+Left)") {
+            if button(
+                ui,
+                state.can_back,
+                (glyph::BACK, "\u{2190}"),
+                "Back (Alt+Left)",
+            ) {
                 command = Some(NavCommand::Back);
             }
-            if button(ui, state.can_forward, "\u{2192}", "Forward (Alt+Right)") {
+            if button(
+                ui,
+                state.can_forward,
+                (glyph::FORWARD, "\u{2192}"),
+                "Forward (Alt+Right)",
+            ) {
                 command = Some(NavCommand::Forward);
             }
-            if button(ui, state.can_up, "\u{2191}", "Up (Alt+Up)") {
+            if button(ui, state.can_up, (glyph::UP, "\u{2191}"), "Up (Alt+Up)") {
                 command = Some(NavCommand::Up);
             }
             let refresh_width = height + ui.spacing().item_spacing.x;
@@ -86,7 +96,7 @@ impl AddressBar {
             if let Some(c) = self.bar(ui, current, Vec2::new(bar_width, height)) {
                 command = Some(c);
             }
-            if button(ui, true, "\u{21BB}", "Refresh (F5)") {
+            if button(ui, true, (glyph::REFRESH, "\u{21BB}"), "Refresh (F5)") {
                 command = Some(NavCommand::Refresh);
             }
             trailing(ui);

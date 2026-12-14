@@ -162,6 +162,8 @@ pub struct CrowbarApp {
     bench_waits_for_sizes: bool,
     /// Windows' accent colour, followed while the app runs.
     accent: crate::theme::AccentWatch,
+    /// Quick access and the drives, for the nav pane.
+    places: crate::places::PlacesWatch,
 }
 
 /// Room for the scope toggle and the search box at the toolbar's right end.
@@ -274,6 +276,10 @@ impl CrowbarApp {
             sizes: crate::sizes::SizesWatch::default(),
             bench_waits_for_sizes: wait_sizes,
             accent,
+            places: crate::places::PlacesWatch::start({
+                let notify = cc.egui_ctx.clone();
+                move || notify.request_repaint()
+            }),
         })
     }
 
@@ -858,6 +864,22 @@ impl eframe::App for CrowbarApp {
         if let Some(ask) = index_ask {
             self.index_ask(&ctx, ask);
         }
+        let places = self.places.get();
+        let pane = egui::Frame::side_top_panel(ui.style())
+            .fill(crate::theme::content_fill(ui.visuals()))
+            .inner_margin(0.0);
+        egui::Panel::left("nav")
+            .frame(pane)
+            .resizable(true)
+            .default_size(210.0)
+            .min_size(140.0)
+            .max_size(420.0)
+            .show(ui, |ui| {
+                let current = self.history.current();
+                if let Some(path) = ui::nav_pane::show(ui, &places, current, &mut self.icons) {
+                    command = Some(NavCommand::Go(path));
+                }
+            });
         self.preview_want = None;
         if self.preview {
             egui::Panel::right("preview")

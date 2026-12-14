@@ -152,6 +152,13 @@ impl Icons {
         self.lookup(Kind::of(entry), size)
     }
 
+    /// The shell's icon for a folder or drive itself (Downloads, Pictures
+    /// and drives have their own), with the plain folder icon until then.
+    pub fn of_path(&mut self, path: &Path, size: Size) -> Option<TextureId> {
+        self.lookup(Kind::Own(path.to_path_buf()), size)
+            .or_else(|| self.lookup(Kind::Folder, size))
+    }
+
     fn lookup(&mut self, kind: Kind, size: Size) -> Option<TextureId> {
         let key = (kind, size);
         match self.known.get(&key) {

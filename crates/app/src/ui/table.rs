@@ -356,7 +356,9 @@ fn size_bar(ui: &Ui, size: u64, largest: u64) {
     }
     let cell = ui.max_rect();
     let share = (size as f64 / largest as f64).clamp(0.0, 1.0) as f32;
-    let width = cell.width() * share;
+    // Room on the right for the size itself ("999 MB").
+    let room = ui.text_style_height(&egui::TextStyle::Body) * 4.5;
+    let width = (cell.width() - room).max(0.0) * share;
     if width < 1.0 {
         return; // A sliver says nothing next to the large ones.
     }

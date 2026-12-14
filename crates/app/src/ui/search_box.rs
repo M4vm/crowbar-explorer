@@ -1,21 +1,30 @@
-//! The search box at the right of the address bar, and its scope toggle.
+//! The search box at the right of the address bar, with its scope inside
+//! it ("this folder" or "everywhere": a click switches).
 //!
-//! Typing searches as you type; Esc clears the box and goes back to the
-//! folder; Enter or Down moves to the results. Ctrl+F and Ctrl+E focus it.
+//! Typing opens the drop-down of quick matches (`ui::suggest`); Enter shows
+//! every result in the list, Up and Down pick in the drop-down, Esc clears
+//! the box and goes back to the folder. Ctrl+F and Ctrl+E focus it.
 
-use egui::{Key, TextEdit, Ui, Vec2};
+use egui::{Align2, Key, Rect, Sense, Stroke, TextEdit, TextStyle, Ui, Vec2};
+
+use crate::ui::command_bar::{glyph, have_icons, ICON_FAMILY};
 
 /// What the user did in the search box this frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchAsk {
     /// The text changed (it may be blank).
     Text(String),
-    /// The scope toggle changed.
+    /// The scope changed.
     Scope,
     /// Esc: clear the search, back to the folder.
     Clear,
-    /// Enter or Down: go to the results.
-    ToResults,
+    /// Enter: open what is picked in the drop-down, or show every result.
+    Enter,
+    /// Down (with the drop-down: pick the next match; without: go to the
+    /// results).
+    Down,
+    /// Up: pick the match before.
+    Up,
 }
 
 #[derive(Default)]
@@ -24,6 +33,7 @@ pub struct SearchBox {
     all_drives: bool,
     focus_next: bool,
     focused: bool,
+    rect: Option<Rect>,
 }
 
 impl SearchBox {
@@ -39,6 +49,11 @@ impl SearchBox {
 
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Where the box was drawn last.
+    pub fn rect(&self) -> Option<Rect> {
+        self.rect
     }
 
     /// Search all drives instead of the open folder.
@@ -57,34 +72,126 @@ impl SearchBox {
         self.text.clear();
     }
 
-    /// Draws the toggle and the box, `width` points in all. `place` names what
-    /// the folder scope searches ("Downloads").
-    pub fn show(&mut self, ui: &mut Ui, place: &str, width: f32) -> Option<SearchAsk> {
+    /// Draws the box, `width` points wide. `place` names what the folder
+    /// scope searches ("Downloads"); `dropdown`: the drop-down is open, so
+    /// Up and Down stay in the box to pick in it.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        place: &str,
+        width: f32,
+        dropdown: bool,
+    ) -> Option<SearchAsk> {
         let mut ask = None;
-        let height = ui.spacing().interact_size.y + 6.0;
-        let toggle = ui
-            .selectable_label(self.all_drives, "All drives")
-            .on_hover_text(if self.all_drives {
-                "Searching every drive. Click to search only the open folder."
-            } else {
-                "Search every drive instead of only the open folder"
-            });
-        if toggle.clicked() {
-            self.all_drives = !self.all_drives;
-            ask = Some(SearchAsk::Scope);
+        let height = 32.0;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+        self.rect = Some(rect);
+        let visuals = ui.visuals().clone();
+        let stroke = if self.focused {
+            Stroke::new(1.5, visuals.selection.stroke.color)
+        } else {
+            Stroke::new(1.0, crate::theme::control_line(&visuals))
+        };
+        ui.painter().rect(
+            rect,
+            4.0,
+            visuals.extreme_bg_color,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        let body = TextStyle::Body.resolve(ui.style());
+        // The search glyph, then the text, then the scope.
+        let glyph_at = egui::pos2(rect.left() + 16.0, rect.center().y);
+        let (g, font) = if have_icons() {
+            (
+                glyph::SEARCH.to_string(),
+                egui::FontId::new(body.size - 1.0, egui::FontFamily::Name(ICON_FAMILY.into())),
+            )
+        } else {
+            ("\u{2315}".to_owned(), body.clone())
+        };
+        ui.painter().text(
+            glyph_at,
+            Align2::CENTER_CENTER,
+            g,
+            font,
+            visuals.weak_text_color(),
+        );
+        // The scope, inside on the right: in a narrow box (a split pane)
+        // only the box's tip says it.
+        let scope_text = if self.all_drives {
+            "everywhere"
+        } else {
+            "this folder"
+        };
+        let scope_galley = ui.painter().layout_no_wrap(
+            scope_text.to_owned(),
+            body.clone(),
+            visuals.weak_text_color(),
+        );
+        let roomy = width >= 200.0;
+        let scope_rect = if roomy {
+            Rect::from_min_max(
+                egui::pos2(
+                    rect.right() - scope_galley.size().x - 20.0,
+                    rect.top() + 4.0,
+                ),
+                egui::pos2(rect.right() - 4.0, rect.bottom() - 4.0),
+            )
+        } else {
+            Rect::from_min_max(
+                egui::pos2(rect.right() - 4.0, rect.top()),
+                egui::pos2(rect.right() - 4.0, rect.bottom()),
+            )
+        };
+        if roomy {
+            let scope = ui
+                .interact(
+                    scope_rect,
+                    ui.scope_id().with("search scope"),
+                    Sense::click(),
+                )
+                .on_hover_text(if self.all_drives {
+                    "Searching every drive. Click to search only the open folder."
+                } else {
+                    "Searching the open folder. Click to search every drive."
+                });
+            if scope.hovered() {
+                ui.painter()
+                    .rect_filled(scope_rect, 3.0, visuals.widgets.hovered.weak_bg_fill);
+            }
+            ui.painter().galley(
+                egui::pos2(
+                    scope_rect.right() - 8.0 - scope_galley.size().x,
+                    rect.center().y - scope_galley.size().y / 2.0,
+                ),
+                scope_galley,
+                visuals.weak_text_color(),
+            );
+            if scope.clicked() {
+                self.all_drives = !self.all_drives;
+                ask = Some(SearchAsk::Scope);
+            }
         }
+        let field = Rect::from_min_max(
+            egui::pos2(rect.left() + 30.0, rect.top() + 2.0),
+            egui::pos2(scope_rect.left() - 4.0, rect.bottom() - 2.0),
+        );
         let hint = if self.all_drives {
             "Search all drives".to_owned()
         } else {
             format!("Search {place}")
         };
-        let field_width = (width - toggle.rect.width() - ui.spacing().item_spacing.x).max(80.0);
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(field)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
         let output = TextEdit::singleline(&mut self.text)
             .hint_text(hint)
-            .desired_width(field_width)
-            .min_size(Vec2::new(field_width, height))
-            .align(egui::Align2::LEFT_CENTER)
-            .show(ui);
+            .frame(egui::Frame::NONE)
+            .desired_width(field.width())
+            .show(&mut child);
         let response = &output.response.response;
         if std::mem::take(&mut self.focus_next) {
             let all = egui::text::CCursorRange::two(
@@ -101,20 +208,26 @@ impl SearchBox {
             ask = Some(SearchAsk::Text(self.text.clone()));
         }
         if self.focused {
-            let escape = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
-            let down = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown));
+            let none = egui::Modifiers::NONE;
+            let escape = ui.input_mut(|i| i.consume_key(none, Key::Escape));
+            let down = ui.input_mut(|i| i.consume_key(none, Key::ArrowDown));
+            let up = dropdown && ui.input_mut(|i| i.consume_key(none, Key::ArrowUp));
             if escape {
                 self.text.clear();
                 response.surrender_focus();
                 self.focused = false;
                 ask = Some(SearchAsk::Clear);
             } else if down {
-                response.surrender_focus();
-                self.focused = false;
-                ask = Some(SearchAsk::ToResults);
+                if !dropdown {
+                    response.surrender_focus();
+                    self.focused = false;
+                }
+                ask = Some(SearchAsk::Down);
+            } else if up {
+                ask = Some(SearchAsk::Up);
             }
         } else if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-            ask = Some(SearchAsk::ToResults);
+            ask = Some(SearchAsk::Enter);
         }
         ask
     }

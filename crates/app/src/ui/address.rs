@@ -1,5 +1,6 @@
-//! Toolbar and address bar: back/forward/up/refresh, breadcrumbs, and an edit
-//! mode for typing a path (click the empty part of the bar, Ctrl+L or Alt+D).
+//! Toolbar and address bar: back/forward/up, breadcrumbs, and an edit mode
+//! for typing a path (click the empty part of the bar, Ctrl+L or Alt+D).
+//! Refresh is F5 (and the palette).
 
 use crate::nav::{crumbs, parse_typed_path};
 use crate::ui::command_bar::glyph;
@@ -61,13 +62,16 @@ impl AddressBar {
         trailing: impl FnOnce(&mut Ui),
     ) -> Option<NavCommand> {
         let mut command = None;
-        let height = ui.spacing().interact_size.y + 6.0;
+        let height = 32.0;
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             let button = |ui: &mut Ui, enabled: bool, glyph: (char, &str), tip: &str| {
                 let text = crate::ui::command_bar::icon(ui, glyph.0, glyph.1);
                 ui.add_enabled(
                     enabled,
-                    Button::new(text).frame(false).min_size(Vec2::splat(height)),
+                    Button::new(text)
+                        .frame(false)
+                        .min_size(Vec2::new(38.0, height)),
                 )
                 .on_hover_text(tip)
                 .clicked()
@@ -91,14 +95,13 @@ impl AddressBar {
             if button(ui, state.can_up, (glyph::UP, "\u{2191}"), "Up (Alt+Up)") {
                 command = Some(NavCommand::Up);
             }
-            let refresh_width = height + ui.spacing().item_spacing.x;
-            let bar_width = (ui.available_width() - refresh_width - trailing_width).max(100.0);
+            ui.add_space(4.0);
+            let gap = 8.0;
+            let bar_width = (ui.available_width() - trailing_width - gap).max(100.0);
             if let Some(c) = self.bar(ui, current, Vec2::new(bar_width, height)) {
                 command = Some(c);
             }
-            if button(ui, true, (glyph::REFRESH, "\u{21BB}"), "Refresh (F5)") {
-                command = Some(NavCommand::Refresh);
-            }
+            ui.add_space(gap - ui.spacing().item_spacing.x);
             trailing(ui);
         });
         command
@@ -108,18 +111,18 @@ impl AddressBar {
         let (rect, background) = ui.allocate_exact_size(size, Sense::click());
         let visuals = ui.visuals();
         let stroke = if self.editing {
-            visuals.selection.stroke
+            Stroke::new(1.5, visuals.selection.stroke.color)
         } else {
-            Stroke::new(1.0, visuals.widgets.inactive.bg_stroke.color)
+            Stroke::new(1.0, crate::theme::control_line(visuals))
         };
         ui.painter().rect(
             rect,
-            3.0,
+            4.0,
             visuals.extreme_bg_color,
             stroke,
             egui::StrokeKind::Inside,
         );
-        let inner = rect.shrink2(Vec2::new(6.0, 2.0));
+        let inner = rect.shrink2(Vec2::new(8.0, 2.0));
         let mut child = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(inner)
@@ -187,11 +190,10 @@ fn breadcrumbs(ui: &mut Ui, current: &Path) -> Option<NavCommand> {
         .iter()
         .enumerate()
         .map(|(i, crumb)| {
-            let text = RichText::new(&crumb.label);
             if i == last {
-                text.strong()
+                crate::ui::strong(ui, &crumb.label)
             } else {
-                text
+                RichText::new(&crumb.label)
             }
         })
         .collect();
@@ -212,6 +214,7 @@ fn breadcrumbs(ui: &mut Ui, current: &Path) -> Option<NavCommand> {
             command = Some(NavCommand::Go(crumb.target));
         }
     }
+    ui.weak(CHEVRON);
     command
 }
 

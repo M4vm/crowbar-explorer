@@ -133,6 +133,14 @@ After v1, in order:
      Explorer does; nothing if they are missing). A press on empty space, or on a
      details row away from its name, draws a box that selects what it touches (Ctrl
      toggles, Shift adds), kept in content coordinates so the list scrolls under it
+  2. The mockup's look: **done**. One grey for the bars and the list, a darker title
+     row whose shown tab runs into the command bar, folders on tabs; Home/Share/View
+     menus and text buttons, Command palette and Dual pane on the right; outlined
+     address and search boxes, the scope inside the search box; a drop-down of quick
+     matches while typing (the folder's names in memory, all drives from the index,
+     saved searches), Enter for every result; lines between rows instead of stripes;
+     nav pane with stars, drive free space, Activity; preview with name and quiet
+     lines; the copy queue folded to one line; Segoe UI Semibold for emphasis
 
 ## UI
 

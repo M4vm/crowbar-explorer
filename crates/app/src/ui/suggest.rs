@@ -1,0 +1,498 @@
+//! The search box's drop-down: while typing, the best matches in the folder
+//! shown, on all drives (from the index) and among the saved searches. A
+//! click (or Up/Down then Enter) opens one; Enter alone shows every result
+//! in the list.
+//!
+//! The folder's names are in memory: matching them is a byte scan, about
+//! 1 ms for 100,000 names, done once per keystroke. All drives is a search
+//! of its own, read until it has a few results and then dropped (which
+//! cancels it); it is asked only when the index answers, never by walking.
+
+use std::ffi::OsStr;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use egui::text::{LayoutJob, TextFormat, TextWrapping};
+use egui::{Align2, Color32, FontId, Id, Rect, Sense, TextStyle, Ui, Vec2};
+
+use crate::folder::FolderModel;
+use crate::saved::SavedSearch;
+use crate::search::{Scope, SearchEvent, SearchRun, Searcher, Source};
+
+/// Matches shown per section.
+const EACH: usize = 3;
+/// The drop-down's width at least, in points.
+const WIDTH: f32 = 400.0;
+const ROW: f32 = 30.0;
+
+/// Something the drop-down offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Item {
+    /// An item of the folder shown (its flat index there).
+    Here(usize),
+    /// A file or folder elsewhere: its full path.
+    Everywhere(PathBuf),
+    /// A saved search, by its place in the list.
+    Saved(usize),
+}
+
+/// The drop-down's state: the matches for the text typed, and the one picked
+/// with the keys.
+#[derive(Default)]
+pub struct Suggest {
+    open: bool,
+    text: String,
+    /// Flat index and display name of the folder's matches.
+    here: Vec<(usize, String)>,
+    everywhere: Vec<PathBuf>,
+    /// How long all drives took to answer.
+    took: Option<Duration>,
+    /// The all-drives search, until it has enough.
+    run: Option<(SearchRun, Instant)>,
+    /// Where the folder shown is, to leave its own items out of all drives.
+    here_path: PathBuf,
+    saved: Vec<(usize, String)>,
+    pick: Option<usize>,
+}
+
+impl Suggest {
+    pub fn is_open(&self) -> bool {
+        self.open && !self.items().is_empty()
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.run = None;
+        self.pick = None;
+    }
+
+    /// The text changed: match it again. `folder` is the listing to look in
+    /// (none while it is not a folder).
+    pub fn update(
+        &mut self,
+        text: &str,
+        folder: Option<&FolderModel>,
+        saved: &[SavedSearch],
+        searcher: &Searcher,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) {
+        let text = text.trim();
+        self.text = text.to_owned();
+        self.pick = None;
+        self.run = None;
+        self.everywhere.clear();
+        self.took = None;
+        if text.is_empty() {
+            self.close();
+            return;
+        }
+        self.open = true;
+        self.here = match folder {
+            Some(f) => {
+                self.here_path = f.path().to_path_buf();
+                let names = (0..f.len()).filter_map(|row| f.row(row)).map(|(flat, e)| {
+                    let name: &OsStr = &e.name;
+                    (flat, name)
+                });
+                best_names(names, text, EACH)
+            }
+            None => Vec::new(),
+        };
+        let needle = text.to_lowercase();
+        self.saved = saved
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.text.to_lowercase().contains(&needle))
+            .take(EACH)
+            .map(|(i, s)| (i, s.text.clone()))
+            .collect();
+        if matches!(searcher.source(), Source::Helper | Source::InProcess) {
+            let run = searcher.search(text, &Scope::AllDrives, notify);
+            self.run = Some((run, Instant::now()));
+        }
+    }
+
+    /// Takes what the all-drives search has found; never blocks.
+    pub fn poll(&mut self) {
+        let Some((run, started)) = &self.run else {
+            return;
+        };
+        let mut done = false;
+        for event in run.events().try_iter() {
+            match event {
+                SearchEvent::Batch { entries, .. } => {
+                    for entry in entries {
+                        let path = PathBuf::from(&entry.name);
+                        if path.parent() != Some(self.here_path.as_path())
+                            && self.everywhere.len() < EACH
+                        {
+                            self.everywhere.push(path);
+                        }
+                    }
+                }
+                SearchEvent::Filled { .. } => {}
+                SearchEvent::Done(_) => done = true,
+            }
+        }
+        if self.took.is_none() && (done || !self.everywhere.is_empty()) {
+            self.took = Some(started.elapsed());
+        }
+        if done || self.everywhere.len() >= EACH {
+            self.run = None;
+        }
+    }
+
+    /// Everything offered, in the order shown.
+    pub fn items(&self) -> Vec<Item> {
+        self.here
+            .iter()
+            .map(|(flat, _)| Item::Here(*flat))
+            .chain(self.everywhere.iter().cloned().map(Item::Everywhere))
+            .chain(self.saved.iter().map(|(i, _)| Item::Saved(*i)))
+            .collect()
+    }
+
+    /// The item picked with the keys.
+    pub fn picked(&self) -> Option<Item> {
+        self.items().get(self.pick?).cloned()
+    }
+
+    /// Moves the pick `by` items (Down 1, Up -1); off the top, none is
+    /// picked. The item now picked.
+    pub fn step(&mut self, by: isize) -> Option<Item> {
+        let count = self.items().len() as isize;
+        if count == 0 {
+            return None;
+        }
+        let at = self.pick.map_or(-1, |p| p as isize) + by;
+        self.pick = (at >= 0).then(|| at.min(count - 1) as usize);
+        self.picked()
+    }
+}
+
+/// The best `limit` names containing `text` (case ignored), in the order
+/// given: those starting with it first, then those with a word starting
+/// with it, then the rest.
+pub fn best_names<'a>(
+    names: impl Iterator<Item = (usize, &'a OsStr)>,
+    text: &str,
+    limit: usize,
+) -> Vec<(usize, String)> {
+    let mut found: [Vec<(usize, String)>; 3] = Default::default();
+    let ascii = text.is_ascii();
+    let lower = text.to_lowercase();
+    for (flat, name) in names {
+        let rank = if ascii && name.as_encoded_bytes().is_ascii() {
+            rank_ascii(name.as_encoded_bytes(), text.as_bytes())
+        } else {
+            // Display only: matched on the name as shown.
+            rank_text(&name.to_string_lossy().to_lowercase(), &lower)
+        };
+        if let Some(rank) = rank {
+            if found[rank].len() < limit {
+                found[rank].push((flat, name.to_string_lossy().into_owned()));
+            }
+            if found[0].len() >= limit {
+                break;
+            }
+        }
+    }
+    found.into_iter().flatten().take(limit).collect()
+}
+
+/// 0: starts with `text`; 1: a word in it does; 2: it is inside. ASCII,
+/// case ignored.
+fn rank_ascii(name: &[u8], text: &[u8]) -> Option<usize> {
+    if text.is_empty() || name.len() < text.len() {
+        return None;
+    }
+    let mut best = None;
+    for at in 0..=name.len() - text.len() {
+        if name[at..at + text.len()].eq_ignore_ascii_case(text) {
+            let rank = match at {
+                0 => 0,
+                _ if !name[at - 1].is_ascii_alphanumeric() => 1,
+                _ => 2,
+            };
+            best = Some(best.map_or(rank, |b: usize| b.min(rank)));
+            if rank < 2 {
+                break;
+            }
+        }
+    }
+    best
+}
+
+fn rank_text(name: &str, text: &str) -> Option<usize> {
+    let mut best = None;
+    for (at, _) in name.match_indices(text) {
+        let rank = match name[..at].chars().next_back() {
+            None => 0,
+            Some(c) if !c.is_alphanumeric() => 1,
+            Some(_) => 2,
+        };
+        best = Some(best.map_or(rank, |b: usize| b.min(rank)));
+    }
+    best
+}
+
+/// Where `text` is in `name`, case ignored, as a byte range of `name`.
+pub fn found_at(name: &str, text: &str) -> Option<std::ops::Range<usize>> {
+    if text.is_empty() {
+        return None;
+    }
+    let lower = name.to_lowercase();
+    // Lowering can change byte lengths outside ASCII: then no highlight.
+    if lower.len() != name.len() {
+        return None;
+    }
+    let at = lower.find(&text.to_lowercase())?;
+    (name.is_char_boundary(at) && name.is_char_boundary(at + text.len()))
+        .then(|| at..at + text.len())
+}
+
+/// Draws the drop-down under `under` (the search box); the item clicked,
+/// and where the drop-down is (to tell a click outside it).
+pub fn show(ui: &Ui, under: Rect, suggest: &mut Suggest) -> (Option<Item>, Option<Rect>) {
+    if !suggest.is_open() {
+        return (None, None);
+    }
+    let ctx = ui.ctx().clone();
+    let width = under
+        .width()
+        .max(WIDTH)
+        .min(ctx.content_rect().width() - 16.0);
+    let at = egui::pos2(under.right() - width, under.bottom() + 6.0);
+    let mut clicked = None;
+    let picked = suggest.pick;
+    let area = egui::Area::new(Id::unique("search suggest"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(at)
+        .show(&ctx, |ui| {
+            let visuals = ui.visuals().clone();
+            egui::Frame::popup(ui.style())
+                .fill(visuals.panel_fill)
+                .stroke(egui::Stroke::new(1.0, crate::theme::control_line(&visuals)))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::same(6))
+                .show(ui, |ui| {
+                    ui.set_width(width - 14.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let mut index = 0;
+                    let mut row = |ui: &mut Ui, item: Item, job: LayoutJob| {
+                        if item_row(ui, job, picked == Some(index)) {
+                            clicked = Some(item);
+                        }
+                        index += 1;
+                    };
+                    let text = suggest.text.clone();
+                    if !suggest.here.is_empty() {
+                        heading(ui, "This folder".into());
+                        for (flat, name) in &suggest.here {
+                            row(ui, Item::Here(*flat), matched(ui, name, &text, None));
+                        }
+                    }
+                    if !suggest.everywhere.is_empty() || suggest.run.is_some() {
+                        let title = match suggest.took {
+                            Some(t) => format!("Everywhere \u{B7} {} ms", t.as_millis().max(1)),
+                            None => "Everywhere".to_owned(),
+                        };
+                        heading(ui, title);
+                        if suggest.everywhere.is_empty() {
+                            let (r, _) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), ROW),
+                                Sense::hover(),
+                            );
+                            ui.painter().text(
+                                egui::pos2(r.left() + 12.0, r.center().y),
+                                Align2::LEFT_CENTER,
+                                "Searching\u{2026}",
+                                TextStyle::Body.resolve(ui.style()),
+                                visuals.weak_text_color(),
+                            );
+                        }
+                        for path in &suggest.everywhere {
+                            let name = path.file_name().unwrap_or(path.as_os_str());
+                            // Display only.
+                            let shown = name.to_string_lossy();
+                            let folder = path.parent().map(|p| p.display().to_string());
+                            let job = matched(ui, &shown, &text, folder.as_deref());
+                            row(ui, Item::Everywhere(path.clone()), job);
+                        }
+                    }
+                    if !suggest.saved.is_empty() {
+                        heading(ui, "Saved searches".into());
+                        for (i, name) in &suggest.saved {
+                            let mut job = LayoutJob::default();
+                            let font = TextStyle::Body.resolve(ui.style());
+                            if crate::ui::command_bar::have_icons() {
+                                job.append(
+                                    &crate::ui::command_bar::glyph::SEARCH.to_string(),
+                                    0.0,
+                                    TextFormat {
+                                        font_id: FontId::new(
+                                            font.size - 1.0,
+                                            egui::FontFamily::Name(
+                                                crate::ui::command_bar::ICON_FAMILY.into(),
+                                            ),
+                                        ),
+                                        color: visuals.weak_text_color(),
+                                        valign: egui::Align::Center,
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                            job.append(
+                                name,
+                                8.0,
+                                TextFormat {
+                                    font_id: font,
+                                    color: visuals.text_color(),
+                                    valign: egui::Align::Center,
+                                    ..Default::default()
+                                },
+                            );
+                            row(ui, Item::Saved(*i), job);
+                        }
+                    }
+                });
+        });
+    (clicked, Some(area.response.rect))
+}
+
+fn heading(ui: &mut Ui, text: String) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::hover());
+    ui.painter().text(
+        egui::pos2(r.left() + 12.0, r.center().y + 2.0),
+        Align2::LEFT_CENTER,
+        text,
+        TextStyle::Body.resolve(ui.style()),
+        ui.visuals().weak_text_color(),
+    );
+}
+
+/// `name` with the part matching `text` in semibold, then `folder` weak.
+fn matched(ui: &Ui, name: &str, text: &str, folder: Option<&str>) -> LayoutJob {
+    let visuals = ui.visuals();
+    let body = TextStyle::Body.resolve(ui.style());
+    let plain = TextFormat {
+        font_id: body.clone(),
+        color: visuals.text_color(),
+        valign: egui::Align::Center,
+        ..Default::default()
+    };
+    let strong = TextFormat {
+        font_id: crate::ui::semibold(body.size),
+        color: visuals.strong_text_color(),
+        ..plain.clone()
+    };
+    let mut job = LayoutJob::default();
+    match found_at(name, text) {
+        Some(r) => {
+            job.append(&name[..r.start], 0.0, plain.clone());
+            job.append(&name[r.clone()], 0.0, strong);
+            job.append(&name[r.end..], 0.0, plain);
+        }
+        None => job.append(name, 0.0, plain),
+    }
+    if let Some(folder) = folder {
+        job.append(
+            folder,
+            8.0,
+            TextFormat {
+                font_id: body,
+                color: visuals.weak_text_color(),
+                valign: egui::Align::Center,
+                ..Default::default()
+            },
+        );
+    }
+    job
+}
+
+/// One row; true when clicked.
+fn item_row(ui: &mut Ui, mut job: LayoutJob, picked: bool) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW), Sense::click());
+    let visuals = ui.visuals();
+    let fill = if picked {
+        crate::theme::pick_fill(visuals)
+    } else if response.hovered() {
+        visuals.widgets.hovered.weak_bg_fill
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, 4.0, fill);
+    job.wrap = TextWrapping::truncate_at_width(rect.width() - 24.0);
+    let galley = ui.painter().layout_job(job);
+    let pos = egui::pos2(rect.left() + 12.0, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(pos, galley, visuals.text_color());
+    response.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn names(list: &[&str]) -> Vec<OsString> {
+        list.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn names_starting_with_the_text_come_first() {
+        let list = names(&[
+            "domain.rs",
+            "Cargo.toml",
+            "my-main.txt",
+            "main.rs",
+            "maintenance.xlsx",
+            "remain",
+        ]);
+        let found = best_names(
+            list.iter().enumerate().map(|(i, n)| (i, n.as_os_str())),
+            "MAIN",
+            3,
+        );
+        let got: Vec<&str> = found.iter().map(|(_, n)| n.as_str()).collect();
+        assert_eq!(got, ["main.rs", "maintenance.xlsx", "my-main.txt"]);
+        assert_eq!(found[0].0, 3, "the flat index comes along");
+    }
+
+    #[test]
+    fn names_outside_ascii_match_too() {
+        let list = names(&["Über.txt", "Brücke.md", "plain"]);
+        let found = best_names(
+            list.iter().enumerate().map(|(i, n)| (i, n.as_os_str())),
+            "ü",
+            5,
+        );
+        let got: Vec<&str> = found.iter().map(|(_, n)| n.as_str()).collect();
+        assert_eq!(got, ["Über.txt", "Brücke.md"]);
+    }
+
+    #[test]
+    fn the_match_is_found_for_bold() {
+        assert_eq!(found_at("src-Main.rs", "main"), Some(4..8));
+        assert_eq!(found_at("main.rs", ""), None);
+        assert_eq!(found_at("notes", "main"), None);
+    }
+
+    #[test]
+    fn up_and_down_walk_the_items() {
+        let mut s = Suggest {
+            open: true,
+            here: vec![(4, "a".into()), (7, "b".into())],
+            saved: vec![(0, "c".into())],
+            ..Suggest::default()
+        };
+        assert_eq!(s.picked(), None);
+        assert_eq!(s.step(1), Some(Item::Here(4)));
+        assert_eq!(s.step(1), Some(Item::Here(7)));
+        assert_eq!(s.step(1), Some(Item::Saved(0)));
+        assert_eq!(s.step(1), Some(Item::Saved(0)), "stays on the last");
+        assert_eq!(s.step(-5), None, "off the top: none picked");
+        s.close();
+        assert!(!s.is_open());
+    }
+}

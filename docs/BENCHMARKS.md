@@ -828,6 +828,24 @@ costs while it is drawn: the rows it covers come from arithmetic on the row or t
 stride, not from a walk over the listing. The dark menus are one call into uxtheme when
 the theme changes.
 
+## The mockup's look (v1.4)
+
+The build before (961e87e) and after run in turn, 3 times each, this machine busier
+than for the table above. After has the preview pane open (on at the start now) and
+a taller address row (19 rows a frame instead of 20):
+
+| | ready (C:\Windows) | 100k scroll p50 | p99 |
+|---|---|---|---|
+| before | 50–53 ms | 1.77–1.81 ms | 2.46–2.59 ms |
+| after | 54–58 ms | 1.63–1.66 ms | 2.27–2.42 ms |
+
+- Ready is about 4 ms later: Segoe UI Semibold (about 1 MB) is read with the other
+  fonts before the window opens, and the preview pane is drawn from the first frame.
+- Scrolling is a little faster: lines between rows cost less than stripes.
+- The search drop-down matches the folder's names in memory once per keystroke (a
+  byte scan, no allocation for ASCII names); all drives is one index query, dropped
+  after its first 3 results. The first answer took 62–68 ms here.
+
 ## Archives as folders (v1.2)
 
 `crowbar-bench --archive <file>`: the archive's index read from nothing (what opening

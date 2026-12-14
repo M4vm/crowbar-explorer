@@ -162,12 +162,19 @@ pub fn show(
     .max(1);
     // Selectable labels would swallow clicks meant for rows and headers.
     ui.style_mut().interaction.selectable_labels = false;
-    // Stripes separate the rows; without lines a row's stride is its height.
+    // A thin line under each row (painted here, so a row's stride stays its
+    // height), as in the reference look; no stripes.
     ui.visuals_mut().table.row_stroke = Stroke::NONE;
+    let lines = ui.painter().clone();
+    let row_line = Stroke::new(1.0, crate::theme::row_line(&visuals));
+    let header_line = Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color);
+    let half_gap = ui.spacing().item_spacing.x / 2.0;
     // The first widths fit a narrow list (a split pane) as well; after that
     // they are the user's.
     let wide = if results { 260.0 + 320.0 } else { 380.0 } + 150.0 + 130.0 + 90.0;
-    let fit = (ui.available_width() / wide).clamp(0.5, 1.0);
+    // The gaps between columns, and the scroll bar, take room too.
+    let gaps = 5.0 * ui.spacing().item_spacing.x + 16.0;
+    let fit = ((ui.available_width() - gaps) / wide).clamp(0.5, 1.0);
     let mut table = TableBuilder::new(ui);
     match scroll {
         Scroll::Keep => {}
@@ -188,7 +195,7 @@ pub fn show(
     table = table
         // Results and folders remember their column widths apart.
         .id_salt(if results { "results" } else { "details" })
-        .striped(true)
+        .striped(false)
         .resizable(true)
         // Clicks only, not FOCUSABLE (which Sense::click() adds): egui keeps
         // every focusable widget's Id in a cache that only arrow-key focus
@@ -212,7 +219,11 @@ pub fn show(
         .column(Column::remainder().at_least(70.0))
         .header(row_height, |mut header| {
             for &(column, title) in columns {
-                let (_, response) = header.col(|ui| header_cell(ui, column, title, key));
+                let (_, response) = header.col(|ui| {
+                    let cell = ui.max_rect().expand2(Vec2::new(half_gap, 0.0));
+                    lines.hline(cell.x_range(), cell.bottom() + 2.0, header_line);
+                    header_cell(ui, column, title, key);
+                });
                 if response.clicked() {
                     out.sort_clicked = Some(column);
                 }
@@ -231,8 +242,10 @@ pub fn show(
                 let mut name_rect = Rect::NOTHING;
                 let mut renaming = marks.rename.as_deref_mut().filter(|r| r.flat == flat);
                 let dimmed = entry.hidden || marks.cut.is_some_and(|cut| cut.contains(flat));
+                // The focus ring only where the fill does not already show it.
+                let ringed = focus == Some(flat) && !selection.contains(flat);
                 let edges = |ui: &Ui, first: bool, last: bool| {
-                    if focus == Some(flat) {
+                    if ringed {
                         paint_focus_edges(ui, focus_stroke, first, last);
                     }
                 };
@@ -300,6 +313,11 @@ pub fn show(
                 let response = row.response();
                 // The first row actually laid out tells where the body is.
                 let rect = response.rect;
+                lines.with_clip_rect(body_clip).hline(
+                    rect.x_range(),
+                    rect.bottom() - 0.5,
+                    row_line,
+                );
                 if out.space.is_none() && rect.is_finite() {
                     out.space = Some(crate::ui::marquee::Space {
                         origin: Pos2::new(rect.left(), rect.top() - index as f32 * rect.height()),
@@ -427,7 +445,7 @@ fn header_cell(ui: &mut Ui, column: sort::Column, title: &str, key: SortKey) {
         Layout::left_to_right(Align::Center)
     };
     ui.with_layout(layout, |ui| {
-        ui.strong(title);
+        ui.label(egui::RichText::new(title).color(ui.visuals().weak_text_color()));
         if key.column == column {
             let size = Vec2::new(10.0, ui.text_style_height(&egui::TextStyle::Body));
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());

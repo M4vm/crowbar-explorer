@@ -9,91 +9,93 @@ use crowbar_index::proto::{VolumeState, VolumeStatus};
 use egui::Ui;
 use std::time::Duration;
 
+/// The left of the bar: how many items, what is selected, then anything
+/// going on. How long listing and sorting took shows on the count's tip.
 pub fn show(
     ui: &mut Ui,
     folder: &FolderModel,
     selected: usize,
+    selected_bytes: Option<u64>,
     watch: &WatchStatus,
     message: Option<&str>,
     busy: Option<&str>,
 ) {
+    ui.spacing_mut().item_spacing.x = 8.0;
+    let gap = 20.0;
     let n = folder.len();
-    match folder.search_total() {
-        Some(total) => {
-            ui.label(results_count(n as u64, total));
-        }
-        None => {
-            ui.label(format!(
-                "{} {}",
-                thousands(n as u64),
-                if n == 1 { "item" } else { "items" }
-            ));
-        }
+    let count = match folder.search_total() {
+        Some(total) => results_count(n as u64, total),
+        None => format!(
+            "{} {}",
+            thousands(n as u64),
+            if n == 1 { "item" } else { "items" }
+        ),
+    };
+    let count = ui.label(count);
+    if let Some(times) = timings(folder) {
+        count.on_hover_text(times);
     }
-    {
-        if selected > 0 {
-            ui.separator();
-            ui.label(format!(
-                "{} {} selected",
-                thousands(selected as u64),
-                if selected == 1 { "item" } else { "items" }
-            ));
+    if selected > 0 {
+        ui.add_space(gap);
+        let mut text = format!("{} selected", thousands(selected as u64));
+        if let Some(bytes) = selected_bytes {
+            text.push_str(&format!(" \u{B7} {}", crate::format::total(bytes)));
         }
-        ui.separator();
-        match folder.state() {
-            LoadState::Loading => {
-                ui.spinner();
-                ui.label("Loading");
-            }
-            LoadState::Done => {
-                let verb = if folder.is_results() {
-                    "searched"
-                } else {
-                    "listed"
-                };
-                if let (Some(first), Some(done)) = (folder.first_rows_after(), folder.done_after())
-                {
-                    ui.weak(format!("{verb} in {} (first rows {})", ms(done), ms(first)));
-                }
-                match folder.sort_took() {
-                    Some(took) if folder.fully_sorted() => {
-                        ui.separator();
-                        ui.weak(format!("sorted in {}", ms(took)));
-                    }
-                    _ if folder.len() > 0 => {
-                        ui.separator();
-                        ui.weak("Sorting");
-                    }
-                    _ => {}
-                }
-            }
-            LoadState::Failed(err) => {
-                ui.colored_label(ui.visuals().error_fg_color, err);
-            }
-        }
-        match watch {
-            WatchStatus::Off(why) => {
-                ui.separator();
-                ui.weak("Not watching (F5 to refresh)")
-                    .on_hover_text(format!("Changes do not show up by themselves: {why}"));
-            }
-            WatchStatus::Archive => {
-                ui.separator();
-                ui.weak("Archive: read-only")
-                    .on_hover_text("Open or copy items to work with them, or use Extract all");
-            }
-            WatchStatus::Starting | WatchStatus::Watching => {}
-        }
-        if let Some(busy) = busy {
-            ui.separator();
+        ui.label(text);
+    }
+    match folder.state() {
+        LoadState::Loading => {
+            ui.add_space(gap);
             ui.spinner();
-            ui.label(busy);
+            ui.label("Loading");
         }
-        if let Some(message) = message {
-            ui.separator();
-            ui.colored_label(ui.visuals().error_fg_color, message);
+        LoadState::Done if folder.len() > 0 && !folder.fully_sorted() => {
+            ui.add_space(gap);
+            ui.weak("Sorting");
+        }
+        LoadState::Done => {}
+        LoadState::Failed(err) => {
+            ui.add_space(gap);
+            ui.colored_label(ui.visuals().error_fg_color, err);
         }
     }
+    match watch {
+        WatchStatus::Off(why) => {
+            ui.add_space(gap);
+            ui.weak("Not watching (F5 to refresh)")
+                .on_hover_text(format!("Changes do not show up by themselves: {why}"));
+        }
+        WatchStatus::Archive => {
+            ui.add_space(gap);
+            ui.weak("Archive: read-only")
+                .on_hover_text("Open or copy items to work with them, or use Extract all");
+        }
+        WatchStatus::Starting | WatchStatus::Watching => {}
+    }
+    if let Some(busy) = busy {
+        ui.add_space(gap);
+        ui.spinner();
+        ui.label(busy);
+    }
+    if let Some(message) = message {
+        ui.add_space(gap);
+        ui.colored_label(ui.visuals().error_fg_color, message);
+    }
+}
+
+/// "Listed in 0.6 ms (first rows 0.5 ms), sorted in 0.1 ms".
+fn timings(folder: &FolderModel) -> Option<String> {
+    let verb = if folder.is_results() {
+        "Searched"
+    } else {
+        "Listed"
+    };
+    let (first, done) = (folder.first_rows_after()?, folder.done_after()?);
+    let mut text = format!("{verb} in {} (first rows {})", ms(done), ms(first));
+    if let Some(took) = folder.sort_took().filter(|_| folder.fully_sorted()) {
+        text.push_str(&format!(", sorted in {}", ms(took)));
+    }
+    Some(text)
 }
 
 /// "12 results", or "10,000 of 48,213 results" past the limit.
@@ -151,7 +153,7 @@ pub fn index(
         }
         Source::Helper | Source::InProcess => {
             let (text, tip) = volumes_line(volumes);
-            let label = ui.weak(text).on_hover_text(tip);
+            let label = ui.weak(format!("\u{25CF} {text}")).on_hover_text(tip);
             if *source == Source::InProcess {
                 label.on_hover_text("Running as administrator: the index lives in this window, and dropping files from other programs does not work.");
             }
@@ -187,18 +189,10 @@ fn volumes_line(volumes: &[VolumeStatus]) -> (String, String) {
         .filter(|v| v.state != VolumeState::Ready)
         .map(|v| v.root.trim_end_matches('\\'))
         .collect();
-    let drives: Vec<&str> = volumes
-        .iter()
-        .map(|v| v.root.trim_end_matches('\\'))
-        .collect();
     let text = if busy.is_empty() {
-        format!(
-            "Index: {} \u{b7} {} items",
-            drives.join(" "),
-            thousands(records)
-        )
+        format!("Index up to date \u{b7} {} items", thousands(records))
     } else {
-        format!("Index: reading {}", busy.join(" "))
+        format!("Indexing {}", busy.join(" "))
     };
     let tip = volumes
         .iter()
@@ -229,81 +223,6 @@ fn ms(d: Duration) -> String {
     format!("{:.1} ms", d.as_secs_f64() * 1e3)
 }
 
-/// The view buttons at the status bar's right end, as in Explorer: details
-/// and large icons. Returns the one clicked. Laid out right to left.
-pub fn view_buttons(ui: &mut egui::Ui, view: crate::app::View) -> Option<crate::app::View> {
-    use crate::app::View;
-    let grid = matches!(view, View::Grid(_));
-    let mut clicked = None;
-    let buttons = [
-        (
-            true,
-            "Large icons (Ctrl+Shift+2)",
-            View::Grid(crate::ui::grid::LARGE),
-        ),
-        (false, "Details (Ctrl+Shift+6)", View::Details),
-    ];
-    for (is_grid, tip, target) in buttons {
-        let size = egui::Vec2::splat(ui.text_style_height(&egui::TextStyle::Body) + 4.0);
-        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-        let on = is_grid == grid;
-        let visuals = ui.style().interact_selectable(&response, on);
-        if on || response.hovered() {
-            ui.painter().rect_filled(rect, 2.0, visuals.weak_bg_fill);
-        }
-        paint_view_icon(ui, rect.shrink(4.0), is_grid, visuals.fg_stroke.color);
-        if response.on_hover_text(tip).clicked() && !on {
-            clicked = Some(target);
-        }
-    }
-    clicked
-}
-
-/// The preview pane's toggle: a framed page with a picture area on its
-/// right. True when clicked.
-pub fn preview_button(ui: &mut egui::Ui, open: bool) -> bool {
-    let size = egui::Vec2::splat(ui.text_style_height(&egui::TextStyle::Body) + 4.0);
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-    let visuals = ui.style().interact_selectable(&response, open);
-    if open || response.hovered() {
-        ui.painter().rect_filled(rect, 2.0, visuals.weak_bg_fill);
-    }
-    let r = rect.shrink(4.0);
-    let color = visuals.fg_stroke.color;
-    let p = ui.painter();
-    p.rect_stroke(
-        r,
-        1.0,
-        egui::Stroke::new(1.0, color),
-        egui::StrokeKind::Inside,
-    );
-    let pane = egui::Rect::from_min_max(egui::pos2(r.center().x + 1.0, r.top()), r.max);
-    p.rect_filled(pane, 1.0, color);
-    response.on_hover_text("Preview pane (Alt+P)").clicked()
-}
-
-/// Four squares for the grid; three lines for details.
-fn paint_view_icon(ui: &egui::Ui, r: egui::Rect, grid: bool, color: egui::Color32) {
-    let p = ui.painter();
-    if grid {
-        let half = (r.width() - 2.0) / 2.0;
-        for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
-            let min = r.min + egui::vec2(x * (half + 2.0), y * (half + 2.0));
-            p.rect_filled(
-                egui::Rect::from_min_size(min, egui::Vec2::splat(half)),
-                1.0,
-                color,
-            );
-        }
-    } else {
-        let stroke = egui::Stroke::new(1.5, color);
-        for i in 0..3 {
-            let y = r.top() + 1.0 + i as f32 * (r.height() - 2.0) / 2.0;
-            p.hline(r.x_range(), y, stroke);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,11 +247,14 @@ mod tests {
             v("C:\\", VolumeState::Ready, 1_000),
             v("E:\\", VolumeState::Ready, 500),
         ];
-        assert_eq!(volumes_line(&ready).0, "Index: C: E: \u{b7} 1,500 items");
+        assert_eq!(
+            volumes_line(&ready).0,
+            "Index up to date \u{b7} 1,500 items"
+        );
         let loading = [
             v("C:\\", VolumeState::Ready, 1),
             v("E:\\", VolumeState::Loading, 0),
         ];
-        assert_eq!(volumes_line(&loading).0, "Index: reading E:");
+        assert_eq!(volumes_line(&loading).0, "Indexing E:");
     }
 }

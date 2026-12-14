@@ -254,6 +254,7 @@ fn load_fonts() -> Fonts {
     let read = |name: &str| dir.as_ref().and_then(|d| std::fs::read(d.join(name)).ok());
     Fonts {
         ui: read("segoeui.ttf"),
+        semibold: read("seguisb.ttf"),
         // Segoe Fluent Icons (Windows 11), else Segoe MDL2 Assets (Windows 10).
         icons: read("SegoeIcons.ttf").or_else(|| read("segmdl2.ttf")),
     }
@@ -263,13 +264,16 @@ fn load_fonts() -> Fonts {
 fn load_fonts() -> Fonts {
     Fonts {
         ui: None,
+        semibold: None,
         icons: None,
     }
 }
 
-/// Windows' fonts, read before the window opens (about 1.4 MB, cached).
+/// Windows' fonts, read before the window opens (about 2.4 MB, cached).
 pub struct Fonts {
     pub ui: Option<Vec<u8>>,
+    /// Segoe UI Semibold: tab names, the folder shown, search matches.
+    pub semibold: Option<Vec<u8>>,
     pub icons: Option<Vec<u8>>,
 }
 

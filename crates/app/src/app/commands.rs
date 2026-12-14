@@ -141,6 +141,8 @@ impl CrowbarApp {
             Ask::BatchRename => self.batch_rename(ctx),
             Ask::ExtractAll => self.extract_all(),
             Ask::ToOtherPane { moving } => self.send_to_other_pane(moving),
+            Ask::Palette => self.palette.open(),
+            Ask::DualPane => self.toggle_split(ctx),
             Ask::MaterialIcons => {
                 let on = !self.icons.material_on();
                 self.icons.set_material(on);
@@ -933,7 +935,7 @@ impl CrowbarApp {
         };
         if let Some((id, dest)) = job {
             self.message = None;
-            self.queue_open = true;
+            // The folded queue line shows it; Show queue opens the list.
             let here = select && !self.pane.folder.is_results();
             self.queue_watch.push(QueueWatch {
                 id,
@@ -1008,6 +1010,7 @@ impl CrowbarApp {
             QueueAsk::ClearEnded => queue.clear_ended(),
             QueueAsk::Verify(on) => queue.set_verify(on),
             QueueAsk::Hide => self.queue_open = false,
+            QueueAsk::Show => self.queue_open = true,
             QueueAsk::WhoUses(id) => {
                 let paths: Vec<PathBuf> = jobs
                     .iter()

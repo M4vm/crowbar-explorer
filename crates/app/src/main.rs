@@ -1,6 +1,7 @@
 //! Crowbar Explorer: a GPU-rendered file explorer.
 //!
-//! Usage: `crowbar [folder] [--no-vsync] [--scroll-bench] [--grid] [--wait-sizes]`
+//! Usage: `crowbar [folder] [--no-vsync] [--scroll-bench] [--grid] [--wait-sizes]
+//! [--theme light|dark]`
 //!
 //! `--scroll-bench` lists and sorts the folder, scrolls it from top to bottom
 //! one page per frame in a fixed-size window, prints frame-time percentiles and
@@ -22,6 +23,7 @@ mod selection;
 mod shell;
 mod sizes;
 mod sort;
+mod theme;
 mod thumbs;
 mod ui;
 mod window_icon;
@@ -43,20 +45,32 @@ struct Args {
     grid: bool,
     /// The scroll benchmark starts once folder sizes are shown (`--wait-sizes`).
     wait_sizes: bool,
+    /// Light or dark whatever Windows uses (`--theme light|dark`).
+    theme: Option<egui::Theme>,
 }
 
 fn main() -> anyhow::Result<()> {
+    // First: it reads while the window opens.
+    let accent = theme::AccentWatch::spawn();
     let args = parse_args(std::env::args_os().skip(1))?;
     let ui_font = load_ui_font();
     let options = native_options(&args);
-    let (start, bench, grid, wait_sizes) =
-        (args.start, args.scroll_bench, args.grid, args.wait_sizes);
+    let (start, bench, grid, wait_sizes, theme) = (
+        args.start,
+        args.scroll_bench,
+        args.grid,
+        args.wait_sizes,
+        args.theme,
+    );
     eframe::run_native(
         "Crowbar Explorer",
         options,
         Box::new(move |cc| {
+            if let Some(theme) = theme {
+                cc.egui_ctx.set_theme(theme);
+            }
             Ok(Box::new(app::CrowbarApp::new(
-                cc, start, ui_font, bench, grid, wait_sizes,
+                cc, start, ui_font, bench, grid, wait_sizes, accent,
             )?))
         }),
     )
@@ -69,15 +83,25 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
     let mut scroll_bench = false;
     let mut grid = false;
     let mut wait_sizes = false;
-    for arg in args {
+    let mut theme = None;
+    let mut args = args;
+    while let Some(arg) = args.next() {
         match arg.to_str() {
+            Some("--theme") => {
+                theme = Some(match args.next().as_deref().and_then(|t| t.to_str()) {
+                    Some("light") => egui::Theme::Light,
+                    Some("dark") => egui::Theme::Dark,
+                    _ => bail!("--theme takes light or dark"),
+                })
+            }
             Some("--no-vsync") => no_vsync = true,
             Some("--scroll-bench") => scroll_bench = true,
             Some("--grid") => grid = true,
             Some("--wait-sizes") => wait_sizes = true,
             Some("--help" | "-h") => {
                 bail!(
-                    "usage: crowbar [folder] [--no-vsync] [--scroll-bench] [--grid] [--wait-sizes]"
+                    "usage: crowbar [folder] [--no-vsync] [--scroll-bench] [--grid] \
+                     [--wait-sizes] [--theme light|dark]"
                 )
             }
             Some(flag) if flag.starts_with("--") => bail!("unknown option {flag}"),
@@ -101,6 +125,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
         scroll_bench,
         grid,
         wait_sizes,
+        theme,
     })
 }
 
@@ -190,6 +215,11 @@ mod tests {
         assert!(parse(&["--scroll-bench", "x"]).unwrap().scroll_bench);
         assert!(parse(&["--wait-sizes"]).unwrap().wait_sizes);
         assert!(!a.wait_sizes);
+        assert_eq!(a.theme, None);
+        let light = parse(&["--theme", "light"]).unwrap();
+        assert_eq!(light.theme, Some(egui::Theme::Light));
+        assert!(parse(&["--theme"]).is_err());
+        assert!(parse(&["--theme", "blue"]).is_err());
         assert!(a.start.is_absolute());
         assert!(a.start.ends_with("some/dir") || a.start.ends_with(r"some\dir"));
         assert!(parse(&["--bogus"]).is_err());

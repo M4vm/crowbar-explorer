@@ -160,6 +160,8 @@ pub struct CrowbarApp {
     sizes: crate::sizes::SizesWatch,
     /// The scroll benchmark waits for folder sizes (`--wait-sizes`).
     bench_waits_for_sizes: bool,
+    /// Windows' accent colour, followed while the app runs.
+    accent: crate::theme::AccentWatch,
 }
 
 /// Room for the scope toggle and the search box at the toolbar's right end.
@@ -173,8 +175,10 @@ impl CrowbarApp {
         scroll_bench: bool,
         grid: bool,
         wait_sizes: bool,
+        mut accent: crate::theme::AccentWatch,
     ) -> std::io::Result<Self> {
         install_fonts(&cc.egui_ctx, ui_font);
+        crate::theme::apply(&cc.egui_ctx, &accent.first(&cc.egui_ctx));
         let lister: Arc<dyn Lister> = Arc::from(default_lister());
         let ctx = cc.egui_ctx.clone();
         let sort = SortWorker::spawn(move || ctx.request_repaint())?;
@@ -269,6 +273,7 @@ impl CrowbarApp {
             thumbs_settled: true,
             sizes: crate::sizes::SizesWatch::default(),
             bench_waits_for_sizes: wait_sizes,
+            accent,
         })
     }
 
@@ -724,6 +729,9 @@ impl eframe::App for CrowbarApp {
         let previous_frame = frame.info().cpu_usage;
         self.times.begin(previous_frame);
         let now = Instant::now();
+        if let Some(accent) = self.accent.changed() {
+            crate::theme::apply(ctx, &accent);
+        }
         self.folder.poll();
         self.thumbs.poll();
         self.icons.poll();
@@ -865,7 +873,9 @@ impl eframe::App for CrowbarApp {
                     self.preview_want = ui::preview::show(ui, &self.folder, &self.selection, art);
                 });
         }
-        egui::CentralPanel::default().show(ui, |ui| {
+        let content =
+            egui::Frame::central_panel(ui.style()).fill(crate::theme::content_fill(ui.visuals()));
+        egui::CentralPanel::default().frame(content).show(ui, |ui| {
             // Nothing listed at all: say why in the list area, not just the status bar.
             if let (LoadState::Failed(err), 0) = (self.folder.state(), self.folder.len()) {
                 ui.centered_and_justified(|ui| {

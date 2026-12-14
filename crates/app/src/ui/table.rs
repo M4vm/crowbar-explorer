@@ -365,7 +365,7 @@ fn size_bar(ui: &Ui, size: u64, largest: u64) {
         Pos2::new(cell.left(), cell.center().y - height / 2.0),
         Vec2::new(width, height),
     );
-    let color = ui.visuals().selection.bg_fill.gamma_multiply(0.45);
+    let color = crate::theme::bar_fill(ui.visuals());
     ui.painter().rect_filled(bar, 2.0, color);
 }
 

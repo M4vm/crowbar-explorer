@@ -685,10 +685,19 @@ so the MFT is in the file cache, as it is in the helper):
 
 - Children of a folder: one parallel pass over the volume's nodes. 2.9 ms on
   C:, 1.8 ms on E: (`--sizes` prints it for the root).
-- In the app (the in-process index, elevated; the helper's pipe adds the
-  0.4–0.6 ms of a request): `C:\` 3.2–3.8 ms, `C:\Windows` 3.6–4.0 ms,
-  `C:\Windows\WinSxS` (29,419 folders) 29–41 ms. The app prints it at the end
-  of `--scroll-bench --wait-sizes`.
+- In the app, from asking to the answer compared and ready (`--scroll-bench
+  --wait-sizes` prints it):
+
+  | | in-process index | installed service |
+  |---|---|---|
+  | `C:\` | 3.2–3.8 ms | 8.0–9.1 ms |
+  | `C:\Windows` | 3.6–4.0 ms | 8.0–8.9 ms |
+  | `C:\Windows\WinSxS` (29,419 folders) | 29–41 ms | 45.6–47.0 ms |
+  | `E:\` | | 3.1–6.5 ms |
+
+  The service reads the drives again after an update from index format 2
+  (C: 7.3 s, E: 3.2 s, once); search through it is unchanged (`explorer`
+  19.6 ms).
 - Each answer is compared with the last one on a background thread, so an
   unchanged answer (most of them) costs the UI thread nothing. Before that,
   updating WinSxS's 29,419 entries made one 7.4–7.7 ms frame every 2 s.
@@ -829,9 +838,6 @@ app's symbols: 60 MB of private bytes. And `peak_memory` reads
 - **Dates for search results on a hard disk.** Cold, 10,000 results took 32 s
   to date. Dating the rows on screen first (now: the top results first) would
   help when scrolling down; sorting by date still needs them all.
-- **Folder sizes through the helper** are measured in-process only (the
-  installed helper speaks the old protocol until it is updated). The pipe
-  adds a request's 0.4–0.6 ms (4e); a WinSxS answer is about 1.2 MB of names.
 - **Index memory.** 200 MB for 3.4M names in the helper (sizes added 27 MB). Names could share
   their folder's prefix bytes, or the record table could become a sorted
   array; neither is needed yet.

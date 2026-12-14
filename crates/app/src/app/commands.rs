@@ -14,9 +14,10 @@ use crate::shell::context_menu::{self, Choice, Request, Target};
 use crate::shell::dragdrop::{self, same_path, Zone, ZoneRow};
 use crate::ui::address::NavCommand;
 use crate::ui::command_bar::Ask;
+use crate::ui::queue::QueueAsk;
 use crate::ui::rename::{validate, Rename, RenameEnd};
 use crate::ui::table::Scroll;
-use crowbar_fs_engine::{FileOps, Op, OpEvent, OpId};
+use crowbar_fs_engine::{CopyKind, CopyPhase, FileOps, JobId, JobView, Op, OpEvent, OpId};
 use egui::{Event, Key, Modifiers};
 use std::ffi::OsString;
 use std::io;
@@ -40,6 +41,15 @@ pub(super) struct WantSelect {
     rename: bool,
     /// Set when the operation ends: stop waiting after this.
     until: Option<Instant>,
+}
+
+/// A queue job not ended yet, and what to do when it ends.
+pub(super) struct QueueWatch {
+    id: JobId,
+    /// Select what it made if this folder is still shown.
+    select_in: Option<PathBuf>,
+    /// A paste of cut files: the clipboard's sequence, emptied once done.
+    clipboard: Option<u32>,
 }
 
 /// A right-click menu to show at the start of the next frame, once the
@@ -411,10 +421,7 @@ impl CrowbarApp {
     pub(super) fn poll_drops(&mut self) {
         while let Ok(dropped) = self.drops.try_recv() {
             let here = same_path(&dropped.into, self.folder.path());
-            let id = self.submit(dropped.op);
-            if here {
-                self.want_select(id, false);
-            }
+            self.copy_or_submit(dropped.op, here, None);
         }
     }
 
@@ -601,10 +608,121 @@ impl CrowbarApp {
             return;
         };
         let moving = matches!(op, Op::Move { .. });
-        let id = self.submit(op);
-        self.want_select(id, false);
-        if moving {
-            self.paste_move = Some((id, sequence));
+        self.copy_or_submit(op, true, moving.then_some(sequence));
+    }
+
+    /// Copies and moves go to the copy queue; anything else (or everything,
+    /// if the queue could not start) to Windows' own operations.
+    /// `select`: select what it makes once done (this folder only).
+    fn copy_or_submit(&mut self, op: Op, select: bool, clipboard: Option<u32>) {
+        let job = match (&self.copy_queue, op) {
+            (Some(queue), Op::Copy { sources, dest }) => {
+                Some((queue.add(CopyKind::Copy, sources, dest.clone()), dest))
+            }
+            (Some(queue), Op::Move { sources, dest }) => {
+                Some((queue.add(CopyKind::Move, sources, dest.clone()), dest))
+            }
+            (_, op) => {
+                let moving = matches!(op, Op::Move { .. });
+                let id = self.submit(op);
+                if select {
+                    self.want_select(id, false);
+                }
+                if let Some(sequence) = clipboard.filter(|_| moving) {
+                    self.paste_move = Some((id, sequence));
+                }
+                None
+            }
+        };
+        if let Some((id, dest)) = job {
+            self.message = None;
+            self.queue_open = true;
+            let here = select && !self.folder.is_results();
+            self.queue_watch.push(QueueWatch {
+                id,
+                select_in: here.then_some(dest),
+                clipboard,
+            });
+        }
+    }
+
+    /// Notices queue jobs that ended: refreshes, selects what a paste made,
+    /// empties the clipboard after a move. Wakes up while one runs.
+    pub(super) fn poll_queue(&mut self, ctx: &egui::Context, now: Instant) {
+        let Some(queue) = &self.copy_queue else {
+            return;
+        };
+        if self.queue_watch.is_empty() && !queue.busy() {
+            return;
+        }
+        let jobs = queue.jobs();
+        let watch = std::mem::take(&mut self.queue_watch);
+        for w in watch {
+            match jobs.iter().find(|j| j.id == w.id) {
+                Some(job) if !job.phase.ended() => self.queue_watch.push(w),
+                Some(job) => self.queue_ended(job, w, now),
+                None => {} // dismissed
+            }
+        }
+        if jobs.iter().any(|j| !j.phase.ended()) {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
+    }
+
+    fn queue_ended(&mut self, job: &JobView, watch: QueueWatch, now: Instant) {
+        self.refresh.changed(now);
+        let clean = job.phase == CopyPhase::Done && job.problem_count == 0;
+        if let Some(sequence) = watch.clipboard {
+            if clean {
+                clipboard::clear_if_unchanged(self.hwnd, sequence);
+            }
+        }
+        let shown = watch
+            .select_in
+            .filter(|folder| same_path(folder, self.folder.path()) && !self.folder.is_results());
+        if let Some(folder) = shown {
+            let names = job
+                .created
+                .iter()
+                .filter_map(|p| p.file_name().map(OsString::from))
+                .collect();
+            self.want = Some(WantSelect {
+                // Matches no operation of `self.ops`: ids start at 1.
+                op: 0,
+                folder,
+                names,
+                rename: false,
+                until: Some(now + SELECT_WAIT),
+            });
+            self.try_select(now);
+        }
+    }
+
+    /// Carries out a click in the queue's panel.
+    pub(super) fn queue_ask(&mut self, ask: QueueAsk, jobs: &[JobView]) {
+        let Some(queue) = &self.copy_queue else {
+            return;
+        };
+        match ask {
+            QueueAsk::Pause(id) => queue.set_paused(id, true),
+            QueueAsk::Resume(id) => queue.set_paused(id, false),
+            QueueAsk::Cancel(id) => queue.cancel(id),
+            QueueAsk::Dismiss(id) => queue.dismiss(id),
+            QueueAsk::ClearEnded => queue.clear_ended(),
+            QueueAsk::Verify(on) => queue.set_verify(on),
+            QueueAsk::Hide => self.queue_open = false,
+            QueueAsk::Retry(id) => {
+                let Some(job) = jobs.iter().find(|j| j.id == id) else {
+                    return;
+                };
+                let (sources, dest) = (job.failed_sources.clone(), job.dest.clone());
+                let op = match job.kind {
+                    CopyKind::Copy => Op::Copy { sources, dest },
+                    CopyKind::Move => Op::Move { sources, dest },
+                };
+                queue.dismiss(id);
+                self.submit(op);
+            }
         }
     }
 

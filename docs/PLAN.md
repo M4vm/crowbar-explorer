@@ -86,8 +86,16 @@ After v1, in order:
      Save search while results are shown; a click opens the search again in its
      folder or on all drives; right-click removes it. Read and written on a thread of
      its own (`saved-searches.txt` in %LOCALAPPDATA%), never on the UI thread
-- **v1.2 file handling**: better copy queue (pause/resume/verify), "who's locking this
-  file?" (Restart Manager API), batch rename with regex, archives as folders
+- **v1.2 file handling**:
+  1. Copy queue (pause/resume/verify): **done**. Paste and drop copy or move through
+     a queue docked at the bottom, one job at a time, on a thread of its own:
+     `CopyFileExW` per file (small files 4 at a time, 1 on a hard disk), pause and
+     cancel inside its progress callback, an optional read-back check of each copy.
+     Faster than Windows' copy on both drives measured (docs/BENCHMARKS.md, "Copy
+     queue")
+  2. "Who's locking this file?" (Restart Manager API)
+  3. Batch rename with regex
+  4. Archives as folders
 - **v1.3**: tabs + split panes, GPU semantic search
 
 ## UI

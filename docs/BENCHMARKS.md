@@ -778,6 +778,42 @@ In the app (index in this process): E:\project, 11 folders, 10 badged,
 answered in 3.5–3.9 ms; WinSxS scroll p50 1.43–1.44 / p99 1.68–2.07 ms
 (1.48 / 1.97 ms before).
 
+## Copy queue (v1.2)
+
+**Small files: 6–8x faster than Windows' copy (IFileOperation, as
+Explorer); large files: as fast or faster.** `crowbar-bench --copy`, 5,000
+files of 1–64 KB in 50 folders (165 MB) and two files of 512 MB, copied
+within the same drive; median of 3. The methods take turns, a different one
+first each run, after one untimed copy that warms the cache for the sources:
+
+| method | C: (SSD), small | C:, large | E: (HDD), small | E:, large |
+|---|---|---|---|---|
+| copy queue | **3.14 s** (1,592 files/s) | **12.06 s** (89 MB/s) | **3.82 s** (1,307 files/s) | **2.29 s** |
+| copy queue, verified | 7.12 s | 16.70 s | 16.88 s | 8.28 s |
+| Windows (IFileOperation, quiet) | 26.81 s (186 files/s) | 12.24 s | 20.27 s (247 files/s) | 2.48 s |
+| `std::fs::copy`, one by one | 4.96 s | 18.99 s | 4.00 s | 2.53 s |
+
+- 1 GB fits in the write cache, so E:'s large copies show each method's
+  overhead, not the disk: Windows writes them out afterwards.
+- Small files go 4 at a time, but one at a time when either side is a hard
+  disk: 4 at a time made E: seek more and lose to `std::fs::copy` (first
+  run: 3.11 vs 2.46 s).
+- `COPY_FILE_NO_BUFFERING` for large files was slower on both drives
+  (E: 22.8 vs 17.4 s in the first run) and is not used.
+- Verify reads each copy back, uncached, and compares it with the source:
+  about twice the time on the SSD, 2–4x on the hard disk.
+- The first runs, in a fixed order, put the queue first while the disk was
+  still writing out the fresh sources, and made it look 2x slower than it is.
+
+Idle, it costs nothing. An A/B against the commit before, in turns, 3
+rounds: C:\Windows ready in 55–65 ms (54–62 before), WinSxS scroll p50
+1.52–1.53 / p99 2.50–2.67 ms (1.53–1.60 / 2.22–2.70 before);
+`fixtures\100k` p99 1.84–1.94 ms.
+
+On screen: 1 GB (4 files of 256 MB, 200 of 20 KB) from C: to E: in 14 s
+verified; paused, the job waits with its file half done and goes on when
+resumed; cancelled, the file half done is deleted and the finished ones stay.
+
 ## Saved searches (v1.1)
 
 **Nothing measurable.** The list is read on its own thread at start and
@@ -1028,6 +1064,8 @@ cargo run --release -p crowbar-app -- C:\Windows\WinSxS --scroll-bench --no-vsyn
 # v1.1 fuzzy search, CPU vs GPU (elevated):
 cargo run --release -p crowbar-bench -- --fuzzy C:\
 cargo run --release -p crowbar-bench -- --search C:\Windows
+# v1.2 copy queue (makes 1.2 GB of sources in <work>\copy-source once):
+cargo run --release -p crowbar-bench -- --copy <work folder> [dest folder] --runs 3
 # v1.1 command palette:
 cargo test --release -p crowbar-app palette_timing -- --ignored --nocapture
 # v1.1 Material icons and project folders (elevated):

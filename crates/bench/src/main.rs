@@ -35,6 +35,8 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
+mod copy;
+#[cfg(windows)]
 mod fuzzy;
 #[cfg(windows)]
 mod thumbs;
@@ -98,6 +100,26 @@ fn main() -> ExitCode {
                 None => Err(usage()),
             },
             #[cfg(windows)]
+            Some("--copy") => {
+                let paths: Vec<&String> = args[1..]
+                    .iter()
+                    .take_while(|a| !a.starts_with("--"))
+                    .collect();
+                let rest = &args[1 + paths.len()..];
+                match paths.as_slice() {
+                    [work] => parse_runs(rest, 3)
+                        .and_then(|runs| copy::run(Path::new(work.as_str()), None, runs)),
+                    [work, dest] => parse_runs(rest, 3).and_then(|runs| {
+                        copy::run(
+                            Path::new(work.as_str()),
+                            Some(Path::new(dest.as_str())),
+                            runs,
+                        )
+                    }),
+                    _ => Err(usage()),
+                }
+            }
+            #[cfg(windows)]
             Some("--fuzzy") => match args.get(1).filter(|a| !a.starts_with("--")) {
                 Some(drive) => parse_runs(&args[2..], 5).and_then(|runs| fuzzy::run(drive, runs)),
                 None => parse_runs(&args[1..], 5).and_then(|runs| fuzzy::run("C:\\", runs)),
@@ -130,6 +152,7 @@ fn usage() -> String {
      crowbar-bench --save <folder> [--runs N]\n  \
      crowbar-bench --search <folder> [--runs N]\n  \
      crowbar-bench --fuzzy [drive] [--runs N]\n  \
+     crowbar-bench --copy <work folder> [dest folder] [--runs N]\n  \
      crowbar-bench --thumbs <folder> [--runs N]\n  \
      crowbar-bench --thumbs-cold <folder> [--runs N]\n  \
      crowbar-bench --thumbs-sources <folder>\n  \

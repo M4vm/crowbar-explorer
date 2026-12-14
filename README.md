@@ -6,7 +6,8 @@ in the Size column, with bars, kept current by the index), and so is the mockup'
 look (nav pane with Quick access, drives and Recent changes; Home/Share/View
 command bar; Windows' light/dark mode and accent colour), and Material icons
 (each file type and folder name its own icon; project folders show their
-language), the command palette (Ctrl+P), fuzzy name search and saved searches: v1.1 is done. The copy queue (v1.2) is next. Done: Phase 1
+language), the command palette (Ctrl+P), fuzzy name search and saved searches: v1.1 is done. v1.2 is under way: the copy queue
+(pause, resume, verify) is done; "who's locking this file?" is next. Done: Phase 1
 (listing), Phase 2 (GPU UI, p99 frame time 2.4–2.7 ms scrolling 100k rows), Phase 3
 (file operations, drag and drop, the shell's right-click menu, live updates), Phase 4
 (search across all drives in about 20 ms, from an index kept by a small Windows
@@ -57,6 +58,7 @@ also when you change them. It works like Explorer:
 | Files | F2 rename, Del to Recycle Bin, Shift+Del permanently, Ctrl+Shift+N new folder |
 | Clipboard | Ctrl+C / Ctrl+X / Ctrl+V, working with Explorer both ways |
 | Right-click | Windows' own menu (Open with, Send to, Properties, your extensions); Shift for more; Shift+F10 or the menu key from the keyboard |
+| Copy queue | pasting or dropping files to copy or move them puts the job in a queue docked at the bottom: progress, speed and time left; pause, resume or cancel each job; "Verify copies" reads each copy back and compares it. Jobs run one after another. Nothing is overwritten: a name taken gets " (2)", a copy into its own folder " - Copy". Problems (a missing or locked file) are listed and the rest is copied; Retry hands the files that failed to Windows' copy. The status bar shows the queue when it is hidden. Closing the app cancels a running job (files already copied stay); "Verify copies" is not remembered yet |
 | Drag and drop | to and from Explorer, the desktop and other programs; onto a folder row to drop inside it; Ctrl copies, Shift moves |
 | Refresh | automatic when the folder changes; F5 by hand |
 | Search | Ctrl+F or Ctrl+E, then type: the open folder and below, or all drives with the toggle; Esc or Back returns to the folder. Names holding your words come first; then names holding their letters in order ("crwexp" finds crowbar-explorer). `*` and `?` match whole names (`*.dll`) |

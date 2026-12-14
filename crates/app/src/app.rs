@@ -116,6 +116,13 @@ pub struct CrowbarApp {
     want: Option<WantSelect>,
     /// A paste that moves cut files, and the clipboard it read them from.
     paste_move: Option<(OpId, u32)>,
+    /// Copies and moves (paste, drop): none if its thread could not start,
+    /// and then Windows' own copy does them.
+    copy_queue: Option<crowbar_fs_engine::CopyQueue>,
+    /// The queue's panel is shown.
+    queue_open: bool,
+    /// Queue jobs not ended at the last look, and what to do when they end.
+    queue_watch: Vec<commands::QueueWatch>,
     /// The last command's error, until the next command.
     message: Option<String>,
     /// A right-click menu to show next frame.
@@ -263,6 +270,13 @@ impl CrowbarApp {
             cut: None,
             want: None,
             paste_move: None,
+            copy_queue: crowbar_fs_engine::CopyQueue::start({
+                let notify = cc.egui_ctx.clone();
+                move || notify.request_repaint()
+            })
+            .ok(),
+            queue_open: false,
+            queue_watch: Vec::new(),
             message,
             menu: None,
             menu_build: None,
@@ -832,6 +846,7 @@ impl eframe::App for CrowbarApp {
         self.warm_up_menu();
         self.poll_watcher(now);
         self.poll_ops(now);
+        self.poll_queue(ctx, now);
         self.poll_install();
         for result in self.sort.try_results() {
             match (&mut self.pending, &mut self.saved) {
@@ -932,6 +947,15 @@ impl eframe::App for CrowbarApp {
             ui.add_space(4.0);
         });
         let mut index_ask = None;
+        let jobs = self
+            .copy_queue
+            .as_ref()
+            .map(crowbar_fs_engine::CopyQueue::jobs)
+            .unwrap_or_default();
+        let queue_reminder = (!self.queue_open)
+            .then(|| ui::queue::status_text(&jobs))
+            .flatten();
+        let mut show_queue = false;
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
                 let message = self.message.as_deref();
@@ -953,9 +977,32 @@ impl eframe::App for CrowbarApp {
                     let (source, volumes) = (self.searcher.source(), self.searcher.volumes());
                     let busy = self.installing.is_some();
                     index_ask = ui::status::index(ui, &source, &volumes, busy);
+                    if let Some(text) = &queue_reminder {
+                        ui.separator();
+                        if ui
+                            .button(text)
+                            .on_hover_text("Show the copy queue")
+                            .clicked()
+                        {
+                            show_queue = true;
+                        }
+                    }
                 });
             });
         });
+        if show_queue {
+            self.queue_open = true;
+        }
+        if self.queue_open && !jobs.is_empty() {
+            let mut ask = None;
+            let verify = self.copy_queue.as_ref().is_some_and(|q| q.verify());
+            egui::Panel::bottom("copy queue").show(ui, |ui| {
+                ask = ui::queue::show(ui, &jobs, verify);
+            });
+            if let Some(ask) = ask {
+                self.queue_ask(ask, &jobs);
+            }
+        }
         if let Some(ask) = index_ask {
             self.index_ask(&ctx, ask);
         }

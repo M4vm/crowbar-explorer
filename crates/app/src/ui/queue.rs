@@ -1,0 +1,374 @@
+//! The copy queue, docked above the status bar: each copy or move with its
+//! progress, speed and time left, and Pause/Resume, Cancel and Dismiss.
+
+use std::time::Duration;
+
+use crowbar_fs_engine::{CopyKind, CopyPhase, JobId, JobView};
+use egui::{Color32, ProgressBar, RichText, Ui};
+
+use crate::format;
+use crate::ui::command_bar::{self, glyph};
+
+/// What was clicked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueAsk {
+    Pause(JobId),
+    Resume(JobId),
+    Cancel(JobId),
+    Dismiss(JobId),
+    /// Copy what failed again with Windows' own copy (it can ask for
+    /// administrator rights).
+    Retry(JobId),
+    ClearEnded,
+    Verify(bool),
+    Hide,
+}
+
+/// Rows shown before the list scrolls.
+const MAX_ROWS: f32 = 4.0;
+
+pub fn show(ui: &mut Ui, jobs: &[JobView], verify: bool) -> Option<QueueAsk> {
+    let mut ask = None;
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.strong("Copy queue");
+        let running = jobs.iter().filter(|j| !j.phase.ended()).count();
+        if running > 1 {
+            ui.weak(format!("{running} jobs, one at a time"));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .button(command_bar::icon(ui, '\u{E70D}', "Hide"))
+                .on_hover_text("Hide the queue (it goes on; the status bar shows it)")
+                .clicked()
+            {
+                ask = Some(QueueAsk::Hide);
+            }
+            let ended = jobs.iter().any(|j| j.phase.ended());
+            if ui
+                .add_enabled(ended, egui::Button::new("Clear finished"))
+                .clicked()
+            {
+                ask = Some(QueueAsk::ClearEnded);
+            }
+            let mut on = verify;
+            if ui
+                .checkbox(&mut on, "Verify copies")
+                .on_hover_text(
+                    "Read each copy back from the disk and compare it with the original. \
+                     Slower: every file is read twice more.",
+                )
+                .changed()
+            {
+                ask = Some(QueueAsk::Verify(on));
+            }
+        });
+    });
+    let row = ui.text_style_height(&egui::TextStyle::Body) * 2.0 + 22.0;
+    egui::ScrollArea::vertical()
+        .max_height(row * MAX_ROWS)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for job in jobs {
+                ui.separator();
+                if let Some(a) = job_row(ui, job) {
+                    ask = Some(a);
+                }
+            }
+        });
+    ui.add_space(2.0);
+    ask
+}
+
+fn job_row(ui: &mut Ui, job: &JobView) -> Option<QueueAsk> {
+    let mut ask = None;
+    let ended = job.phase.ended();
+    ui.horizontal(|ui| {
+        let g = match job.kind {
+            CopyKind::Copy => glyph::COPY,
+            CopyKind::Move => glyph::CUT,
+        };
+        ui.label(command_bar::icon(ui, g, ""));
+        let title = RichText::new(title(job));
+        ui.label(if job.paused { title.italics() } else { title });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let id = job.id;
+            if ended {
+                if ui
+                    .button(command_bar::icon(ui, '\u{E711}', "Dismiss"))
+                    .on_hover_text("Dismiss")
+                    .clicked()
+                {
+                    ask = Some(QueueAsk::Dismiss(id));
+                }
+                if !job.failed_sources.is_empty()
+                    && ui
+                        .button("Retry with Windows")
+                        .on_hover_text(
+                            "Copy what failed again with Windows' own copy, \
+                             which can ask for administrator rights",
+                        )
+                        .clicked()
+                {
+                    ask = Some(QueueAsk::Retry(id));
+                }
+            } else {
+                if ui
+                    .button(command_bar::icon(ui, '\u{E711}', "Cancel"))
+                    .on_hover_text(match job.kind {
+                        CopyKind::Copy => "Cancel: what is copied stays",
+                        CopyKind::Move => "Cancel: what is not moved stays where it is",
+                    })
+                    .clicked()
+                {
+                    ask = Some(QueueAsk::Cancel(id));
+                }
+                let (g, word, a) = if job.paused {
+                    ('\u{E768}', "Resume", QueueAsk::Resume(id))
+                } else {
+                    ('\u{E769}', "Pause", QueueAsk::Pause(id))
+                };
+                if ui
+                    .button(command_bar::icon(ui, g, word))
+                    .on_hover_text(word)
+                    .clicked()
+                {
+                    ask = Some(a);
+                }
+            }
+        });
+    });
+    match job.phase {
+        CopyPhase::Copying | CopyPhase::Removing => {
+            let mut bar = ProgressBar::new(job.fraction() as f32).text(progress_text(job));
+            if job.paused {
+                bar = bar.fill(ui.visuals().widgets.inactive.bg_fill);
+            }
+            ui.add(bar.desired_height(ui.text_style_height(&egui::TextStyle::Body) + 4.0));
+            if let Some(current) = job.current.as_ref().and_then(|c| c.file_name()) {
+                // Display only.
+                ui.weak(RichText::new(current.to_string_lossy()).small());
+            }
+        }
+        CopyPhase::Counting => {
+            ui.weak(format!(
+                "Counting: {} files, {}",
+                format::thousands(job.files_total),
+                format::total(job.bytes_total)
+            ));
+        }
+        CopyPhase::Waiting => {
+            ui.weak("Waiting for the job before it");
+        }
+        CopyPhase::Done | CopyPhase::Cancelled => {
+            ui.weak(summary(job));
+        }
+    }
+    if job.problem_count > 0 {
+        let text = format!(
+            "{} {}",
+            format::thousands(job.problem_count as u64),
+            if job.problem_count == 1 {
+                "problem"
+            } else {
+                "problems"
+            }
+        );
+        ui.label(RichText::new(text).color(ui.visuals().error_fg_color))
+            .on_hover_ui(|ui| problems(ui, job));
+    }
+    ask
+}
+
+/// "Copying "photos" to Backup", "Moved 3 items to Downloads"...
+fn title(job: &JobView) -> String {
+    let what = match job.sources.as_slice() {
+        [one] => one.file_name().map_or_else(
+            || one.display().to_string(),
+            // Display only.
+            |n| format!("\u{201C}{}\u{201D}", n.to_string_lossy()),
+        ),
+        many => format!("{} items", format::thousands(many.len() as u64)),
+    };
+    let to = crate::app::folder_name(&job.dest);
+    let verb = match (job.kind, job.phase) {
+        (CopyKind::Copy, CopyPhase::Done) => "Copied",
+        (CopyKind::Move, CopyPhase::Done) => "Moved",
+        (CopyKind::Copy, CopyPhase::Cancelled) => "Cancelled copying",
+        (CopyKind::Move, CopyPhase::Cancelled) => "Cancelled moving",
+        (CopyKind::Copy, _) => "Copying",
+        (CopyKind::Move, _) => "Moving",
+    };
+    let paused = if job.paused && !job.phase.ended() {
+        "Paused: "
+    } else {
+        ""
+    };
+    format!("{paused}{verb} {what} to {to}")
+}
+
+/// "42% · 1.2 GB of 3.0 GB · 85 MB/s · 2 min left"
+fn progress_text(job: &JobView) -> String {
+    let share = job.fraction() * 100.0;
+    let mut parts = vec![
+        format!("{share:.0}%"),
+        format!(
+            "{} of {}{}",
+            format::total(job.bytes_done),
+            format::total(job.bytes_total),
+            if job.checking { " copied" } else { "" }
+        ),
+        format!(
+            "{} of {} files",
+            format::thousands(job.files_done),
+            format::thousands(job.files_total)
+        ),
+    ];
+    if job.checking {
+        parts.push(format!("{} checked", format::total(job.checked_bytes)));
+    }
+    if job.phase == CopyPhase::Removing {
+        parts.push("removing the originals".into());
+    } else if job.paused {
+        parts.push("paused".into());
+    } else if let (Some(rate), Some(eta)) = (job.rate(), job.eta()) {
+        parts.push(format!("{}/s", format::total(rate as u64)));
+        parts.push(format!("{} left", duration(eta)));
+    }
+    parts.join("  \u{B7}  ")
+}
+
+/// "1,234 files, 3.0 GB in 42 s, all verified".
+fn summary(job: &JobView) -> String {
+    let mut s = format!(
+        "{} files, {} in {}",
+        format::thousands(job.files_done),
+        format::total(job.bytes_done),
+        duration(job.active)
+    );
+    if job.verified > 0 {
+        if job.verified == job.files_done {
+            s.push_str(", all verified");
+        } else {
+            s.push_str(&format!(", {} verified", format::thousands(job.verified)));
+        }
+    }
+    if let Some(rate) = job.rate() {
+        s.push_str(&format!(" ({}/s)", format::total(rate as u64)));
+    }
+    s
+}
+
+fn problems(ui: &mut Ui, job: &JobView) {
+    for p in job.problems.iter().take(12) {
+        ui.label(format!("{}: {}", p.path.display(), p.what));
+    }
+    let more = job.problem_count.saturating_sub(12);
+    if more > 0 {
+        ui.weak(format!("and {} more", format::thousands(more as u64)));
+    }
+    if job.problems.iter().any(|p| p.denied) {
+        ui.colored_label(
+            Color32::PLACEHOLDER,
+            "Access denied: \"Retry with Windows\" can ask for administrator rights.",
+        );
+    }
+}
+
+/// "42 s", "3 min", "1 h 5 min".
+pub fn duration(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..60 => format!("{s} s"),
+        60..3600 => format!("{} min", s.div_ceil(60)),
+        _ => format!("{} h {} min", s / 3600, (s % 3600) / 60),
+    }
+}
+
+/// The status bar's reminder while the queue is hidden: "Copying 42%".
+pub fn status_text(jobs: &[JobView]) -> Option<String> {
+    let running: Vec<&JobView> = jobs.iter().filter(|j| !j.phase.ended()).collect();
+    if running.is_empty() {
+        return (!jobs.is_empty()).then(|| "Copy queue".to_owned());
+    }
+    let (done, total) = running.iter().fold((0.0, 0u64), |(d, t), j| {
+        (d + j.fraction() * j.bytes_total as f64, t + j.bytes_total)
+    });
+    let share = if total > 0 {
+        (done * 100.0 / total as f64) as u64
+    } else {
+        0
+    };
+    let verb = if running.iter().any(|j| j.kind == CopyKind::Move) {
+        "Moving"
+    } else {
+        "Copying"
+    };
+    Some(format!("{verb} {share}%"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn job(kind: CopyKind, phase: CopyPhase, sources: &[&str]) -> JobView {
+        JobView {
+            id: 1,
+            kind,
+            sources: sources.iter().map(PathBuf::from).collect(),
+            dest: PathBuf::from(r"D:\Backup"),
+            phase,
+            paused: false,
+            files_total: 10,
+            files_done: 4,
+            bytes_total: 1000,
+            bytes_done: 400,
+            verified: 0,
+            checking: false,
+            checked_bytes: 0,
+            current: None,
+            problems: Vec::new(),
+            problem_count: 0,
+            failed_sources: Vec::new(),
+            created: Vec::new(),
+            active: Duration::from_secs(4),
+        }
+    }
+
+    #[test]
+    fn titles_say_what_goes_where() {
+        let one = job(CopyKind::Copy, CopyPhase::Copying, &[r"C:\photos"]);
+        assert_eq!(title(&one), "Copying \u{201C}photos\u{201D} to Backup");
+        let mut many = job(CopyKind::Move, CopyPhase::Done, &[r"C:\a", r"C:\b"]);
+        assert_eq!(title(&many), "Moved 2 items to Backup");
+        many.phase = CopyPhase::Copying;
+        many.paused = true;
+        assert_eq!(title(&many), "Paused: Moving 2 items to Backup");
+    }
+
+    #[test]
+    fn progress_shows_share_speed_and_time_left() {
+        let j = job(CopyKind::Copy, CopyPhase::Copying, &[r"C:\a"]);
+        let text = progress_text(&j);
+        assert!(text.starts_with("40%"), "{text}");
+        assert!(text.contains("4 of 10 files"), "{text}");
+        assert!(text.contains("6 s left"), "{text}");
+    }
+
+    #[test]
+    fn durations_read_naturally() {
+        assert_eq!(duration(Duration::from_secs(42)), "42 s");
+        assert_eq!(duration(Duration::from_secs(150)), "3 min");
+        assert_eq!(duration(Duration::from_secs(3900)), "1 h 5 min");
+    }
+
+    #[test]
+    fn the_status_bar_sums_what_runs() {
+        assert_eq!(status_text(&[]), None);
+        let a = job(CopyKind::Copy, CopyPhase::Copying, &[r"C:\a"]);
+        assert_eq!(status_text(&[a]).as_deref(), Some("Copying 40%"));
+        let done = job(CopyKind::Copy, CopyPhase::Done, &[r"C:\a"]);
+        assert_eq!(status_text(&[done]).as_deref(), Some("Copy queue"));
+    }
+}

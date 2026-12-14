@@ -1199,9 +1199,11 @@ app's symbols: 60 MB of private bytes. And `peak_memory` reads
   array; neither is needed yet.
 - **ReFS and FAT drives** are not indexed (128-bit file IDs, no journal);
   search walks them.
-- **Cold cache** and **network drives** are not measured for listing yet. Listing on
-  a network share also needs a timeout (CLAUDE.md), which cancellation alone does not
-  give: a syscall already waiting is not interrupted. (Thumbnails have one: 5d.)
+- **Cold cache** and **network drives** are not measured for listing yet. A
+  network folder that sends nothing for 15 s is given up on (v1.4); its
+  listing thread stays in the stuck call until Windows returns. For a host
+  that is not there Windows itself gives up after 14 s ("network path was not
+  found") and answers a second try at once (under 1 ms) from its cache.
 - **Process memory** is 150–170 MB private in the details view and the grid
   (was 530–730 MB; see "Process memory"). Most of what is left is the GPU
   driver and wgpu. The 42 MB of enumerated adapters is egui-wgpu's

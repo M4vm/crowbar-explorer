@@ -149,6 +149,11 @@ After v1, in order:
      `GetWindowPlacement` / `SetWindowPlacement`, set while the window is still
      hidden (eframe shows it after the first frame), so it opens where it was
      with no jump; the nav and preview panes' widths
+  5. Network timeout: **done**. A network folder (share path, or a letter
+     mapped to one) that sends nothing for 15 s fails with "\\server\share did
+     not answer in 15 s"; its stuck thread is left to end on its own. Any
+     folder still empty after 2 s says what it waits for; a folder that
+     failed shows Try again, which lists it again in place
 
 ## UI
 

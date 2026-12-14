@@ -566,7 +566,16 @@ impl CrowbarApp {
             (self.pane.watcher, self.pane.watch) = start_watch(ctx, self.pane.folder.path());
         }
         self.pane.gap_checked = true;
-        self.pane.refresh.now(Instant::now());
+        // A folder that could not be listed at all is listed again in
+        // place, so the wait shows (a refresh would list it out of sight).
+        let failed = matches!(self.pane.folder.state(), LoadState::Failed(_));
+        if failed && self.pane.folder.len() == 0 && self.pane.query.is_none() {
+            let path = self.pane.folder.path().to_path_buf();
+            self.pane.folder = open_folder(ctx, &self.lister, path, self.pane.folder.sort_key());
+            self.pane.pending = None;
+        } else {
+            self.pane.refresh.now(Instant::now());
+        }
         ctx.request_repaint();
     }
 
@@ -679,6 +688,13 @@ impl CrowbarApp {
         pane.folder.poll();
         if let Some(pending) = &mut pane.pending {
             pending.poll();
+        }
+        // A listing that sends nothing wakes nobody: look again to count
+        // the wait, and to give up on a silent network folder in time.
+        for model in std::iter::once(&pane.folder).chain(pane.pending.as_ref()) {
+            if let Some(due) = model.wake_in(now) {
+                ctx.request_repaint_after(due);
+            }
         }
         for slot in results.iter_mut() {
             let Some(id) = slot.as_ref().map(|r| r.folder_id) else {
@@ -1401,8 +1417,26 @@ impl CrowbarApp {
         let area = ui.max_rect();
         // Nothing listed at all: say why in the list area, not just the status bar.
         if let (LoadState::Failed(err), 0) = (self.pane.folder.state(), self.pane.folder.len()) {
-            ui.centered_and_justified(|ui| {
+            let err = err.clone();
+            let mut again = false;
+            ui.vertical_centered(|ui| {
+                ui.add_space((area.height() * 0.4 - 30.0).max(0.0));
                 ui.colored_label(ui.visuals().error_fg_color, err);
+                ui.add_space(10.0);
+                let line = crate::theme::control_line(ui.visuals());
+                let button = egui::Button::new("Try again").stroke(egui::Stroke::new(1.0, line));
+                again = ui.add(button).on_hover_text("F5").clicked();
+            });
+            return again.then_some(NavCommand::Refresh);
+        }
+        // Nothing yet, for a while: say what it waits for.
+        if let Some(waited) = self.pane.folder.waiting_for(Instant::now()) {
+            let root = self.pane.folder.root_name();
+            ui.vertical_centered(|ui| {
+                ui.add_space((area.height() * 0.4 - 30.0).max(0.0));
+                ui.spinner();
+                ui.add_space(8.0);
+                ui.weak(format!("Waiting for {root} \u{B7} {} s", waited.as_secs()));
             });
             return None;
         }

@@ -23,7 +23,8 @@
 //!   crowbar-bench --rename <folder> [--apply] [--runs N]  batch rename preview of every
 //!                                               item in <folder>; with --apply, renames them
 //!                                               all and back (use a fixture)
-//!   crowbar-bench --archive <file> [--runs N]   read a ZIP or TAR's index and list its top
+//!   crowbar-bench --archive <file> [--runs N]   read an archive's index and list its top
+//!   crowbar-bench --archive <file> --extract <folder>   unpack it all into a new folder there
 //!   crowbar-bench --make-fixture-zip <file> <N> a ZIP of N small files in 100 folders
 //!   crowbar-bench --make-fixture <folder> <N>   create N empty files to test with
 //!   crowbar-bench --make-fixture-photos <folder> <N>  create N 12 MP test photos (Windows)
@@ -119,7 +120,10 @@ fn main() -> ExitCode {
             }
         }
         Some("--archive") => match args.get(1) {
-            Some(file) => parse_runs(&args[2..], 5).and_then(|runs| archive(Path::new(file), runs)),
+            Some(file) => match (args.get(2).map(String::as_str), args.get(3)) {
+                (Some("--extract"), Some(dest)) => extract(Path::new(file), Path::new(dest)),
+                _ => parse_runs(&args[2..], 5).and_then(|runs| archive(Path::new(file), runs)),
+            },
             None => Err(usage()),
         },
         Some("--make-fixture-zip") => match (args.get(1), args.get(2).and_then(|n| n.parse().ok()))
@@ -192,6 +196,7 @@ fn usage() -> String {
      crowbar-bench --locks <file or folder>... [--runs N]\n  \
      crowbar-bench --rename <folder> [--apply] [--runs N]\n  \
      crowbar-bench --archive <file> [--runs N]\n  \
+     crowbar-bench --archive <file> --extract <folder>\n  \
      crowbar-bench --make-fixture-zip <file> <count>\n  \
      crowbar-bench --thumbs <folder> [--runs N]\n  \
      crowbar-bench --thumbs-cold <folder> [--runs N]\n  \
@@ -375,6 +380,29 @@ fn archive(file: &Path, runs: usize) -> Result<(), String> {
         "{:<30} {:>8.3} ms",
         "listed again (kept index)",
         ms(median(again))
+    );
+    Ok(())
+}
+
+/// Everything in `file` unpacked into a new folder in `dest`, timed once
+/// (the disk cache makes a second run a different measurement).
+fn extract(file: &Path, dest: &Path) -> Result<(), String> {
+    use crowbar_fs_engine::archive;
+    let t = Instant::now();
+    let mut bytes = 0;
+    let folder = archive::extract_all(file, dest, &mut |done, _| {
+        bytes = done;
+        std::ops::ControlFlow::Continue(())
+    })
+    .map_err(|e| format!("{}: {e}", file.display()))?;
+    let took = t.elapsed();
+    println!(
+        "{} -> {}: {:.1} MB in {:.0} ms ({:.0} MB/s)",
+        file.display(),
+        folder.display(),
+        bytes as f64 / 1e6,
+        ms(took),
+        bytes as f64 / 1e6 / took.as_secs_f64().max(1e-9)
     );
     Ok(())
 }

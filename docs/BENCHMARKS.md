@@ -788,6 +788,23 @@ every later folder in it costs). Median of 5.
 |---|---|---|---|
 | `fixtures\100k.zip` (E:, 14 MB, 100 folders) | 100,000 | 129 ms | 0.10 ms |
 | 7 files, 3 folders | 7 | 0.2 ms | 0.06 ms |
+| `fixtures\100k.7z` (E:, 67 KB solid LZMA2, empty files) | 100,000 | 113 ms | 0.10 ms |
+| a RAR (C:, 355 MB) | 1,807 | 25 ms | 0.05 ms |
+| two smaller RARs (C:, 3.6 MB and 52 KB) | 15 and 11 | 0.6 and 0.5 ms | 0.05 ms |
+
+`crowbar-bench --archive <file> --extract <folder>`: Extract all into a new folder,
+once, against 7-Zip 24.09 (`7z x`) on the same archive into the same disk (C:, %TEMP%):
+
+| archive | Crowbar | 7-Zip |
+|---|---|---|
+| `fixtures\100k.zip` | 61.7 s | 74.8 s |
+| `fixtures\100k.7z` | 48.1 s | 71.3 s |
+| RAR, 15 files, 7.5 MB | 55 ms (138 MB/s) | |
+| RAR, 11 files, 4.9 MB | 19 ms (262 MB/s) | |
+
+- 100,000 files is file creation on C: (Defender scans each new file), not unpacking:
+  both tools are bound by it. Both RARs and a 7z came out with the same bytes and
+  the same file times as 7-Zip's.
 
 - The ZIP's central directory is read for the index (`by_index_data`); no file's
   data is touched until it is opened or copied.
@@ -1160,6 +1177,9 @@ cargo run --release -p crowbar-bench -- --rename fixtures\100k
 cargo run --release -p crowbar-bench -- --rename fixtures\5k --apply --runs 3
 cargo run --release -p crowbar-bench -- --make-fixture-zip fixtures\100k.zip 100000
 cargo run --release -p crowbar-bench -- --archive fixtures\100k.zip
+"C:\Program Files\7-Zip\7z.exe" a fixtures\100k.7z fixtures\100k
+cargo run --release -p crowbar-bench -- --archive fixtures\100k.7z
+cargo run --release -p crowbar-bench -- --archive fixtures\100k.7z --extract %TEMP%
 # v1.2 copy queue (makes 1.2 GB of sources in <work>\copy-source once):
 cargo run --release -p crowbar-bench -- --copy <work folder> [dest folder] --runs 3
 # v1.1 command palette:

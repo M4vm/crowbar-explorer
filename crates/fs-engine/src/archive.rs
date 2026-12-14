@@ -1,5 +1,6 @@
-//! Archives as folders: a ZIP or TAR file (`.zip`, `.tar`, `.tar.gz`,
-//! `.tgz`) is listed like a folder, and paths go on inside it:
+//! Archives as folders: a ZIP, 7z, RAR or TAR file (`.zip`, `.7z`, `.rar`,
+//! `.tar`, `.tar.gz`, `.tgz`) is listed like a folder, and paths go on
+//! inside it:
 //! `C:\photos.zip\2024\beach.jpg`. Read-only: items are extracted to be
 //! opened or copied.
 //!
@@ -9,8 +10,15 @@
 //!   listing checks the disk (a real folder named `x.zip` stays a folder).
 //! - An archive's index (its folders and files) is read once and kept for
 //!   the newest few archives, keyed by path, size and time: a ZIP's central
-//!   directory is read without touching the files' data; a TAR is read
-//!   through once (a `.tar.gz` decompressed on the way).
+//!   directory is read without touching the files' data, as are a 7z's
+//!   header and a RAR's file headers (through RARLAB's UnRAR, on Windows
+//!   only); a TAR is read through once (a `.tar.gz` decompressed on the
+//!   way).
+//! - A 7z or RAR packed "solid" is unpacked from the start of its block to
+//!   reach a file: extracting reads the archive in order, once, for all the
+//!   files asked for.
+//! - Archives protected by a password are refused with an error that says
+//!   so.
 //! - Online-only (cloud) archives are never read: that would download them.
 //! - Extracting never overwrites (a name taken gets " (2)"), never writes
 //!   outside the folder it is given (`..`, drive letters and absolute names
@@ -36,6 +44,8 @@ pub enum Kind {
     Zip,
     Tar,
     TarGz,
+    SevenZ,
+    Rar,
 }
 
 /// The kind of archive a file name says, if any.
@@ -47,6 +57,10 @@ pub fn kind_of(name: &OsStr) -> Option<Kind> {
         Some(Kind::TarGz)
     } else if name.ends_with(".tar") {
         Some(Kind::Tar)
+    } else if name.ends_with(".7z") {
+        Some(Kind::SevenZ)
+    } else if name.ends_with(".rar") {
+        Some(Kind::Rar)
     } else {
         None
     }
@@ -444,8 +458,116 @@ fn read_index(archive: &Path, kind: Kind) -> io::Result<Index> {
                 );
             }
         }
+        Kind::SevenZ => {
+            let seven = sevenz_rust2::Archive::read(&mut open(archive)?, &Password::empty())
+                .map_err(seven_error)?;
+            for (i, entry) in seven.files.iter().enumerate() {
+                if entry.is_anti_item() {
+                    continue; // marks a deletion, in an update
+                }
+                let modified = entry
+                    .has_last_modified_date
+                    .then(|| SystemTime::from(entry.last_modified_date()));
+                index.add(
+                    entry.name(),
+                    entry.is_directory(),
+                    entry.size(),
+                    modified,
+                    i,
+                );
+            }
+        }
+        Kind::Rar => rar_index(archive, &mut index)?,
     }
     Ok(index)
+}
+
+/// Reads a RAR's headers into `index`, through UnRAR.
+#[cfg(windows)]
+fn rar_index(archive: &Path, index: &mut Index) -> io::Result<()> {
+    let list = unrar_ng::Archive::new(archive)
+        .open_for_listing()
+        .map_err(rar_error)?;
+    let mut any = false;
+    for (i, header) in list.enumerate() {
+        let header = header.map_err(rar_error)?;
+        any = true;
+        let Some(name) = header.filename.to_str().map(str::to_owned) else {
+            continue;
+        };
+        index.add(
+            &name,
+            header.is_directory(),
+            header.unpacked_size,
+            dos_time(header.file_time),
+            i,
+        );
+    }
+    // UnRAR takes a damaged header for the end: nothing read is
+    // told, not shown as an empty folder.
+    if !any {
+        return Err(bad("no files could be read from the archive"));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn rar_index(_: &Path, _: &mut Index) -> io::Result<()> {
+    Err(no_rar())
+}
+
+#[cfg(not(windows))]
+fn no_rar() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, "RAR is read on Windows only")
+}
+
+use sevenz_rust2::Password;
+
+fn seven_error(e: sevenz_rust2::Error) -> io::Error {
+    let text = e.to_string();
+    // AES is how 7z protects data: unread here, so a protected archive (or
+    // one with hidden names) shows as an unknown method.
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("password") || lower.contains("aes") {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the archive is protected by a password",
+        )
+    } else {
+        match e {
+            sevenz_rust2::Error::Io(e, _) => e,
+            _ => bad(text),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn rar_error(e: unrar_ng::error::UnrarError) -> io::Error {
+    use unrar_ng::error::Code;
+    match e.code {
+        Code::MissingPassword | Code::BadPassword => io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the archive is protected by a password",
+        ),
+        Code::EOpen => io::Error::new(io::ErrorKind::NotFound, "cannot open the archive"),
+        Code::ECreate | Code::EWrite => io::Error::other("cannot write the file"),
+        Code::UnknownFormat | Code::BadArchive | Code::BadData => bad(e),
+        _ => io::Error::other(e.to_string()),
+    }
+}
+
+#[cfg(windows)]
+/// A DOS date and time (RAR's), as this computer's local time.
+fn dos_time(t: u32) -> Option<SystemTime> {
+    let (date, time) = ((t >> 16) as u16, t as u16);
+    local_time(
+        (date >> 9) + 1980,
+        ((date >> 5) & 15) as u8,
+        (date & 31) as u8,
+        (time >> 11) as u8,
+        ((time >> 5) & 63) as u8,
+        ((time & 31) * 2) as u8,
+    )
 }
 
 fn tar_reader(archive: &Path, kind: Kind) -> io::Result<tar::Archive<Box<dyn Read>>> {
@@ -574,7 +696,7 @@ pub fn extract(
     let index = index(archive)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not an archive"))?;
     // What to write: each file's number and where it goes.
-    let mut jobs: Vec<(usize, PathBuf, Option<SystemTime>)> = Vec::new();
+    let mut jobs: Vec<(usize, PathBuf, Option<SystemTime>, u64)> = Vec::new();
     let mut empty_dirs: Vec<PathBuf> = Vec::new();
     let mut made = Vec::new();
     let mut total = 0u64;
@@ -598,7 +720,7 @@ pub fn extract(
                 empty_dirs.push(path);
             } else {
                 total += size;
-                jobs.push((number, path, modified));
+                jobs.push((number, path, modified, size));
             }
         }
     }
@@ -616,7 +738,7 @@ pub fn extract(
     match index.kind {
         Some(Kind::Zip) => {
             let mut zip = zip::ZipArchive::new(open(archive)?).map_err(zip_error)?;
-            for (number, path, modified) in &jobs {
+            for (number, path, modified, _) in &jobs {
                 let mut file = zip.by_index(*number).map_err(zip_error)?;
                 if file.encrypted() {
                     return Err(io::Error::new(
@@ -629,7 +751,7 @@ pub fn extract(
         }
         Some(Kind::Tar | Kind::TarGz) => {
             let mut wanted: HashMap<usize, (&PathBuf, Option<SystemTime>)> =
-                jobs.iter().map(|(n, p, m)| (*n, (p, *m))).collect();
+                jobs.iter().map(|(n, p, m, _)| (*n, (p, *m))).collect();
             let mut tar = tar_reader(archive, index.kind.unwrap_or(Kind::Tar))?;
             for (i, entry) in tar.entries().map_err(bad)?.enumerate() {
                 if wanted.is_empty() {
@@ -641,9 +763,155 @@ pub fn extract(
                 }
             }
         }
+        Some(Kind::SevenZ) => extract_7z(archive, &jobs, &mut tick)?,
+        #[cfg(windows)]
+        Some(Kind::Rar) => extract_rar(archive, &jobs, &mut tick)?,
+        #[cfg(not(windows))]
+        Some(Kind::Rar) => return Err(no_rar()),
         None => {}
     }
     Ok(made)
+}
+
+/// A file to write: its number in the archive, where it goes, its time and
+/// size.
+type Job = (usize, PathBuf, Option<SystemTime>, u64);
+
+/// 7z: the archive is read through in order (a solid block can only be
+/// unpacked from its start), writing the files wanted and stopping once all
+/// are written. A file with no data (empty) is not streamed: it is made.
+fn extract_7z(
+    archive: &Path,
+    jobs: &[Job],
+    tick: &mut dyn FnMut(u64) -> ControlFlow<()>,
+) -> io::Result<()> {
+    use sevenz_rust2::{ArchiveReader, EntryDecision};
+    let mut reader = ArchiveReader::new(open(archive)?, Password::empty()).map_err(seven_error)?;
+    // Matched by name: the reader hands entries, not their numbers.
+    let mut wanted: HashMap<String, Vec<(&PathBuf, Option<SystemTime>)>> = HashMap::new();
+    let mut empty = Vec::new();
+    for (number, path, modified, size) in jobs {
+        let Some(entry) = reader.archive().files.get(*number) else {
+            continue;
+        };
+        if *size == 0 && !entry.has_stream() {
+            empty.push((path, *modified));
+        } else {
+            wanted
+                .entry(entry.name().to_owned())
+                .or_default()
+                .push((path, *modified));
+        }
+    }
+    let mut failed: Option<io::Error> = None;
+    if !wanted.is_empty() {
+        reader
+            .for_each_entries_with_decision(|entry, data| {
+                let Some(mut targets) = wanted.remove(entry.name()) else {
+                    return Ok(EntryDecision::Continue);
+                };
+                let (path, modified) = targets.remove(0);
+                if let Err(e) = write_file(data, path, modified, tick) {
+                    failed = Some(e);
+                    return Ok(EntryDecision::Stop);
+                }
+                // The same name twice: the later copies from the first.
+                for (again, modified) in targets {
+                    if let Err(e) = copy_new(path, again, modified) {
+                        failed = Some(e);
+                        return Ok(EntryDecision::Stop);
+                    }
+                }
+                Ok(if wanted.is_empty() {
+                    EntryDecision::Stop
+                } else {
+                    EntryDecision::Continue
+                })
+            })
+            .map_err(seven_error)?;
+    }
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    for (path, modified) in empty {
+        write_file(&mut io::empty(), path, modified, tick)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+/// RAR: UnRAR goes through the headers in order, writing a wanted file
+/// itself (to a path that is checked to be free first) and skipping the
+/// rest; it stops once all are written. Progress is told per file.
+fn extract_rar(
+    archive: &Path,
+    jobs: &[Job],
+    tick: &mut dyn FnMut(u64) -> ControlFlow<()>,
+) -> io::Result<()> {
+    let mut wanted: HashMap<usize, (&PathBuf, u64)> = jobs
+        .iter()
+        .map(|(n, p, _, size)| (*n, (p, *size)))
+        .collect();
+    let mut open = unrar_ng::Archive::new(archive)
+        .open_for_processing()
+        .map_err(rar_error)?;
+    let mut number = 0;
+    while !wanted.is_empty() {
+        let Some(header) = open.read_header().map_err(rar_error)? else {
+            break;
+        };
+        open = match wanted.remove(&number) {
+            Some((path, size)) => {
+                if let Some(parent) = path.parent() {
+                    create_dirs(parent)?;
+                }
+                if exists(path) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "the name is taken",
+                    ));
+                }
+                let next = match header.extract_to(path) {
+                    Ok(next) => next,
+                    Err(e) => {
+                        remove_file(path);
+                        return Err(rar_error(e));
+                    }
+                };
+                if tick(size).is_break() {
+                    return Err(stopped());
+                }
+                next
+            }
+            None => header.skip().map_err(rar_error)?,
+        };
+        number += 1;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
+fn exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+#[cfg(windows)]
+#[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
+fn remove_file(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+/// Copies `from` to the new file `to`.
+#[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
+fn copy_new(from: &Path, to: &Path, modified: Option<SystemTime>) -> io::Result<()> {
+    let mut source = File::open(from)?;
+    write_file(
+        &mut source,
+        to,
+        modified,
+        &mut |_| ControlFlow::Continue(()),
+    )
 }
 
 /// Everything in `archive`, unpacked into a new folder in `dest_parent`
@@ -671,16 +939,36 @@ pub fn extract_all(
         .iter()
         .map(|n| PathBuf::from(&n.name))
         .collect();
-    extract(archive, &top, &folder, progress)?;
+    if let Err(e) = extract(archive, &top, &folder, progress) {
+        // Nothing written (a password, say): the new folder goes too.
+        // What was written stays, as Explorer leaves it.
+        remove_empty_dir(&folder);
+        return Err(e);
+    }
     Ok(folder)
 }
 
-/// A name without its archive extension.
+#[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
+fn remove_empty_dir(path: &Path) {
+    let _ = std::fs::remove_dir(path);
+}
+
+/// A name without its archive extension, and without the ".part1" of a
+/// RAR split into parts.
 fn stem(name: &str) -> &str {
     let lower = name.to_ascii_lowercase();
-    for ext in [".tar.gz", ".tgz", ".tar", ".zip"] {
+    for ext in [".tar.gz", ".tgz", ".tar", ".zip", ".7z", ".rar"] {
         if lower.ends_with(ext) && name.len() > ext.len() {
-            return &name[..name.len() - ext.len()];
+            let rest = &name[..name.len() - ext.len()];
+            if ext == ".rar" {
+                if let Some(i) = rest.to_ascii_lowercase().rfind(".part") {
+                    let number = &rest[i + 5..];
+                    if i > 0 && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) {
+                        return &rest[..i];
+                    }
+                }
+            }
+            return rest;
         }
     }
     name
@@ -846,6 +1134,12 @@ mod tests {
         assert_eq!(kind_of(OsStr::new("a.TGZ")), Some(Kind::TarGz));
         assert_eq!(kind_of(OsStr::new("a.tar")), Some(Kind::Tar));
         assert_eq!(kind_of(OsStr::new("zip")), None);
+        assert_eq!(kind_of(OsStr::new("a.7Z")), Some(Kind::SevenZ));
+        assert_eq!(stem("box.7z"), "box");
+        assert_eq!(stem("Film.part01.rar"), "Film");
+        assert_eq!(stem("my.partners.rar"), "my.partners");
+        assert_eq!(stem(".rar"), ".rar");
+        assert_eq!(kind_of(OsStr::new("a.part1.rar")), Some(Kind::Rar));
     }
 
     #[test]
@@ -1026,6 +1320,148 @@ mod tests {
     }
 
     #[test]
+    fn seven_zips_list_and_extract() {
+        let dir = scratch("7z");
+        let src = dir.join("src");
+        fs::create_dir_all(src.join("music").join("live")).unwrap();
+        fs::write(src.join("music").join("live").join("song.txt"), "la la la").unwrap();
+        fs::write(src.join("notes.txt"), "remember").unwrap();
+        fs::write(src.join("empty.txt"), "").unwrap();
+        let path = dir.join("box.7z");
+        sevenz_rust2::compress_to_path(&src, &path).unwrap();
+        let top = list(&path).unwrap().unwrap();
+        assert_eq!(
+            names(&top),
+            [
+                ("empty.txt".into(), false),
+                ("music".into(), true),
+                ("notes.txt".into(), false)
+            ]
+        );
+        let notes = top.iter().find(|e| e.name == "notes.txt").unwrap();
+        assert_eq!(notes.size, 8);
+        assert!(notes.modified.is_some());
+        let out = dir.join("out");
+        fs::create_dir(&out).unwrap();
+        let made = extract(
+            &path,
+            &[PathBuf::from("music"), PathBuf::from("empty.txt")],
+            &out,
+            &mut |_, _| ControlFlow::Continue(()),
+        )
+        .unwrap();
+        assert_eq!(made, [out.join("music"), out.join("empty.txt")]);
+        let song = out.join("music").join("live").join("song.txt");
+        assert_eq!(fs::read_to_string(song).unwrap(), "la la la");
+        assert_eq!(fs::read(out.join("empty.txt")).unwrap().len(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    /// A RAR5 archive put together by hand (files stored, not packed), from
+    /// RARLAB's published format: no RAR writer is free to use.
+    fn make_rar(path: &Path, entries: &[(&str, Option<&[u8]>)]) {
+        fn vint(mut n: u64, out: &mut Vec<u8>) {
+            loop {
+                let b = (n & 0x7f) as u8;
+                n >>= 7;
+                if n == 0 {
+                    out.push(b);
+                    break;
+                }
+                out.push(b | 0x80);
+            }
+        }
+        fn block(body: &[u8], out: &mut Vec<u8>) {
+            let mut sized = Vec::new();
+            vint(body.len() as u64, &mut sized);
+            sized.extend_from_slice(body);
+            out.extend_from_slice(&crc32fast::hash(&sized).to_le_bytes());
+            out.extend_from_slice(&sized);
+        }
+        let mut out = b"Rar!\x1a\x07\x01\x00".to_vec();
+        // Main header: type 1, no flags, no archive flags.
+        block(&[1, 0, 0], &mut out);
+        for (name, data) in entries {
+            let mut h = Vec::new();
+            vint(2, &mut h); // file header
+            let bytes = data.unwrap_or_default();
+            vint(if data.is_some() { 0x02 } else { 0 }, &mut h); // data area
+            if data.is_some() {
+                vint(bytes.len() as u64, &mut h);
+            }
+            // Directory 0x01; Unix time 0x02; CRC 0x04.
+            let dir = data.is_none();
+            vint(if dir { 0x01 | 0x02 } else { 0x02 | 0x04 }, &mut h);
+            vint(bytes.len() as u64, &mut h); // unpacked size
+            vint(if dir { 0x10 } else { 0x20 }, &mut h); // attributes
+            h.extend_from_slice(&1_700_000_000u32.to_le_bytes());
+            if !dir {
+                h.extend_from_slice(&crc32fast::hash(bytes).to_le_bytes());
+            }
+            vint(0, &mut h); // compression: version 0, stored
+            vint(0, &mut h); // host: Windows
+            vint(name.len() as u64, &mut h);
+            h.extend_from_slice(name.as_bytes());
+            block(&h, &mut out);
+            out.extend_from_slice(bytes);
+        }
+        // End of archive: type 5, no flags.
+        block(&[5, 0, 0], &mut out);
+        fs::write(path, out).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rars_list_and_extract() {
+        let dir = scratch("rar");
+        let path = dir.join("pack.rar");
+        make_rar(
+            &path,
+            &[
+                ("docs", None),
+                ("docs/plan.txt", Some(b"step one")),
+                ("art/logo.svg", Some(b"<svg/>")),
+                ("readme.md", Some(b"# hi")),
+            ],
+        );
+        let top = list(&path).unwrap().unwrap();
+        assert_eq!(
+            names(&top),
+            [
+                ("art".into(), true),
+                ("docs".into(), true),
+                ("readme.md".into(), false)
+            ]
+        );
+        let readme = top.iter().find(|e| e.name == "readme.md").unwrap();
+        assert_eq!(readme.size, 4);
+        let docs = list(&path.join("docs")).unwrap().unwrap();
+        assert_eq!(names(&docs), [("plan.txt".into(), false)]);
+        let out = dir.join("out");
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("readme.md"), "mine").unwrap();
+        let made = extract(
+            &path,
+            &[PathBuf::from("docs"), PathBuf::from("readme.md")],
+            &out,
+            &mut |_, _| ControlFlow::Continue(()),
+        )
+        .unwrap();
+        assert_eq!(made, [out.join("docs"), out.join("readme (2).md")]);
+        assert_eq!(
+            fs::read_to_string(out.join("docs").join("plan.txt")).unwrap(),
+            "step one"
+        );
+        assert_eq!(
+            fs::read_to_string(out.join("readme (2).md")).unwrap(),
+            "# hi"
+        );
+        assert_eq!(fs::read_to_string(out.join("readme.md")).unwrap(), "mine");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn damaged_archives_are_errors_not_panics() {
         let dir = scratch("bad");
         let zip = dir.join("bad.zip");
@@ -1034,6 +1470,12 @@ mod tests {
         let tgz = dir.join("bad.tgz");
         fs::write(&tgz, b"not gzip").unwrap();
         assert!(list(&tgz).unwrap().is_err());
+        for name in ["bad.7z", "bad.rar"] {
+            let p = dir.join(name);
+            fs::write(&p, b"Rar!\x1a\x07\x01\x00 nothing after").unwrap();
+            let got = list(&p).unwrap();
+            assert!(got.is_err(), "{name}: {got:?}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

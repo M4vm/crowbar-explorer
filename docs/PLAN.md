@@ -110,7 +110,9 @@ After v1, in order:
      paths go on inside an archive and the breadcrumb, history and sorting just work.
      Read-only: open extracts to a temporary folder, Copy extracts then uses the
      clipboard, Extract all makes a folder beside it. The index is read once and kept
-     for 8 archives (docs/BENCHMARKS.md, "Archives as folders"). Not 7z or RAR
+     for 8 archives (docs/BENCHMARKS.md, "Archives as folders"). Then 7z (`sevenz-rust2`,
+     Rust: LZMA/LZMA2, PPMd, BZip2, Deflate, BCJ) and RAR 1.5–5 (`unrar-ng`, RARLAB's
+     UnRAR built from its C++ source; Windows only). No passwords yet
 - **v1.3**: tabs + split panes, GPU semantic search
 
 ## UI

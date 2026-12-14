@@ -24,6 +24,8 @@ const NEARLY_FULL: f32 = 0.9;
 pub enum Pick {
     /// A folder or drive: open it.
     Folder(PathBuf),
+    /// A folder or drive middle-clicked: open it in a new tab.
+    NewTab(PathBuf),
     /// A changed file: open its folder and select it.
     File(PathBuf),
     /// A saved search (by its place in the list): open it.
@@ -74,8 +76,8 @@ pub fn show(
                     glyph: None,
                     side: None,
                 };
-                if item(ui, row) {
-                    pick = Some(Pick::Folder(place.path.clone()));
+                if let Some(p) = folder_click(ui, row, &place.path) {
+                    pick = Some(p);
                 }
             }
             ui.add_space(10.0);
@@ -98,8 +100,8 @@ pub fn show(
                     glyph: None,
                     side: None,
                 };
-                if item(ui, row) {
-                    pick = Some(Pick::Folder(drive.root.clone()));
+                if let Some(p) = folder_click(ui, row, &drive.root) {
+                    pick = Some(p);
                 }
             }
             if !saved.is_empty() {
@@ -193,6 +195,19 @@ struct Row<'a> {
 /// Draws `row`; true when clicked.
 fn item(ui: &mut Ui, row: Row<'_>) -> bool {
     row_response(ui, row).clicked()
+}
+
+/// Draws a folder's `row`: a click opens it, a middle click opens it in a
+/// new tab.
+fn folder_click(ui: &mut Ui, row: Row<'_>, path: &std::path::Path) -> Option<Pick> {
+    let response = row_response(ui, row);
+    if response.middle_clicked() {
+        Some(Pick::NewTab(path.to_path_buf()))
+    } else if response.clicked() {
+        Some(Pick::Folder(path.to_path_buf()))
+    } else {
+        None
+    }
 }
 
 /// Draws `row`; its response, with the tooltip.

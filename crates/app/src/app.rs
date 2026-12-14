@@ -145,6 +145,9 @@ pub struct CrowbarApp {
     accent: crate::theme::AccentWatch,
     /// Quick access and the drives, for the nav pane.
     places: crate::places::PlacesWatch,
+    /// The tabs, kept for the next run as they change (only in a window
+    /// started without a folder: see `keep_tabs`).
+    session: crate::session::SessionSaver,
     /// The command bar's open tab.
     tab: ui::command_bar::Tab,
     /// Files changed lately, for the nav pane.
@@ -284,6 +287,7 @@ impl CrowbarApp {
                 let notify = cc.egui_ctx.clone();
                 move || notify.request_repaint()
             }),
+            session: crate::session::SessionSaver::start(None),
             places: crate::places::PlacesWatch::start({
                 let notify = cc.egui_ctx.clone();
                 move || notify.request_repaint()
@@ -839,6 +843,10 @@ impl eframe::App for CrowbarApp {
         let previous_frame = frame.info().cpu_usage;
         self.times.begin(previous_frame);
         let now = Instant::now();
+        if ctx.input(|i| i.viewport().close_requested()) {
+            // The last tabs are on disk before the window goes.
+            self.session.finish();
+        }
         if let Some(accent) = self.accent.changed() {
             crate::theme::apply(ctx, &accent);
         }
@@ -919,6 +927,7 @@ impl eframe::App for CrowbarApp {
                 ui::title_bar::TabAsk::Show(i) => pane::TabKey::Show(i),
                 ui::title_bar::TabAsk::Close(i) => pane::TabKey::CloseAt(i),
                 ui::title_bar::TabAsk::New => pane::TabKey::New,
+                ui::title_bar::TabAsk::Move { from, to } => pane::TabKey::Move(from, to),
             };
             self.tab_command(&ctx, key);
         }
@@ -1005,7 +1014,7 @@ impl eframe::App for CrowbarApp {
             self.index_ask(&ctx, ask);
         }
         let places = self.places.get();
-        let (mut open_saved, mut unsave) = (None, None);
+        let (mut open_saved, mut unsave, mut new_tab) = (None, None, None);
         if self.nav_pane {
             let pane = egui::Frame::side_top_panel(ui.style())
                 .fill(crate::theme::content_fill(ui.visuals()))
@@ -1031,6 +1040,7 @@ impl eframe::App for CrowbarApp {
                         Some(ui::nav_pane::Pick::Folder(path)) => {
                             command = Some(NavCommand::Go(path));
                         }
+                        Some(ui::nav_pane::Pick::NewTab(path)) => new_tab = Some(path),
                         Some(ui::nav_pane::Pick::File(path)) => {
                             if let Some(c) = self.reveal(&path) {
                                 command = Some(c);
@@ -1118,6 +1128,9 @@ impl eframe::App for CrowbarApp {
         if let Some(command) = command {
             self.run(&ctx, command);
         }
+        if let Some(path) = new_tab {
+            self.open_behind(&ctx, path);
+        }
         if let Some(i) = unsave {
             self.saved_searches.remove(i);
         }
@@ -1131,6 +1144,10 @@ impl eframe::App for CrowbarApp {
             self.release_left = true;
         }
         self.update_title(&ctx);
+        if self.session.is_on() {
+            let state = self.session_state();
+            self.session.save(state);
+        }
         self.last_app_ms = self.times.end().map(|d| d.as_secs_f32() * 1e3);
     }
 }
@@ -1275,6 +1292,9 @@ impl CrowbarApp {
             }
             // Send the request from `logic` on the next frame.
             ui.ctx().request_repaint();
+        }
+        if let Some(flat) = out.middle_on {
+            self.open_flat_behind(ui.ctx(), flat);
         }
         out.activated.and_then(|flat| self.activate(flat))
     }

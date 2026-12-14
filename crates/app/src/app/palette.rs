@@ -42,6 +42,16 @@ impl CrowbarApp {
             ask("Copy path", "Ctrl+Shift+C", Ask::CopyPath),
             ask("Who's using it (file in use)", "", Ask::WhoUses),
             ask("Extract all (unzip)", "", Ask::ExtractAll),
+            ask(
+                "Copy to other pane",
+                "Shift+F5",
+                Ask::ToOtherPane { moving: false },
+            ),
+            ask(
+                "Move to other pane",
+                "Shift+F6",
+                Ask::ToOtherPane { moving: true },
+            ),
             ask("Save this search", "Ctrl+S", Ask::SaveSearch),
             nav(
                 "Back",
@@ -202,6 +212,7 @@ impl CrowbarApp {
                 .is_some_and(|s| self.saved_searches.contains(&s)),
             in_archive: self.in_archive(),
             archive_selected: !self.selected_archives(64).is_empty(),
+            split: self.tab().split(),
         }
     }
 

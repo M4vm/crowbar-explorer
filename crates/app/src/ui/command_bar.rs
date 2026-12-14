@@ -54,6 +54,7 @@ pub mod glyph {
     pub const SEARCH: char = '\u{E721}';
     pub const LOCK: char = '\u{E72E}';
     pub const EXTRACT: char = '\u{E896}';
+    pub const MOVE_TO: char = '\u{E8DE}';
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -89,6 +90,10 @@ pub enum Ask {
     BatchRename,
     /// Unpack the archive shown, or the archives selected, beside them.
     ExtractAll,
+    /// Copy (or move) the selection into the other pane's folder.
+    ToOtherPane {
+        moving: bool,
+    },
 }
 
 /// What can be used right now.
@@ -111,6 +116,8 @@ pub struct State {
     pub in_archive: bool,
     /// An archive file is among the selected items.
     pub archive_selected: bool,
+    /// The view is split in two panes.
+    pub split: bool,
 }
 
 /// Whether `ask` can be used now: the buttons and the command palette
@@ -127,6 +134,8 @@ pub fn enabled(ask: &Ask, state: &State) -> bool {
         Ask::Paste => state.in_folder && state.can_paste && writable,
         Ask::Properties => (any || state.in_folder) && writable,
         Ask::ExtractAll => state.in_archive || state.archive_selected,
+        // Out of an archive only by copying the selection (Ctrl+C).
+        Ask::ToOtherPane { .. } => any && state.split && writable,
         Ask::SaveSearch => state.searching && !state.search_saved,
         Ask::SelectAll | Ask::View(_) | Ask::NavPane | Ask::PreviewPane | Ask::MaterialIcons => {
             true
@@ -237,6 +246,19 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, state: &State) -> Option<Ask> {
                     Ask::WhoUses,
                     "The programs that have the selection open, to close them",
                 );
+                if state.split {
+                    ui.separator();
+                    button(ui, glyph::COPY,
+                        "Copy to other pane",
+                        Ask::ToOtherPane { moving: false },
+                        "Shift+F5",
+                    );
+                    button(ui, glyph::MOVE_TO,
+                        "Move to other pane",
+                        Ask::ToOtherPane { moving: true },
+                        "Shift+F6",
+                    );
+                }
                 if state.in_archive || state.archive_selected {
                     button(ui, glyph::EXTRACT,
                         "Extract all",

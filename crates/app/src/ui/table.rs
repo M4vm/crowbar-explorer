@@ -38,6 +38,9 @@ pub struct TableOutput {
     pub activated: Option<usize>,
     /// A row was right-clicked: its display row.
     pub menu_on: Option<usize>,
+    /// A row was middle-clicked: its flat entry index (a folder opens in
+    /// a new tab).
+    pub middle_on: Option<usize>,
     /// A drag started on a row with the left button: its display row.
     pub drag_from: Option<usize>,
     /// The folder rows drawn this frame (flat index, window points), where
@@ -308,6 +311,9 @@ pub fn show(
                 }
                 if response.secondary_clicked() && renaming.is_none() {
                     out.menu_on = Some(index);
+                }
+                if response.middle_clicked() && renaming.is_none() {
+                    out.middle_on = Some(flat);
                 }
                 if response.drag_started_by(egui::PointerButton::Primary) && renaming.is_none() {
                     out.drag_from = Some(index);

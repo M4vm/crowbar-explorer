@@ -23,7 +23,7 @@ every drive is immediate, and the UI never stutters, even with 500k files in one
 - **Thumbnails**: GPU image decode and downscale, video frames via Media Foundation,
   BC7-compressed texture cache.
 - **Search (after v1)**: fuzzy scoring of millions of names per keystroke in a compute
-  shader; semantic search with a local embedding model for contents and images.
+  shader (measured in v1.1: kept on the CPU).
 - **Not** for loading files or building the index: those are disk- and syscall-bound.
 
 ## Architecture
@@ -113,14 +113,19 @@ After v1, in order:
      for 8 archives (docs/BENCHMARKS.md, "Archives as folders"). Then 7z (`sevenz-rust2`,
      Rust: LZMA/LZMA2, PPMd, BZip2, Deflate, BCJ) and RAR 1.5–5 (`unrar-ng`, RARLAB's
      UnRAR built from its C++ source; Windows only). No passwords yet
-- **v1.3**: tabs + split panes, GPU semantic search
+- **v1.3**: tabs + split panes (GPU semantic search was dropped)
   1. Tabs + split panes: **done**. A `Pane` holds one folder view (listing, watcher,
      history, selection, search, view); a tab holds one or two. The focused pane is
      swapped into the app, so every command works unchanged; each frame every pane's
      listing, watcher and sorting is served, the thumbnails of all panes drawn are
      asked for at once, and the drop target knows each pane's area. Ctrl+T/W/Tab/1-9,
      F3, F6, Ctrl+Enter (docs/BENCHMARKS.md, "Tabs and split panes")
-  2. GPU semantic search
+  2. Tabs polish: **done**. Tabs are remembered between runs (`tabs.txt`: each
+     pane's folder, view and sort, the focus, the tab shown; read while the window
+     opens, written on a thread as they change; only a window started without a
+     folder keeps them). Drag a tab to move it; a middle click or right-click → Open
+     in new tab opens a folder behind; Shift+F5 / Shift+F6 copy or move the selection
+     into the other pane through the copy queue
 
 ## UI
 

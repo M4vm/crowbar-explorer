@@ -797,6 +797,21 @@ too every frame.
 - Hidden tabs keep their watcher and refresh when their folder changes, so a tab is
   up to date when shown.
 
+Tabs polish (remembered tabs, dragging, Shift+F5/F6), the build before and after run
+in turn on the same machine (slower that day than the table above), 100k files,
+one pane:
+
+| | ready (C:\Windows), 6 runs | scroll p50 | p99 |
+|---|---|---|---|
+| before (9062447) | 55–63 ms | 1.16–1.18 ms | 1.83–1.94 ms |
+| after | 53–59 ms | 1.18–1.20 ms | 1.91–2.00 ms |
+
+The same within noise. Remembered tabs are read on a thread while the window opens
+(the constructor waits at most 50 ms); the shown pane starts on its own folder, the
+others list in the background. Each frame the tab state is compared with what was
+kept (a few paths) and written on a thread when it changes; `--scroll-bench` keeps
+nothing.
+
 ## Archives as folders (v1.2)
 
 `crowbar-bench --archive <file>`: the archive's index read from nothing (what opening

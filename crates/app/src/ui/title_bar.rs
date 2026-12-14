@@ -38,12 +38,13 @@ pub struct TabLabel {
     pub tip: String,
 }
 
-/// A click on the tabs.
+/// A click on the tabs, or a tab dragged to another place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabAsk {
     Show(usize),
     Close(usize),
     New,
+    Move { from: usize, to: usize },
 }
 
 /// What the row did this frame.
@@ -59,6 +60,12 @@ pub struct TitleOut {
 fn tab_width(count: usize, left: f32, right: f32) -> f32 {
     let room = (right - left - NEW_TAB - DRAG_ROOM).max(0.0);
     (room / count.max(1) as f32).clamp(TAB_MIN, TAB_MAX)
+}
+
+/// The place a tab dragged to `x` takes: the slot under the pointer.
+fn drop_slot(x: f32, left: f32, width: f32, count: usize) -> usize {
+    let slot = ((x - left) / width.max(1.0)).floor().max(0.0) as usize;
+    slot.min(count.saturating_sub(1))
 }
 
 /// The logo drawn for the screen's pixel density, redrawn when it changes.
@@ -272,6 +279,9 @@ fn draw_tabs(
     };
     let top = rect.top() + 4.0;
     let mut x = left;
+    let mut drag_ask = None;
+    // The tab being dragged and the slot it would take.
+    let mut drop_at = None;
     for (i, tab) in tabs.iter().enumerate() {
         if x + TAB_MIN > right {
             break; // no room: Ctrl+Tab still reaches it
@@ -282,17 +292,41 @@ fn draw_tabs(
         );
         x += width;
         let response = ui
-            .interact(at, Id::unique(("tab", i)), Sense::click())
+            .interact(at, Id::unique(("tab", i)), Sense::click_and_drag())
             .on_hover_text(&tab.tip);
+        // A dragged tab follows the pointer, over the others; let go, it
+        // takes the slot under the pointer (the press is forgotten by then).
+        let dragged = response.dragged();
+        let pointer = ui.input(|input| input.pointer.latest_pos());
+        if response.drag_stopped() {
+            if let Some(to) = pointer {
+                let slot = drop_slot(to.x, left, width, tabs.len());
+                if slot != i {
+                    drag_ask = Some(TabAsk::Move { from: i, to: slot });
+                }
+            }
+        }
+        let origin = ui.input(|input| input.pointer.press_origin());
+        let (at, painter) = match (dragged, origin, pointer) {
+            (true, Some(from), Some(to)) => {
+                drop_at = Some((i, drop_slot(to.x, left, width, tabs.len())));
+                let layer = egui::LayerId::new(egui::Order::Foreground, Id::unique("tab drag"));
+                (
+                    at.translate(Vec2::new(to.x - from.x, 0.0)),
+                    ui.ctx().layer_painter(layer),
+                )
+            }
+            _ => (at, ui.painter().clone()),
+        };
         let is_active = i == active;
-        let fill = if is_active {
+        let fill = if is_active || dragged {
             visuals.widgets.inactive.weak_bg_fill
         } else if response.hovered() {
             visuals.widgets.hovered.weak_bg_fill.gamma_multiply(0.6)
         } else {
             Color32::TRANSPARENT
         };
-        ui.painter().rect_filled(
+        painter.rect_filled(
             at,
             egui::CornerRadius {
                 nw: 6,
@@ -307,7 +341,7 @@ fn draw_tabs(
                 egui::pos2(at.left() + 8.0, at.bottom() - 2.0),
                 egui::pos2(at.right() - 8.0, at.bottom()),
             );
-            ui.painter().rect_filled(line, 1.0, accent);
+            painter.rect_filled(line, 1.0, accent);
         }
         // The x, on the shown tab and under the pointer.
         let close = Rect::from_center_size(
@@ -319,10 +353,9 @@ fn draw_tabs(
         if show_close {
             let r = ui.interact(close, Id::unique(("tab close", i)), Sense::click());
             if r.hovered() {
-                ui.painter()
-                    .rect_filled(close, 3.0, visuals.widgets.hovered.weak_bg_fill);
+                painter.rect_filled(close, 3.0, visuals.widgets.hovered.weak_bg_fill);
             }
-            ui.painter().text(
+            painter.text(
                 close.center(),
                 Align2::CENTER_CENTER,
                 &close_glyph,
@@ -336,7 +369,7 @@ fn draw_tabs(
         } else {
             at.right() - 8.0
         };
-        let galley = ui.painter().layout(
+        let galley = painter.layout(
             tab.title.clone(),
             font.clone(),
             if is_active {
@@ -351,12 +384,27 @@ fn draw_tabs(
             egui::pos2(text_right, at.bottom()),
         );
         let pos = egui::pos2(room.left(), at.center().y - galley.size().y / 2.0);
-        ui.painter().with_clip_rect(room).galley(pos, galley, text);
+        painter.with_clip_rect(room).galley(pos, galley, text);
         if close_clicked || response.middle_clicked() {
             ask = Some(TabAsk::Close(i));
         } else if response.clicked() {
             ask = Some(TabAsk::Show(i));
         }
+    }
+    if let Some((from, slot)) = drop_at {
+        if slot != from {
+            // A line where the tab lands: before the slot's tab when moving
+            // left, after it when moving right.
+            let edge = left + width * (slot + usize::from(slot > from)) as f32 - 1.0;
+            let mark = Rect::from_min_max(
+                egui::pos2(edge - 1.0, top + 2.0),
+                egui::pos2(edge + 1.0, rect.bottom() - 2.0),
+            );
+            ui.painter().rect_filled(mark, 1.0, accent);
+        }
+    }
+    if drag_ask.is_some() {
+        ask = drag_ask;
     }
     if x + NEW_TAB <= right {
         let at = Rect::from_min_size(
@@ -510,6 +558,18 @@ mod tests {
         let w = tab_width(8, 40.0, 1000.0);
         assert!(w < TAB_MAX && w > TAB_MIN, "{w}");
         assert_eq!(tab_width(30, 40.0, 600.0), TAB_MIN);
+    }
+
+    #[test]
+    fn a_dragged_tab_lands_in_the_slot_under_the_pointer() {
+        // Three 100-point tabs from x = 40.
+        assert_eq!(drop_slot(45.0, 40.0, 100.0, 3), 0);
+        assert_eq!(drop_slot(139.0, 40.0, 100.0, 3), 0);
+        assert_eq!(drop_slot(141.0, 40.0, 100.0, 3), 1);
+        assert_eq!(drop_slot(260.0, 40.0, 100.0, 3), 2);
+        // Past either end: the first or the last.
+        assert_eq!(drop_slot(0.0, 40.0, 100.0, 3), 0);
+        assert_eq!(drop_slot(900.0, 40.0, 100.0, 3), 2);
     }
 
     #[test]

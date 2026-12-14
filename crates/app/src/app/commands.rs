@@ -140,6 +140,7 @@ impl CrowbarApp {
             Ask::WhoUses => self.who_uses(ctx, self.selected_paths()),
             Ask::BatchRename => self.batch_rename(ctx),
             Ask::ExtractAll => self.extract_all(),
+            Ask::ToOtherPane { moving } => self.send_to_other_pane(moving),
             Ask::MaterialIcons => {
                 let on = !self.icons.material_on();
                 self.icons.set_material(on);
@@ -181,6 +182,8 @@ impl CrowbarApp {
             at: context_menu::cursor_pos(),
             extended: false,
             can_paste: false,
+            new_tab: false,
+            other_pane: false,
         };
         self.times.skip_frame();
         if let Err(e) = context_menu::run_verb(&request, verb) {
@@ -473,6 +476,8 @@ impl CrowbarApp {
             at: ask.at,
             extended: ask.extended,
             can_paste: clipboard::has_files(),
+            new_tab: ask.items && !self.selected_folders(1).is_empty(),
+            other_pane: ask.items && self.tab().split(),
         };
         // The menu waits for the user inside this frame.
         self.times.skip_frame();
@@ -491,6 +496,8 @@ impl CrowbarApp {
                     // that is not watched shows the result too.
                     Choice::Ran(_) => self.pane.refresh.changed(now),
                     Choice::WhoUses => self.who_uses(ctx, self.selected_paths()),
+                    Choice::OpenInNewTab => self.open_in_new_tabs(ctx),
+                    Choice::ToOtherPane { moving } => self.send_to_other_pane(moving),
                 }
             }
             Err(e) => self.message = Some(format!("Cannot show the menu: {e}")),
@@ -684,6 +691,73 @@ impl CrowbarApp {
         if !paths.is_empty() {
             self.locks = Some(crate::locks::Locks::open(paths, ctx));
         }
+    }
+
+    /// Shift+F5 (or Shift+F6, `moving`): the selection into the other
+    /// pane's folder, through the copy queue like a paste.
+    pub(super) fn send_to_other_pane(&mut self, moving: bool) {
+        let what = if moving {
+            "Move to other pane"
+        } else {
+            "Copy to other pane"
+        };
+        let Some(dest) = self.other_pane_folder() else {
+            self.message = Some(format!("{what}: split the view first (F3)"));
+            return;
+        };
+        let dest = match dest {
+            Ok(dest) => dest,
+            Err(why) => {
+                self.message = Some(format!("{what}: {why}"));
+                return;
+            }
+        };
+        if self.in_archive() {
+            self.message = Some(format!(
+                "{what}: copy from an archive with Ctrl+C, then paste in the other pane"
+            ));
+            return;
+        }
+        let sources: Vec<PathBuf> = self
+            .selected_paths()
+            .into_iter()
+            .filter(|p| !p.parent().is_some_and(|parent| same_path(parent, &dest)))
+            .collect();
+        if sources.is_empty() {
+            self.message = Some(if self.pane.selection.count() == 0 {
+                format!("{what}: select what to send first")
+            } else {
+                format!("{what}: it is in that folder already")
+            });
+            return;
+        }
+        self.message = None;
+        let op = if moving {
+            Op::Move { sources, dest }
+        } else {
+            Op::Copy { sources, dest }
+        };
+        self.copy_or_submit(op, false, None);
+    }
+
+    /// The other pane's folder, if the view is split (none if not); an
+    /// error says why nothing can go there.
+    fn other_pane_folder(&self) -> Option<Result<PathBuf, &'static str>> {
+        let tab = self.tab();
+        if !tab.split() {
+            return None;
+        }
+        let other = tab.panes.get(1 - tab.focus.min(1))?.as_ref()?;
+        let folder = other.folder.path();
+        Some(if other.folder.is_results() {
+            Err("the other pane shows search results; open a folder there first")
+        } else if crowbar_fs_engine::archive::is_inside(folder) {
+            Err("the other pane is inside an archive, which is read-only")
+        } else if same_path(folder, self.pane.folder.path()) {
+            Err("both panes show the same folder")
+        } else {
+            Ok(folder.to_path_buf())
+        })
     }
 
     /// The selected items' full paths.

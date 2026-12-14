@@ -3,6 +3,10 @@
 //! Usage: `crowbar [folder] [--no-vsync] [--scroll-bench] [--grid] [--wait-sizes]
 //! [--split] [--theme light|dark] [--windows-icons]`
 //!
+//! Without a folder, the tabs open when the app last closed come back
+//! (session.rs), and are kept again; with one, just that folder opens, and
+//! the tabs kept are left alone.
+//!
 //! `--split` opens with two panes on the folder (F3); with `--scroll-bench`,
 //! the left one scrolls while the right one is drawn too.
 //!
@@ -31,6 +35,7 @@ mod refresh;
 mod saved;
 mod search;
 mod selection;
+mod session;
 mod shell;
 mod sizes;
 mod sort;
@@ -50,6 +55,9 @@ static ALLOC: perf::CountingAlloc = perf::CountingAlloc;
 
 struct Args {
     start: PathBuf,
+    /// No folder was given: the last tabs come back, and are kept again
+    /// (not for `--scroll-bench`).
+    restore: bool,
     no_vsync: bool,
     scroll_bench: bool,
     /// Start in the thumbnail grid (`--grid`).
@@ -68,6 +76,13 @@ fn main() -> anyhow::Result<()> {
     // First: it reads while the window opens.
     let accent = theme::AccentWatch::spawn();
     let args = parse_args(std::env::args_os().skip(1))?;
+    let keep_tabs = args.restore;
+    // Read while the window opens, too.
+    let restore = args
+        .restore
+        .then(session::default_file)
+        .flatten()
+        .map(session::SessionLoad::spawn);
     let fonts = load_fonts();
     let options = native_options(&args);
     let (start, bench, grid, wait_sizes, theme, windows_icons, split) = (
@@ -86,7 +101,20 @@ fn main() -> anyhow::Result<()> {
             if let Some(theme) = theme {
                 cc.egui_ctx.set_theme(theme);
             }
+            let restored = restore.and_then(|r| r.take(std::time::Duration::from_millis(50)));
+            // The first pane opens where the restored tabs had the keys.
+            let start = restored
+                .as_ref()
+                .and_then(|s| s.focused_folder())
+                .map(|p| p.to_path_buf())
+                .unwrap_or(start);
             let mut app = app::CrowbarApp::new(cc, start, fonts, bench, grid, wait_sizes, accent)?;
+            if let Some(session) = restored {
+                app.restore_tabs(&cc.egui_ctx, session);
+            }
+            if keep_tabs {
+                app.keep_tabs();
+            }
             if windows_icons {
                 app.use_windows_icons();
             }
@@ -135,6 +163,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
             _ => bail!("only one folder can be given"),
         }
     }
+    let restore = start.is_none() && !scroll_bench;
     let start = match start {
         Some(path) => path,
         None => std::env::var_os("USERPROFILE")
@@ -147,6 +176,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
         .with_context(|| format!("bad path {}", start.display()))?;
     Ok(Args {
         start,
+        restore,
         no_vsync,
         scroll_bench,
         grid,
@@ -270,5 +300,12 @@ mod tests {
         assert!(a.start.ends_with("some/dir") || a.start.ends_with(r"some\dir"));
         assert!(parse(&["--bogus"]).is_err());
         assert!(parse(&["a", "b"]).is_err());
+    }
+
+    #[test]
+    fn the_last_tabs_come_back_only_without_a_folder() {
+        assert!(!parse(&["some/dir"]).unwrap().restore);
+        assert!(parse(&["--split"]).unwrap().restore);
+        assert!(!parse(&["--scroll-bench"]).unwrap().restore);
     }
 }

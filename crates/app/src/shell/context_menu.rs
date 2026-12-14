@@ -44,6 +44,10 @@ pub struct Request<'a> {
     pub extended: bool,
     /// The clipboard holds files (enables Paste on the background menu).
     pub can_paste: bool,
+    /// Folders are among the items: "Open in new tab" heads the menu.
+    pub new_tab: bool,
+    /// The view is split: "Copy to other pane" and "Move to other pane".
+    pub other_pane: bool,
 }
 
 /// What the user picked.
@@ -60,6 +64,12 @@ pub enum Choice {
     Refresh,
     /// "Who's using it?", the app's own item.
     WhoUses,
+    /// "Open in new tab", the app's own item.
+    OpenInNewTab,
+    /// "Copy to other pane" (false) or "Move to other pane" (true).
+    ToOtherPane {
+        moving: bool,
+    },
     /// The shell ran a command; its verb, when the handler names it.
     Ran(Option<String>),
 }
@@ -154,6 +164,9 @@ mod imp {
     const ID_REFRESH: u32 = 0x8001;
     const ID_PASTE: u32 = 0x8002;
     const ID_WHO_USES: u32 = 0x8003;
+    const ID_NEW_TAB: u32 = 0x8004;
+    const ID_COPY_OTHER: u32 = 0x8005;
+    const ID_MOVE_OTHER: u32 = 0x8006;
     /// Our subclass id while the menu is open.
     const SUBCLASS_ID: usize = 0x00C0_FFEE;
 
@@ -465,6 +478,19 @@ mod imp {
             }
             ours = 3;
         }
+        if matches!(request.target, Target::Items(_)) && request.new_tab {
+            // SAFETY: a static NUL-terminated label, appended to our own menu.
+            unsafe {
+                AppendMenuW(
+                    popup.0,
+                    MF_STRING,
+                    ID_NEW_TAB as usize,
+                    windows::core::w!("Open in new &tab"),
+                )?;
+                AppendMenuW(popup.0, MF_SEPARATOR, 0, PCWSTR::null())?;
+            }
+            ours = 2;
+        }
         // SAFETY: fills our menu, after our items, with ids in FIRST..=LAST.
         unsafe { menu.QueryContextMenu(popup.0, ours, FIRST, LAST, flags) }.ok()?;
         if matches!(request.target, Target::Items(_)) {
@@ -477,6 +503,20 @@ mod imp {
                     ID_WHO_USES as usize,
                     windows::core::w!("Who's using it?"),
                 )?;
+                if request.other_pane {
+                    AppendMenuW(
+                        popup.0,
+                        MF_STRING,
+                        ID_COPY_OTHER as usize,
+                        windows::core::w!("Copy to other pane\tShift+F5"),
+                    )?;
+                    AppendMenuW(
+                        popup.0,
+                        MF_STRING,
+                        ID_MOVE_OTHER as usize,
+                        windows::core::w!("Move to other pane\tShift+F6"),
+                    )?;
+                }
             }
         }
         let build = start.elapsed();
@@ -515,6 +555,9 @@ mod imp {
             Ok(ID_REFRESH) => Choice::Refresh,
             Ok(ID_PASTE) => Choice::Paste,
             Ok(ID_WHO_USES) => Choice::WhoUses,
+            Ok(ID_NEW_TAB) => Choice::OpenInNewTab,
+            Ok(ID_COPY_OTHER) => Choice::ToOtherPane { moving: false },
+            Ok(ID_MOVE_OTHER) => Choice::ToOtherPane { moving: true },
             _ => Choice::Nothing,
         };
         Ok(Outcome { choice, build })

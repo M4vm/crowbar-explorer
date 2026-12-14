@@ -22,6 +22,11 @@ pub fn icons_installed() {
     HAVE_ICONS.store(true, Ordering::Relaxed);
 }
 
+/// The icon font is there.
+pub fn have_icons() -> bool {
+    HAVE_ICONS.load(Ordering::Relaxed)
+}
+
 /// Glyphs of Segoe Fluent Icons / Segoe MDL2 Assets (same code points).
 pub mod glyph {
     pub const NEW_FOLDER: char = '\u{E8F4}';
@@ -45,6 +50,11 @@ pub mod glyph {
     pub const FORWARD: char = '\u{E72A}';
     pub const UP: char = '\u{E74A}';
     pub const REFRESH: char = '\u{E72C}';
+    pub const SAVE: char = '\u{E74E}';
+    pub const SEARCH: char = '\u{E721}';
+    pub const LOCK: char = '\u{E72E}';
+    pub const EXTRACT: char = '\u{E896}';
+    pub const MOVE_TO: char = '\u{E8DE}';
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -72,6 +82,18 @@ pub enum Ask {
     NavPane,
     PreviewPane,
     MaterialIcons,
+    /// Keep the search shown in the nav pane.
+    SaveSearch,
+    /// The programs using the selection.
+    WhoUses,
+    /// Rename the selection by rules.
+    BatchRename,
+    /// Unpack the archive shown, or the archives selected, beside them.
+    ExtractAll,
+    /// Copy (or move) the selection into the other pane's folder.
+    ToOtherPane {
+        moving: bool,
+    },
 }
 
 /// What can be used right now.
@@ -87,17 +109,34 @@ pub struct State {
     pub preview_pane: bool,
     /// Material icons instead of the shell's.
     pub material_icons: bool,
+    /// Search results are shown, and whether that search is saved.
+    pub searching: bool,
+    pub search_saved: bool,
+    /// The folder shown is an archive (or in one): read-only.
+    pub in_archive: bool,
+    /// An archive file is among the selected items.
+    pub archive_selected: bool,
+    /// The view is split in two panes.
+    pub split: bool,
 }
 
 /// Whether `ask` can be used now: the buttons and the command palette
 /// agree.
 pub fn enabled(ask: &Ask, state: &State) -> bool {
     let any = state.selected > 0;
+    let writable = !state.in_archive;
     match ask {
-        Ask::NewFolder => state.in_folder,
-        Ask::Cut | Ask::Copy | Ask::Rename | Ask::Delete | Ask::Share | Ask::CopyPath => any,
-        Ask::Paste => state.in_folder && state.can_paste,
-        Ask::Properties => any || state.in_folder,
+        Ask::NewFolder => state.in_folder && writable,
+        Ask::Cut | Ask::Rename | Ask::Delete | Ask::Share | Ask::WhoUses | Ask::BatchRename => {
+            any && writable
+        }
+        Ask::Copy | Ask::CopyPath => any,
+        Ask::Paste => state.in_folder && state.can_paste && writable,
+        Ask::Properties => (any || state.in_folder) && writable,
+        Ask::ExtractAll => state.in_archive || state.archive_selected,
+        // Out of an archive only by copying the selection (Ctrl+C).
+        Ask::ToOtherPane { .. } => any && state.split && writable,
+        Ask::SaveSearch => state.searching && !state.search_saved,
         Ask::SelectAll | Ask::View(_) | Ask::NavPane | Ask::PreviewPane | Ask::MaterialIcons => {
             true
         }
@@ -202,6 +241,43 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, state: &State) -> Option<Ask> {
                     Ask::SelectAll,
                     "Ctrl+A",
                 );
+                button(ui, glyph::LOCK,
+                    "Who's using it",
+                    Ask::WhoUses,
+                    "The programs that have the selection open, to close them",
+                );
+                if state.split {
+                    ui.separator();
+                    button(ui, glyph::COPY,
+                        "Copy to other pane",
+                        Ask::ToOtherPane { moving: false },
+                        "Shift+F5",
+                    );
+                    button(ui, glyph::MOVE_TO,
+                        "Move to other pane",
+                        Ask::ToOtherPane { moving: true },
+                        "Shift+F6",
+                    );
+                }
+                if state.in_archive || state.archive_selected {
+                    button(ui, glyph::EXTRACT,
+                        "Extract all",
+                        Ask::ExtractAll,
+                        "Unpack the archive into a new folder beside it",
+                    );
+                }
+                if state.searching {
+                    ui.separator();
+                    button(ui, glyph::SAVE,
+                        "Save search",
+                        Ask::SaveSearch,
+                        if state.search_saved {
+                            "This search is in the navigation pane"
+                        } else {
+                            "Keep this search in the navigation pane (Ctrl+S)"
+                        },
+                    );
+                }
             }
             Tab::Share => {
                 button(ui, glyph::SHARE,

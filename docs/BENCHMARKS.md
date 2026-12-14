@@ -778,6 +778,245 @@ In the app (index in this process): E:\project, 11 folders, 10 badged,
 answered in 3.5–3.9 ms; WinSxS scroll p50 1.43–1.44 / p99 1.68–2.07 ms
 (1.48 / 1.97 ms before).
 
+## Tabs and split panes (v1.3)
+
+`crowbar <folder> --scroll-bench --no-vsync [--split]`: with `--split` the left pane
+scrolls through `fixtures\100k` while the right one, the same 100,000 files, is drawn
+too every frame.
+
+| | ready (C:\Windows) | scroll p50 | p99 | max |
+|---|---|---|---|---|
+| one pane (as before) | 46–51 ms | 1.11 ms | 1.47–1.55 ms | 2.27–2.40 ms |
+| split, both 100k | 58 ms | 1.64–1.65 ms | 2.11–2.12 ms | 3.41–3.65 ms |
+
+- One pane costs what it did (v1.2: ready 47–51 ms, p99 1.49–1.81 ms): every frame
+  swaps each pane in to serve its listing, watcher and sorting, which is a few moves
+  of a struct per tab.
+- A split draws two lists: +0.55 ms p50, still a third of the 7 ms budget. The grid
+  view (`--grid`, one pane): p99 1.32 ms.
+- Hidden tabs keep their watcher and refresh when their folder changes, so a tab is
+  up to date when shown.
+
+Tabs polish (remembered tabs, dragging, Shift+F5/F6), the build before and after run
+in turn on the same machine (slower that day than the table above), 100k files,
+one pane:
+
+| | ready (C:\Windows), 6 runs | scroll p50 | p99 |
+|---|---|---|---|
+| before (9062447) | 55–63 ms | 1.16–1.18 ms | 1.83–1.94 ms |
+| after | 53–59 ms | 1.18–1.20 ms | 1.91–2.00 ms |
+
+The same within noise. Remembered tabs are read on a thread while the window opens
+(the constructor waits at most 50 ms); the shown pane starts on its own folder, the
+others list in the background. Each frame the tab state is compared with what was
+kept (a few paths) and written on a thread when it changes; `--scroll-bench` keeps
+nothing.
+
+## Archives as folders (v1.2)
+
+`crowbar-bench --archive <file>`: the archive's index read from nothing (what opening
+it costs) and its top listed, then a folder listed again from the kept index (what
+every later folder in it costs). Median of 5.
+
+| archive | files | index read + top listed | listed again |
+|---|---|---|---|
+| `fixtures\100k.zip` (E:, 14 MB, 100 folders) | 100,000 | 129 ms | 0.10 ms |
+| 7 files, 3 folders | 7 | 0.2 ms | 0.06 ms |
+| `fixtures\100k.7z` (E:, 67 KB solid LZMA2, empty files) | 100,000 | 113 ms | 0.10 ms |
+| a RAR (C:, 355 MB) | 1,807 | 25 ms | 0.05 ms |
+| two smaller RARs (C:, 3.6 MB and 52 KB) | 15 and 11 | 0.6 and 0.5 ms | 0.05 ms |
+
+`crowbar-bench --archive <file> --extract <folder>`: Extract all into a new folder,
+once, against 7-Zip 24.09 (`7z x`) on the same archive into the same disk (C:, %TEMP%):
+
+| archive | Crowbar | 7-Zip |
+|---|---|---|
+| `fixtures\100k.zip` | 61.7 s | 74.8 s |
+| `fixtures\100k.7z` | 48.1 s | 71.3 s |
+| RAR, 15 files, 7.5 MB | 55 ms (138 MB/s) | |
+| RAR, 11 files, 4.9 MB | 19 ms (262 MB/s) | |
+
+- 100,000 files is file creation on C: (Defender scans each new file), not unpacking:
+  both tools are bound by it. Both RARs and a 7z came out with the same bytes and
+  the same file times as 7-Zip's.
+
+- The ZIP's central directory is read for the index (`by_index_data`); no file's
+  data is touched until it is opened or copied.
+- 100k: 236 ms at first; 165 ms after folders were found by a hash lookup instead
+  of scanning the parent's items; 129 ms after each ZIP time (local wall-clock time,
+  converted with `TzSpecificLocalTimeToSystemTime`) was converted once per distinct
+  value. The rest is the `zip` crate parsing 100,000 directory entries.
+- It all runs on the listing thread: the UI keeps drawing. A `.tar.gz` has no
+  directory: listing it reads it through once.
+- Idle, nothing changed: C:\Windows ready 50–51 ms; `fixtures\100k` scroll p99
+  1.66–1.81 ms.
+
+## Batch rename (v1.2)
+
+`crowbar-bench --rename <folder> [--apply]`: the preview of every item in the folder
+(the folder listed once, for names already taken; then what each change of the rules
+costs), median of 5; with `--apply`, everything renamed with a counter and back,
+median of 3.
+
+| folder | first preview | plain text | counter | regex | rename | undo |
+|---|---|---|---|---|---|---|
+| `fixtures\5k` (E:) | 10.2 ms | 6.9 ms | 6.8 ms | 8.5 ms | 1.64 s (3,040/s) | 1.74 s (2,872/s) |
+| `fixtures\100k` (E:) | 222 ms | 161 ms | 160 ms | 191 ms | – | – |
+
+- The preview runs on the window's own thread ("crowbar-rename"), never the UI
+  thread, and skips to the newest rules: typing in a 100,000-item window does not
+  wait for it. The window draws only the visible rows.
+- The duplicate and taken checks hash names per folder number (no path copies);
+  that took the 100k preview from 230 to 140 ms in the engine's own test.
+- Renaming is one `MoveFileExW` a file (never replacing); a swap or chain costs one
+  more for the items involved.
+- Idle, nothing changed: C:\Windows ready 49–51 ms; `fixtures\100k` scroll p99
+  1.64–1.73 ms.
+
+## Own title row (v1.2)
+
+**Nothing measurable.** The system title bar is off and the app draws a
+32 pt row: the logo (drawn from `icon-small.svg` at the screen's pixel
+size, once), a drag area and three buttons. Moving, Snap, maximizing and
+resizing are handed to Windows (`StartDrag`, `BeginResize`). C:\Windows
+ready in 51–57 ms (50–64 before); `fixtures\100k` scroll p99 1.64–1.75 ms
+(1.65 before), now 20 rows a page instead of 22 in the benchmark's fixed
+1280x800 window, the row taking 32 pt of it.
+
+## Who's using it (v1.2)
+
+**A file: 7–80 ms. A folder of 5,000 files: 0.5 s. Under C:\Windows,
+about 8.5 ms a file**, so a big system folder takes minutes; the window
+shows progress and stops when closed. `crowbar-bench --locks <path>`,
+median of 5 (System32 once):
+
+| asked about | items | found | time |
+|---|---|---|---|
+| a file nobody holds (E:) | 1 | 0 | 7–16 ms |
+| `NTUSER.DAT` (held by Windows) | 1 | 2 (Registry, System) | 62–80 ms |
+| `fixtures\5k` (E:) | 5,001 | 0 | 0.46–0.50 s |
+| `C:\Windows\INF` | 1,549 | 0 | 12.2 s |
+| `C:\Windows\System32` | 20,000 (cap), 5,000 skipped | 230 | 6.0 min |
+
+- Restart Manager names the programs and says what kind they are, at
+  about 0.1 ms a file in a user's folders. Under C:\Windows it is 90x
+  slower (likely its check for Windows' protected files), and on
+  System32 some batches fail ("The handle is invalid"): files go in
+  batches of 500, one session each, so a failed batch skips only its
+  files and progress shows between batches.
+- Asking each file which processes hold it
+  (`FileProcessIdsUsingFileInformation`) was tried instead and is about
+  30 ms a call, in parallel or not (the kernel looks through every open
+  handle): 12.9 s for `fixtures\5k`, 4.0 s for `C:\Windows\INF`. It is
+  used for folders only, which Restart Manager does not take, at most 256
+  of them: 154 folders in 0.4 s. It finds a terminal whose current folder
+  is inside the one asked about.
+- Idle, it costs nothing: C:\Windows ready in 50–64 ms (55–65 before),
+  `fixtures\100k` scroll p99 1.65 ms.
+
+On screen: a hidden PowerShell holding a file without sharing was found
+(console, PID shown) and ended after the confirmation; a PowerShell with
+a window was brought to the front by Show and closed by Close, and the
+window looked again by itself 1.5 s later ("Nothing is using it now").
+
+## Copy queue (v1.2)
+
+**Small files: 6–8x faster than Windows' copy (IFileOperation, as
+Explorer); large files: as fast or faster.** `crowbar-bench --copy`, 5,000
+files of 1–64 KB in 50 folders (165 MB) and two files of 512 MB, copied
+within the same drive; median of 3. The methods take turns, a different one
+first each run, after one untimed copy that warms the cache for the sources:
+
+| method | C: (SSD), small | C:, large | E: (HDD), small | E:, large |
+|---|---|---|---|---|
+| copy queue | **3.14 s** (1,592 files/s) | **12.06 s** (89 MB/s) | **3.82 s** (1,307 files/s) | **2.29 s** |
+| copy queue, verified | 7.12 s | 16.70 s | 16.88 s | 8.28 s |
+| Windows (IFileOperation, quiet) | 26.81 s (186 files/s) | 12.24 s | 20.27 s (247 files/s) | 2.48 s |
+| `std::fs::copy`, one by one | 4.96 s | 18.99 s | 4.00 s | 2.53 s |
+
+- 1 GB fits in the write cache, so E:'s large copies show each method's
+  overhead, not the disk: Windows writes them out afterwards.
+- Small files go 4 at a time, but one at a time when either side is a hard
+  disk: 4 at a time made E: seek more and lose to `std::fs::copy` (first
+  run: 3.11 vs 2.46 s).
+- `COPY_FILE_NO_BUFFERING` for large files was slower on both drives
+  (E: 22.8 vs 17.4 s in the first run) and is not used.
+- Verify reads each copy back, uncached, and compares it with the source:
+  about twice the time on the SSD, 2–4x on the hard disk.
+- The first runs, in a fixed order, put the queue first while the disk was
+  still writing out the fresh sources, and made it look 2x slower than it is.
+
+Idle, it costs nothing. An A/B against the commit before, in turns, 3
+rounds: C:\Windows ready in 55–65 ms (54–62 before), WinSxS scroll p50
+1.52–1.53 / p99 2.50–2.67 ms (1.53–1.60 / 2.22–2.70 before);
+`fixtures\100k` p99 1.84–1.94 ms.
+
+On screen: 1 GB (4 files of 256 MB, 200 of 20 KB) from C: to E: in 14 s
+verified; paused, the job waits with its file half done and goes on when
+resumed; cancelled, the file half done is deleted and the finished ones stay.
+
+## Saved searches (v1.1)
+
+**Nothing measurable.** The list is read on its own thread at start and
+written there on each change; the UI thread only reads a list of at most 50.
+C:\Windows ready in 43–49 ms (44–46 before), WinSxS scroll p50 1.55 / p99
+2.12 ms (1.51 / 2.06 before). Opening a saved search costs what typing it
+does: `*.toml` in E:\project\crowbar-explorer, 24 results in 19.8–27.6 ms.
+
+## Fuzzy name search (v1.1)
+
+**CPU, not GPU. A search on C: costs 2.7 ms more than before; on E:,
+nothing.** A name that lacks a word but holds its letters in order now
+matches, ranked below every plain match by an fzf-like score (word starts,
+letters in a row, gaps).
+
+### CPU vs GPU
+
+`crowbar-bench --fuzzy C:\`, fuzzy scoring alone over every name, median
+of 5, 12 threads; GPU: GTX 1660 SUPER, DX12, a WGSL compute shader over the
+folded names uploaded once (57 ms, 84 MB of video memory for C:, 43 MB for
+E:), matches read back and the best 100 picked on the CPU. All three gave
+the same counts and the same best scores.
+
+| query | matches on C: | CPU, folding as it scans | CPU, folded copy | GPU |
+|---|---|---|---|---|
+| `e` | 1,647,770 | 18.4 ms | 12.4 ms | 19.9 ms |
+| `ex` | 212,852 | 14.8 ms | 9.0 ms | 5.9 ms |
+| `explorer` | 1,806 | 13.3 ms | 7.5 ms | 2.6 ms |
+| `crwexp` | 2,518 | 13.1 ms | 7.5 ms | 2.6 ms |
+| `mnrs` | 132,819 | 16.0 ms | 9.9 ms | 5.0 ms |
+| `zzqx` | 57 | 10.5 ms | 5.1 ms | 2.5 ms |
+
+E: (1.1M names): CPU 4.1–8.0 ms, folded copy 2.0–5.7 ms, GPU 0.9–9.6 ms.
+
+The GPU wins on selective queries by 6–11 ms and loses on short ones (a
+million matches to read back). It was not taken: the index lives in the
+CrowbarIndex service, which runs as SYSTEM where a GPU is not assured; the
+names on the GPU would have to follow every journal change; and it costs
+127 MB of video memory. A folded copy of the names (67.5 MB for C:) was
+turned down again, as in Phase 4.
+
+### In the search
+
+Every plain match holds its words' letters in order, so that check runs
+first: most names fail it on the first letter (memchr), and only the rest
+are searched for the words. `crowbar-bench --search C:\Windows`, median of
+5, whole drive:
+
+| query | before: matches, time | fuzzy: matches, time |
+|---|---|---|
+| `e` | 1,647,796, 31.6 ms | 1,647,806, 34.9 ms |
+| `ex` | 106,767, 17.0 ms | 212,852, 20.9 ms |
+| `explorer` | 1,400, 11.8 ms | 1,806, 14.5 ms |
+| `notepad` | 254, 12.0 ms | 16,081, 17.4 ms |
+| `win 32` | 9,637, 14.9 ms | 81,435, 18.7 ms |
+| `zzqx` | 0, 11.8 ms | 57, 11.3 ms |
+
+E: whole drive: `explorer` 5.7 ms, `zzqx` 4.7 ms (4.5–4.6 before). The
+plain matches rank exactly as before; the fuzzy ones come after them. In
+the app, `crwexp` in E:\project: 2,022 results in 13.1 ms, crowbar-explorer
+first.
+
 ## Command palette (v1.1)
 
 **Nothing while closed; at most 0.08 ms a frame while open.** The entries
@@ -963,6 +1202,20 @@ cargo test --release -p crowbar-app searches_a_running_helper -- --ignored --noc
 # v1.1 folder sizes, elevated:
 cargo run --release -p crowbar-bench -- --sizes C: --runs 3
 cargo run --release -p crowbar-app -- C:\Windows\WinSxS --scroll-bench --no-vsync --wait-sizes
+# v1.1 fuzzy search, CPU vs GPU (elevated):
+cargo run --release -p crowbar-bench -- --fuzzy C:\
+cargo run --release -p crowbar-bench -- --search C:\Windows
+# v1.2 who's using it:
+cargo run --release -p crowbar-bench -- --locks <file or folder>... --runs 5
+cargo run --release -p crowbar-bench -- --rename fixtures\100k
+cargo run --release -p crowbar-bench -- --rename fixtures\5k --apply --runs 3
+cargo run --release -p crowbar-bench -- --make-fixture-zip fixtures\100k.zip 100000
+cargo run --release -p crowbar-bench -- --archive fixtures\100k.zip
+"C:\Program Files\7-Zip\7z.exe" a fixtures\100k.7z fixtures\100k
+cargo run --release -p crowbar-bench -- --archive fixtures\100k.7z
+cargo run --release -p crowbar-bench -- --archive fixtures\100k.7z --extract %TEMP%
+# v1.2 copy queue (makes 1.2 GB of sources in <work>\copy-source once):
+cargo run --release -p crowbar-bench -- --copy <work folder> [dest folder] --runs 3
 # v1.1 command palette:
 cargo test --release -p crowbar-app palette_timing -- --ignored --nocapture
 # v1.1 Material icons and project folders (elevated):
@@ -972,6 +1225,7 @@ cargo run --release -p crowbar-bench -- --sizes C: --runs 1
 cargo run --release -p crowbar-app -- E:\project --scroll-bench --no-vsync --wait-sizes
 # v1.1 look (the service installed):
 cargo run --release -p crowbar-app -- C:\Windows --scroll-bench --no-vsync
+cargo run --release -p crowbar-app -- fixtures\100k --scroll-bench --no-vsync --split
 cargo run --release -p crowbar-helper -- recent --limit 8
 # Phase 5:
 cargo run --release -p crowbar-bench -- --make-fixture-photos E:\crowbar-photos 80

@@ -1,0 +1,238 @@
+//! Extracting from archives, off the UI thread: to open files that are in
+//! one, to copy them out (by the clipboard), and "Extract all". Each job
+//! runs on its own thread ("crowbar-extract") and tells its progress; the
+//! app acts on each finished job (opens, puts on the clipboard, goes to the
+//! new folder).
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
+
+use crossbeam_channel::{Receiver, Sender};
+use crowbar_fs_engine::{archive, ControlFlow};
+
+/// What the extracted items are for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    Open,
+    Copy,
+    /// The whole archive into a new folder beside it.
+    All,
+}
+
+/// A finished job.
+#[derive(Debug)]
+pub struct Finished {
+    pub purpose: Purpose,
+    /// What was made (for `All`: the new folder), or why not.
+    pub result: Result<Vec<PathBuf>, String>,
+}
+
+struct Job {
+    what: String,
+    done: Arc<AtomicU64>,
+    total: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+}
+
+pub struct Extractions {
+    jobs: Vec<(u64, Job)>,
+    next: u64,
+    tx: Sender<(u64, Finished)>,
+    rx: Receiver<(u64, Finished)>,
+    repaint: egui::Context,
+}
+
+impl Extractions {
+    pub fn new(ctx: &egui::Context) -> Extractions {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        Extractions {
+            jobs: Vec::new(),
+            next: 0,
+            tx,
+            rx,
+            repaint: ctx.clone(),
+        }
+    }
+
+    /// Starts extracting `items` (paths inside `archive`; ignored for
+    /// `All`). `what` names the job while it runs.
+    pub fn start(&mut self, purpose: Purpose, archive: PathBuf, items: Vec<PathBuf>, what: String) {
+        let job = Job {
+            what,
+            done: Arc::default(),
+            total: Arc::default(),
+            stop: Arc::default(),
+        };
+        let id = self.next;
+        self.next += 1;
+        let (done, total, stop) = (job.done.clone(), job.total.clone(), job.stop.clone());
+        let (tx, repaint) = (self.tx.clone(), self.repaint.clone());
+        let started = thread::Builder::new()
+            .name("crowbar-extract".into())
+            .spawn(move || {
+                let mut progress = |d: u64, t: u64| {
+                    done.store(d, Ordering::Relaxed);
+                    total.store(t, Ordering::Relaxed);
+                    repaint.request_repaint();
+                    if stop.load(Ordering::Relaxed) {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                };
+                let result = run(purpose, &archive, &items, &mut progress);
+                let _ = tx.send((id, Finished { purpose, result }));
+                repaint.request_repaint();
+            });
+        match started {
+            Ok(_) => self.jobs.push((id, job)),
+            Err(e) => {
+                let _ = self.tx.send((
+                    id,
+                    Finished {
+                        purpose,
+                        result: Err(format!("Cannot extract: {e}")),
+                    },
+                ));
+            }
+        }
+    }
+
+    /// The jobs that finished since the last call.
+    pub fn poll(&mut self) -> Vec<Finished> {
+        let mut out = Vec::new();
+        while let Ok((id, finished)) = self.rx.try_recv() {
+            self.jobs.retain(|(j, _)| *j != id);
+            out.push(finished);
+        }
+        out
+    }
+
+    /// "Extracting photos.zip… 45%" while a job runs.
+    pub fn busy(&self) -> Option<String> {
+        let (_, job) = self.jobs.first()?;
+        let (done, total) = (
+            job.done.load(Ordering::Relaxed),
+            job.total.load(Ordering::Relaxed),
+        );
+        let more = match self.jobs.len() {
+            1 => String::new(),
+            n => format!(" (+{} more)", n - 1),
+        };
+        Some(match done.saturating_mul(100).checked_div(total) {
+            Some(pct) if total > 0 => format!("Extracting {}\u{2026} {pct}%{more}", job.what),
+            _ => format!("Extracting {}\u{2026}{more}", job.what),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn is_busy(&self) -> bool {
+        !self.jobs.is_empty()
+    }
+
+    /// Stops every job (each leaves no half-written file).
+    pub fn stop(&self) {
+        for (_, job) in &self.jobs {
+            job.stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for Extractions {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn run(
+    purpose: Purpose,
+    archive: &Path,
+    items: &[PathBuf],
+    progress: &mut dyn FnMut(u64, u64) -> ControlFlow<()>,
+) -> Result<Vec<PathBuf>, String> {
+    let made = match purpose {
+        Purpose::All => {
+            let parent = archive.parent().unwrap_or(Path::new(""));
+            archive::extract_all(archive, parent, progress).map(|folder| vec![folder])
+        }
+        Purpose::Open | Purpose::Copy => archive::temp_folder()
+            .and_then(|dest| archive::extract(archive, items, &dest, progress)),
+    };
+    made.map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[allow(clippy::disallowed_methods)] // Test setup.
+    fn make_zip(path: &Path) {
+        use std::io::Write;
+        let mut zip = zip_writer(path);
+        zip.start_file("a/readme.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"hello").unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[allow(clippy::disallowed_methods)] // Test setup.
+    fn zip_writer(path: &Path) -> zip::ZipWriter<std::fs::File> {
+        zip::ZipWriter::new(std::fs::File::create(path).unwrap())
+    }
+
+    fn wait(x: &mut Extractions) -> Vec<Finished> {
+        let start = Instant::now();
+        let mut all = Vec::new();
+        while x.is_busy() || all.is_empty() {
+            all.extend(x.poll());
+            assert!(start.elapsed() < Duration::from_secs(10), "timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        all
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Test setup and checks.
+    fn extracts_to_open_and_all_into_a_new_folder() {
+        let dir = std::env::temp_dir().join(format!("crowbar-extract-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = dir.join("box.zip");
+        make_zip(&zip);
+        let mut x = Extractions::new(&egui::Context::default());
+
+        x.start(
+            Purpose::Open,
+            zip.clone(),
+            vec![PathBuf::from(r"a\readme.txt")],
+            "readme.txt".into(),
+        );
+        assert!(x
+            .busy()
+            .is_some_and(|s| s.starts_with("Extracting readme.txt")));
+        let done = wait(&mut x);
+        assert_eq!(done[0].purpose, Purpose::Open);
+        let made = done[0].result.as_ref().unwrap();
+        assert_eq!(std::fs::read_to_string(&made[0]).unwrap(), "hello");
+        assert!(made[0].starts_with(std::env::temp_dir()));
+
+        x.start(Purpose::All, zip.clone(), Vec::new(), "box.zip".into());
+        let done = wait(&mut x);
+        assert_eq!(done[0].result.as_ref().unwrap(), &[dir.join("box")]);
+        assert!(dir.join("box").join("a").join("readme.txt").is_file());
+
+        // A path that is not in the archive is an error to show.
+        x.start(
+            Purpose::Copy,
+            zip,
+            vec![PathBuf::from("nope")],
+            "nope".into(),
+        );
+        assert!(wait(&mut x)[0].result.is_err());
+        assert!(x.busy().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

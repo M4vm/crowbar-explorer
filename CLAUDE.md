@@ -6,8 +6,8 @@ Working name: **Crowbar Explorer** (crate prefix `crowbar-`). Not final.
 ## The one rule that shapes everything
 
 Speed comes from the **filesystem engine**, not the GPU. The GPU is used for:
-rendering the UI, holding thumbnails as BC7 textures, and (later) fuzzy/semantic
-search. Thumbnails are decoded and BC7-encoded on the CPU: measured faster in 5a
+rendering the UI, holding thumbnails as BC7 textures (fuzzy search was measured on the GPU
+and kept on the CPU). Thumbnails are decoded and BC7-encoded on the CPU: measured faster in 5a
 (docs/BENCHMARKS.md, "Thumbnails").
 Never block the UI thread on disk I/O. Every layer talks to the UI through channels.
 
@@ -42,9 +42,9 @@ Data flow: `fs-engine` / `index` / `thumbs` → channels (crossbeam or flume) �
 After v1: v1.1 instant folder sizes, look (nav pane, command bar, light/dark + accent),
 command palette, fuzzy search (CPU vs GPU measured first), saved searches ·
 v1.2 copy queue, "who's locking this file?" (Restart Manager), batch rename, archives as
-folders · v1.3 tabs + split panes, GPU semantic search.
+folders · v1.3 tabs + split panes (semantic search dropped).
 
-**Current phase: v1.1, step 5 (fuzzy name search) next; steps 1–4 (folder sizes, look, Material icons, command palette) done.** Update this line when a phase is done. (Phase 1–5 results: docs/BENCHMARKS.md.)
+**Current phase: v1.3 done (tabs + split panes, then tabs remembered, dragged, middle-click and copy/move to the other pane; GPU semantic search dropped); next not decided; v1.2 done (copy queue, "who's locking this file?", batch rename, archives as folders); v1.1 done.** Update this line when a phase is done. (Phase 1–5 results: docs/BENCHMARKS.md.)
 
 ## Commands
 

@@ -225,6 +225,9 @@ pub fn show(
             if response.secondary_clicked() && !editing {
                 out.menu_on = Some(item);
             }
+            if response.middle_clicked() && !editing {
+                out.middle_on = Some(flat);
+            }
             if response.drag_started_by(egui::PointerButton::Primary) && !editing {
                 out.drag_from = Some(item);
             }

@@ -23,7 +23,7 @@ every drive is immediate, and the UI never stutters, even with 500k files in one
 - **Thumbnails**: GPU image decode and downscale, video frames via Media Foundation,
   BC7-compressed texture cache.
 - **Search (after v1)**: fuzzy scoring of millions of names per keystroke in a compute
-  shader; semantic search with a local embedding model for contents and images.
+  shader (measured in v1.1: kept on the CPU).
 - **Not** for loading files or building the index: those are disk- and syscall-bound.
 
 ## Architecture
@@ -77,12 +77,55 @@ After v1, in order:
   4. Command palette, Ctrl+P: **done**: every command-bar action, navigation, views,
      panes, theme, Quick access, drives, recent changes and typed paths, matched by
      letters in order (at most 0.08 ms a frame for 100 entries)
-  5. Fuzzy name search: measure CPU vs GPU on the full index first, then build the
-     faster one
-  6. Saved searches as folders, shown in the nav pane
-- **v1.2 file handling**: better copy queue (pause/resume/verify), "who's locking this
-  file?" (Restart Manager API), batch rename with regex, archives as folders
-- **v1.3**: tabs + split panes, GPU semantic search
+  5. Fuzzy name search: **done, on the CPU**. The GPU scored 3x faster on selective
+     queries (2.6 vs 8.5 ms on C:) but slower on one letter (19.5 vs 12.5 ms), and
+     would need the GPU in the SYSTEM service and 127 MB of video memory kept in step
+     with the journal. On the CPU, letters in order are checked first, so a search
+     costs 2.7 ms more than before on C: and nothing more on E:
+  6. Saved searches as folders, shown in the nav pane: **done**: Ctrl+S or Home →
+     Save search while results are shown; a click opens the search again in its
+     folder or on all drives; right-click removes it. Read and written on a thread of
+     its own (`saved-searches.txt` in %LOCALAPPDATA%), never on the UI thread
+- **v1.2 file handling** (done):
+  1. Copy queue (pause/resume/verify): **done**. Paste and drop copy or move through
+     a queue docked at the bottom, one job at a time, on a thread of its own:
+     `CopyFileExW` per file (small files 4 at a time, 1 on a hard disk), pause and
+     cancel inside its progress callback, an optional read-back check of each copy.
+     Faster than Windows' copy on both drives measured (docs/BENCHMARKS.md, "Copy
+     queue")
+  2. "Who's locking this file?" (Restart Manager API): **done**. Right-click → Who's
+     using it?, Home bar, palette, and the copy queue's files in use. Restart Manager
+     names the programs holding files; folders are asked for the processes holding
+     them (`FileProcessIdsUsingFileInformation`), which finds a terminal open there.
+     Show, Close (WM_CLOSE) and End task (checked against the process's start time).
+     Off the UI thread, in batches with progress and Stop: under C:\Windows Restart
+     Manager takes about 8.5 ms a file (docs/BENCHMARKS.md, "Who's using it")
+  3. Batch rename with regex: **done**. F2 on several items (or the palette): Find
+     and Replace as text or regex, name/extension/both, case, `{n}`/`{n:3}` counters
+     and `{name}`; live preview on a worker thread with the problems marked (taken,
+     duplicate, invalid, reserved); renames that swap or chain go through temporary
+     names, never overwriting; Undo in the window (docs/BENCHMARKS.md, "Batch rename")
+  4. Archives as folders: **done**. ZIP (deflate, deflate64, LZMA, XZ) through the `zip`
+     crate, TAR and .tar.gz/.tgz through `tar` + `flate2`; an archive-aware `Lister`, so
+     paths go on inside an archive and the breadcrumb, history and sorting just work.
+     Read-only: open extracts to a temporary folder, Copy extracts then uses the
+     clipboard, Extract all makes a folder beside it. The index is read once and kept
+     for 8 archives (docs/BENCHMARKS.md, "Archives as folders"). Then 7z (`sevenz-rust2`,
+     Rust: LZMA/LZMA2, PPMd, BZip2, Deflate, BCJ) and RAR 1.5–5 (`unrar-ng`, RARLAB's
+     UnRAR built from its C++ source; Windows only). No passwords yet
+- **v1.3**: tabs + split panes (GPU semantic search was dropped)
+  1. Tabs + split panes: **done**. A `Pane` holds one folder view (listing, watcher,
+     history, selection, search, view); a tab holds one or two. The focused pane is
+     swapped into the app, so every command works unchanged; each frame every pane's
+     listing, watcher and sorting is served, the thumbnails of all panes drawn are
+     asked for at once, and the drop target knows each pane's area. Ctrl+T/W/Tab/1-9,
+     F3, F6, Ctrl+Enter (docs/BENCHMARKS.md, "Tabs and split panes")
+  2. Tabs polish: **done**. Tabs are remembered between runs (`tabs.txt`: each
+     pane's folder, view and sort, the focus, the tab shown; read while the window
+     opens, written on a thread as they change; only a window started without a
+     folder keeps them). Drag a tab to move it; a middle click or right-click → Open
+     in new tab opens a folder behind; Shift+F5 / Shift+F6 copy or move the selection
+     into the other pane through the copy queue
 
 ## UI
 

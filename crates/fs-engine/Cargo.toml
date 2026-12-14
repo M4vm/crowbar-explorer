@@ -14,13 +14,29 @@ windows = { version = "0.101.0", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_IO",
+    "Win32_System_Ioctl",
     "Win32_System_Registry",
+    "Win32_System_RestartManager",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]}
 windows-core = "0.101.0"
+# RARLAB's UnRAR (C++, built with the MSVC compiler): RAR is read on
+# Windows only.
+unrar-ng = "0.7.7"
 
 [dependencies]
 crossbeam-channel = "0.5.17"
+regex = "1.13.2"
+tar = "0.4.46"
+flate2 = "1.1.11"
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2", "deflate64", "lzma", "xz"] }
+sevenz-rust2 = { version = "0.28.0", default-features = false, features = ["bzip2", "ppmd", "deflate", "util"] }
 rayon = "1.12.0"
+
+[dev-dependencies]
+# Test archives: 7z made by its own writer, RAR5 put together by hand.
+sevenz-rust2 = { version = "0.28.0", default-features = false, features = ["compress", "util"] }
+crc32fast = "1.5.6"

@@ -27,6 +27,21 @@ pub enum Action {
     Theme(Option<egui::Theme>),
     /// Frame times (F12).
     FrameTimes,
+    /// Open a saved search.
+    Saved(crate::saved::SavedSearch),
+    /// Tabs and panes.
+    Tab(TabAction),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabAction {
+    New,
+    Close,
+    Next,
+    Split,
+    OtherPane,
+    /// The selected folders, each in a tab of its own.
+    OpenSelected,
 }
 
 /// What kind of entry: shown on the right of commands, and orders the list

@@ -34,6 +34,7 @@ windows = { version = "0.101.0", features = [
     "UI_ViewManagement",
     "Win32_Foundation",
     "Win32_Globalization",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
@@ -55,3 +56,6 @@ windows = { version = "0.101.0", features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }

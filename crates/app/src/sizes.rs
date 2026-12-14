@@ -76,7 +76,11 @@ impl SizesWatch {
         ctx: &egui::Context,
         now: Instant,
     ) {
-        if folder.is_results() || !folder.is_settled() {
+        // Inside an archive there is no disk to size.
+        if folder.is_results()
+            || !folder.is_settled()
+            || crowbar_fs_engine::archive::is_inside(folder.path())
+        {
             return;
         }
         if folder.totals().is_none() {

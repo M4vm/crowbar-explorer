@@ -1,0 +1,1407 @@
+//! The copy queue: copies and moves, one job at a time, that can be paused,
+//! resumed and cancelled, and checked against the originals when done.
+//!
+//! - A job counts what it will copy first (files, bytes), then creates the
+//!   folders and copies the files: small ones (under [`SMALL`]) on a few
+//!   threads at once (one, when either side is a spinning hard disk), large
+//!   ones one at a time. Windows copies each file (`CopyFileExW`:
+//!   attributes, times and alternate streams come along).
+//! - Nothing is overwritten: an item whose name is taken gets " (2)", and a
+//!   copy into its own folder gets " - Copy", as in Explorer.
+//! - Moving tries a rename first (same drive: instant). Across drives it
+//!   copies, then deletes each original that copied (and checked) fine.
+//! - Pausing stops inside the file being copied (its progress callback
+//!   waits) and between files. Cancelling deletes the file half copied; the
+//!   ones done stay, and a move's originals not yet deleted stay too.
+//! - Checking ("verify") reads each copy back from the disk, not the cache
+//!   (`FILE_FLAG_NO_BUFFERING`), and compares it with the original.
+//! - A file that fails is reported and skipped; the job goes on. Links to
+//!   folders (junctions, symbolic links) are not followed.
+//!
+//! The queue runs on its own thread ("crowbar-copy"); callers only read
+//! snapshots ([`CopyQueue::jobs`]) and send controls, never wait.
+
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::Sender;
+
+/// Files under this size are copied several at a time.
+pub const SMALL: u64 = 1 << 20;
+/// Threads copying small files.
+const SMALL_THREADS: usize = 4;
+/// Read size when checking copies (a multiple of any sector size).
+const CHUNK: usize = 1 << 20;
+/// Problems kept per job (the count goes on).
+const MAX_PROBLEMS: usize = 200;
+/// Files in use whose holders are looked up, at most, per job: each lookup
+/// asks every program (tens of milliseconds).
+const MAX_LOOKUPS: usize = 5;
+
+pub type JobId = u64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Copy,
+    Move,
+}
+
+/// Where a job is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Behind another job.
+    Waiting,
+    /// Listing what to copy.
+    Counting,
+    Copying,
+    /// A move across drives: deleting the originals.
+    Removing,
+    Done,
+    Cancelled,
+}
+
+impl Phase {
+    pub fn ended(self) -> bool {
+        matches!(self, Phase::Done | Phase::Cancelled)
+    }
+}
+
+/// A file or folder that could not be copied, moved or checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    pub path: PathBuf,
+    pub what: String,
+    /// Access was denied: Windows' own copy may manage (it can ask for
+    /// administrator rights).
+    pub denied: bool,
+    /// Another program has the file open (a sharing or lock violation).
+    pub in_use: bool,
+    /// The programs holding it, for the first few files in use.
+    pub in_use_by: Vec<String>,
+}
+
+/// What a job looks like now.
+#[derive(Debug, Clone)]
+pub struct JobView {
+    pub id: JobId,
+    pub kind: Kind,
+    pub sources: Vec<PathBuf>,
+    pub dest: PathBuf,
+    pub phase: Phase,
+    pub paused: bool,
+    pub files_total: u64,
+    pub files_done: u64,
+    pub bytes_total: u64,
+    pub bytes_done: u64,
+    /// Copies read back and found equal.
+    pub verified: u64,
+    /// Copies are being checked: reading them back counts as much work as
+    /// copying, and these bytes of it are done.
+    pub checking: bool,
+    pub checked_bytes: u64,
+    /// The file being copied (one of them, when several are).
+    pub current: Option<PathBuf>,
+    pub problems: Vec<Problem>,
+    /// Problems in all (beyond those kept).
+    pub problem_count: usize,
+    /// The sources with a problem somewhere in them, for a retry.
+    pub failed_sources: Vec<PathBuf>,
+    /// What each source became in the destination (its final name).
+    pub created: Vec<PathBuf>,
+    /// Time spent running, pauses left out.
+    pub active: Duration,
+}
+
+impl JobView {
+    /// How much of the work is done, 0 to 1: bytes copied, and checked
+    /// when checking (by files when there are no bytes).
+    pub fn fraction(&self) -> f64 {
+        let (done, total) = if self.checking {
+            (self.bytes_done + self.checked_bytes, 2 * self.bytes_total)
+        } else {
+            (self.bytes_done, self.bytes_total)
+        };
+        let f = if total > 0 {
+            done as f64 / total as f64
+        } else if self.files_total > 0 {
+            self.files_done as f64 / self.files_total as f64
+        } else {
+            0.0
+        };
+        f.clamp(0.0, 1.0)
+    }
+
+    /// Bytes a second, copied (and checked) so far, once there is
+    /// something to go by.
+    pub fn rate(&self) -> Option<f64> {
+        let secs = self.active.as_secs_f64();
+        let f = self.fraction();
+        (secs >= 0.5 && f > 0.0 && self.bytes_total > 0).then(|| f * self.bytes_total as f64 / secs)
+    }
+
+    /// Time left at the rate so far.
+    pub fn eta(&self) -> Option<Duration> {
+        let secs = self.active.as_secs_f64();
+        let f = self.fraction();
+        (secs >= 0.5 && f > 0.0).then(|| Duration::from_secs_f64(secs * (1.0 - f) / f))
+    }
+}
+
+type Notify = Arc<dyn Fn() + Send + Sync>;
+
+/// The queue. Dropping it cancels what is left.
+pub struct CopyQueue {
+    shared: Arc<Shared>,
+    jobs_tx: Option<Sender<Arc<Job>>>,
+    next: AtomicU64,
+}
+
+struct Shared {
+    jobs: Mutex<Vec<Arc<Job>>>,
+    verify: AtomicBool,
+    notify: Notify,
+}
+
+impl CopyQueue {
+    /// Starts the queue's thread; `notify` is called when a job changes
+    /// phase or meets a problem (not for every byte: poll while one runs).
+    pub fn start(notify: impl Fn() + Send + Sync + 'static) -> io::Result<Self> {
+        let shared = Arc::new(Shared {
+            jobs: Mutex::new(Vec::new()),
+            verify: AtomicBool::new(false),
+            notify: Arc::new(notify),
+        });
+        let (jobs_tx, jobs_rx) = crossbeam_channel::unbounded::<Arc<Job>>();
+        let worker = Arc::clone(&shared);
+        thread::Builder::new()
+            .name("crowbar-copy".into())
+            .spawn(move || {
+                for job in jobs_rx {
+                    run(&job, &worker);
+                    (worker.notify)();
+                }
+            })?;
+        Ok(Self {
+            shared,
+            jobs_tx: Some(jobs_tx),
+            next: AtomicU64::new(1),
+        })
+    }
+
+    /// Queues copying (or moving) `sources` into the folder `dest`.
+    pub fn add(&self, kind: Kind, sources: Vec<PathBuf>, dest: PathBuf) -> JobId {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let job = Arc::new(Job::new(id, kind, sources, dest));
+        lock(&self.shared.jobs).push(Arc::clone(&job));
+        if let Some(tx) = &self.jobs_tx {
+            let _ = tx.send(job);
+        }
+        (self.shared.notify)();
+        id
+    }
+
+    /// Every job not dismissed, oldest first.
+    pub fn jobs(&self) -> Vec<JobView> {
+        lock(&self.shared.jobs).iter().map(|j| j.view()).collect()
+    }
+
+    /// A job is counting, copying or removing.
+    pub fn busy(&self) -> bool {
+        lock(&self.shared.jobs)
+            .iter()
+            .any(|j| !j.progress().phase.ended())
+    }
+
+    pub fn set_paused(&self, id: JobId, paused: bool) {
+        if let Some(job) = self.find(id) {
+            job.set_paused(paused);
+        }
+        (self.shared.notify)();
+    }
+
+    pub fn cancel(&self, id: JobId) {
+        if let Some(job) = self.find(id) {
+            job.cancel();
+        }
+        (self.shared.notify)();
+    }
+
+    /// Forgets an ended job (a running one is cancelled first).
+    pub fn dismiss(&self, id: JobId) {
+        let mut jobs = lock(&self.shared.jobs);
+        if let Some(at) = jobs.iter().position(|j| j.id == id) {
+            jobs[at].cancel();
+            jobs.remove(at);
+        }
+        drop(jobs);
+        (self.shared.notify)();
+    }
+
+    /// Forgets every ended job.
+    pub fn clear_ended(&self) {
+        lock(&self.shared.jobs).retain(|j| !j.progress().phase.ended());
+        (self.shared.notify)();
+    }
+
+    /// Check copies against the originals (for files copied from now on).
+    pub fn set_verify(&self, on: bool) {
+        self.shared.verify.store(on, Ordering::Relaxed);
+    }
+
+    pub fn verify(&self) -> bool {
+        self.shared.verify.load(Ordering::Relaxed)
+    }
+
+    fn find(&self, id: JobId) -> Option<Arc<Job>> {
+        lock(&self.shared.jobs).iter().find(|j| j.id == id).cloned()
+    }
+}
+
+impl Drop for CopyQueue {
+    fn drop(&mut self) {
+        for job in lock(&self.shared.jobs).iter() {
+            job.cancel();
+        }
+        self.jobs_tx = None;
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Paused and cancelled, with time kept.
+struct Control {
+    paused: bool,
+    cancelled: bool,
+    /// Running (not paused) since.
+    since: Option<Instant>,
+    active: Duration,
+}
+
+struct Progress {
+    phase: Phase,
+    files_total: u64,
+    bytes_total: u64,
+    current: Option<PathBuf>,
+    problems: Vec<Problem>,
+    problem_count: usize,
+    failed: Vec<usize>,
+    created: Vec<PathBuf>,
+}
+
+struct Job {
+    id: JobId,
+    kind: Kind,
+    sources: Vec<PathBuf>,
+    dest: PathBuf,
+    control: Mutex<Control>,
+    wake: Condvar,
+    progress: Mutex<Progress>,
+    files_done: AtomicU64,
+    bytes_done: AtomicU64,
+    verified: AtomicU64,
+    checking: AtomicBool,
+    checked_bytes: AtomicU64,
+}
+
+/// The job was cancelled: stop.
+struct Stop;
+
+impl Job {
+    fn new(id: JobId, kind: Kind, sources: Vec<PathBuf>, dest: PathBuf) -> Self {
+        Self {
+            id,
+            kind,
+            sources,
+            dest,
+            control: Mutex::new(Control {
+                paused: false,
+                cancelled: false,
+                since: None,
+                active: Duration::ZERO,
+            }),
+            wake: Condvar::new(),
+            progress: Mutex::new(Progress {
+                phase: Phase::Waiting,
+                files_total: 0,
+                bytes_total: 0,
+                current: None,
+                problems: Vec::new(),
+                problem_count: 0,
+                failed: Vec::new(),
+                created: Vec::new(),
+            }),
+            files_done: AtomicU64::new(0),
+            bytes_done: AtomicU64::new(0),
+            verified: AtomicU64::new(0),
+            checking: AtomicBool::new(false),
+            checked_bytes: AtomicU64::new(0),
+        }
+    }
+
+    fn progress(&self) -> MutexGuard<'_, Progress> {
+        lock(&self.progress)
+    }
+
+    fn view(&self) -> JobView {
+        let (paused, active) = {
+            let c = lock(&self.control);
+            let running = c.since.map_or(Duration::ZERO, |s| s.elapsed());
+            (c.paused, c.active + running)
+        };
+        let p = self.progress();
+        JobView {
+            id: self.id,
+            kind: self.kind,
+            sources: self.sources.clone(),
+            dest: self.dest.clone(),
+            phase: p.phase,
+            paused,
+            files_total: p.files_total,
+            files_done: self.files_done.load(Ordering::Relaxed),
+            bytes_total: p.bytes_total,
+            bytes_done: self.bytes_done.load(Ordering::Relaxed),
+            verified: self.verified.load(Ordering::Relaxed),
+            checking: self.checking.load(Ordering::Relaxed),
+            checked_bytes: self.checked_bytes.load(Ordering::Relaxed),
+            current: p.current.clone(),
+            problems: p.problems.clone(),
+            problem_count: p.problem_count,
+            failed_sources: p.failed.iter().map(|&i| self.sources[i].clone()).collect(),
+            created: p.created.clone(),
+            active,
+        }
+    }
+
+    fn set_phase(&self, phase: Phase) {
+        self.progress().phase = phase;
+        let mut c = lock(&self.control);
+        let running = matches!(phase, Phase::Counting | Phase::Copying | Phase::Removing);
+        match (running && !c.paused, c.since) {
+            (true, None) => c.since = Some(Instant::now()),
+            (false, Some(since)) => {
+                c.active += since.elapsed();
+                c.since = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn set_paused(&self, paused: bool) {
+        let mut c = lock(&self.control);
+        if c.paused == paused {
+            return;
+        }
+        c.paused = paused;
+        let running = matches!(
+            self.progress().phase,
+            Phase::Counting | Phase::Copying | Phase::Removing
+        );
+        if paused {
+            if let Some(since) = c.since.take() {
+                c.active += since.elapsed();
+            }
+        } else if running {
+            c.since = Some(Instant::now());
+        }
+        drop(c);
+        self.wake.notify_all();
+    }
+
+    fn cancel(&self) {
+        lock(&self.control).cancelled = true;
+        self.wake.notify_all();
+    }
+
+    fn cancelled(&self) -> bool {
+        lock(&self.control).cancelled
+    }
+
+    /// Waits while paused; `Err` once cancelled.
+    fn gate(&self) -> Result<(), Stop> {
+        let mut c = lock(&self.control);
+        while c.paused && !c.cancelled {
+            c = self.wake.wait(c).unwrap_or_else(PoisonError::into_inner);
+        }
+        if c.cancelled {
+            Err(Stop)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn problem(&self, top: usize, path: &Path, e: &io::Error, notify: &Notify) {
+        // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
+        let in_use = matches!(e.raw_os_error(), Some(32 | 33));
+        let looked = self.progress().problems.iter().filter(|p| p.in_use).count();
+        let in_use_by = if in_use && looked < MAX_LOOKUPS {
+            crate::locks::who_uses(&[path.to_path_buf()])
+                .map(|f| f.lockers.into_iter().map(|l| l.name).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut p = self.progress();
+        p.problem_count += 1;
+        if p.problems.len() < MAX_PROBLEMS {
+            p.problems.push(Problem {
+                path: path.to_path_buf(),
+                what: e.to_string(),
+                denied: e.kind() == io::ErrorKind::PermissionDenied,
+                in_use,
+                in_use_by,
+            });
+        }
+        if !p.failed.contains(&top) {
+            p.failed.push(top);
+        }
+        drop(p);
+        notify();
+    }
+
+    fn top_failed(&self, top: usize) -> bool {
+        self.progress().failed.contains(&top)
+    }
+}
+
+/// One thing to create in the destination.
+struct Item {
+    from: PathBuf,
+    to: PathBuf,
+    size: u64,
+    dir: bool,
+    /// Which source it comes from.
+    top: usize,
+}
+
+fn run(job: &Job, shared: &Shared) {
+    let notify = &shared.notify;
+    if job.gate().is_err() {
+        job.set_phase(Phase::Cancelled);
+        return;
+    }
+    job.set_phase(Phase::Counting);
+    notify();
+    let result = (|| {
+        let items = plan(job, notify)?;
+        job.set_phase(Phase::Copying);
+        notify();
+        let copied = copy_all(job, &items, &shared.verify, notify)?;
+        if job.kind == Kind::Move {
+            job.set_phase(Phase::Removing);
+            notify();
+            remove_originals(job, &items, &copied, notify)?;
+        }
+        Ok::<(), Stop>(())
+    })();
+    job.progress().current = None;
+    job.set_phase(if result.is_ok() {
+        Phase::Done
+    } else {
+        Phase::Cancelled
+    });
+}
+
+/// Picks each source's name in the destination, renames what a move can
+/// rename, and lists the rest.
+fn plan(job: &Job, notify: &Notify) -> Result<Vec<Item>, Stop> {
+    let mut items = Vec::new();
+    let mut count = Count::default();
+    for (top, source) in job.sources.iter().enumerate() {
+        job.gate()?;
+        let Some(name) = source.file_name() else {
+            let e = io::Error::new(io::ErrorKind::InvalidInput, "not a file or folder");
+            job.problem(top, source, &e, notify);
+            continue;
+        };
+        let meta = match imp::metadata(source) {
+            Ok(m) => m,
+            Err(e) => {
+                job.problem(top, source, &e, notify);
+                continue;
+            }
+        };
+        if meta.dir && imp::inside(&job.dest, source) {
+            let e = io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a folder cannot go into itself",
+            );
+            job.problem(top, source, &e, notify);
+            continue;
+        }
+        let same_folder = source.parent().is_some_and(|p| imp::same(p, &job.dest));
+        let to = free_name(&job.dest, name, meta.dir, same_folder);
+        if job.kind == Kind::Move {
+            match imp::rename(source, &to) {
+                Ok(()) => {
+                    job.files_done.fetch_add(1, Ordering::Relaxed);
+                    job.progress().created.push(to);
+                    continue;
+                }
+                Err(e) if imp::other_drive(&e) => {}
+                Err(e) => {
+                    job.problem(top, source, &e, notify);
+                    continue;
+                }
+            }
+        }
+        if meta.link && meta.dir {
+            let e = io::Error::other("links to folders are not copied");
+            job.problem(top, source, &e, notify);
+            continue;
+        }
+        job.progress().created.push(to.clone());
+        count.add(&meta);
+        items.push(Item {
+            from: source.clone(),
+            to: to.clone(),
+            size: meta.size,
+            dir: meta.dir,
+            top,
+        });
+        if meta.dir {
+            walk(job, top, source, &to, &mut items, &mut count, notify)?;
+        }
+        count.show(job);
+    }
+    count.show(job);
+    Ok(items)
+}
+
+/// Files and bytes listed so far.
+#[derive(Default)]
+struct Count {
+    files: u64,
+    bytes: u64,
+}
+
+impl Count {
+    fn add(&mut self, meta: &Meta) {
+        if !meta.dir {
+            self.files += 1;
+            self.bytes += meta.size;
+        }
+    }
+
+    /// Into the job's totals (with what a move renamed, already done).
+    fn show(&self, job: &Job) {
+        let mut p = job.progress();
+        p.files_total = self.files + job.files_done.load(Ordering::Relaxed);
+        p.bytes_total = self.bytes;
+    }
+}
+
+/// Lists `from`'s contents into `items`, folders before what they hold.
+fn walk(
+    job: &Job,
+    top: usize,
+    from: &Path,
+    to: &Path,
+    items: &mut Vec<Item>,
+    count: &mut Count,
+    notify: &Notify,
+) -> Result<(), Stop> {
+    let mut folders = vec![(from.to_path_buf(), to.to_path_buf())];
+    while let Some((from, to)) = folders.pop() {
+        job.gate()?;
+        let entries = match imp::list(&from) {
+            Ok(e) => e,
+            Err(e) => {
+                job.problem(top, &from, &e, notify);
+                continue;
+            }
+        };
+        for (name, meta) in entries {
+            let (f, t) = (from.join(&name), to.join(&name));
+            if meta.link && meta.dir {
+                let e = io::Error::other("links to folders are not copied");
+                job.problem(top, &f, &e, notify);
+                continue;
+            }
+            count.add(&meta);
+            let dir = meta.dir;
+            items.push(Item {
+                from: f.clone(),
+                to: t.clone(),
+                size: meta.size,
+                dir,
+                top,
+            });
+            if dir {
+                folders.push((f, t));
+            }
+        }
+        count.show(job);
+    }
+    Ok(())
+}
+
+/// Creates the folders, then copies the files: small ones several at a
+/// time, then large ones. Returns which items copied (and checked) fine.
+fn copy_all(
+    job: &Job,
+    items: &[Item],
+    verify: &AtomicBool,
+    notify: &Notify,
+) -> Result<Vec<bool>, Stop> {
+    let mut ok = vec![false; items.len()];
+    if verify.load(Ordering::Relaxed) {
+        job.checking.store(true, Ordering::Relaxed);
+    }
+    for (i, item) in items.iter().enumerate().filter(|(_, i)| i.dir) {
+        job.gate()?;
+        match imp::create_dir(&item.to) {
+            Ok(()) => ok[i] = true,
+            Err(e) => job.problem(item.top, &item.to, &e, notify),
+        }
+    }
+    // A file whose folder could not be made is skipped (its problem says so).
+    let made = |item: &Item| item.to.parent().is_none_or(imp::exists);
+    let small: Vec<usize> = (0..items.len())
+        .filter(|&i| !items[i].dir && items[i].size < SMALL)
+        .collect();
+    let large: Vec<usize> = (0..items.len())
+        .filter(|&i| !items[i].dir && items[i].size >= SMALL)
+        .collect();
+    let done: Vec<AtomicBool> = (0..items.len()).map(|_| AtomicBool::new(false)).collect();
+    let copy_one = |i: usize| -> Result<(), Stop> {
+        job.gate()?;
+        let item = &items[i];
+        if !made(item) {
+            return Ok(());
+        }
+        job.progress().current = Some(item.from.clone());
+        match imp::copy_file(&item.from, &item.to, item.size, job) {
+            Ok(()) => {}
+            Err(_) if job.cancelled() => return Err(Stop),
+            Err(e) => {
+                job.problem(item.top, &item.from, &e, notify);
+                return Ok(());
+            }
+        }
+        job.files_done.fetch_add(1, Ordering::Relaxed);
+        if verify.load(Ordering::Relaxed) {
+            // Turned on during the job: the rest is checked, and counted.
+            job.checking.store(true, Ordering::Relaxed);
+            match same_content(&item.from, &item.to, job) {
+                Ok(true) => {
+                    job.verified.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(false) => {
+                    let e = io::Error::other("the copy differs from the original");
+                    job.problem(item.top, &item.to, &e, notify);
+                    return Ok(());
+                }
+                Err(_) if job.cancelled() => return Err(Stop),
+                Err(e) => {
+                    job.problem(item.top, &item.to, &e, notify);
+                    return Ok(());
+                }
+            }
+        }
+        done[i].store(true, Ordering::Relaxed);
+        Ok(())
+    };
+    let next = AtomicUsize::new(0);
+    let stopped = AtomicBool::new(false);
+    // A hard disk seeking between several files is slower than one at a time.
+    let spinning = crate::is_spinning_root(&job.dest)
+        || job
+            .sources
+            .first()
+            .is_some_and(|s| crate::is_spinning_root(s));
+    let threads = if spinning { 1 } else { SMALL_THREADS };
+    thread::scope(|s| {
+        for _ in 0..threads.min(small.len()) {
+            s.spawn(|| loop {
+                let at = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&i) = small.get(at) else {
+                    break;
+                };
+                if copy_one(i).is_err() {
+                    stopped.store(true, Ordering::Relaxed);
+                    break;
+                }
+            });
+        }
+    });
+    if stopped.load(Ordering::Relaxed) {
+        return Err(Stop);
+    }
+    for i in large {
+        copy_one(i)?;
+    }
+    for (i, d) in done.iter().enumerate() {
+        if d.load(Ordering::Relaxed) {
+            ok[i] = true;
+        }
+    }
+    Ok(ok)
+}
+
+/// A move across drives: deletes each original that copied fine, then the
+/// folders left empty (deepest first).
+fn remove_originals(
+    job: &Job,
+    items: &[Item],
+    copied: &[bool],
+    notify: &Notify,
+) -> Result<(), Stop> {
+    for (item, &ok) in items.iter().zip(copied) {
+        if item.dir || !ok {
+            continue;
+        }
+        job.gate()?;
+        if let Err(e) = imp::remove_file(&item.from) {
+            job.problem(item.top, &item.from, &e, notify);
+        }
+    }
+    let mut dirs: Vec<&Item> = items.iter().filter(|i| i.dir).collect();
+    dirs.sort_by_key(|i| std::cmp::Reverse(i.from.components().count()));
+    for item in dirs {
+        // A folder that still holds something (a file that failed) stays,
+        // without another problem: the file's own says why.
+        if !job.top_failed(item.top) {
+            if let Err(e) = imp::remove_dir(&item.from) {
+                job.problem(item.top, &item.from, &e, notify);
+            }
+        } else {
+            let _ = imp::remove_dir(&item.from);
+        }
+    }
+    Ok(())
+}
+
+/// Reads `copy` back (from the disk, not the cache) and compares it with
+/// `original`.
+fn same_content(original: &Path, copy: &Path, job: &Job) -> io::Result<bool> {
+    let mut a = imp::open_read(original, false)?;
+    let mut b = imp::open_read(copy, true)?;
+    let mut buf_a = vec![0u8; CHUNK];
+    // Unbuffered reads need a buffer aligned to the sector size.
+    let mut raw_b = vec![0u8; CHUNK + 4096];
+    let at = raw_b.as_ptr().align_offset(4096).min(4096);
+    let buf_b = &mut raw_b[at..at + CHUNK];
+    loop {
+        if job.gate().is_err() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        let n = fill(&mut a, &mut buf_a, false)?;
+        let m = fill(&mut b, buf_b, true)?;
+        if n != m || buf_a[..n] != buf_b[..m] {
+            return Ok(false);
+        }
+        job.checked_bytes.fetch_add(n as u64, Ordering::Relaxed);
+        if n < CHUNK {
+            return Ok(true);
+        }
+    }
+}
+
+/// Reads until `buf` is full or the file ends. Unbuffered (`aligned`), a
+/// short read is the end: reading on would start at an unaligned offset.
+fn fill(f: &mut impl io::Read, buf: &mut [u8], aligned: bool) -> io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match f.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) if aligned && k < buf.len() - n => return Ok(n + k),
+            Ok(k) => n += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
+}
+
+/// `name` in `dest`, or the first free "name (2)", "name (3)"... (" - Copy"
+/// first when copying into the same folder, as Explorer does).
+fn free_name(dest: &Path, name: &OsStr, dir: bool, same_folder: bool) -> PathBuf {
+    let (stem, ext) = split_ext(name, dir);
+    let make = |n: u32| {
+        let mut s = stem.clone();
+        if same_folder {
+            s.push(" - Copy");
+        }
+        if n > 1 {
+            s.push(format!(" ({n})"));
+        }
+        s.push(&ext);
+        dest.join(s)
+    };
+    let first = if same_folder {
+        make(1)
+    } else {
+        dest.join(name)
+    };
+    if !imp::exists(&first) {
+        return first;
+    }
+    (2..10_000)
+        .map(make)
+        .find(|p| !imp::exists(p))
+        .unwrap_or_else(|| make(10_000))
+}
+
+/// "report.final.pdf" → ("report.final", ".pdf"); folders and names with no
+/// dot, or only a leading one (".gitignore"), keep it all.
+fn split_ext(name: &OsStr, dir: bool) -> (OsString, OsString) {
+    if dir {
+        return (name.to_owned(), OsString::new());
+    }
+    let path = Path::new(name);
+    match (path.file_stem(), path.extension()) {
+        (Some(stem), Some(ext)) if !stem.is_empty() => {
+            let mut e = OsString::from(".");
+            e.push(ext);
+            (stem.to_owned(), e)
+        }
+        _ => (name.to_owned(), OsString::new()),
+    }
+}
+
+/// What the plan needs to know of a path, without following a link.
+struct Meta {
+    dir: bool,
+    link: bool,
+    size: u64,
+}
+
+/// Renames without ever replacing what is at `to` (a change of case only is
+/// the same file, and allowed). Blocks: off the UI thread.
+pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    imp::rename(from, to)
+}
+
+// The copy queue's own thread, never the UI thread: these are the file
+// system calls it makes.
+#[allow(clippy::disallowed_methods)]
+mod imp {
+    #[cfg(not(windows))]
+    use super::Job;
+    use super::Meta;
+    use std::ffi::OsString;
+    use std::io;
+    use std::path::Path;
+
+    pub fn metadata(path: &Path) -> io::Result<Meta> {
+        let m = std::fs::symlink_metadata(path)?;
+        let link = m.file_type().is_symlink();
+        // A link to a folder reports itself as one only through its target.
+        let dir = m.is_dir() || (link && std::fs::metadata(path).is_ok_and(|t| t.is_dir()));
+        Ok(Meta {
+            dir,
+            link,
+            size: if dir { 0 } else { m.len() },
+        })
+    }
+
+    pub fn list(dir: &Path) -> io::Result<Vec<(OsString, Meta)>> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = metadata(&path)?;
+            out.push((entry.file_name(), meta));
+        }
+        Ok(out)
+    }
+
+    pub fn exists(path: &Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok()
+    }
+
+    pub fn create_dir(path: &Path) -> io::Result<()> {
+        std::fs::create_dir(path)
+    }
+
+    pub fn remove_dir(path: &Path) -> io::Result<()> {
+        std::fs::remove_dir(path)
+    }
+
+    /// Deletes a file, read-only or not.
+    pub fn remove_file(path: &Path) -> io::Result<()> {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                let meta = std::fs::symlink_metadata(path)?;
+                let mut perms = meta.permissions();
+                if !perms.readonly() {
+                    return Err(e);
+                }
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                std::fs::set_permissions(path, perms)?;
+                std::fs::remove_file(path)
+            }
+            other => other,
+        }
+    }
+
+    /// `inner` is `outer` or below it (by name, ignoring case).
+    pub fn inside(inner: &Path, outer: &Path) -> bool {
+        let lower = |p: &Path| p.as_os_str().to_string_lossy().to_lowercase();
+        let (i, o) = (lower(inner), lower(outer));
+        let o = o.trim_end_matches(['\\', '/']);
+        i == o || i.starts_with(&format!("{o}\\")) || i.starts_with(&format!("{o}/"))
+    }
+
+    pub fn same(a: &Path, b: &Path) -> bool {
+        inside(a, b) && inside(b, a)
+    }
+
+    pub fn open_read(path: &Path, from_disk: bool) -> io::Result<std::fs::File> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::{
+                FILE_FLAG_NO_BUFFERING, FILE_FLAG_SEQUENTIAL_SCAN,
+            };
+            let flags = if from_disk {
+                FILE_FLAG_NO_BUFFERING.0
+            } else {
+                FILE_FLAG_SEQUENTIAL_SCAN.0
+            };
+            options.custom_flags(flags);
+        }
+        #[cfg(not(windows))]
+        let _ = from_disk;
+        options.open(path)
+    }
+
+    #[cfg(windows)]
+    pub use super::win::{copy_file, other_drive, rename};
+
+    /// Renames without replacing anything.
+    #[cfg(not(windows))]
+    pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+        if exists(to) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the name is taken",
+            ));
+        }
+        std::fs::rename(from, to)
+    }
+
+    #[cfg(not(windows))]
+    pub fn other_drive(e: &io::Error) -> bool {
+        e.kind() == io::ErrorKind::CrossesDevices
+    }
+
+    /// Copies in chunks, counting bytes and stopping when paused or
+    /// cancelled.
+    #[cfg(not(windows))]
+    pub fn copy_file(from: &Path, to: &Path, _size: u64, job: &Job) -> io::Result<()> {
+        use std::io::{Read, Write};
+        use std::sync::atomic::Ordering;
+        let mut src = std::fs::File::open(from)?;
+        let mut dst = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to)?;
+        let mut buf = vec![0u8; 1 << 20];
+        let result = (|| loop {
+            if job.gate().is_err() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            }
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                return dst.flush();
+            }
+            dst.write_all(&buf[..n])?;
+            job.bytes_done.fetch_add(n as u64, Ordering::Relaxed);
+        })();
+        if result.is_err() {
+            drop(dst);
+            let _ = std::fs::remove_file(to);
+        }
+        let perms = std::fs::metadata(from)?.permissions();
+        let _ = std::fs::set_permissions(to, perms);
+        result
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use super::Job;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::sync::atomic::Ordering;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{ERROR_NOT_SAME_DEVICE, HANDLE};
+    use windows::Win32::Storage::FileSystem::{
+        CopyFileExW, MoveFileExW, COPYFILE_FLAGS, COPYPROGRESSROUTINE_PROGRESS,
+        COPY_FILE_COPY_SYMLINK, COPY_FILE_FAIL_IF_EXISTS, LPPROGRESS_ROUTINE_CALLBACK_REASON,
+        MOVE_FILE_FLAGS, PROGRESS_CANCEL, PROGRESS_CONTINUE,
+    };
+
+    /// `path` as a NUL-terminated wide string, with `\\?\` so long paths work.
+    fn wide(path: &Path) -> Vec<u16> {
+        let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let starts = |p: &str| {
+            let p: Vec<u16> = p.encode_utf16().collect();
+            raw.starts_with(&p)
+        };
+        let mut out: Vec<u16> = if starts(r"\\?\") || starts(r"\\.\") {
+            Vec::new()
+        } else if starts(r"\\") {
+            r"\\?\UNC".encode_utf16().collect()
+        } else if raw.get(1) == Some(&u16::from(b':')) {
+            r"\\?\".encode_utf16().collect()
+        } else {
+            Vec::new()
+        };
+        // `\\server\share` loses one of its leading backslashes after UNC.
+        if out.len() == 7 {
+            out.extend_from_slice(&raw[1..]);
+        } else {
+            out.extend_from_slice(&raw);
+        }
+        out.push(0);
+        out
+    }
+
+    /// What the progress callback works with.
+    struct Ctx<'a> {
+        job: &'a Job,
+        last: u64,
+    }
+
+    unsafe extern "system" fn progress(
+        _total_size: i64,
+        transferred: i64,
+        _stream_size: i64,
+        _stream_transferred: i64,
+        _stream: u32,
+        _reason: LPPROGRESS_ROUTINE_CALLBACK_REASON,
+        _src: HANDLE,
+        _dst: HANDLE,
+        data: *const core::ffi::c_void,
+    ) -> COPYPROGRESSROUTINE_PROGRESS {
+        // SAFETY: `data` is the `Ctx` that `copy_file` passed to
+        // CopyFileExW, alive on its stack for the whole call, and only this
+        // callback (on the same thread) touches it meanwhile.
+        let ctx = unsafe { &mut *(data as *mut Ctx<'_>) };
+        let transferred = transferred.max(0) as u64;
+        let delta = transferred.saturating_sub(ctx.last);
+        ctx.last = transferred;
+        ctx.job.bytes_done.fetch_add(delta, Ordering::Relaxed);
+        // Pausing waits right here, inside the file.
+        match ctx.job.gate() {
+            Ok(()) => PROGRESS_CONTINUE,
+            Err(_) => PROGRESS_CANCEL,
+        }
+    }
+
+    pub fn copy_file(from: &Path, to: &Path, _size: u64, job: &Job) -> io::Result<()> {
+        let (src, dst) = (wide(from), wide(to));
+        // Skipping the cache (COPY_FILE_NO_BUFFERING) was slower on a hard
+        // disk: 22.8 s against 17.4 s for 1 GB (docs/BENCHMARKS.md).
+        let flags = COPY_FILE_FAIL_IF_EXISTS | COPY_FILE_COPY_SYMLINK;
+        let mut ctx = Ctx { job, last: 0 };
+        // SAFETY: both strings are NUL-terminated and outlive the call; the
+        // callback's data pointer is `ctx`, which outlives the call and is
+        // used only by the callback, as `progress` expects.
+        let result = unsafe {
+            CopyFileExW(
+                PCWSTR(src.as_ptr()),
+                PCWSTR(dst.as_ptr()),
+                Some(progress),
+                Some(&mut ctx as *mut Ctx<'_> as *const core::ffi::c_void),
+                None,
+                COPYFILE_FLAGS(flags.0),
+            )
+        };
+        result.map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
+    }
+
+    /// Renames without replacing anything (same drive only).
+    pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+        let (src, dst) = (wide(from), wide(to));
+        // SAFETY: both strings are NUL-terminated and outlive the call.
+        unsafe {
+            MoveFileExW(
+                PCWSTR(src.as_ptr()),
+                PCWSTR(dst.as_ptr()),
+                MOVE_FILE_FLAGS(0),
+            )
+        }
+        .map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
+    }
+
+    pub fn other_drive(e: &io::Error) -> bool {
+        e.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE.0 as i32)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::wide;
+        use std::path::Path;
+
+        #[test]
+        fn long_path_prefixes() {
+            let w = |p: &str| String::from_utf16_lossy(&wide(Path::new(p))[..]);
+            assert_eq!(w(r"C:\a"), "\\\\?\\C:\\a\0");
+            assert_eq!(w(r"\\server\share\a"), "\\\\?\\UNC\\server\\share\\a\0");
+            assert_eq!(w(r"\\?\C:\a"), "\\\\?\\C:\\a\0");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[allow(clippy::disallowed_methods)]
+    mod files {
+        use std::path::{Path, PathBuf};
+
+        pub fn temp(tag: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "crowbar-queue-{tag}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        pub fn write(path: &Path, bytes: &[u8]) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+
+        pub fn read(path: &Path) -> Vec<u8> {
+            std::fs::read(path).unwrap()
+        }
+
+        pub fn exists(path: &Path) -> bool {
+            path.exists()
+        }
+
+        pub fn clean(dir: &Path) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+    use files::*;
+
+    fn wait(q: &CopyQueue, id: JobId) -> JobView {
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let job = q.jobs().into_iter().find(|j| j.id == id).unwrap();
+            if job.phase.ended() || Instant::now() > until {
+                return job;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// src/{a.txt, big.bin, sub/b.txt, sub/deep/c.txt}
+    fn tree(root: &Path) -> PathBuf {
+        let src = root.join("src");
+        write(&src.join("a.txt"), b"alpha");
+        let big: Vec<u8> = (0..3 * SMALL as usize)
+            .map(|i| (i * 7 % 251) as u8)
+            .collect();
+        write(&src.join("big.bin"), &big);
+        write(&src.join("sub").join("b.txt"), b"beta");
+        write(&src.join("sub").join("deep").join("c.txt"), b"gamma");
+        src
+    }
+
+    #[test]
+    fn copies_a_tree_and_checks_it() {
+        let root = temp("copy");
+        let src = tree(&root);
+        let dest = root.join("dest");
+        write(&dest.join("keep.txt"), b"x");
+        let q = CopyQueue::start(|| {}).unwrap();
+        q.set_verify(true);
+        let id = q.add(Kind::Copy, vec![src.clone()], dest.clone());
+        let job = wait(&q, id);
+        assert_eq!(job.phase, Phase::Done);
+        assert!(job.problems.is_empty(), "{:?}", job.problems);
+        assert_eq!((job.files_total, job.files_done, job.verified), (4, 4, 4));
+        assert_eq!(job.bytes_done, job.bytes_total);
+        let out = dest.join("src");
+        assert_eq!(job.created, std::slice::from_ref(&out));
+        assert_eq!(read(&out.join("sub").join("deep").join("c.txt")), b"gamma");
+        assert_eq!(read(&out.join("big.bin")), read(&src.join("big.bin")));
+        // Again: the name is taken, so " (2)"; nothing is overwritten.
+        let again = wait(&q, q.add(Kind::Copy, vec![src.clone()], dest.clone()));
+        assert_eq!(again.created, [dest.join("src (2)")]);
+        assert!(exists(&src.join("a.txt")));
+        clean(&root);
+    }
+
+    #[test]
+    fn a_copy_into_its_own_folder_is_named_like_explorer() {
+        let root = temp("same");
+        write(&root.join("report.final.pdf"), b"pdf");
+        let q = CopyQueue::start(|| {}).unwrap();
+        let file = root.join("report.final.pdf");
+        let one = wait(&q, q.add(Kind::Copy, vec![file.clone()], root.clone()));
+        let two = wait(&q, q.add(Kind::Copy, vec![file], root.clone()));
+        assert_eq!(one.created, [root.join("report.final - Copy.pdf")]);
+        assert_eq!(two.created, [root.join("report.final - Copy (2).pdf")]);
+        clean(&root);
+    }
+
+    #[test]
+    fn moves_rename_and_leave_nothing_behind() {
+        let root = temp("move");
+        let src = tree(&root);
+        let dest = root.join("dest");
+        write(&dest.join("keep.txt"), b"x");
+        let q = CopyQueue::start(|| {}).unwrap();
+        let job = wait(&q, q.add(Kind::Move, vec![src.clone()], dest.clone()));
+        assert_eq!(job.phase, Phase::Done);
+        assert!(job.problems.is_empty(), "{:?}", job.problems);
+        assert!(!exists(&src));
+        assert_eq!(read(&dest.join("src").join("sub").join("b.txt")), b"beta");
+        clean(&root);
+    }
+
+    #[test]
+    fn a_folder_cannot_go_into_itself() {
+        let root = temp("itself");
+        let src = tree(&root);
+        let q = CopyQueue::start(|| {}).unwrap();
+        let job = wait(&q, q.add(Kind::Copy, vec![src.clone()], src.join("sub")));
+        assert_eq!(job.problem_count, 1);
+        assert_eq!(job.failed_sources, std::slice::from_ref(&src));
+        assert!(!exists(&src.join("sub").join("src")));
+        clean(&root);
+    }
+
+    #[test]
+    fn missing_files_are_reported_and_the_rest_copied() {
+        let root = temp("missing");
+        let src = tree(&root);
+        let dest = root.join("dest");
+        write(&dest.join("keep.txt"), b"x");
+        let q = CopyQueue::start(|| {}).unwrap();
+        let gone = root.join("not-there.txt");
+        let job = wait(
+            &q,
+            q.add(
+                Kind::Copy,
+                vec![gone.clone(), src.join("a.txt")],
+                dest.clone(),
+            ),
+        );
+        assert_eq!(job.phase, Phase::Done);
+        assert_eq!(job.failed_sources, [gone]);
+        assert_eq!(read(&dest.join("a.txt")), b"alpha");
+        clean(&root);
+    }
+
+    /// A file another program holds without sharing is reported as in use,
+    /// with who holds it (here, this test).
+    #[cfg(windows)]
+    #[test]
+    fn files_in_use_name_who_holds_them() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = temp("in-use");
+        let src = tree(&root);
+        let dest = root.join("dest");
+        write(&dest.join("keep.txt"), b"x");
+        #[allow(clippy::disallowed_methods)] // Test setup.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(src.join("a.txt"))
+            .unwrap();
+        let q = CopyQueue::start(|| {}).unwrap();
+        let job = wait(&q, q.add(Kind::Copy, vec![src.join("a.txt")], dest.clone()));
+        let p = &job.problems[0];
+        assert!(p.in_use && !p.denied, "{p:?}");
+        assert_eq!(p.in_use_by.len(), 1, "{p:?}");
+        drop(held);
+        clean(&root);
+    }
+
+    #[test]
+    fn paused_jobs_wait_and_cancelled_ones_stop() {
+        let root = temp("pause");
+        let src = tree(&root);
+        let dest = root.join("dest");
+        write(&dest.join("keep.txt"), b"x");
+        let q = CopyQueue::start(|| {}).unwrap();
+        // Paused before it starts: nothing happens until resumed.
+        let id = q.add(Kind::Copy, vec![src.clone()], dest.clone());
+        q.set_paused(id, true);
+        let later = q.add(Kind::Copy, vec![src.join("a.txt")], dest.clone());
+        thread::sleep(Duration::from_millis(100));
+        let held = q.jobs();
+        assert!(held.iter().all(|j| !j.phase.ended()), "the queue waits");
+        assert_eq!(held[0].files_done, 0);
+        q.set_paused(id, false);
+        assert_eq!(wait(&q, id).phase, Phase::Done);
+        assert_eq!(wait(&q, later).phase, Phase::Done);
+        // Cancelled while paused: it ends, having copied nothing more.
+        let id = q.add(Kind::Copy, vec![src.clone()], dest.clone());
+        q.set_paused(id, true);
+        q.cancel(id);
+        assert_eq!(wait(&q, id).phase, Phase::Cancelled);
+        q.clear_ended();
+        assert!(q.jobs().is_empty());
+        clean(&root);
+    }
+
+    #[test]
+    fn names_split_like_explorer() {
+        let s = |n: &str, dir| {
+            let (a, b) = split_ext(OsStr::new(n), dir);
+            (a.into_string().unwrap(), b.into_string().unwrap())
+        };
+        assert_eq!(s("a.b.txt", false), ("a.b".into(), ".txt".into()));
+        assert_eq!(s(".gitignore", false), (".gitignore".into(), String::new()));
+        assert_eq!(s("folder.v2", true), ("folder.v2".into(), String::new()));
+        assert_eq!(s("README", false), ("README".into(), String::new()));
+    }
+
+    #[test]
+    fn rate_and_time_left() {
+        let mut v = JobView {
+            id: 1,
+            kind: Kind::Copy,
+            sources: Vec::new(),
+            dest: PathBuf::new(),
+            phase: Phase::Copying,
+            paused: false,
+            files_total: 1,
+            files_done: 0,
+            bytes_total: 300,
+            bytes_done: 100,
+            verified: 0,
+            checking: false,
+            checked_bytes: 0,
+            current: None,
+            problems: Vec::new(),
+            problem_count: 0,
+            failed_sources: Vec::new(),
+            created: Vec::new(),
+            active: Duration::from_secs(1),
+        };
+        assert_eq!(v.rate(), Some(100.0));
+        assert_eq!(v.eta(), Some(Duration::from_secs(2)));
+        // Checking: reading back is half the work.
+        v.checking = true;
+        v.bytes_done = 300;
+        v.checked_bytes = 150;
+        assert_eq!(v.fraction(), 0.75);
+        v.active = Duration::from_millis(100);
+        assert_eq!(v.rate(), None);
+    }
+}

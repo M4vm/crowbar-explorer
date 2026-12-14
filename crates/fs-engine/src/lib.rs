@@ -19,7 +19,11 @@
 //! [`watch_folder`] reports when a folder changes, so a UI can re-list it.
 //!
 //! [`FileOps`] runs copy, move, delete (Recycle Bin or permanent), rename, new
-//! folder and open on its own thread, through the Windows shell.
+//! folder and open on its own thread, through the Windows shell; [`CopyQueue`]
+//! copies and moves with pause, resume and verify. [`locks`] finds the
+//! programs using a file. [`rename`] renames many items by rules (regular
+//! expressions, counters, case), with a preview. [`archive`] lists ZIP, 7z, RAR and
+//! TAR files as folders and extracts from them.
 
 use std::ffi::OsString;
 use std::io;
@@ -28,17 +32,23 @@ use std::time::SystemTime;
 
 pub use std::ops::ControlFlow;
 
+pub mod archive;
+mod disk;
 #[cfg(windows)]
 mod find_first;
+pub mod locks;
 #[cfg(windows)]
 mod ntquery;
 mod ops;
+mod queue;
+pub mod rename;
 mod stream;
 mod walk;
 mod watch;
 #[cfg(windows)]
 mod win;
 
+pub use disk::is_spinning_root;
 #[cfg(windows)]
 pub use find_first::FindFirstLister;
 #[cfg(windows)]
@@ -46,6 +56,9 @@ pub use ntquery::NtQueryLister;
 #[cfg(windows)]
 pub use ops::shell_path;
 pub use ops::{FileOps, Op, OpEvent, OpId, OpsOptions};
+pub use queue::{
+    CopyQueue, JobId, JobView, Kind as CopyKind, Phase as CopyPhase, Problem as CopyProblem,
+};
 pub use stream::{list_in_background, ListEvent, Listing};
 pub use walk::{folder_size, FolderSize};
 pub use watch::{watch_folder, WatchEvent, Watcher};

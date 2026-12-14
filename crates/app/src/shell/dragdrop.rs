@@ -119,6 +119,8 @@ pub fn drop_op(paths: &[PathBuf], dest: &Path, kind: Kind) -> Option<Op> {
 /// A folder row on screen, as the drop target sees it.
 #[derive(Debug, Clone)]
 pub struct ZoneRow {
+    /// The pane it is in.
+    pub pane: u64,
     pub flat: usize,
     /// Where it was drawn, in window points.
     pub rect: egui::Rect,
@@ -128,22 +130,28 @@ pub struct ZoneRow {
 /// What the drop target needs to know about the window, rewritten each frame.
 #[derive(Debug, Default)]
 pub struct Zone {
-    /// The open folder: where a drop not on a folder row goes.
+    /// The focused pane's folder: where a drop on no pane goes.
     pub folder: PathBuf,
     /// Physical pixels per egui point.
     pub scale: f32,
+    /// Each pane drawn last frame: its id, its area (window points) and its
+    /// folder, where a drop on it off the folder rows goes.
+    pub panes: Vec<(u64, egui::Rect, PathBuf)>,
     /// The folder rows drawn last frame.
     pub rows: Vec<ZoneRow>,
-    /// Set by the drop target: the folder row a drop would go into, to
-    /// highlight it. `None` when no drag is over one.
-    pub hover: Option<usize>,
+    /// Set by the drop target: the folder row a drop would go into (its
+    /// pane, and the row), to highlight it. `None` when no drag is over one.
+    pub hover: Option<(u64, usize)>,
 }
 
 impl Zone {
     /// Where a drop at `at` (window points) goes, and the folder row it is on.
-    pub fn target_at(&self, at: egui::Pos2) -> (PathBuf, Option<usize>) {
-        match self.rows.iter().find(|row| row.rect.contains(at)) {
-            Some(row) => (row.path.clone(), Some(row.flat)),
+    pub fn target_at(&self, at: egui::Pos2) -> (PathBuf, Option<(u64, usize)>) {
+        if let Some(row) = self.rows.iter().find(|row| row.rect.contains(at)) {
+            return (row.path.clone(), Some((row.pane, row.flat)));
+        }
+        match self.panes.iter().find(|(_, rect, _)| rect.contains(at)) {
+            Some((_, _, folder)) => (folder.clone(), None),
             None => (self.folder.clone(), None),
         }
     }
@@ -336,7 +344,9 @@ mod imp {
                 moving: allowed.0 & DROPEFFECT_MOVE.0 != 0,
             };
             // No folder (search results' background): nowhere to drop.
-            let into = Some(&dest).filter(|d| !d.as_os_str().is_empty());
+            // Nor into an archive: read-only here.
+            let into = Some(&dest)
+                .filter(|d| !d.as_os_str().is_empty() && !crowbar_fs_engine::archive::is_inside(d));
             let dropped = into.and(paths.first()).and_then(|first| {
                 let kind = choose(keys, allowed, same_volume(first, &dest))?;
                 let op = drop_op(&paths, &dest, kind)?;
@@ -686,7 +696,9 @@ mod tests {
         let zone = Zone {
             folder: PathBuf::from(r"C:\top"),
             scale: 1.0,
+            panes: Vec::new(),
             rows: vec![ZoneRow {
+                pane: 1,
                 flat: 7,
                 rect: egui::Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(500.0, 60.0)),
                 path: PathBuf::from(r"C:\top\sub"),
@@ -695,11 +707,44 @@ mod tests {
         };
         assert_eq!(
             zone.target_at(egui::pos2(10.0, 50.0)),
-            (PathBuf::from(r"C:\top\sub"), Some(7))
+            (PathBuf::from(r"C:\top\sub"), Some((1, 7)))
         );
         assert_eq!(
             zone.target_at(egui::pos2(10.0, 80.0)),
             (PathBuf::from(r"C:\top"), None)
+        );
+    }
+
+    #[test]
+    fn a_drop_on_a_pane_goes_into_its_folder() {
+        let left = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 600.0));
+        let right = egui::Rect::from_min_max(egui::pos2(400.0, 0.0), egui::pos2(800.0, 600.0));
+        let zone = Zone {
+            folder: PathBuf::from(r"C:\left"),
+            scale: 1.0,
+            panes: vec![
+                (1, left, PathBuf::from(r"C:\left")),
+                (2, right, PathBuf::from(r"D:\right")),
+            ],
+            rows: vec![ZoneRow {
+                pane: 2,
+                flat: 3,
+                rect: egui::Rect::from_min_max(egui::pos2(400.0, 40.0), egui::pos2(800.0, 60.0)),
+                path: PathBuf::from(r"D:\right\sub"),
+            }],
+            hover: None,
+        };
+        assert_eq!(
+            zone.target_at(egui::pos2(500.0, 50.0)),
+            (PathBuf::from(r"D:\right\sub"), Some((2, 3)))
+        );
+        assert_eq!(
+            zone.target_at(egui::pos2(500.0, 300.0)),
+            (PathBuf::from(r"D:\right"), None)
+        );
+        assert_eq!(
+            zone.target_at(egui::pos2(100.0, 300.0)),
+            (PathBuf::from(r"C:\left"), None)
         );
     }
 }

@@ -20,6 +20,12 @@
 //!                                               read from the disk, not the file cache (Windows)
 //!   crowbar-bench --thumbs-sources <folder>     time each thumbnail source (pictures, video,
 //!                                               shell) on the files in <folder> (Windows)
+//!   crowbar-bench --rename <folder> [--apply] [--runs N]  batch rename preview of every
+//!                                               item in <folder>; with --apply, renames them
+//!                                               all and back (use a fixture)
+//!   crowbar-bench --archive <file> [--runs N]   read an archive's index and list its top
+//!   crowbar-bench --archive <file> --extract <folder>   unpack it all into a new folder there
+//!   crowbar-bench --make-fixture-zip <file> <N> a ZIP of N small files in 100 folders
 //!   crowbar-bench --make-fixture <folder> <N>   create N empty files to test with
 //!   crowbar-bench --make-fixture-photos <folder> <N>  create N 12 MP test photos (Windows)
 //!
@@ -35,77 +41,140 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
+mod copy;
+#[cfg(windows)]
+mod fuzzy;
+#[cfg(windows)]
 mod thumbs;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let result =
-        match args.first().map(String::as_str) {
-            Some("--make-fixture") => make_fixture(&args[1..]),
-            Some("--make-fixture-photos") => make_photos(&args[1..]),
-            Some("--thumbs-sources") => match args.get(1) {
-                Some(folder) => thumbs_sources(Path::new(folder)),
-                None => Err(usage()),
-            },
-            Some("--thumbs-cold") => match args.get(1) {
-                Some(folder) => {
-                    parse_runs(&args[2..], 3).and_then(|runs| thumbs_cold(Path::new(folder), runs))
-                }
-                None => Err(usage()),
-            },
-            Some("--thumbs") => match args.get(1) {
-                Some(folder) => {
-                    parse_runs(&args[2..], 3).and_then(|runs| thumbs(Path::new(folder), runs))
-                }
-                None => Err(usage()),
-            },
-            Some("--walk") => match args.get(1) {
-                Some(folder) => {
-                    parse_runs(&args[2..], 3).and_then(|runs| walk(Path::new(folder), runs))
-                }
-                None => Err(usage()),
-            },
-            Some("--index") => match args.get(1).filter(|a| !a.starts_with("--")) {
-                Some(drive) => parse_runs(&args[2..], 3)
-                    .and_then(|runs| index(std::slice::from_ref(drive), runs)),
-                None => parse_runs(&args[1..], 3)
-                    .and_then(|runs| index(&crowbar_index::fixed_ntfs_volumes(), runs)),
-            },
-            Some("--sizes") => match args.get(1).filter(|a| !a.starts_with("--")) {
-                Some(drive) => parse_runs(&args[2..], 3)
-                    .and_then(|runs| sizes(std::slice::from_ref(drive), runs)),
-                None => parse_runs(&args[1..], 3)
-                    .and_then(|runs| sizes(&crowbar_index::fixed_ntfs_volumes(), runs)),
-            },
-            Some("--journal") => match args.get(1) {
-                Some(folder) => {
-                    parse_runs(&args[2..], 21).and_then(|runs| journal(Path::new(folder), runs))
-                }
-                None => Err(usage()),
-            },
-            Some("--save") => match args.get(1) {
-                Some(folder) => {
-                    parse_runs(&args[2..], 3).and_then(|runs| save_load(Path::new(folder), runs))
-                }
-                None => Err(usage()),
-            },
-            Some("--search") => match args.get(1) {
-                Some(folder) => {
-                    parse_runs(&args[2..], 5).and_then(|runs| search(Path::new(folder), runs))
-                }
-                None => Err(usage()),
-            },
-            Some("--watch") => match args.get(1) {
-                Some(folder) => {
-                    parse_runs(&args[2..], 21).and_then(|runs| watch(Path::new(folder), runs))
-                }
-                None => Err(usage()),
-            },
-            Some(folder) if !folder.starts_with("--") => {
-                parse_runs(&args[1..], 5).and_then(|runs| run(Path::new(folder), runs))
+    let result = match args.first().map(String::as_str) {
+        Some("--make-fixture") => make_fixture(&args[1..]),
+        Some("--make-fixture-photos") => make_photos(&args[1..]),
+        Some("--thumbs-sources") => match args.get(1) {
+            Some(folder) => thumbs_sources(Path::new(folder)),
+            None => Err(usage()),
+        },
+        Some("--thumbs-cold") => match args.get(1) {
+            Some(folder) => {
+                parse_runs(&args[2..], 3).and_then(|runs| thumbs_cold(Path::new(folder), runs))
             }
+            None => Err(usage()),
+        },
+        Some("--thumbs") => match args.get(1) {
+            Some(folder) => {
+                parse_runs(&args[2..], 3).and_then(|runs| thumbs(Path::new(folder), runs))
+            }
+            None => Err(usage()),
+        },
+        Some("--walk") => match args.get(1) {
+            Some(folder) => {
+                parse_runs(&args[2..], 3).and_then(|runs| walk(Path::new(folder), runs))
+            }
+            None => Err(usage()),
+        },
+        Some("--index") => match args.get(1).filter(|a| !a.starts_with("--")) {
+            Some(drive) => {
+                parse_runs(&args[2..], 3).and_then(|runs| index(std::slice::from_ref(drive), runs))
+            }
+            None => parse_runs(&args[1..], 3)
+                .and_then(|runs| index(&crowbar_index::fixed_ntfs_volumes(), runs)),
+        },
+        Some("--sizes") => match args.get(1).filter(|a| !a.starts_with("--")) {
+            Some(drive) => {
+                parse_runs(&args[2..], 3).and_then(|runs| sizes(std::slice::from_ref(drive), runs))
+            }
+            None => parse_runs(&args[1..], 3)
+                .and_then(|runs| sizes(&crowbar_index::fixed_ntfs_volumes(), runs)),
+        },
+        Some("--journal") => match args.get(1) {
+            Some(folder) => {
+                parse_runs(&args[2..], 21).and_then(|runs| journal(Path::new(folder), runs))
+            }
+            None => Err(usage()),
+        },
+        Some("--save") => match args.get(1) {
+            Some(folder) => {
+                parse_runs(&args[2..], 3).and_then(|runs| save_load(Path::new(folder), runs))
+            }
+            None => Err(usage()),
+        },
+        Some("--search") => match args.get(1) {
+            Some(folder) => {
+                parse_runs(&args[2..], 5).and_then(|runs| search(Path::new(folder), runs))
+            }
+            None => Err(usage()),
+        },
+        Some("--locks") => {
+            let paths: Vec<PathBuf> = args[1..]
+                .iter()
+                .take_while(|a| !a.starts_with("--"))
+                .map(PathBuf::from)
+                .collect();
+            let rest = &args[1 + paths.len()..];
+            if paths.is_empty() {
+                Err(usage())
+            } else {
+                parse_runs(rest, 5).and_then(|runs| locks(&paths, runs))
+            }
+        }
+        Some("--archive") => match args.get(1) {
+            Some(file) => match (args.get(2).map(String::as_str), args.get(3)) {
+                (Some("--extract"), Some(dest)) => extract(Path::new(file), Path::new(dest)),
+                _ => parse_runs(&args[2..], 5).and_then(|runs| archive(Path::new(file), runs)),
+            },
+            None => Err(usage()),
+        },
+        Some("--make-fixture-zip") => match (args.get(1), args.get(2).and_then(|n| n.parse().ok()))
+        {
+            (Some(file), Some(n)) => make_zip(Path::new(file), n),
             _ => Err(usage()),
-        };
+        },
+        Some("--rename") => match args.get(1) {
+            Some(folder) => {
+                let apply = args.get(2).is_some_and(|a| a == "--apply");
+                let rest = &args[if apply { 3 } else { 2 }..];
+                parse_runs(rest, 5).and_then(|runs| rename(Path::new(folder), apply, runs))
+            }
+            None => Err(usage()),
+        },
+        #[cfg(windows)]
+        Some("--copy") => {
+            let paths: Vec<&String> = args[1..]
+                .iter()
+                .take_while(|a| !a.starts_with("--"))
+                .collect();
+            let rest = &args[1 + paths.len()..];
+            match paths.as_slice() {
+                [work] => parse_runs(rest, 3)
+                    .and_then(|runs| copy::run(Path::new(work.as_str()), None, runs)),
+                [work, dest] => parse_runs(rest, 3).and_then(|runs| {
+                    copy::run(
+                        Path::new(work.as_str()),
+                        Some(Path::new(dest.as_str())),
+                        runs,
+                    )
+                }),
+                _ => Err(usage()),
+            }
+        }
+        #[cfg(windows)]
+        Some("--fuzzy") => match args.get(1).filter(|a| !a.starts_with("--")) {
+            Some(drive) => parse_runs(&args[2..], 5).and_then(|runs| fuzzy::run(drive, runs)),
+            None => parse_runs(&args[1..], 5).and_then(|runs| fuzzy::run("C:\\", runs)),
+        },
+        Some("--watch") => match args.get(1) {
+            Some(folder) => {
+                parse_runs(&args[2..], 21).and_then(|runs| watch(Path::new(folder), runs))
+            }
+            None => Err(usage()),
+        },
+        Some(folder) if !folder.starts_with("--") => {
+            parse_runs(&args[1..], 5).and_then(|runs| run(Path::new(folder), runs))
+        }
+        _ => Err(usage()),
+    };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
@@ -122,6 +191,13 @@ fn usage() -> String {
      crowbar-bench --journal <folder> [--runs N]\n  \
      crowbar-bench --save <folder> [--runs N]\n  \
      crowbar-bench --search <folder> [--runs N]\n  \
+     crowbar-bench --fuzzy [drive] [--runs N]\n  \
+     crowbar-bench --copy <work folder> [dest folder] [--runs N]\n  \
+     crowbar-bench --locks <file or folder>... [--runs N]\n  \
+     crowbar-bench --rename <folder> [--apply] [--runs N]\n  \
+     crowbar-bench --archive <file> [--runs N]\n  \
+     crowbar-bench --archive <file> --extract <folder>\n  \
+     crowbar-bench --make-fixture-zip <file> <count>\n  \
      crowbar-bench --thumbs <folder> [--runs N]\n  \
      crowbar-bench --thumbs-cold <folder> [--runs N]\n  \
      crowbar-bench --thumbs-sources <folder>\n  \
@@ -132,6 +208,227 @@ fn usage() -> String {
 
 /// `--runs N` from the arguments after the folder, or `default` without it.
 /// Anything else there is an error, not silently ignored.
+/// "Who's using it?": time to find the programs holding each path (a
+/// folder with what is inside it), median of `runs`.
+fn locks(paths: &[PathBuf], runs: usize) -> Result<(), String> {
+    println!(
+        "{:<44} {:>9} {:>8} {:>8} {:>9}",
+        "path", "checked", "skipped", "found", "median"
+    );
+    for path in paths {
+        let mut times = Vec::new();
+        let mut last = None;
+        for _ in 0..runs {
+            let t = Instant::now();
+            let found = crowbar_fs_engine::locks::who_uses(std::slice::from_ref(path))
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            times.push(t.elapsed());
+            last = Some(found);
+        }
+        times.sort();
+        let found = last.unwrap_or_default();
+        println!(
+            "{:<44} {:>8}{} {:>8} {:>8} {:>6.1} ms",
+            path.display().to_string(),
+            found.checked,
+            if found.capped { "+" } else { " " },
+            found.skipped,
+            found.lockers.len(),
+            times[times.len() / 2].as_secs_f64() * 1e3
+        );
+        for l in &found.lockers {
+            println!("    {} (PID {}, {:?})", l.name, l.pid, l.kind);
+        }
+    }
+    Ok(())
+}
+
+/// Batch rename: the preview of every item in `folder` under three rules
+/// (listing the folder once, then as each keystroke costs), and with
+/// `apply`, renaming them all and back. Medians of `runs`.
+#[allow(clippy::disallowed_methods)] // A benchmark: it lists the folder itself.
+fn rename(folder: &Path, apply: bool, runs: usize) -> Result<(), String> {
+    use crowbar_fs_engine::rename::{self, Item, Rules, Taken};
+    let mut items: Vec<Item> = std::fs::read_dir(folder)
+        .map_err(|e| format!("{}: {e}", folder.display()))?
+        .filter_map(Result::ok)
+        .map(|e| Item {
+            path: e.path(),
+            is_dir: e.file_type().is_ok_and(|t| t.is_dir()),
+        })
+        .collect();
+    items.sort_by(|a, b| a.path.cmp(&b.path));
+    println!("{} items in {}", items.len(), folder.display());
+    let plain = Rules {
+        find: "file".into(),
+        replace: "doc".into(),
+        ..Rules::default()
+    };
+    let counter = Rules {
+        replace: "Trip {n:7}".into(),
+        ..Rules::default()
+    };
+    let regex = Rules {
+        find: r"_(\d+)$".into(),
+        replace: " ($1)".into(),
+        regex: true,
+        ..Rules::default()
+    };
+    let taken = Taken::default();
+    let t = Instant::now();
+    rename::preview(&items, &plain.compile()?, &|d, n| taken.has(d, n));
+    println!(
+        "{:<34} {:>8.1} ms",
+        "first preview (lists the folder)",
+        ms(t.elapsed())
+    );
+    for (what, rules) in [
+        ("plain text", &plain),
+        ("counter", &counter),
+        ("regex", &regex),
+    ] {
+        let compiled = rules.compile()?;
+        let mut times = Vec::new();
+        let mut ok = 0;
+        for _ in 0..runs {
+            let t = Instant::now();
+            let p = rename::preview(&items, &compiled, &|d, n| taken.has(d, n));
+            times.push(t.elapsed());
+            ok = p.iter().filter(|p| p.ok()).count();
+        }
+        println!(
+            "{:<34} {:>8.1} ms  ({ok} would change)",
+            format!("preview, {what}"),
+            ms(median(times))
+        );
+    }
+    if !apply {
+        return Ok(());
+    }
+    let compiled = counter.compile()?;
+    let preview = rename::preview(&items, &compiled, &|d, n| taken.has(d, n));
+    let renames: Vec<_> = items
+        .iter()
+        .zip(&preview)
+        .filter_map(|(item, p)| {
+            let new = p.new.as_deref().filter(|_| p.ok())?;
+            Some((item.path.clone(), item.path.with_file_name(new)))
+        })
+        .collect();
+    let (mut there, mut back) = (Vec::new(), Vec::new());
+    for _ in 0..runs {
+        let t = Instant::now();
+        let done: Vec<_> = rename::apply(&renames)
+            .into_iter()
+            .collect::<std::io::Result<_>>()
+            .map_err(|e| format!("rename: {e}"))?;
+        there.push(t.elapsed());
+        let t = Instant::now();
+        for r in rename::undo(&done) {
+            r.map_err(|e| format!("undo: {e}"))?;
+        }
+        back.push(t.elapsed());
+    }
+    let n = renames.len().max(1) as f64;
+    for (what, times) in [("rename", there), ("undo", back)] {
+        let m = median(times);
+        println!(
+            "{:<34} {:>8.1} ms  ({:.0} items/s)",
+            format!("{what} {} items", renames.len()),
+            ms(m),
+            n / m.as_secs_f64()
+        );
+    }
+    Ok(())
+}
+
+/// An archive's index read from nothing (first open) and its top listed,
+/// then listed again from the kept index (each later folder). Medians.
+fn archive(file: &Path, runs: usize) -> Result<(), String> {
+    use crowbar_fs_engine::archive;
+    let (mut first, mut again) = (Vec::new(), Vec::new());
+    let mut items = 0;
+    let mut totals = (0, 0);
+    for _ in 0..runs {
+        archive::forget_all();
+        let t = Instant::now();
+        let index = archive::index(file)
+            .map_err(|e| format!("{}: {e}", file.display()))?
+            .ok_or("not an archive file")?;
+        totals = index.totals();
+        let top = archive::list(file)
+            .ok_or("not an archive")?
+            .map_err(|e| e.to_string())?;
+        first.push(t.elapsed());
+        items = top.len();
+        let t = Instant::now();
+        let _ = archive::list(file);
+        again.push(t.elapsed());
+    }
+    println!(
+        "{}: {} files, {:.1} MB unpacked; {items} items at the top",
+        file.display(),
+        totals.0,
+        totals.1 as f64 / 1e6
+    );
+    println!(
+        "{:<30} {:>8.1} ms",
+        "index read + top listed",
+        ms(median(first))
+    );
+    println!(
+        "{:<30} {:>8.3} ms",
+        "listed again (kept index)",
+        ms(median(again))
+    );
+    Ok(())
+}
+
+/// Everything in `file` unpacked into a new folder in `dest`, timed once
+/// (the disk cache makes a second run a different measurement).
+fn extract(file: &Path, dest: &Path) -> Result<(), String> {
+    use crowbar_fs_engine::archive;
+    let t = Instant::now();
+    let mut bytes = 0;
+    let folder = archive::extract_all(file, dest, &mut |done, _| {
+        bytes = done;
+        std::ops::ControlFlow::Continue(())
+    })
+    .map_err(|e| format!("{}: {e}", file.display()))?;
+    let took = t.elapsed();
+    println!(
+        "{} -> {}: {:.1} MB in {:.0} ms ({:.0} MB/s)",
+        file.display(),
+        folder.display(),
+        bytes as f64 / 1e6,
+        ms(took),
+        bytes as f64 / 1e6 / took.as_secs_f64().max(1e-9)
+    );
+    Ok(())
+}
+
+/// A ZIP of `n` small files spread over 100 folders, deflated.
+#[allow(clippy::disallowed_methods)] // Creates the fixture.
+fn make_zip(file: &Path, n: usize) -> Result<(), String> {
+    use std::io::Write;
+    let out = std::fs::File::create(file).map_err(|e| e.to_string())?;
+    let mut zip = zip::ZipWriter::new(std::io::BufWriter::new(out));
+    let opts = zip::write::SimpleFileOptions::default();
+    for i in 0..n {
+        zip.start_file(format!("folder_{:03}/file_{i:07}.txt", i % 100), opts)
+            .map_err(|e| e.to_string())?;
+        zip.write_all(format!("file {i}\n").as_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+    zip.finish().map_err(|e| e.to_string())?;
+    println!("wrote {n} files into {}", file.display());
+    Ok(())
+}
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1e3
+}
+
 fn parse_runs(rest: &[String], default: usize) -> Result<usize, String> {
     match rest {
         [] => Ok(default),

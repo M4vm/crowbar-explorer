@@ -23,6 +23,7 @@ use std::path::Path;
 
 mod badge;
 mod engine;
+pub mod fuzzy;
 mod journal;
 mod mft;
 mod persist;

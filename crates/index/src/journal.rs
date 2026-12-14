@@ -162,7 +162,8 @@ pub(crate) fn write(index: &Shared) -> RwLockWriteGuard<'_, VolumeIndex> {
 #[cfg(windows)]
 mod imp {
     use super::{apply_journal_buffer, read, write, FollowEvent, Shared};
-    use crate::mft::{read_volume, DEFAULT_BUFFER};
+    use crate::mft::read_volume_sized;
+    use crate::sizes::imp::size_by_id;
     use crate::win::{as_bytes, open_volume, query_journal, win_err, Event, Owned};
     use std::ffi::c_void;
     use std::io;
@@ -197,7 +198,7 @@ mod imp {
                         return Ok(());
                     }
                     let start = Instant::now();
-                    let fresh = read_volume(&root, DEFAULT_BUFFER)?;
+                    let fresh = read_volume_sized(&root)?;
                     *write(index) = fresh;
                     if !send(FollowEvent::Rebuilt {
                         took: start.elapsed(),
@@ -270,7 +271,20 @@ mod imp {
                 Err(e) => return Err(e),
             };
             let bytes = &as_bytes(&buf)[..n.min(BUFFER)];
-            let changes = apply_journal_buffer(&mut write(index), bytes)?;
+            let (mut changes, resized) = {
+                let mut ix = write(index);
+                let changes = apply_journal_buffer(&mut ix, bytes)?;
+                (changes, ix.take_resized())
+            };
+            if !resized.is_empty() {
+                // Asked of the file system outside the lock: searches go on.
+                let sizes: Vec<(u64, u64)> = resized
+                    .into_iter()
+                    .filter_map(|frn| Some((frn, size_by_id(&volume, frn)?)))
+                    .collect();
+                let mut ix = write(index);
+                changes += sizes.iter().filter(|&&(f, s)| ix.set_size(f, s)).count();
+            }
             if changes > 0 && !send(FollowEvent::Applied { changes }) {
                 return Ok(Outcome::Stopped);
             }

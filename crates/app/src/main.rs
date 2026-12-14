@@ -1,6 +1,6 @@
 //! Crowbar Explorer: a GPU-rendered file explorer.
 //!
-//! Usage: `crowbar [folder] [--no-vsync] [--scroll-bench] [--grid]`
+//! Usage: `crowbar [folder] [--no-vsync] [--scroll-bench] [--grid] [--wait-sizes]`
 //!
 //! `--scroll-bench` lists and sorts the folder, scrolls it from top to bottom
 //! one page per frame in a fixed-size window, prints frame-time percentiles and
@@ -20,6 +20,7 @@ mod refresh;
 mod search;
 mod selection;
 mod shell;
+mod sizes;
 mod sort;
 mod thumbs;
 mod ui;
@@ -40,19 +41,22 @@ struct Args {
     scroll_bench: bool,
     /// Start in the thumbnail grid (`--grid`).
     grid: bool,
+    /// The scroll benchmark starts once folder sizes are shown (`--wait-sizes`).
+    wait_sizes: bool,
 }
 
 fn main() -> anyhow::Result<()> {
     let args = parse_args(std::env::args_os().skip(1))?;
     let ui_font = load_ui_font();
     let options = native_options(&args);
-    let (start, bench, grid) = (args.start, args.scroll_bench, args.grid);
+    let (start, bench, grid, wait_sizes) =
+        (args.start, args.scroll_bench, args.grid, args.wait_sizes);
     eframe::run_native(
         "Crowbar Explorer",
         options,
         Box::new(move |cc| {
             Ok(Box::new(app::CrowbarApp::new(
-                cc, start, ui_font, bench, grid,
+                cc, start, ui_font, bench, grid, wait_sizes,
             )?))
         }),
     )
@@ -64,13 +68,17 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
     let mut no_vsync = false;
     let mut scroll_bench = false;
     let mut grid = false;
+    let mut wait_sizes = false;
     for arg in args {
         match arg.to_str() {
             Some("--no-vsync") => no_vsync = true,
             Some("--scroll-bench") => scroll_bench = true,
             Some("--grid") => grid = true,
+            Some("--wait-sizes") => wait_sizes = true,
             Some("--help" | "-h") => {
-                bail!("usage: crowbar [folder] [--no-vsync] [--scroll-bench] [--grid]")
+                bail!(
+                    "usage: crowbar [folder] [--no-vsync] [--scroll-bench] [--grid] [--wait-sizes]"
+                )
             }
             Some(flag) if flag.starts_with("--") => bail!("unknown option {flag}"),
             _ if start.is_none() => start = Some(PathBuf::from(arg)),
@@ -92,6 +100,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
         no_vsync,
         scroll_bench,
         grid,
+        wait_sizes,
     })
 }
 
@@ -179,6 +188,8 @@ mod tests {
         assert!(a.no_vsync);
         assert!(!a.scroll_bench);
         assert!(parse(&["--scroll-bench", "x"]).unwrap().scroll_bench);
+        assert!(parse(&["--wait-sizes"]).unwrap().wait_sizes);
+        assert!(!a.wait_sizes);
         assert!(a.start.is_absolute());
         assert!(a.start.ends_with("some/dir") || a.start.ends_with(r"some\dir"));
         assert!(parse(&["--bogus"]).is_err());

@@ -29,6 +29,14 @@ pub fn read_volume(root: &str, buffer: usize) -> io::Result<VolumeIndex> {
     }
 }
 
+/// [`read_volume`] with every file's size filled in (see [`crate::sizes`]).
+/// If sizes cannot be read the index is still returned, without them.
+pub fn read_volume_sized(root: &str) -> io::Result<VolumeIndex> {
+    let mut ix = read_volume(root, DEFAULT_BUFFER)?;
+    let _ = crate::sizes::fill(&mut ix);
+    Ok(ix)
+}
+
 #[cfg(windows)]
 mod imp {
     use crate::record::enum_buffer;

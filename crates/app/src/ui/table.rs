@@ -128,6 +128,8 @@ pub fn show(
     let icon_pt = ui.text_style_height(&egui::TextStyle::Body);
     let icon_px = icon_pt * ui.ctx().pixels_per_point();
     let thumb_size = grid::thumb_edge(icon_px);
+    // Folder sizes from the index: totals and bars instead of nothing.
+    let totals = folder.totals();
     let icon_size = crate::icons::Size::for_px(icon_px);
     let visuals = ui.visuals().clone();
     let mut first_drawn = usize::MAX;
@@ -267,9 +269,19 @@ pub fn show(
                 row.col(|ui| {
                     body_clip = ui.clip_rect();
                     edges(ui, false, true);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(format::size(entry));
-                    });
+                    match totals.filter(|_| entry.is_dir && !entry.link) {
+                        Some(t) => {
+                            size_bar(ui, entry.size, t.largest);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(format::total(entry.size));
+                            });
+                        }
+                        None => {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(format::size(entry));
+                            });
+                        }
+                    }
                 });
                 let response = row.response();
                 // The first row actually laid out tells where the body is.
@@ -336,6 +348,27 @@ pub(crate) fn click_mods(ui: &Ui) -> Mods {
 
 /// The focused row's outline, drawn one cell at a time so each piece is
 /// clipped like its cell: top and bottom everywhere, left and right at the ends.
+/// A bar across the cell, as long against the cell as `size` is against
+/// `largest`, behind the size text: the folders' sizes at a glance.
+fn size_bar(ui: &Ui, size: u64, largest: u64) {
+    if size == 0 || largest == 0 {
+        return;
+    }
+    let cell = ui.max_rect();
+    let share = (size as f64 / largest as f64).clamp(0.0, 1.0) as f32;
+    let width = cell.width() * share;
+    if width < 1.0 {
+        return; // A sliver says nothing next to the large ones.
+    }
+    let height = (cell.height() * 0.5).round();
+    let bar = Rect::from_min_size(
+        Pos2::new(cell.left(), cell.center().y - height / 2.0),
+        Vec2::new(width, height),
+    );
+    let color = ui.visuals().selection.bg_fill.gamma_multiply(0.45);
+    ui.painter().rect_filled(bar, 2.0, color);
+}
+
 fn paint_focus_edges(ui: &Ui, stroke: Stroke, first: bool, last: bool) {
     let rect = ui
         .max_rect()

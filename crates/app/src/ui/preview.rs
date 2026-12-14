@@ -105,6 +105,16 @@ fn one(ui: &mut Ui, folder: &FolderModel, entry: &Entry, art: Art<'_>) -> Option
                         format::thousands(entry.size)
                     ),
                 );
+            } else if folder.totals().is_some() && !entry.link {
+                // The folder's total, from the index.
+                row(
+                    "Size",
+                    format!(
+                        "{} ({} bytes)",
+                        format::total(entry.size),
+                        format::thousands(entry.size)
+                    ),
+                );
             }
             row("Date modified", format::modified(entry));
             if folder.is_results() {

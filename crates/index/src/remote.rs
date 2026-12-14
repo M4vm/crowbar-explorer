@@ -140,6 +140,16 @@ fn session(engine: &Engine, pipe: &Pipe, allowed: &str) -> io::Result<()> {
                         current.1.store(true, Ordering::Relaxed);
                     }
                 }
+                // Answered here: one pass over the folder's volume, a few ms.
+                Request::Sizes { id, folder } => {
+                    let response = match engine.folder_sizes(folder) {
+                        Ok((total, folders)) => Response::Sizes { id, total, folders },
+                        Err(message) => Response::Error { id, message },
+                    };
+                    if let Err(e) = send(pipe, &out, &response) {
+                        break Err(e);
+                    }
+                }
             }
         };
         lock().1.store(true, Ordering::Relaxed);
@@ -313,6 +323,22 @@ mod tests {
         Arc::new(Engine::with_indexes(vec![b.finish(JournalPos::default())]))
     }
 
+    /// [`engine`] with sizes: `notes.txt` 300 bytes, `note` 5.
+    fn sized_engine() -> Arc<Engine> {
+        let mut b = Builder::new(r"C:\");
+        b.add(frn(20), ROOT, 0x10, "Docs".encode_utf16()).unwrap();
+        b.add(frn(21), frn(20), 0x20, "notes.txt".encode_utf16())
+            .unwrap();
+        b.add(frn(22), ROOT, 0, "note".encode_utf16()).unwrap();
+        let mut ix = b.finish(JournalPos::default());
+        ix.set_file_sizes(|f| match f {
+            f if f == frn(21) => Some(300),
+            f if f == frn(22) => Some(5),
+            _ => None,
+        });
+        Arc::new(Engine::with_indexes(vec![ix]))
+    }
+
     /// A helper serving `engine` on a fresh pipe, stopped on drop.
     struct Helper {
         name: String,
@@ -424,6 +450,60 @@ mod tests {
             frn: frn(99),
         };
         assert!(search(&c, 3, "note", Some(gone), 10).is_err());
+    }
+
+    /// Asks for `folder`'s sizes: (total, [(name, size)]) or the error.
+    fn sizes(c: &Client, id: u32, folder: Scope) -> Result<(u64, Vec<(String, u64)>), String> {
+        c.send(&Request::Sizes { id, folder }).unwrap();
+        loop {
+            match c.recv().unwrap() {
+                Response::Sizes {
+                    id: got,
+                    total,
+                    folders,
+                } if got == id => {
+                    let folders = folders
+                        .into_iter()
+                        .map(|f| (String::from_utf8(f.name).unwrap(), f.size))
+                        .collect();
+                    return Ok((total, folders));
+                }
+                Response::Error { id: got, message } if got == id => return Err(message),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn folder_sizes_over_the_pipe() {
+        let helper = Helper::start(sized_engine());
+        let c = helper.client();
+        let root = Scope {
+            drive: b'c',
+            frn: ROOT,
+        };
+        assert_eq!(sizes(&c, 1, root), Ok((305, vec![("Docs".into(), 300)])));
+        let docs = Scope {
+            drive: b'C',
+            frn: frn(20),
+        };
+        assert_eq!(sizes(&c, 2, docs), Ok((300, Vec::new())));
+        let gone = Scope {
+            drive: b'C',
+            frn: frn(99),
+        };
+        assert!(sizes(&c, 3, gone).is_err());
+        let other = Scope {
+            drive: b'D',
+            frn: ROOT,
+        };
+        assert_eq!(sizes(&c, 4, other), Err("Drive D: is not indexed.".into()));
+        // The connection goes on after errors.
+        assert!(search(&c, 5, "note", None, 10).is_ok());
+        // An index without sizes says so.
+        let unsized_helper = Helper::start(engine(0));
+        let c = unsized_helper.client();
+        assert_eq!(sizes(&c, 1, root), Err("Drive C: has no sizes yet.".into()));
     }
 
     #[test]

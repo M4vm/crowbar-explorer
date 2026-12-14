@@ -63,8 +63,9 @@ v1 (phases 1–5) is done: docs/BENCHMARKS.md has the numbers for each phase.
 After v1, in order:
 
 - **v1.1 search wins + the mockup's look**, in this order:
-  1. Instant folder sizes, with size bars in the details view (2–3 days; changes the
-     helper and pipe protocol, so the service is reinstalled)
+  1. Instant folder sizes, with size bars in the details view: **done** (sizes from
+     each file's MFT record, 1.5 s for C:; numbers in BENCHMARKS, "Folder sizes from
+     the index"). Pipe protocol 2: the service is reinstalled
   2. Look (3–4 days): nav pane (Quick access, drives with usage bars, Recent changes),
      slim Home/Share/View command bar, follows Windows light/dark mode and accent colour
   3. Command palette, Ctrl+P (1 day)

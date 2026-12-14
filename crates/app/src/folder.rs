@@ -12,9 +12,14 @@
 //! their full path, streamed from a [`SearchRun`], shown in rank order until a
 //! column is clicked. Their `path()` is empty, so `path().join(name)` is still
 //! each item's full path, and the shell treats the empty path as the desktop.
+//!
+//! Folder sizes come from the index ([`FolderModel::set_folder_sizes`]): each
+//! folder entry's `size` becomes its total, so sorting by Size needs nothing
+//! new. Until then (and without an index) folders have no size.
 
 use crate::search::{leaf, SearchEvent, SearchRun};
 use crate::selection::Rows;
+use crate::sizes::FolderSizes;
 use crate::sort::{Column, SortKey, SortRequest, SortResult};
 use crowbar_fs_engine::{list_in_background, Entry, ListEvent, Lister, Listing};
 use std::ffi::OsStr;
@@ -63,6 +68,16 @@ pub struct FolderModel {
     alive: Arc<()>,
     /// Set for search results.
     search: Option<Search>,
+    /// The folder sizes applied: the folder's own total and its largest
+    /// folder's (what the size bars are measured against).
+    sizes: Option<Totals>,
+}
+
+/// What the folder sizes add up to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Totals {
+    pub total: u64,
+    pub largest: u64,
 }
 
 /// What a results model knows beyond its entries.
@@ -131,6 +146,7 @@ impl FolderModel {
             },
             alive: Arc::new(()),
             search: None,
+            sizes: None,
         }
     }
 
@@ -379,6 +395,48 @@ impl FolderModel {
         self.done_after
     }
 
+    /// The folder sizes applied, if any.
+    pub fn totals(&self) -> Option<Totals> {
+        self.sizes
+    }
+
+    /// Gives every folder entry its total from `sizes` (0 for a folder the
+    /// index does not know yet). Returns whether anything changed; a list
+    /// sorted by size is sorted again.
+    pub fn set_folder_sizes(&mut self, sizes: &FolderSizes) -> bool {
+        let mut changed = self.sizes.is_none();
+        let mut largest = 0;
+        for chunk in &mut self.chunks {
+            let differs = chunk
+                .iter()
+                .any(|e| e.is_dir && sizes.of(&e.name) != e.size);
+            if differs {
+                let mut entries = chunk.to_vec();
+                for e in entries.iter_mut().filter(|e| e.is_dir) {
+                    e.size = sizes.of(&e.name);
+                }
+                *chunk = entries.into();
+                changed = true;
+            }
+            largest = chunk
+                .iter()
+                .filter(|e| e.is_dir)
+                .map(|e| e.size)
+                .fold(largest, u64::max);
+        }
+        let totals = Totals {
+            total: sizes.total,
+            largest,
+        };
+        changed |= self.sizes != Some(totals);
+        self.sizes = Some(totals);
+        if changed && self.sort.key.column == Column::Size {
+            self.sort.dirty = true;
+            self.sort.last_request = None;
+        }
+        changed
+    }
+
     /// The entry at flat index `i` (arrival order), if it has arrived.
     pub fn get(&self, i: usize) -> Option<&Entry> {
         let chunk = self
@@ -448,6 +506,80 @@ mod tests {
         (0..m.len())
             .map(|r| m.row(r).unwrap().1.name.to_string_lossy().into_owned())
             .collect()
+    }
+
+    fn folder(name: &str) -> Entry {
+        Entry {
+            is_dir: true,
+            ..entry(name)
+        }
+    }
+
+    #[test]
+    fn folder_sizes_go_into_folder_entries() {
+        let mut m = model();
+        m.apply(ListEvent::Batch(vec![folder("Docs"), entry("a.txt")]));
+        m.apply(ListEvent::Batch(vec![folder("Music"), folder("New")]));
+        assert_eq!(m.totals(), None);
+        let sizes = FolderSizes {
+            total: 1_000,
+            folders: [("Docs".into(), 300), ("Music".into(), 600)].into(),
+        };
+        assert!(m.set_folder_sizes(&sizes));
+        let size = |m: &FolderModel, i| m.get(i).unwrap().size;
+        // A folder the index does not know yet counts as 0; files keep theirs.
+        assert_eq!(
+            [size(&m, 0), size(&m, 1), size(&m, 2), size(&m, 3)],
+            [300, 0, 600, 0]
+        );
+        assert_eq!(
+            m.totals(),
+            Some(Totals {
+                total: 1_000,
+                largest: 600
+            })
+        );
+        // The same answer again changes nothing.
+        assert!(!m.set_folder_sizes(&sizes));
+        // A new total for one folder does.
+        let mut grown = sizes.clone();
+        grown.folders.insert("Docs".into(), 900);
+        assert!(m.set_folder_sizes(&grown));
+        assert_eq!(size(&m, 0), 900);
+        assert_eq!(m.totals().map(|t| t.largest), Some(900));
+    }
+
+    #[test]
+    fn new_folder_sizes_sort_again_by_size_only() {
+        let mut m = model();
+        m.apply(ListEvent::Batch(vec![folder("a"), folder("b")]));
+        let t0 = Instant::now();
+        let req = m.take_sort_request(t0).unwrap();
+        m.apply_sort(result(&m, req.generation, &[0, 1]));
+        assert!(m.fully_sorted());
+        let sizes = FolderSizes {
+            total: 5,
+            folders: [("b".into(), 5)].into(),
+        };
+        m.set_folder_sizes(&sizes);
+        assert!(
+            m.take_sort_request(t0).is_none(),
+            "sorted by name: no new sort"
+        );
+        m.set_sort_key(SortKey {
+            column: Column::Size,
+            ascending: false,
+        });
+        let req = m.take_sort_request(t0).unwrap();
+        m.apply_sort(result(&m, req.generation, &[1, 0]));
+        assert!(m.fully_sorted());
+        let mut grown = sizes.clone();
+        grown.folders.insert("a".into(), 50);
+        m.set_folder_sizes(&grown);
+        assert!(
+            m.take_sort_request(t0).is_some(),
+            "sorted by size: sorted again"
+        );
     }
 
     #[test]

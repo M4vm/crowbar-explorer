@@ -4,6 +4,11 @@
 //! bytes stay in the buffers until the index is compacted (when it is saved).
 //! So a child whose parent was deleted without its own delete record (a missed
 //! change) points at a dead node and has no path, rather than a wrong one.
+//!
+//! Once sizes are filled in ([`VolumeIndex::set_file_sizes`]), every file
+//! holds its size and every folder the total of everything below it. Deletes,
+//! moves and new sizes ([`VolumeIndex::set_size`]) carry the difference up to
+//! the root, so a folder's total is always one lookup away.
 
 use crate::persist::{corrupt, Saved, SavedNode};
 use crate::record::UsnRecord;
@@ -22,6 +27,8 @@ const FIRST_USER_RECORD: u64 = 16;
 /// (it would take 4 bytes per possible record). 268M files on one volume.
 const MAX_RECORD: u64 = 1 << 28;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+/// The unnamed stream was overwritten, extended or truncated.
+const USN_REASON_DATA: u32 = 0x1 | 0x2 | 0x4;
 const USN_REASON_FILE_DELETE: u32 = 0x200;
 const USN_REASON_RENAME_OLD_NAME: u32 = 0x1000;
 const USN_REASON_RENAME_NEW_NAME: u32 = 0x2000;
@@ -50,6 +57,8 @@ struct Node {
     parent: Slot,
     attributes: u32,
     name: Span,
+    /// A file's size, or a folder's total; 0 until sizes are filled in.
+    size: u64,
 }
 
 /// Where the volume's change journal stood when the index was read: changes
@@ -91,6 +100,11 @@ pub struct VolumeIndex {
     /// Built or loaded: from now on the buffers grow by small steps, not by
     /// doubling (see [`make_room`]).
     settled: bool,
+    /// Sizes are filled in and kept current.
+    sized: bool,
+    /// Files whose data changed since [`Self::take_resized`]: their new size
+    /// has to be asked of the file system (journal records carry none).
+    resized: Vec<u64>,
 }
 
 impl VolumeIndex {
@@ -105,6 +119,8 @@ impl VolumeIndex {
             live: 0,
             garbage: 0,
             settled: false,
+            sized: false,
+            resized: Vec::new(),
         }
     }
 
@@ -202,6 +218,12 @@ impl VolumeIndex {
         if old_name_only {
             return Ok(Change::None);
         }
+        if self.sized
+            && r.reason & USN_REASON_DATA != 0
+            && r.attributes & FILE_ATTRIBUTE_DIRECTORY == 0
+        {
+            self.resized.push(r.frn);
+        }
         let parent = self.slot_of(r.parent).unwrap_or(NONE);
         let Some(slot) = self.slot_of(r.frn) else {
             // A node left for this record number belongs to a deleted file
@@ -232,10 +254,142 @@ impl VolumeIndex {
             self.garbage += old;
             self.nodes[slot as usize].name = name;
         }
+        let old_parent = self.nodes[slot as usize].parent;
+        if old_parent != parent {
+            // Moved: its size leaves the old folders and joins the new ones.
+            let size = self.nodes[slot as usize].size;
+            self.carry(old_parent, size, false);
+            self.carry(parent, size, true);
+        }
         let node = &mut self.nodes[slot as usize];
         node.parent = parent;
         node.attributes = r.attributes;
         Ok(Change::Updated)
+    }
+
+    /// Whether sizes are filled in and followed.
+    pub fn has_sizes(&self) -> bool {
+        self.sized
+    }
+
+    /// A file's size or a folder's total, once sizes are filled in.
+    pub fn size(&self, slot: Slot) -> Option<u64> {
+        self.node(slot).filter(|_| self.sized).map(|n| n.size)
+    }
+
+    /// The reference numbers of every live file (not folder), in record order.
+    pub fn file_references(&self) -> Vec<u64> {
+        let mut frns: Vec<u64> = self
+            .nodes
+            .iter()
+            .filter(|n| n.frn != 0 && n.attributes & FILE_ATTRIBUTE_DIRECTORY == 0)
+            .map(|n| n.frn)
+            .collect();
+        frns.sort_unstable_by_key(|f| f & RECORD_MASK);
+        frns
+    }
+
+    /// Sets every file's size from `size_of` (by reference number; `None`
+    /// counts as 0), adds up every folder's total, and from now on keeps them
+    /// current.
+    pub fn set_file_sizes(&mut self, mut size_of: impl FnMut(u64) -> Option<u64>) {
+        for node in self.nodes.iter_mut().filter(|n| n.frn != 0) {
+            node.size = if node.attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+                size_of(node.frn).unwrap_or(0)
+            } else {
+                0
+            };
+        }
+        self.sized = true;
+        self.add_up_folders();
+    }
+
+    /// Sets the size of the file `frn` (a folder's is its total: refused) and
+    /// carries the difference up to the root. False if nothing changed: not a
+    /// live file, no sizes, or the same size.
+    pub fn set_size(&mut self, frn: u64, size: u64) -> bool {
+        let Some(slot) = self.slot_of(frn).filter(|&s| !self.is_dir(s)) else {
+            return false;
+        };
+        if !self.sized {
+            return false;
+        }
+        let node = &mut self.nodes[slot as usize];
+        let (old, parent) = (node.size, node.parent);
+        if old == size {
+            return false;
+        }
+        node.size = size;
+        if size >= old {
+            self.carry(parent, size - old, true);
+        } else {
+            self.carry(parent, old - size, false);
+        }
+        true
+    }
+
+    /// Files whose data changed since the last call, each once.
+    pub fn take_resized(&mut self) -> Vec<u64> {
+        let mut frns = std::mem::take(&mut self.resized);
+        frns.sort_unstable();
+        frns.dedup();
+        frns
+    }
+
+    /// The live children of folder `slot` that are folders themselves.
+    pub fn child_folders(&self, slot: Slot) -> Vec<Slot> {
+        use rayon::prelude::*;
+        self.nodes
+            .par_iter()
+            .enumerate()
+            .filter(|(i, n)| {
+                n.frn != 0
+                    && n.parent == slot
+                    && n.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+                    && *i as Slot != self.root_slot
+            })
+            .map(|(i, _)| i as Slot)
+            .collect()
+    }
+
+    /// Recomputes every folder's total from its files' sizes.
+    fn add_up_folders(&mut self) {
+        for node in self.nodes.iter_mut().filter(|n| n.frn != 0) {
+            if node.attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                node.size = 0;
+            }
+        }
+        for slot in 0..self.nodes.len() {
+            let n = &self.nodes[slot];
+            if n.frn != 0 && n.attributes & FILE_ATTRIBUTE_DIRECTORY == 0 && n.size > 0 {
+                let (parent, size) = (n.parent, n.size);
+                self.carry(parent, size, true);
+            }
+        }
+    }
+
+    /// Adds (or takes away) `amount` to folder `from` and every folder above
+    /// it, up to the root. Stops at a dead or missing folder (its files left
+    /// the totals with it), and on a parent loop in damaged data.
+    fn carry(&mut self, from: Slot, amount: u64, add: bool) {
+        if !self.sized || amount == 0 {
+            return;
+        }
+        let mut at = from;
+        for _ in 0..MAX_DEPTH {
+            let Some(node) = self.nodes.get_mut(at as usize).filter(|n| n.frn != 0) else {
+                return;
+            };
+            node.size = if add {
+                node.size.saturating_add(amount)
+            } else {
+                node.size.saturating_sub(amount)
+            };
+            if at == self.root_slot {
+                return;
+            }
+            at = node.parent;
+        }
     }
 
     /// Drops dead nodes and old names. Slots change, so nothing may hold a slot
@@ -263,6 +417,7 @@ impl VolumeIndex {
             journal_id: self.journal.id,
             next_usn: self.journal.next_usn,
             root_slot: remap.get(self.root_slot as usize).copied().unwrap_or(NONE),
+            sized: self.sized,
             nodes: Vec::with_capacity(next as usize),
             names: Vec::with_capacity(self.names.len().saturating_sub(self.garbage)),
         };
@@ -276,6 +431,12 @@ impl VolumeIndex {
                 parent: remap.get(node.parent as usize).copied().unwrap_or(NONE),
                 attributes: node.attributes,
                 name_len: len16(node.name.len)?,
+                // Files only: folder totals are added up again on load.
+                size: if node.attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+                    node.size
+                } else {
+                    0
+                },
             });
         }
         Ok(saved)
@@ -317,6 +478,7 @@ impl VolumeIndex {
                         .map_err(|_| corrupt("over 4 GB of names".into()))?,
                     len: u32::from(s.name_len),
                 },
+                size: s.size,
             });
             name_off += usize::from(s.name_len);
         }
@@ -339,6 +501,10 @@ impl VolumeIndex {
         ix.live = count;
         ix.by_record.shrink_to_fit();
         ix.settled = true;
+        if saved.sized {
+            ix.sized = true;
+            ix.add_up_folders();
+        }
         Ok(ix)
     }
 
@@ -369,6 +535,7 @@ impl VolumeIndex {
             parent,
             attributes,
             name,
+            size: 0,
         });
         self.by_record[record] = slot;
         self.live += 1;
@@ -381,6 +548,10 @@ impl VolumeIndex {
             return;
         };
         let record = (node.frn & RECORD_MASK) as usize;
+        let (parent, size) = (node.parent, node.size);
+        // Leaves the totals before the node dies (`carry` skips dead nodes).
+        self.carry(parent, size, false);
+        let node = &mut self.nodes[slot as usize];
         node.frn = 0;
         self.garbage += node.name.len as usize;
         self.live -= 1;
@@ -730,6 +901,124 @@ mod tests {
 
     const CREATE: u32 = 0x100;
     const CLOSE: u32 = 0x8000_0000;
+
+    /// C:\Users\Docs\{a.txt 100, b.bin 50}, C:\Users\top.log 7, sizes filled.
+    fn sized() -> VolumeIndex {
+        let mut b = Builder::new(r"C:\");
+        add(&mut b, frn(5, 5), frn(5, 5), DIR, ".");
+        add(&mut b, frn(20, 1), frn(5, 5), DIR, "Users");
+        add(&mut b, frn(30, 1), frn(20, 1), DIR, "Docs");
+        add(&mut b, frn(40, 1), frn(30, 1), 0, "a.txt");
+        add(&mut b, frn(41, 1), frn(30, 1), 0, "b.bin");
+        add(&mut b, frn(42, 1), frn(20, 1), 0, "top.log");
+        let mut ix = b.finish(JournalPos::default());
+        assert_eq!(ix.size(slot_named(&ix, "Docs")), None, "no sizes yet");
+        ix.set_file_sizes(|f| match f & RECORD_MASK {
+            40 => Some(100),
+            41 => Some(50),
+            42 => Some(7),
+            // Folders are never asked: their totals are added up.
+            30 => Some(999_999),
+            _ => None,
+        });
+        ix
+    }
+
+    fn total(ix: &VolumeIndex, name: &str) -> u64 {
+        ix.size(slot_named(ix, name)).unwrap()
+    }
+
+    #[test]
+    fn folders_hold_the_total_of_everything_below() {
+        let ix = sized();
+        assert!(ix.has_sizes());
+        assert_eq!(total(&ix, "a.txt"), 100);
+        assert_eq!(total(&ix, "Docs"), 150);
+        assert_eq!(total(&ix, "Users"), 157);
+        assert_eq!(ix.size(ix.root_slot()), Some(157));
+        let users = slot_named(&ix, "Users");
+        let children: Vec<_> = ix.child_folders(users);
+        assert_eq!(children, vec![slot_named(&ix, "Docs")]);
+        assert_eq!(ix.child_folders(ix.root_slot()), vec![users]);
+        assert_eq!(
+            ix.file_references()
+                .iter()
+                .map(|f| f & RECORD_MASK)
+                .collect::<Vec<_>>(),
+            [40, 41, 42]
+        );
+    }
+
+    #[test]
+    fn totals_follow_resizes_deletes_and_moves() {
+        let mut ix = sized();
+        // A data change is noted, to be asked of the file system.
+        let data_extend = 0x2;
+        apply(&mut ix, frn(40, 1), frn(30, 1), data_extend, 0, "a.txt");
+        assert_eq!(ix.take_resized(), [frn(40, 1)]);
+        assert!(ix.take_resized().is_empty());
+        assert!(ix.set_size(frn(40, 1), 1_000));
+        assert!(!ix.set_size(frn(40, 1), 1_000), "same size: no change");
+        assert!(!ix.set_size(frn(30, 1), 5), "a folder's size is its total");
+        assert_eq!(total(&ix, "Docs"), 1_050);
+        assert_eq!(total(&ix, "Users"), 1_057);
+        // Shrinks too.
+        assert!(ix.set_size(frn(40, 1), 10));
+        assert_eq!(total(&ix, "Users"), 67);
+        // Moving b.bin up to Users: Docs loses it, Users keeps it.
+        apply(&mut ix, frn(41, 1), frn(20, 1), CLOSE, 0, "b.bin");
+        assert_eq!(total(&ix, "Docs"), 10);
+        assert_eq!(total(&ix, "Users"), 67);
+        // Deleting a file takes it out of every total.
+        apply(&mut ix, frn(42, 1), frn(20, 1), 0x200, 0, "top.log");
+        assert_eq!(total(&ix, "Users"), 60);
+        assert_eq!(ix.size(ix.root_slot()), Some(60));
+        // A new file starts at 0 until its size is asked for.
+        apply(
+            &mut ix,
+            frn(50, 1),
+            frn(30, 1),
+            CREATE | data_extend,
+            0,
+            "new.dat",
+        );
+        assert_eq!(total(&ix, "new.dat"), 0);
+        assert_eq!(ix.take_resized(), [frn(50, 1)]);
+        assert!(ix.set_size(frn(50, 1), 5));
+        assert_eq!(total(&ix, "Users"), 65);
+        // Moving a whole folder carries its total.
+        apply(&mut ix, frn(60, 1), frn(5, 5), CREATE, DIR, "Elsewhere");
+        apply(&mut ix, frn(30, 1), frn(60, 1), CLOSE, DIR, "Docs");
+        assert_eq!(total(&ix, "Elsewhere"), 15);
+        assert_eq!(total(&ix, "Users"), 50);
+        assert_eq!(ix.size(ix.root_slot()), Some(65));
+    }
+
+    #[test]
+    fn unsized_indexes_note_no_resizes() {
+        let mut b = Builder::new(r"C:\");
+        add(&mut b, frn(40, 1), frn(5, 5), 0, "a.txt");
+        let mut ix = b.finish(JournalPos::default());
+        apply(&mut ix, frn(40, 1), frn(5, 5), 0x2, 0, "a.txt");
+        assert!(ix.take_resized().is_empty());
+        assert!(!ix.set_size(frn(40, 1), 5));
+        assert_eq!(ix.size(slot_named(&ix, "a.txt")), None);
+    }
+
+    #[test]
+    fn sizes_survive_saving() {
+        let mut ix = sized();
+        assert!(ix.set_size(frn(41, 1), 1));
+        let back = VolumeIndex::from_saved(ix.to_saved().unwrap()).unwrap();
+        assert!(back.has_sizes());
+        assert_eq!(total(&back, "b.bin"), 1);
+        assert_eq!(total(&back, "Docs"), 101);
+        assert_eq!(total(&back, "Users"), 108);
+        // Compacting (after a delete) keeps them too.
+        apply(&mut ix, frn(40, 1), frn(30, 1), 0x200, 0, "a.txt");
+        ix.compact().unwrap();
+        assert_eq!(total(&ix, "Users"), 8);
+    }
 
     #[test]
     fn created_files_appear_once() {

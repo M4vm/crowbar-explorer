@@ -10,8 +10,8 @@
 use std::io::{self, Read, Write};
 
 /// Bumped when a message changes; the app offers to update the helper when
-/// the versions differ.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// the versions differ. 2: folder sizes.
+pub const PROTOCOL_VERSION: u32 = 2;
 /// The largest request the helper reads.
 pub const MAX_REQUEST: usize = 64 * 1024;
 /// The largest response the app reads.
@@ -35,6 +35,12 @@ pub enum Request {
     },
     Cancel {
         id: u32,
+    },
+    /// The size of a folder and of each folder in it (answered with `Sizes`
+    /// or `Error`).
+    Sizes {
+        id: u32,
+        folder: Scope,
     },
 }
 
@@ -64,6 +70,20 @@ pub enum Response {
         id: u32,
         message: String,
     },
+    /// Answers `Sizes`: the folder's total and its folders' totals, in bytes.
+    Sizes {
+        id: u32,
+        total: u64,
+        folders: Vec<FolderSize>,
+    },
+}
+
+/// A folder's name (WTF-8, see [`crate::to_utf16`]) and the total size of
+/// everything below it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderSize {
+    pub name: Vec<u8>,
+    pub size: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +150,12 @@ impl Request {
                 w.push(4);
                 put_u32(&mut w, *id);
             }
+            Request::Sizes { id, folder } => {
+                w.push(5);
+                put_u32(&mut w, *id);
+                w.push(folder.drive);
+                put_u64(&mut w, folder.frn);
+            }
         }
         w
     }
@@ -144,21 +170,16 @@ impl Request {
                 text: r.string()?,
                 scope: match r.u8()? {
                     0 => None,
-                    1 => {
-                        let drive = r.u8()?;
-                        if !drive.is_ascii_alphabetic() {
-                            return Err(bad(format!("drive letter {drive}")));
-                        }
-                        Some(Scope {
-                            drive,
-                            frn: r.u64()?,
-                        })
-                    }
+                    1 => Some(r.scope()?),
                     t => return Err(bad(format!("scope tag {t}"))),
                 },
                 limit: r.u32()?,
             },
             4 => Request::Cancel { id: r.u32()? },
+            5 => Request::Sizes {
+                id: r.u32()?,
+                folder: r.scope()?,
+            },
             t => return Err(bad(format!("request tag {t}"))),
         };
         r.end()?;
@@ -211,6 +232,16 @@ impl Response {
                 w.push(4);
                 put_u32(&mut w, *id);
                 put_bytes(&mut w, message.as_bytes());
+            }
+            Response::Sizes { id, total, folders } => {
+                w.push(5);
+                put_u32(&mut w, *id);
+                put_u64(&mut w, *total);
+                put_u32(&mut w, folders.len() as u32);
+                for f in folders {
+                    put_bytes(&mut w, &f.name);
+                    put_u64(&mut w, f.size);
+                }
             }
         }
         w
@@ -269,6 +300,20 @@ impl Response {
                 id: r.u32()?,
                 message: r.string()?,
             },
+            5 => {
+                let id = r.u32()?;
+                let total = r.u64()?;
+                // Each folder takes at least 12 bytes.
+                let n = r.count(12)?;
+                let mut folders = Vec::with_capacity(n);
+                for _ in 0..n {
+                    folders.push(FolderSize {
+                        name: r.bytes()?.to_vec(),
+                        size: r.u64()?,
+                    });
+                }
+                Response::Sizes { id, total, folders }
+            }
             t => return Err(bad(format!("response tag {t}"))),
         };
         r.end()?;
@@ -327,6 +372,18 @@ impl<'a> Cursor<'a> {
         let (head, rest) = self.0.split_at(n);
         self.0 = rest;
         Ok(head)
+    }
+
+    /// A drive letter and a file reference number.
+    fn scope(&mut self) -> io::Result<Scope> {
+        let drive = self.u8()?;
+        if !drive.is_ascii_alphabetic() {
+            return Err(bad(format!("drive letter {drive}")));
+        }
+        Ok(Scope {
+            drive,
+            frn: self.u64()?,
+        })
     }
 
     fn u8(&mut self) -> io::Result<u8> {
@@ -396,6 +453,13 @@ mod tests {
                 limit: 5,
             },
             Request::Cancel { id: 4 },
+            Request::Sizes {
+                id: 5,
+                folder: Scope {
+                    drive: b'e',
+                    frn: 7 << 48 | 99,
+                },
+            },
         ]
     }
 
@@ -431,6 +495,25 @@ mod tests {
             Response::Error {
                 id: 9,
                 message: "not in the index".into(),
+            },
+            Response::Sizes {
+                id: 5,
+                total: 434_000_000_000,
+                folders: vec![
+                    FolderSize {
+                        name: b"Users".to_vec(),
+                        size: 227_000_000_000,
+                    },
+                    FolderSize {
+                        name: "Ünï".as_bytes().to_vec(),
+                        size: 0,
+                    },
+                ],
+            },
+            Response::Sizes {
+                id: 6,
+                total: 0,
+                folders: Vec::new(),
             },
         ]
     }

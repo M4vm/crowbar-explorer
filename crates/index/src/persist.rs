@@ -19,7 +19,8 @@ use std::path::{Path, PathBuf};
 const MAGIC: [u8; 8] = *b"CRWBIDX\0";
 /// Bump when [`Saved`] changes: an old file is then rebuilt, not misread.
 /// 2: no folded names (folded while searching instead).
-const VERSION: u32 = 2;
+/// 3: file sizes.
+const VERSION: u32 = 3;
 /// Magic, version, 4 bytes reserved. A multiple of 16 keeps the archive aligned.
 const HEADER: usize = 16;
 
@@ -31,6 +32,8 @@ pub(crate) struct Saved {
     pub journal_id: u64,
     pub next_usn: i64,
     pub root_slot: u32,
+    /// Sizes are filled in (else every `size` is 0 and means unknown).
+    pub sized: bool,
     pub nodes: Vec<SavedNode>,
     pub names: Vec<u8>,
 }
@@ -42,6 +45,8 @@ pub(crate) struct SavedNode {
     pub parent: u32,
     pub attributes: u32,
     pub name_len: u16,
+    /// A file's size; 0 for folders (their totals are added up on load).
+    pub size: u64,
 }
 
 /// Where the index of the volume at `root` (`C:\`) is kept in `dir`.

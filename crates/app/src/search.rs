@@ -11,6 +11,7 @@
 //! in chunk by chunk afterwards, top results first, from the file system's
 //! metadata (which never downloads a cloud-only file).
 
+use crate::sizes::FolderSizes;
 use crossbeam_channel::{Receiver, Sender};
 use crowbar_fs_engine::{ControlFlow, Entry, Lister};
 use crowbar_index::proto::VolumeStatus;
@@ -207,6 +208,31 @@ impl Searcher {
         }
         #[cfg(not(windows))]
         self.inner.set_source(Source::Walk(NoIndex::Unsupported));
+    }
+
+    /// Asks the index for the total size of `folder` and of each folder in it,
+    /// on a thread of its own; the answer arrives on the returned channel and
+    /// `notify` runs then. An error says why there is none (no index, a
+    /// folder the index does not cover, sizes still being read).
+    pub fn folder_sizes(
+        &self,
+        folder: &Path,
+        notify: impl Fn() + Send + 'static,
+    ) -> Receiver<Result<FolderSizes, String>> {
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        let inner = Arc::clone(&self.inner);
+        let source = self.source();
+        let path = folder.to_path_buf();
+        let spawned = std::thread::Builder::new()
+            .name("crowbar-sizes".into())
+            .spawn(move || {
+                let _ = reply.send(sizes_of(&inner, source, &path));
+                notify();
+            });
+        if spawned.is_err() {
+            return crossbeam_channel::never();
+        }
+        answer
     }
 
     /// Starts a search. Dropping the returned run cancels it.
@@ -438,6 +464,36 @@ fn engine_search(
             let _ = found.send(Found::Done(Err(message)));
         }
     }
+}
+
+/// Asks the source for `path`'s folder sizes (see [`Searcher::folder_sizes`]).
+fn sizes_of(inner: &Arc<Inner>, source: Source, path: &Path) -> Result<FolderSizes, String> {
+    let scope = index_scope(path)?;
+    let (total, folders) = match source {
+        #[cfg(windows)]
+        Source::Helper => {
+            let hub = inner
+                .hub
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+                .ok_or("the index helper is not connected")?;
+            hub::sizes(&hub, scope)?
+        }
+        Source::InProcess => inner
+            .engine
+            .get()
+            .ok_or("the index is not started")?
+            .folder_sizes(scope)?,
+        _ => return Err("no index".into()),
+    };
+    Ok(FolderSizes {
+        total,
+        folders: folders
+            .into_iter()
+            .map(|f| (os_string(&f.name), f.size))
+            .collect(),
+    })
 }
 
 /// The drive letter and file reference of a folder, for an index scope.
@@ -710,7 +766,7 @@ pub fn is_elevated() -> bool {
 mod hub {
     use super::{entry_of, index_scope, Found, Inner, Job, NoIndex, Scope, Source, LIMIT};
     use crossbeam_channel::{RecvTimeoutError, Sender};
-    use crowbar_index::proto::{Request, Response};
+    use crowbar_index::proto::{FolderSize, Request, Response};
     use crowbar_index::remote::{Client, ConnectError};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -719,11 +775,16 @@ mod hub {
 
     /// How often the helper is asked for its drives' status.
     const STATUS_EVERY: Duration = Duration::from_secs(3);
+    /// How long a folder-sizes answer may take before it is given up.
+    const SIZES_TIMEOUT: Duration = Duration::from_secs(5);
+
+    type SizesAnswer = Result<(u64, Vec<FolderSize>), String>;
 
     pub struct Hub {
         client: Arc<Client>,
         requests: Sender<Request>,
         sinks: Mutex<HashMap<u32, Sender<Found>>>,
+        sizes: Mutex<HashMap<u32, Sender<SizesAnswer>>>,
         next_id: AtomicU32,
     }
 
@@ -735,6 +796,21 @@ mod hub {
         fn sinks(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Sender<Found>>> {
             self.sinks.lock().unwrap_or_else(PoisonError::into_inner)
         }
+
+        fn sizes(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Sender<SizesAnswer>>> {
+            self.sizes.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+
+    /// Asks the helper for a folder's sizes and waits for the answer.
+    pub fn sizes(hub: &Hub, folder: crowbar_index::proto::Scope) -> SizesAnswer {
+        let id = hub.next_id.fetch_add(1, Ordering::Relaxed);
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        hub.sizes().insert(id, reply);
+        let _ = hub.requests.send(Request::Sizes { id, folder });
+        let result = answer.recv_timeout(SIZES_TIMEOUT);
+        hub.sizes().remove(&id);
+        result.unwrap_or_else(|_| Err("the index helper did not answer".into()))
     }
 
     /// Connects (on a background thread) and starts the hub, or records why not.
@@ -752,6 +828,7 @@ mod hub {
             client: Arc::clone(&client),
             requests,
             sinks: Mutex::new(HashMap::new()),
+            sizes: Mutex::new(HashMap::new()),
             next_id: AtomicU32::new(1),
         });
         // Writer: requests in order, and a status request every few seconds.
@@ -810,6 +887,13 @@ mod hub {
                     let sink = hub.sinks().remove(&id);
                     if let Some(sink) = sink {
                         let _ = sink.send(Found::Done(Err(message)));
+                    } else if let Some(sink) = hub.sizes().remove(&id) {
+                        let _ = sink.send(Err(message));
+                    }
+                }
+                Ok(Response::Sizes { id, total, folders }) => {
+                    if let Some(sink) = hub.sizes().remove(&id) {
+                        let _ = sink.send(Ok((total, folders)));
                     }
                 }
                 Ok(Response::Hello { .. }) => {}
@@ -817,6 +901,9 @@ mod hub {
                     let lost = format!("the index helper stopped answering ({e})");
                     for (_, sink) in hub.sinks().drain() {
                         let _ = sink.send(Found::Done(Err(lost.clone())));
+                    }
+                    for (_, sink) in hub.sizes().drain() {
+                        let _ = sink.send(Err(lost.clone()));
                     }
                     *inner.hub.lock().unwrap_or_else(PoisonError::into_inner) = None;
                     inner.set_volumes(Vec::new());

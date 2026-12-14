@@ -1,7 +1,9 @@
 # Crowbar Explorer
 
 A fast, GPU-rendered file explorer for Windows, written in Rust.
-Status: v1 is done; v1.1 (GPU fuzzy search, command palette) is next. Done: Phase 1
+Status: v1 is done; v1.1 is under way: folder sizes are done (every folder's total
+in the Size column, with bars, kept current by the index), the mockup's look is
+next. Done: Phase 1
 (listing), Phase 2 (GPU UI, p99 frame time 2.4–2.7 ms scrolling 100k rows), Phase 3
 (file operations, drag and drop, the shell's right-click menu, live updates), Phase 4
 (search across all drives in about 20 ms, from an index kept by a small Windows
@@ -54,6 +56,7 @@ without one; `--grid` starts in the thumbnail grid). It works like Explorer:
 | Search | Ctrl+F or Ctrl+E, then type: the open folder and below, or all drives with the toggle; Esc or Back returns to the folder |
 | Views | the buttons at the bottom right; Ctrl+Shift+1 / 2 / 3 for extra large, large and medium icons, Ctrl+Shift+6 for details; Ctrl+scroll to zoom |
 | Preview | Alt+P or its button at the bottom right: a large picture and the file's details |
+| Folder sizes | the Size column shows each folder's total and a bar, from the index (helper installed, or run as administrator); sort by Size to find what takes the space |
 | F12 | frame times and the last right-click menu's build time |
 
 ## Search and the index helper

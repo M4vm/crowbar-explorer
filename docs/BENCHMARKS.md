@@ -86,6 +86,10 @@ of the leader on the third, at the cost of a slower first batch on huge folders
 
 ## Folder sizes (parallel walker, 1d)
 
+(Superseded where the index runs: folder sizes now come from it, see
+"Folder sizes from the index (v1.1)". The walker is what a folder the index
+does not cover would need.)
+
 `crowbar-bench --walk <folder> --runs N`: `folder_size` with the default lister on
 rayon pools of 1, 2, 4, 8 and 12 threads, after one untimed warm-up walk. One rayon
 task per subfolder; idle threads steal queued subfolders. Links are not followed.
@@ -270,8 +274,9 @@ search in 65–90 ms. After a restart the index is ready in under a second.**
 Reading a drive from scratch takes 5 s for C: and 2 s for E:, once.
 
 The index holds each file's name, folder and attributes, read from the MFT
-(`FSCTL_ENUM_USN_DATA`) and kept current from the USN journal. It does not
-hold sizes or dates; results get those afterwards (see the app numbers). All
+(`FSCTL_ENUM_USN_DATA`) and kept current from the USN journal. It holds no
+dates; results get those afterwards (see the app numbers). Sizes came in
+v1.1 ("Folder sizes from the index"). All
 runs: release build, elevated. C: has 2.37M records (349k folders), E: 1.07M.
 
 ### Reading a drive (4a)
@@ -619,6 +624,87 @@ cached.
 - Still under the 7 ms goal with room to spare. Screenshots (461 PNG) in
   details: ready 89 ms, app p99 2.4 ms.
 
+## Folder sizes from the index (v1.1)
+
+**Every folder's size, kept current, for 2.2 s of reading once.** The
+index holds each file's size and each folder's total. Filling them in
+takes 1.5 s on C: (2.0M files) and 0.66 s on E: (1.0M), once, right after
+the drive is read. A 1 MB write reaches the index in under 1 ms. The app asks
+for the open folder's subfolders once it is listed and every 2 s after: 3–4 ms
+an answer for an ordinary folder.
+
+### Where the sizes come from
+
+`FSCTL_ENUM_USN_DATA` gives names, not sizes, so each file's size is read
+from its MFT record: the unnamed `$DATA` attribute (named streams are not
+counted, as in Explorer). Three ways compared,
+`crowbar-bench --sizes <drive> --runs 3` (median; the index is read first,
+so the MFT is in the file cache, as it is in the helper):
+
+| | C: (SSD, 2.0M files) | E: (HDD, 1.0M files) |
+|---|---|---|
+| `$MFT` read raw from the volume, 4 MB blocks | 19.6 s | refused |
+| `FSCTL_GET_NTFS_FILE_RECORD`, one thread | 5.8 s | 2.3 s |
+| **the same, 8 threads (own volume handle each)** | **1.48 s** | **0.66 s** |
+
+- **Raw reads lose.** C:'s `$MFT` is 3.1 GB (3.0M records, most in use).
+  The SSD reads raw at 190 MB/s (buffered or unbuffered, 4 or 16 MB blocks:
+  same), and raw reads skip the file cache the index read just filled.
+- **E: refuses raw reads** (`ERROR_NOT_SUPPORTED` at any offset, from
+  Python too): a third-party filter driver on that volume (an anti-cheat's;
+  `fltmc instances -v E:`). Records through NTFS are allowed.
+- NTFS returns the records with their fixups already undone. A file spread
+  over several records names the one with its data in `$ATTRIBUTE_LIST`. If
+  that list is not resident, or a record cannot be read, the file is opened
+  by its ID for its size. Every file got a size on both drives.
+- **They add up:** C: 434.0 GB against 440.8 GB used, E: 853.4 against
+  856.5 GB. The rest is NTFS's own files (`$MFT`, the journal), free-space
+  slack, and a file with hard links counted once.
+- The ignored test `sizes_match_the_file_system` checks notepad.exe and
+  explorer.exe against `std::fs::metadata`.
+
+### Keeping them current
+
+- A delete, a move, or a new size carries the difference up every folder to
+  the root. A folder's total is one lookup.
+- The journal says a file's data changed (overwrite, extend, truncate) but
+  not its size. The follower opens the file by ID, for its attributes only
+  (no data read, so a cloud file stays online-only), outside the index lock.
+- `crowbar-bench --journal <folder> --runs 21`, median / max:
+
+  | write 1 MB -> the file's size in the index | |
+  |---|---|
+  | C: (`%TEMP%`) | 0.78 / 1.03 ms |
+  | E: (`E:\project`) | 0.66 / 1.01 ms |
+
+- Saved with the index (format 3: each file's size; folder totals are added
+  up again on load). A saved index from before is read again once.
+- **Memory:** nodes went from 24 to 32 bytes. C: 126.7 → 145.8 MB.
+
+### Asking
+
+- Children of a folder: one parallel pass over the volume's nodes. 2.9 ms on
+  C:, 1.8 ms on E: (`--sizes` prints it for the root).
+- In the app (the in-process index, elevated; the helper's pipe adds the
+  0.4–0.6 ms of a request): `C:\` 3.2–3.8 ms, `C:\Windows` 3.6–4.0 ms,
+  `C:\Windows\WinSxS` (29,419 folders) 29–41 ms. The app prints it at the end
+  of `--scroll-bench --wait-sizes`.
+- Each answer is compared with the last one on a background thread, so an
+  unchanged answer (most of them) costs the UI thread nothing. Before that,
+  updating WinSxS's 29,419 entries made one 7.4–7.7 ms frame every 2 s.
+
+### Scrolling with the bars
+
+`crowbar-app C:\Windows\WinSxS --scroll-bench --no-vsync [--wait-sizes]`,
+same binary, alternating, 3 runs each (frame, eframe's cpu_usage):
+
+| | p50 | p99 | slowest |
+|---|---|---|---|
+| no sizes | 1.30–1.31 ms | 2.02–2.31 ms | 3.6–4.5 ms |
+| sizes and bars | 1.37–1.39 ms | 1.56–1.66 ms | 2.9–3.0 ms |
+
+The bars cost 0.07 ms a frame at the median (one rectangle per row).
+
 ## Process memory
 
 `--scroll-bench` ends with a memory line: the process's private bytes now
@@ -743,7 +829,10 @@ app's symbols: 60 MB of private bytes. And `peak_memory` reads
 - **Dates for search results on a hard disk.** Cold, 10,000 results took 32 s
   to date. Dating the rows on screen first (now: the top results first) would
   help when scrolling down; sorting by date still needs them all.
-- **Index memory.** 180 MB for 3.4M names in the helper. Names could share
+- **Folder sizes through the helper** are measured in-process only (the
+  installed helper speaks the old protocol until it is updated). The pipe
+  adds a request's 0.4–0.6 ms (4e); a WinSxS answer is about 1.2 MB of names.
+- **Index memory.** 200 MB for 3.4M names in the helper (sizes added 27 MB). Names could share
   their folder's prefix bytes, or the record table could become a sorted
   array; neither is needed yet.
 - **ReFS and FAT drives** are not indexed (128-bit file IDs, no journal);
@@ -782,6 +871,9 @@ cargo run --release -p crowbar-helper -- run --drives C:,E:
 # then, from another terminal while the helper runs:
 cargo run --release -p crowbar-helper -- search explorer
 cargo test --release -p crowbar-app searches_a_running_helper -- --ignored --nocapture
+# v1.1 folder sizes, elevated:
+cargo run --release -p crowbar-bench -- --sizes C: --runs 3
+cargo run --release -p crowbar-app -- C:\Windows\WinSxS --scroll-bench --no-vsync --wait-sizes
 # Phase 5:
 cargo run --release -p crowbar-bench -- --make-fixture-photos E:\crowbar-photos 80
 cargo run --release -p crowbar-bench -- --thumbs E:\crowbar-photos --runs 2

@@ -6,8 +6,8 @@
 //! [`SAVE_EVERY`] when something changed, and saves once more on shutdown.
 
 use crate::journal::{read, Shared};
-use crate::proto::{Item, Scope, VolumeState, VolumeStatus};
-use crate::{follow, load, read_volume, search, FollowEvent, Query, VolumeIndex, DEFAULT_BUFFER};
+use crate::proto::{FolderSize, Item, Scope, VolumeState, VolumeStatus};
+use crate::{follow, load, read_volume_sized, search, FollowEvent, Query, VolumeIndex};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 
 /// How often a changed index is saved.
 pub const SAVE_EVERY: Duration = Duration::from_secs(10 * 60);
+/// The most bytes of folder names one `Sizes` answer carries (half the
+/// response cap): 250,000 folders of 20-character names.
+pub const MAX_SIZE_BYTES: usize = crate::proto::MAX_RESPONSE / 2;
 /// How often a volume thread looks at the stop flag while idle.
 const TICK: Duration = Duration::from_millis(250);
 
@@ -188,6 +191,44 @@ impl Engine {
         Ok(Some((total, items)))
     }
 
+    /// The total size of `folder` and of each folder in it, or a message for
+    /// the user saying why there is none. At most [`MAX_SIZE_BYTES`] of names.
+    pub fn folder_sizes(&self, folder: Scope) -> Result<(u64, Vec<FolderSize>), String> {
+        let drive = folder.drive.to_ascii_uppercase();
+        let volume = self
+            .volumes
+            .iter()
+            .find(|v| v.root.as_bytes().first().map(u8::to_ascii_uppercase) == Some(drive))
+            .ok_or_else(|| format!("Drive {}: is not indexed.", drive as char))?;
+        let index = volume
+            .index()
+            .ok_or_else(|| format!("Drive {}: is still being read.", drive as char))?;
+        let ix = read(&index);
+        if !ix.has_sizes() {
+            return Err(format!("Drive {}: has no sizes yet.", drive as char));
+        }
+        let slot = ix
+            .slot_of(folder.frn)
+            .ok_or("That folder is not in the index (yet).")?;
+        let total = ix.size(slot).unwrap_or(0);
+        let mut bytes = 0;
+        let folders = ix
+            .child_folders(slot)
+            .into_iter()
+            .filter_map(|s| {
+                Some(FolderSize {
+                    name: ix.name(s)?.to_vec(),
+                    size: ix.size(s)?,
+                })
+            })
+            .take_while(|f| {
+                bytes += 12 + f.name.len();
+                bytes <= MAX_SIZE_BYTES
+            })
+            .collect();
+        Ok((total, folders))
+    }
+
     /// Stops following and saves every changed index, waiting for that.
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -219,7 +260,7 @@ fn run_volume(volume: &Volume, stop: &AtomicBool, notify: &Notify) {
                     );
                 }
             }
-            match read_volume(&volume.root, DEFAULT_BUFFER) {
+            match read_volume_sized(&volume.root) {
                 Ok(ix) => (ix, "read"),
                 Err(e) => return volume.set(VolumeState::Stopped, e.to_string(), notify),
             }

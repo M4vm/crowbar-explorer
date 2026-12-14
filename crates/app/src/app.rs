@@ -156,6 +156,10 @@ pub struct CrowbarApp {
     preview_want: Option<crowbar_thumbs::Request>,
     /// Every thumbnail on screen is drawn (or has none): for the benchmark.
     thumbs_settled: bool,
+    /// The open folder's sizes, from the index.
+    sizes: crate::sizes::SizesWatch,
+    /// The scroll benchmark waits for folder sizes (`--wait-sizes`).
+    bench_waits_for_sizes: bool,
 }
 
 /// Room for the scope toggle and the search box at the toolbar's right end.
@@ -168,6 +172,7 @@ impl CrowbarApp {
         ui_font: Option<Vec<u8>>,
         scroll_bench: bool,
         grid: bool,
+        wait_sizes: bool,
     ) -> std::io::Result<Self> {
         install_fonts(&cc.egui_ctx, ui_font);
         let lister: Arc<dyn Lister> = Arc::from(default_lister());
@@ -262,6 +267,8 @@ impl CrowbarApp {
             preview: false,
             preview_want: None,
             thumbs_settled: true,
+            sizes: crate::sizes::SizesWatch::default(),
+            bench_waits_for_sizes: wait_sizes,
         })
     }
 
@@ -747,6 +754,7 @@ impl eframe::App for CrowbarApp {
             }
         }
         self.step_refresh(ctx, now);
+        self.sizes.step(&mut self.folder, &self.searcher, ctx, now);
         self.bench_step(ctx, previous_frame);
     }
 
@@ -1011,8 +1019,13 @@ impl CrowbarApp {
             return;
         }
         // In the grid, also the first screen of thumbnails.
-        let ready =
-            listed && self.folder.fully_sorted() && self.viewport.is_some() && self.thumbs_settled;
+        // With --wait-sizes, also the folder sizes (bars in the Size column).
+        let sized = !self.bench_waits_for_sizes || self.folder.totals().is_some();
+        let ready = listed
+            && self.folder.fully_sorted()
+            && self.viewport.is_some()
+            && self.thumbs_settled
+            && sized;
         let (rows, page) = (self.folder.len(), self.page_rows);
         match bench.step(
             ready,
@@ -1031,6 +1044,15 @@ impl CrowbarApp {
                     bytes as f64 / (1 << 20) as f64,
                     bench.memory()
                 );
+                match (self.folder.totals(), self.sizes.took()) {
+                    (Some(t), Some(took)) => println!(
+                        "folder sizes: {} in all, answered in {:.1} ms ({:?})",
+                        crate::format::total(t.total),
+                        took.as_secs_f64() * 1e3,
+                        self.searcher.source()
+                    ),
+                    _ => println!("folder sizes: none ({:?})", self.searcher.source()),
+                }
                 self.bench = None;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }

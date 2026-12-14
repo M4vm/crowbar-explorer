@@ -14,6 +14,29 @@ pub fn size(entry: &Entry) -> String {
     format!("{} KB", thousands(entry.size.div_ceil(1024)))
 }
 
+/// A folder's total, short: KB up to a megabyte (like files), then MB, GB
+/// and TB with three significant digits ("8.42 GB", "227 GB").
+pub fn total(bytes: u64) -> String {
+    const UNITS: [&str; 3] = ["MB", "GB", "TB"];
+    if bytes < 1 << 20 {
+        return format!("{} KB", thousands(bytes.div_ceil(1024)));
+    }
+    let mut value = bytes as f64 / (1u64 << 20) as f64;
+    let mut unit = 0;
+    while value >= 1000.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    let digits = if value >= 100.0 {
+        0
+    } else if value >= 10.0 {
+        1
+    } else {
+        2
+    };
+    format!("{value:.digits$} {}", UNITS[unit])
+}
+
 /// `1234567` -> `"1,234,567"`.
 pub fn thousands(n: u64) -> String {
     let digits = n.to_string();
@@ -182,6 +205,21 @@ mod tests {
             ..file("d", 4096)
         };
         assert_eq!(size(&dir), "");
+    }
+
+    #[test]
+    fn folder_totals_are_short() {
+        assert_eq!(total(0), "0 KB");
+        assert_eq!(total(1), "1 KB");
+        assert_eq!(total(1_048_575), "1,024 KB");
+        assert_eq!(total(1 << 20), "1.00 MB");
+        assert_eq!(total(15 << 20), "15.0 MB");
+        assert_eq!(total(999 << 20), "999 MB");
+        // Past 999 MB the next unit takes over: no four-digit MB.
+        assert_eq!(total(1000 << 20), "0.98 GB");
+        assert_eq!(total(227 << 30), "227 GB");
+        assert_eq!(total(5 << 40), "5.00 TB");
+        assert_eq!(total(u64::MAX), "16777216 TB");
     }
 
     #[test]

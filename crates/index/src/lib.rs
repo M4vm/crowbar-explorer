@@ -14,7 +14,9 @@
 //! [`save`] and [`load`] keep it across restarts, so only the changes since
 //! the last save are read again.
 //!
-//! The index holds no sizes or dates: the records do not carry them.
+//! Those records carry no sizes: [`read_volume_sized`] reads them from the
+//! MFT's own records afterwards, and following keeps them and every folder's
+//! total current. The index holds no dates.
 
 use std::io;
 use std::path::Path;
@@ -30,6 +32,7 @@ mod record;
 #[cfg(windows)]
 pub mod remote;
 mod search;
+mod sizes;
 mod store;
 mod volumes;
 #[cfg(windows)]
@@ -38,10 +41,11 @@ mod wtf8;
 
 pub use engine::{Engine, SAVE_EVERY};
 pub use journal::{apply_journal_buffer, follow, FollowEvent, Follower, Shared};
-pub use mft::{read_volume, DEFAULT_BUFFER};
+pub use mft::{read_volume, read_volume_sized, DEFAULT_BUFFER};
 pub use persist::{index_file, load, save};
 pub use record::{enum_buffer, Records, UsnRecord};
 pub use search::{search, Hit, Hits, Query};
+pub use sizes::fill as fill_sizes;
 pub use store::{Builder, Change, JournalPos, Slot, VolumeIndex, ROOT_RECORD};
 pub use volumes::fixed_ntfs_volumes;
 pub use wtf8::{fold_str, fold_wtf8, push_folded_utf16, push_utf16, to_utf16};

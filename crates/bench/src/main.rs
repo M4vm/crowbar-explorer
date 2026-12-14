@@ -6,6 +6,7 @@
 //!   crowbar-bench --watch <folder> [--runs N]   time from a new file to the watcher's
 //!                                               event and to a re-list that shows it
 //!   crowbar-bench --index [drive] [--runs N]    read a drive's MFT into the index (admin);
+//!   crowbar-bench --sizes [drive] [--runs N]    fill in every file's size and folder total (admin);
 //!                                               every fixed NTFS drive without one
 //!   crowbar-bench --journal <folder> [--runs N] time from create/rename/delete in <folder>
 //!                                               to the change being in the index (admin)
@@ -38,67 +39,73 @@ mod thumbs;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let result = match args.first().map(String::as_str) {
-        Some("--make-fixture") => make_fixture(&args[1..]),
-        Some("--make-fixture-photos") => make_photos(&args[1..]),
-        Some("--thumbs-sources") => match args.get(1) {
-            Some(folder) => thumbs_sources(Path::new(folder)),
-            None => Err(usage()),
-        },
-        Some("--thumbs-cold") => match args.get(1) {
-            Some(folder) => {
-                parse_runs(&args[2..], 3).and_then(|runs| thumbs_cold(Path::new(folder), runs))
+    let result =
+        match args.first().map(String::as_str) {
+            Some("--make-fixture") => make_fixture(&args[1..]),
+            Some("--make-fixture-photos") => make_photos(&args[1..]),
+            Some("--thumbs-sources") => match args.get(1) {
+                Some(folder) => thumbs_sources(Path::new(folder)),
+                None => Err(usage()),
+            },
+            Some("--thumbs-cold") => match args.get(1) {
+                Some(folder) => {
+                    parse_runs(&args[2..], 3).and_then(|runs| thumbs_cold(Path::new(folder), runs))
+                }
+                None => Err(usage()),
+            },
+            Some("--thumbs") => match args.get(1) {
+                Some(folder) => {
+                    parse_runs(&args[2..], 3).and_then(|runs| thumbs(Path::new(folder), runs))
+                }
+                None => Err(usage()),
+            },
+            Some("--walk") => match args.get(1) {
+                Some(folder) => {
+                    parse_runs(&args[2..], 3).and_then(|runs| walk(Path::new(folder), runs))
+                }
+                None => Err(usage()),
+            },
+            Some("--index") => match args.get(1).filter(|a| !a.starts_with("--")) {
+                Some(drive) => parse_runs(&args[2..], 3)
+                    .and_then(|runs| index(std::slice::from_ref(drive), runs)),
+                None => parse_runs(&args[1..], 3)
+                    .and_then(|runs| index(&crowbar_index::fixed_ntfs_volumes(), runs)),
+            },
+            Some("--sizes") => match args.get(1).filter(|a| !a.starts_with("--")) {
+                Some(drive) => parse_runs(&args[2..], 3)
+                    .and_then(|runs| sizes(std::slice::from_ref(drive), runs)),
+                None => parse_runs(&args[1..], 3)
+                    .and_then(|runs| sizes(&crowbar_index::fixed_ntfs_volumes(), runs)),
+            },
+            Some("--journal") => match args.get(1) {
+                Some(folder) => {
+                    parse_runs(&args[2..], 21).and_then(|runs| journal(Path::new(folder), runs))
+                }
+                None => Err(usage()),
+            },
+            Some("--save") => match args.get(1) {
+                Some(folder) => {
+                    parse_runs(&args[2..], 3).and_then(|runs| save_load(Path::new(folder), runs))
+                }
+                None => Err(usage()),
+            },
+            Some("--search") => match args.get(1) {
+                Some(folder) => {
+                    parse_runs(&args[2..], 5).and_then(|runs| search(Path::new(folder), runs))
+                }
+                None => Err(usage()),
+            },
+            Some("--watch") => match args.get(1) {
+                Some(folder) => {
+                    parse_runs(&args[2..], 21).and_then(|runs| watch(Path::new(folder), runs))
+                }
+                None => Err(usage()),
+            },
+            Some(folder) if !folder.starts_with("--") => {
+                parse_runs(&args[1..], 5).and_then(|runs| run(Path::new(folder), runs))
             }
-            None => Err(usage()),
-        },
-        Some("--thumbs") => match args.get(1) {
-            Some(folder) => {
-                parse_runs(&args[2..], 3).and_then(|runs| thumbs(Path::new(folder), runs))
-            }
-            None => Err(usage()),
-        },
-        Some("--walk") => match args.get(1) {
-            Some(folder) => {
-                parse_runs(&args[2..], 3).and_then(|runs| walk(Path::new(folder), runs))
-            }
-            None => Err(usage()),
-        },
-        Some("--index") => match args.get(1).filter(|a| !a.starts_with("--")) {
-            Some(drive) => {
-                parse_runs(&args[2..], 3).and_then(|runs| index(std::slice::from_ref(drive), runs))
-            }
-            None => parse_runs(&args[1..], 3)
-                .and_then(|runs| index(&crowbar_index::fixed_ntfs_volumes(), runs)),
-        },
-        Some("--journal") => match args.get(1) {
-            Some(folder) => {
-                parse_runs(&args[2..], 21).and_then(|runs| journal(Path::new(folder), runs))
-            }
-            None => Err(usage()),
-        },
-        Some("--save") => match args.get(1) {
-            Some(folder) => {
-                parse_runs(&args[2..], 3).and_then(|runs| save_load(Path::new(folder), runs))
-            }
-            None => Err(usage()),
-        },
-        Some("--search") => match args.get(1) {
-            Some(folder) => {
-                parse_runs(&args[2..], 5).and_then(|runs| search(Path::new(folder), runs))
-            }
-            None => Err(usage()),
-        },
-        Some("--watch") => match args.get(1) {
-            Some(folder) => {
-                parse_runs(&args[2..], 21).and_then(|runs| watch(Path::new(folder), runs))
-            }
-            None => Err(usage()),
-        },
-        Some(folder) if !folder.starts_with("--") => {
-            parse_runs(&args[1..], 5).and_then(|runs| run(Path::new(folder), runs))
-        }
-        _ => Err(usage()),
-    };
+            _ => Err(usage()),
+        };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
@@ -111,6 +118,7 @@ fn main() -> ExitCode {
 fn usage() -> String {
     "usage:\n  crowbar-bench <folder> [--runs N]\n  crowbar-bench --walk <folder> [--runs N]\n  \
      crowbar-bench --watch <folder> [--runs N]\n  crowbar-bench --index [drive] [--runs N]\n  \
+     crowbar-bench --sizes [drive] [--runs N]\n  \
      crowbar-bench --journal <folder> [--runs N]\n  \
      crowbar-bench --save <folder> [--runs N]\n  \
      crowbar-bench --search <folder> [--runs N]\n  \
@@ -414,6 +422,55 @@ fn index(drives: &[String], runs: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// Reads each drive's index, then times filling in every file's size and
+/// folder total (`runs` times, median), and reports the root's total and the
+/// biggest folders in the root.
+fn sizes(drives: &[String], runs: usize) -> Result<(), String> {
+    if drives.is_empty() {
+        return Err("no fixed NTFS drives found".into());
+    }
+    for drive in drives {
+        let root = if drive.ends_with('\\') {
+            drive.clone()
+        } else {
+            format!("{drive}\\")
+        };
+        let mut ix = crowbar_index::read_volume(&root, crowbar_index::DEFAULT_BUFFER)
+            .map_err(|e| format!("{root}: {e}"))?;
+        let mut times = Vec::with_capacity(runs);
+        let mut found = 0;
+        for _ in 0..runs {
+            let start = Instant::now();
+            found = crowbar_index::fill_sizes(&mut ix).map_err(|e| format!("{root}: {e}"))?;
+            times.push(start.elapsed());
+        }
+        let files = ix.file_references().len();
+        let total = ix.size(ix.root_slot()).unwrap_or(0);
+        println!(
+            "{root}  {:>6.0} ms (median of {runs})  {found} of {files} files sized, {:.1} GB in all",
+            median(times).as_secs_f64() * 1e3,
+            total as f64 / 1e9,
+        );
+        let start = Instant::now();
+        let mut top: Vec<_> = ix
+            .child_folders(ix.root_slot())
+            .into_iter()
+            .map(|s| (ix.size(s).unwrap_or(0), s))
+            .collect();
+        let took = start.elapsed();
+        top.sort_unstable_by(|a, b| b.cmp(a));
+        println!(
+            "  root's folders found in {:.1} ms; the biggest:",
+            took.as_secs_f64() * 1e3
+        );
+        for (size, slot) in top.iter().take(5) {
+            let name = String::from_utf8_lossy(ix.name(*slot).unwrap_or_default()).into_owned();
+            println!("  {:>8.1} GB  {name}", *size as f64 / 1e9);
+        }
+    }
+    Ok(())
+}
+
 fn index_report(ix: &crowbar_index::VolumeIndex) {
     let records = ix.len();
     let folders = ix.slots().filter(|&s| ix.is_dir(s)).count();
@@ -476,10 +533,12 @@ fn journal(dir: &Path, runs: usize) -> Result<(), String> {
     }
     let (abs, root) = drive_of(dir)?;
     let start = Instant::now();
-    let ix = crowbar_index::read_volume(&root, crowbar_index::DEFAULT_BUFFER)
-        .map_err(|e| format!("{root}: {e}"))?;
+    let ix = crowbar_index::read_volume_sized(&root).map_err(|e| format!("{root}: {e}"))?;
+    if !ix.has_sizes() {
+        return Err(format!("{root}: no sizes"));
+    }
     println!(
-        "folder: {}   drive {root}: {} records read in {:.1} s   runs: {runs}\n",
+        "folder: {}   drive {root}: {} records and sizes read in {:.1} s   runs: {runs}\n",
         abs.display(),
         ix.len(),
         start.elapsed().as_secs_f64()
@@ -501,6 +560,8 @@ fn journal(dir: &Path, runs: usize) -> Result<(), String> {
         }
     };
     let (mut creates, mut renames, mut deletes) = (Vec::new(), Vec::new(), Vec::new());
+    let mut writes = Vec::new();
+    const WRITTEN: usize = 1 << 20;
     for run in 0..runs {
         let name = format!("crowbar-journal-probe-{}-{run}.tmp", std::process::id());
         let renamed = format!(
@@ -513,6 +574,13 @@ fn journal(dir: &Path, runs: usize) -> Result<(), String> {
         let frn = file_reference(&probe).map_err(|e| e.to_string())?;
         let result = (|| {
             creates.push(wait(t, &|| read().slot_of(frn).is_some())?);
+            // The journal says the data changed; the follower asks for the size.
+            let t = Instant::now();
+            std::fs::write(&probe, vec![7u8; WRITTEN]).map_err(|e| e.to_string())?;
+            writes.push(wait(t, &|| {
+                let ix = read();
+                ix.slot_of(frn).and_then(|s| ix.size(s)) == Some(WRITTEN as u64)
+            })?);
             let t = Instant::now();
             std::fs::rename(&probe, &moved).map_err(|e| e.to_string())?;
             renames.push(wait(t, &|| {
@@ -541,6 +609,7 @@ fn journal(dir: &Path, runs: usize) -> Result<(), String> {
     println!("{:<30} {:>10} {:>10}", "", "median", "max");
     for (label, v) in [
         ("create -> in the index (rest)", creates),
+        ("write 1 MB -> size in index", writes),
         ("rename -> new name in index", renames),
         ("delete -> gone from index", deletes),
     ] {

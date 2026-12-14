@@ -6,6 +6,7 @@
 //! do, and the disk cache is opened on a thread of its own. Uploading is a
 //! copy into the GPU queue (64 KB for a 256 px BC7 thumbnail).
 
+use crate::atlas::{Atlas, Page, Spot, CLASSES};
 use crossbeam_channel::Receiver;
 use crowbar_thumbs::{Done, Error, Pixels, Request, Thumb, Thumbnailer};
 use egui::{Rect, TextureId, Vec2};
@@ -50,11 +51,29 @@ pub struct Shown {
     pub size: Vec2,
 }
 
+/// Where a thumbnail is on the GPU: an atlas slot, in a BC7 or an RGBA page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Place {
+    pub rgba: bool,
+    pub spot: Spot,
+}
+
+/// A thumbnail put on the GPU: how to draw it, its video memory, its place.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Uploaded {
+    pub shown: Shown,
+    pub bytes: usize,
+    pub place: Place,
+}
+
 /// Puts thumbnails on the GPU and takes them off.
 pub trait Upload {
     /// `None` when the GPU refused it (the tile then shows the type's icon).
-    fn upload(&mut self, thumb: &Thumb) -> Option<(Shown, usize)>;
-    fn free(&mut self, id: TextureId);
+    /// The pixels may wait for [`Upload::flush`].
+    fn upload(&mut self, thumb: &Thumb) -> Option<Uploaded>;
+    fn free(&mut self, place: Place);
+    /// Sends the pixels of this frame's uploads, before they are drawn.
+    fn flush(&mut self) {}
 }
 
 enum Pool {
@@ -68,6 +87,7 @@ enum Pool {
 struct Slot {
     shown: Shown,
     bytes: usize,
+    place: Place,
     used: u64,
 }
 
@@ -172,11 +192,21 @@ impl Thumbs {
                 _ => None,
             };
             match uploaded {
-                Some((shown, bytes)) => {
+                Some(Uploaded {
+                    shown,
+                    bytes,
+                    place,
+                }) => {
                     self.bytes += bytes;
                     // Seen this frame: not freed before it is drawn once.
                     let used = self.frame;
-                    self.shown.insert(done.request, Slot { shown, bytes, used });
+                    let slot = Slot {
+                        shown,
+                        bytes,
+                        place,
+                        used,
+                    };
+                    self.shown.insert(done.request, slot);
                 }
                 None => {
                     if self.failed.len() >= MAX_FAILED {
@@ -185,6 +215,9 @@ impl Thumbs {
                     self.failed.insert(done.request);
                 }
             }
+        }
+        if let Some(gpu) = &mut self.gpu {
+            gpu.flush();
         }
     }
 
@@ -272,7 +305,7 @@ impl Thumbs {
             if let Some(slot) = self.shown.remove(&request) {
                 self.bytes -= slot.bytes;
                 if let Some(gpu) = &mut self.gpu {
-                    gpu.free(slot.shown.id);
+                    gpu.free(slot.place);
                 }
             }
         }
@@ -300,12 +333,41 @@ pub fn start_pool(notify: impl Fn() + Send + Sync + 'static) -> (Thumbnailer, Re
     )
 }
 
-/// Uploads through egui's wgpu renderer, as BC7 when the device takes it.
+/// Uploads through egui's wgpu renderer into atlas pages ([`crate::atlas`]),
+/// as BC7 when the device takes it. The pixels of a frame's uploads go to the
+/// GPU together, from one staging buffer, in [`Upload::flush`].
 pub struct Gpu {
     state: eframe::egui_wgpu::RenderState,
     bc: bool,
-    textures: HashMap<TextureId, eframe::egui_wgpu::wgpu::Texture>,
+    /// Slots in use: BC7 pages, then RGBA pages.
+    atlases: [Atlas; 2],
+    /// The texture of each page, the same way round as `atlases`.
+    pages: [[Vec<Option<AtlasPage>>; 3]; 2],
+    /// This frame's pixels, each copy at a 512-byte offset with 256-byte rows.
+    staging: Vec<u8>,
+    copies: Vec<PendingCopy>,
 }
+
+struct AtlasPage {
+    texture: eframe::egui_wgpu::wgpu::Texture,
+    id: TextureId,
+}
+
+/// Pixels in `staging` waiting to be copied to a page.
+struct PendingCopy {
+    place: Place,
+    offset: u64,
+    bytes_per_row: u32,
+    rows: u32,
+    /// Texels, whole BC7 blocks for BC7.
+    width: u32,
+    height: u32,
+}
+
+/// Row pitch and placement alignment of buffer-to-texture copies
+/// (`wgpu::COPY_BYTES_PER_ROW_ALIGNMENT`, DirectX 12's 512-byte placement).
+const ROW_ALIGN: u32 = 256;
+const OFFSET_ALIGN: usize = 512;
 
 impl Gpu {
     pub fn new(state: &eframe::egui_wgpu::RenderState) -> Self {
@@ -317,51 +379,29 @@ impl Gpu {
         Self {
             state: state.clone(),
             bc,
-            textures: HashMap::new(),
+            atlases: Default::default(),
+            pages: Default::default(),
+            staging: Vec::new(),
+            copies: Vec::new(),
         }
     }
-}
 
-impl Upload for Gpu {
-    fn upload(&mut self, thumb: &Thumb) -> Option<(Shown, usize)> {
+    /// Makes the texture of a new page.
+    fn make_page(&mut self, rgba: bool, spot: Spot) {
         use eframe::egui_wgpu::wgpu;
-        let (w, h) = (thumb.width, thumb.height);
-        if w == 0 || h == 0 {
-            return None;
-        }
-        // BC7 textures are whole 4x4 blocks; the picture is the top-left part.
-        let rgba;
-        let (format, tw, th, data, row, rows) = match &thumb.pixels {
-            Pixels::Bc7(blocks) if self.bc => {
-                let (bw, bh) = (w.div_ceil(4), h.div_ceil(4));
-                let format = wgpu::TextureFormat::Bc7RgbaUnorm;
-                (format, bw * 4, bh * 4, blocks.as_slice(), bw * 16, bh)
-            }
-            Pixels::Bc7(_) => {
-                rgba = thumb.to_rgba();
-                let format = wgpu::TextureFormat::Rgba8Unorm;
-                (format, w, h, rgba.as_slice(), w * 4, h)
-            }
-            Pixels::Rgba(p) => (
-                wgpu::TextureFormat::Rgba8Unorm,
-                w,
-                h,
-                p.as_slice(),
-                w * 4,
-                h,
-            ),
-        };
-        if data.len() < row as usize * rows as usize {
-            return None;
-        }
-        let size = wgpu::Extent3d {
-            width: tw,
-            height: th,
-            depth_or_array_layers: 1,
+        let px = CLASSES[spot.class].page_px();
+        let format = if rgba {
+            wgpu::TextureFormat::Rgba8Unorm
+        } else {
+            wgpu::TextureFormat::Bc7RgbaUnorm
         };
         let texture = self.state.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("thumbnail"),
-            size,
+            label: Some("thumbnail atlas"),
+            size: wgpu::Extent3d {
+                width: px,
+                height: px,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -369,50 +409,173 @@ impl Upload for Gpu {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        self.state.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            data,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(row),
-                rows_per_image: Some(rows),
-            },
-            size,
-        );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let id = self.state.renderer.write().register_native_texture(
             &self.state.device,
             &view,
             wgpu::FilterMode::Linear,
         );
-        self.textures.insert(id, texture);
+        let pages = &mut self.pages[usize::from(rgba)][spot.class];
+        if pages.len() <= spot.page {
+            pages.resize_with(spot.page + 1, || None);
+        }
+        pages[spot.page] = Some(AtlasPage { texture, id });
+    }
+
+    fn page(&self, place: Place) -> Option<&AtlasPage> {
+        let pages = &self.pages[usize::from(place.rgba)][place.spot.class];
+        pages.get(place.spot.page)?.as_ref()
+    }
+}
+
+impl Upload for Gpu {
+    fn upload(&mut self, thumb: &Thumb) -> Option<Uploaded> {
+        let (w, h) = (thumb.width, thumb.height);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        // BC7 is whole 4x4 blocks; the picture is the top-left part.
+        let rgba_pixels;
+        let (rgba, tw, th, data, row, rows) = match &thumb.pixels {
+            Pixels::Bc7(blocks) if self.bc => {
+                let (bw, bh) = (w.div_ceil(4), h.div_ceil(4));
+                (false, bw * 4, bh * 4, blocks.as_slice(), bw * 16, bh)
+            }
+            Pixels::Bc7(_) => {
+                rgba_pixels = thumb.to_rgba();
+                (true, w, h, rgba_pixels.as_slice(), w * 4, h)
+            }
+            Pixels::Rgba(p) => (true, w, h, p.as_slice(), w * 4, h),
+        };
+        if data.len() < row as usize * rows as usize {
+            return None;
+        }
+        let class = Atlas::class_for(tw, th)?;
+        let (spot, page) = self.atlases[usize::from(rgba)].alloc(class);
+        let place = Place { rgba, spot };
+        if page == Page::New || self.page(place).is_none() {
+            self.make_page(rgba, spot);
+        }
+        let id = self.page(place)?.id;
+        let (offset, pitch) = stage(&mut self.staging, data, row, rows);
+        self.copies.push(PendingCopy {
+            place,
+            offset: offset as u64,
+            bytes_per_row: pitch,
+            rows,
+            width: tw,
+            height: th,
+        });
+        let (x, y) = spot.origin();
+        let page_px = CLASSES[class].page_px() as f32;
         let uv = Rect::from_min_max(
-            egui::pos2(0.0, 0.0),
-            egui::pos2(w as f32 / tw as f32, h as f32 / th as f32),
+            egui::pos2(x as f32 / page_px, y as f32 / page_px),
+            egui::pos2((x + w) as f32 / page_px, (y + h) as f32 / page_px),
         );
         let shown = Shown {
             id,
             uv,
             size: Vec2::new(w as f32, h as f32),
         };
-        let bytes = match format {
-            wgpu::TextureFormat::Bc7RgbaUnorm => (tw * th) as usize,
-            _ => (tw * th * 4) as usize,
-        };
-        Some((shown, bytes))
+        // A whole slot, gutter included: what the budget counts.
+        let slot = CLASSES[class].slot() as usize;
+        let bytes = slot * slot * if rgba { 4 } else { 1 };
+        Some(Uploaded {
+            shown,
+            bytes,
+            place,
+        })
     }
 
-    fn free(&mut self, id: TextureId) {
-        self.state.renderer.write().free_texture(&id);
-        if let Some(texture) = self.textures.remove(&id) {
-            texture.destroy();
+    fn free(&mut self, place: Place) {
+        // A copy still waiting for this slot is dropped with it.
+        self.copies.retain(|c| c.place != place);
+        if self.atlases[usize::from(place.rgba)].free(place.spot) {
+            let pages = &mut self.pages[usize::from(place.rgba)][place.spot.class];
+            if let Some(page) = pages.get_mut(place.spot.page).and_then(Option::take) {
+                self.state.renderer.write().free_texture(&page.id);
+                page.texture.destroy();
+            }
         }
     }
+
+    fn flush(&mut self) {
+        use eframe::egui_wgpu::wgpu;
+        if self.copies.is_empty() {
+            self.staging.clear();
+            return;
+        }
+        let len = self
+            .staging
+            .len()
+            .next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT as usize);
+        self.staging.resize(len, 0);
+        let device = &self.state.device;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("thumbnail uploads"),
+            size: len as u64,
+            usage: wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        let mapped = buffer.slice(..).get_mapped_range_mut();
+        match mapped {
+            Ok(mut view) => view.copy_from_slice(&self.staging),
+            Err(_) => {
+                // Not mapped (the device is lost): the slots stay blank.
+                self.staging.clear();
+                self.copies.clear();
+                return;
+            }
+        }
+        buffer.unmap();
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("thumbnail uploads"),
+        });
+        for copy in &self.copies {
+            let Some(page) = self.page(copy.place) else {
+                continue;
+            };
+            let (x, y) = copy.place.spot.origin();
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: copy.offset,
+                        bytes_per_row: Some(copy.bytes_per_row),
+                        rows_per_image: Some(copy.rows),
+                    },
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &page.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x, y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: copy.width,
+                    height: copy.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        self.state.queue.submit([encoder.finish()]);
+        self.staging.clear();
+        self.copies.clear();
+    }
+}
+
+/// Appends `rows` rows of `row` bytes from `data` to `staging` for a copy to
+/// a texture: at a 512-byte offset, each row padded to 256 bytes. Returns
+/// the offset and the padded row length.
+fn stage(staging: &mut Vec<u8>, data: &[u8], row: u32, rows: u32) -> (usize, u32) {
+    let pitch = row.next_multiple_of(ROW_ALIGN);
+    let offset = staging.len().next_multiple_of(OFFSET_ALIGN);
+    staging.resize(offset, 0);
+    for line in data.chunks_exact(row as usize).take(rows as usize) {
+        staging.extend_from_slice(line);
+        staging.resize(staging.len() + (pitch - row) as usize, 0);
+    }
+    (offset, pitch)
 }
 
 /// A request's file type: its extension, lower-cased ("" for none).
@@ -432,27 +595,42 @@ mod tests {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
-    /// Pretends to upload: 1,000 bytes a thumbnail; keeps what was freed.
+    /// Pretends to upload: 1,000 bytes a thumbnail, each in a slot of its
+    /// own; keeps what was freed and counts the flushes.
     #[derive(Clone, Default)]
     struct FakeGpu {
-        next: Arc<Mutex<u64>>,
-        freed: Arc<Mutex<Vec<TextureId>>>,
+        next: Arc<Mutex<u32>>,
+        freed: Arc<Mutex<Vec<Place>>>,
+        flushed: Arc<Mutex<usize>>,
     }
 
     impl Upload for FakeGpu {
-        fn upload(&mut self, thumb: &Thumb) -> Option<(Shown, usize)> {
+        fn upload(&mut self, thumb: &Thumb) -> Option<Uploaded> {
             let mut next = self.next.lock().unwrap();
             *next += 1;
             let shown = Shown {
-                id: TextureId::User(*next),
+                id: TextureId::User(u64::from(*next)),
                 uv: Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                 size: Vec2::new(thumb.width as f32, thumb.height as f32),
             };
-            Some((shown, 1000))
+            let spot = Spot {
+                class: 0,
+                page: 0,
+                slot: *next,
+            };
+            Some(Uploaded {
+                shown,
+                bytes: 1000,
+                place: Place { rgba: false, spot },
+            })
         }
 
-        fn free(&mut self, id: TextureId) {
-            self.freed.lock().unwrap().push(id);
+        fn free(&mut self, place: Place) {
+            self.freed.lock().unwrap().push(place);
+        }
+
+        fn flush(&mut self) {
+            *self.flushed.lock().unwrap() += 1;
         }
     }
 
@@ -507,8 +685,10 @@ mod tests {
 
     #[test]
     fn visible_thumbnails_arrive_and_failures_are_not_asked_again() {
-        let mut t = thumbs(FakeGpu::default());
+        let gpu = FakeGpu::default();
+        let mut t = thumbs(gpu.clone());
         settle(&mut t, &["a", "b", "bad"]);
+        assert!(*gpu.flushed.lock().unwrap() > 0, "uploads are flushed");
         let a = t.get(&req("a")).unwrap();
         assert_eq!(a.size, Vec2::new(2.0, 2.0));
         assert!(t.get(&req("bad")).is_none());
@@ -583,6 +763,22 @@ mod tests {
         t.want([req("a"), req("b")]);
         // Over budget, but both are drawn this frame.
         assert_eq!(t.usage(), (2, 2000));
+    }
+
+    #[test]
+    fn staged_rows_are_aligned_for_texture_copies() {
+        let mut staging = vec![7u8; 3];
+        // Two BC7 rows of 24 blocks (96 px): 384 bytes each, padded to 512.
+        let data: Vec<u8> = (0..768).map(|i| (i % 251) as u8).collect();
+        let (offset, pitch) = stage(&mut staging, &data, 384, 2);
+        assert_eq!((offset, pitch), (512, 512));
+        assert_eq!(staging.len(), 512 + 2 * 512);
+        assert_eq!(&staging[512..896], &data[..384]);
+        assert!(staging[896..1024].iter().all(|&b| b == 0), "row padding");
+        assert_eq!(&staging[1024..1408], &data[384..]);
+        // The next copy starts at the next 512 bytes.
+        let (offset, _) = stage(&mut staging, &[1; 16], 16, 1);
+        assert_eq!(offset, 1536);
     }
 
     #[test]

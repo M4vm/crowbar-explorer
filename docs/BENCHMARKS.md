@@ -399,15 +399,15 @@ screenshots/s, and the grid scrolls with p99 frames of 3–7 ms.** Summary
 | First screen ready, cached | System32 grid 53–70 ms, photos 56–83 ms, screenshots 106–136 ms | 5e, 5g |
 | First screen ready, empty cache | screenshots 183 ms, photos 675 ms (files in Windows' file cache) | 5e |
 | Photos read cold from a hard disk | 24 s; 3.0 s with one reader per spinning disk (branch `claude/elated-heyrovsky-2e1a86`, not merged yet) | 5e |
-| Grid scroll, frame p99 | System32 2.9–3.5 ms, screenshots 5.0–6.6 ms (goal: under 7 ms) | 5e, 5g |
+| Grid scroll, frame p99 | System32 2.7–3.5 ms, screenshots 3.0–3.4 ms with atlas pages (5.0–6.6 ms before; goal: under 7 ms) | 5e, 5g, 5i |
 | Details scroll with row thumbnails, frame p99 | System32 3.4–4.3 ms (1.8–2.7 ms with outline icons) | 5f |
-| Video memory for thumbnails | 2.5 MB for 444 screenshot tiles at 96 px (BC7); budget 256 MB | 5g |
+| Video memory for thumbnails | 2.5 MB for 444 screenshot tiles at 96 px (BC7), 4.4 MB of atlas slots for 462; budget 256 MB | 5g, 5i |
 | Disk cache | 41–49 KB per 256 px thumbnail; capped at 1 GB | 5c |
 
 Process memory did not change with thumbnails: 530–540 MB private in
 System32 or Screenshots, 660–730 MB with 100,000 rows, the same with the
 thumbnail pool switched off (5g, `--scroll-bench` now prints it). Most of it
-was not thumbnails, and it is now 160–255 MB: see "Process memory".
+was not thumbnails, and it is now 150–170 MB: see "Process memory".
 
 **Decision (5a): thumbnails are made on the CPU.** WIC decodes straight to
 thumbnail size, and Intel's ISPC encoder makes the BC7 for the cache: "ultra
@@ -643,11 +643,11 @@ egui window (`--example empty_window`):
 | `MemoryUsage`, DirectX 12 | 156–158 MB |
 | `MemoryUsage` and 65,536 views (the app's settings) | 130 MB |
 
-The cost is in the grid: each thumbnail is a texture of its own with a
-staging buffer, both 64 KB-aligned. A screen of new thumbnails grows the small
-blocks, so the grid's worst frame is 2–3 ms slower and the grid ends 130 MB
-above the window (26 MB with the default blocks). Other block sizes measured
-on the grid (4 runs each):
+At first that cost the grid: each thumbnail was a texture of its own with a
+staging buffer, both 64 KB-aligned. A screen of new thumbnails grew the small
+blocks, so the grid's worst frame was 2–3 ms slower and the grid ended 130 MB
+above the window (26 MB with the default blocks). Block sizes measured on the
+grid then (4 runs each), before the atlas below:
 
 | Blocks | With the window | Grid at the end | Slowest grid frame |
 |---|---|---|---|
@@ -655,6 +655,27 @@ on the grid (4 runs each):
 | 32–128 MB | 158–159 MB | 216–217 MB | 7.0–10.6 ms |
 | 64–256 MB | 206 MB | 296–297 MB | 10.0–12.0 ms |
 | 128–256 MB (default) | 302–304 MB | 328–330 MB | 5.5–6.5 ms |
+
+**Thumbnail atlas (5i).** Thumbnails now share atlas pages, one texture per
+page: slots of 32, 96 and 256 px (the cache sizes) plus a 4 px gutter, on
+pages of 1,008, 1,000 and 2,080 px (784, 100 and 64 slots; BC7, or RGBA
+without BC textures). A page is freed when its last thumbnail goes, except
+its size's last page. A frame's new thumbnails go up from one staging buffer
+in one submit (`atlas.rs`, `thumbs.rs`). Before is 5h (`0ea57f1`, one texture
+each), run in turns:
+
+| Run | Private before | Private after | Frame p50 before → after | Frame p99 before → after |
+|---|---|---|---|---|
+| Screenshots, grid, 462 tiles (5 runs) | 254–257 MB | 161–163 MB | 3.7–7.6 → 1.8–1.9 ms | 6.9–15.8 → 3.0–3.4 ms (slowest of 12 frames) |
+| System32, grid (3 runs) | 175 MB | 167–170 MB | 1.56–1.80 → 1.54–1.69 ms | 3.5–3.7 → 2.7–3.5 ms |
+| System32, details (3 runs) | 173 MB | 150–157 MB | 1.81–1.86 → 1.73–1.83 ms | 3.4–3.5 → 3.0–3.1 ms |
+| `fixtures\100k`, details (3 runs) | 160–161 MB | 161–162 MB | 1.00–1.02 → 0.99–1.00 ms | 1.30–1.32 → 1.27–1.29 ms |
+
+The grid now ends 37 MB above the window, and its slowest frame is faster
+than with wgpu's default blocks. The p50 halved too: egui draws a page's
+tiles in one batch instead of switching textures per tile. Slots cost more
+than the pictures (4.4 MB of slots for 2.6 MB of 16:9 screenshots), which
+the budget counts.
 
 **The descriptor heap.** wgpu's DirectX 12 backend makes one shader-visible
 heap of `max_non_sampler_bindings` views up front, 32 bytes each. The app asks
@@ -701,13 +722,11 @@ app's symbols: 60 MB of private bytes. And `peak_memory` reads
 - **Cold cache** and **network drives** are not measured for listing yet. Listing on
   a network share also needs a timeout (CLAUDE.md), which cancellation alone does not
   give: a syscall already waiting is not interrupted. (Thumbnails have one: 5d.)
-- **Process memory** is 160–175 MB private in the details view and 255 MB in
-  a grid of 462 screenshots (was 530–730 MB; see "Process memory"). What is
-  left in the grid is ours to cut: one texture and one staging buffer per
-  thumbnail, 64 KB-aligned each. An atlas texture per tile size, filled from
-  one staging buffer per frame, would remove most of the 130 MB and the 2–3 ms
-  it adds to the grid's worst frame. The 42 MB of enumerated adapters is
-  egui-wgpu's (`RenderState::available_adapters`).
+- **Process memory** is 150–170 MB private in the details view and the grid
+  (was 530–730 MB; see "Process memory"). Most of what is left is the GPU
+  driver and wgpu. The 42 MB of enumerated adapters is egui-wgpu's
+  (`RenderState::available_adapters`); a native adapter selector does not
+  avoid it, as it enumerates first.
 - **Row thumbnails in a fresh session** cost 0.3 ms a frame while the workers
   try types that have none (5f). Remembering those types across sessions
   would remove it.

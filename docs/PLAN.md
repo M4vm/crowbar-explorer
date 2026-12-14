@@ -77,8 +77,11 @@ After v1, in order:
   4. Command palette, Ctrl+P: **done**: every command-bar action, navigation, views,
      panes, theme, Quick access, drives, recent changes and typed paths, matched by
      letters in order (at most 0.08 ms a frame for 100 entries)
-  5. Fuzzy name search: measure CPU vs GPU on the full index first, then build the
-     faster one
+  5. Fuzzy name search: **done, on the CPU**. The GPU scored 3x faster on selective
+     queries (2.6 vs 8.5 ms on C:) but slower on one letter (19.5 vs 12.5 ms), and
+     would need the GPU in the SYSTEM service and 127 MB of video memory kept in step
+     with the journal. On the CPU, letters in order are checked first, so a search
+     costs 2.7 ms more than before on C: and nothing more on E:
   6. Saved searches as folders, shown in the nav pane
 - **v1.2 file handling**: better copy queue (pause/resume/verify), "who's locking this
   file?" (Restart Manager API), batch rename with regex, archives as folders

@@ -778,6 +778,60 @@ In the app (index in this process): E:\project, 11 folders, 10 badged,
 answered in 3.5–3.9 ms; WinSxS scroll p50 1.43–1.44 / p99 1.68–2.07 ms
 (1.48 / 1.97 ms before).
 
+## Fuzzy name search (v1.1)
+
+**CPU, not GPU. A search on C: costs 2.7 ms more than before; on E:,
+nothing.** A name that lacks a word but holds its letters in order now
+matches, ranked below every plain match by an fzf-like score (word starts,
+letters in a row, gaps).
+
+### CPU vs GPU
+
+`crowbar-bench --fuzzy C:\`, fuzzy scoring alone over every name, median
+of 5, 12 threads; GPU: GTX 1660 SUPER, DX12, a WGSL compute shader over the
+folded names uploaded once (57 ms, 84 MB of video memory for C:, 43 MB for
+E:), matches read back and the best 100 picked on the CPU. All three gave
+the same counts and the same best scores.
+
+| query | matches on C: | CPU, folding as it scans | CPU, folded copy | GPU |
+|---|---|---|---|---|
+| `e` | 1,647,770 | 18.4 ms | 12.4 ms | 19.9 ms |
+| `ex` | 212,852 | 14.8 ms | 9.0 ms | 5.9 ms |
+| `explorer` | 1,806 | 13.3 ms | 7.5 ms | 2.6 ms |
+| `crwexp` | 2,518 | 13.1 ms | 7.5 ms | 2.6 ms |
+| `mnrs` | 132,819 | 16.0 ms | 9.9 ms | 5.0 ms |
+| `zzqx` | 57 | 10.5 ms | 5.1 ms | 2.5 ms |
+
+E: (1.1M names): CPU 4.1–8.0 ms, folded copy 2.0–5.7 ms, GPU 0.9–9.6 ms.
+
+The GPU wins on selective queries by 6–11 ms and loses on short ones (a
+million matches to read back). It was not taken: the index lives in the
+CrowbarIndex service, which runs as SYSTEM where a GPU is not assured; the
+names on the GPU would have to follow every journal change; and it costs
+127 MB of video memory. A folded copy of the names (67.5 MB for C:) was
+turned down again, as in Phase 4.
+
+### In the search
+
+Every plain match holds its words' letters in order, so that check runs
+first: most names fail it on the first letter (memchr), and only the rest
+are searched for the words. `crowbar-bench --search C:\Windows`, median of
+5, whole drive:
+
+| query | before: matches, time | fuzzy: matches, time |
+|---|---|---|
+| `e` | 1,647,796, 31.6 ms | 1,647,806, 34.9 ms |
+| `ex` | 106,767, 17.0 ms | 212,852, 20.9 ms |
+| `explorer` | 1,400, 11.8 ms | 1,806, 14.5 ms |
+| `notepad` | 254, 12.0 ms | 16,081, 17.4 ms |
+| `win 32` | 9,637, 14.9 ms | 81,435, 18.7 ms |
+| `zzqx` | 0, 11.8 ms | 57, 11.3 ms |
+
+E: whole drive: `explorer` 5.7 ms, `zzqx` 4.7 ms (4.5–4.6 before). The
+plain matches rank exactly as before; the fuzzy ones come after them. In
+the app, `crwexp` in E:\project: 2,022 results in 13.1 ms, crowbar-explorer
+first.
+
 ## Command palette (v1.1)
 
 **Nothing while closed; at most 0.08 ms a frame while open.** The entries
@@ -963,6 +1017,9 @@ cargo test --release -p crowbar-app searches_a_running_helper -- --ignored --noc
 # v1.1 folder sizes, elevated:
 cargo run --release -p crowbar-bench -- --sizes C: --runs 3
 cargo run --release -p crowbar-app -- C:\Windows\WinSxS --scroll-bench --no-vsync --wait-sizes
+# v1.1 fuzzy search, CPU vs GPU (elevated):
+cargo run --release -p crowbar-bench -- --fuzzy C:\
+cargo run --release -p crowbar-bench -- --search C:\Windows
 # v1.1 command palette:
 cargo test --release -p crowbar-app palette_timing -- --ignored --nocapture
 # v1.1 Material icons and project folders (elevated):

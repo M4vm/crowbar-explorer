@@ -35,6 +35,8 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
+mod fuzzy;
+#[cfg(windows)]
 mod thumbs;
 
 fn main() -> ExitCode {
@@ -95,6 +97,11 @@ fn main() -> ExitCode {
                 }
                 None => Err(usage()),
             },
+            #[cfg(windows)]
+            Some("--fuzzy") => match args.get(1).filter(|a| !a.starts_with("--")) {
+                Some(drive) => parse_runs(&args[2..], 5).and_then(|runs| fuzzy::run(drive, runs)),
+                None => parse_runs(&args[1..], 5).and_then(|runs| fuzzy::run("C:\\", runs)),
+            },
             Some("--watch") => match args.get(1) {
                 Some(folder) => {
                     parse_runs(&args[2..], 21).and_then(|runs| watch(Path::new(folder), runs))
@@ -122,6 +129,7 @@ fn usage() -> String {
      crowbar-bench --journal <folder> [--runs N]\n  \
      crowbar-bench --save <folder> [--runs N]\n  \
      crowbar-bench --search <folder> [--runs N]\n  \
+     crowbar-bench --fuzzy [drive] [--runs N]\n  \
      crowbar-bench --thumbs <folder> [--runs N]\n  \
      crowbar-bench --thumbs-cold <folder> [--runs N]\n  \
      crowbar-bench --thumbs-sources <folder>\n  \

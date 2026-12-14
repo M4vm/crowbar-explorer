@@ -5,8 +5,11 @@
 //! - Matching runs in parallel over slot ranges. Names are case-folded as they
 //!   are scanned: storing a folded copy was 4.5 ms faster per search on C:
 //!   (2.37M names: 6.6 vs 11.1 ms) but cost 77 MB of memory (docs/BENCHMARKS.md).
+//! - A name that lacks a word but has its letters in order still matches,
+//!   fuzzily ("crwexp" finds "crowbar-explorer"; [`crate::fuzzy`]).
 //! - Results are ranked: exact name, name prefix, word start, anywhere (for
-//!   the first plain word); then fewer folders deep; then shorter names.
+//!   the first plain word), fuzzy (by score); then fewer folders deep; then
+//!   shorter names.
 //! - At most `limit` results come back, with the total count.
 
 use crate::store::{Slot, VolumeIndex};
@@ -24,6 +27,8 @@ const CHUNK: usize = 32 * 1024;
 pub struct Query {
     words: Vec<Finder<'static>>,
     patterns: Vec<Vec<u8>>,
+    /// The words again, for fuzzy matching when one is not in a name.
+    fuzzy: Vec<Vec<u8>>,
 }
 
 impl Query {
@@ -38,7 +43,12 @@ impl Query {
                 words.push(Finder::new(word.as_bytes()).into_owned());
             }
         }
-        Self { words, patterns }
+        let fuzzy = words.iter().map(|w| w.needle().to_vec()).collect();
+        Self {
+            words,
+            patterns,
+            fuzzy,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -54,10 +64,8 @@ impl Query {
         }
         let mut folded = Vec::with_capacity(name.len());
         fold_wtf8(name, &mut folded);
-        let class = self.rank(&folded)? as u64;
-        let depth = depth.min(0xFFF) as u64;
-        let name_len = name.len().min(0xFFFF) as u64;
-        Some(class << 62 | depth << 48 | name_len << 32)
+        let class = self.rank(&folded)?;
+        Some(rank_key(class, depth, name.len()))
     }
 
     /// Whether a case-folded name matches, and how well (lower is better).
@@ -65,25 +73,71 @@ impl Query {
         if self.patterns.iter().any(|p| !wildcard(p, folded)) {
             return None;
         }
+        // Every match has each word's letters in order, and most names fail
+        // that on the first letter: checking it first is faster.
+        for word in &self.fuzzy {
+            crate::fuzzy::window(word, folded)?;
+        }
         let mut class = Class::Anywhere;
         for (i, word) in self.words.iter().enumerate() {
-            let at = word.find(folded)?;
+            let Some(at) = word.find(folded) else {
+                return self.fuzzy(folded);
+            };
             if i == 0 {
                 class = classify(word, folded, at);
             }
         }
         Some(class)
     }
+
+    /// Every word's letters in order: a fuzzy match, below all the others.
+    fn fuzzy(&self, folded: &[u8]) -> Option<Class> {
+        let score = crate::fuzzy::score_words(&self.fuzzy, folded)?;
+        Some(Class::Fuzzy(score))
+    }
 }
 
-/// How a name matches the first plain word. Order is rank order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(u8)]
+/// How a name matches the first plain word, or a fuzzy match's score.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Class {
-    Exact = 0,
-    Prefix = 1,
-    WordStart = 2,
-    Anywhere = 3,
+    Exact,
+    Prefix,
+    WordStart,
+    Anywhere,
+    /// Not every word is in the name, but their letters are, in order.
+    Fuzzy(i32),
+}
+
+impl Class {
+    /// The top bits of a rank: the class, then (fuzzy) the score, best
+    /// lowest.
+    fn bits(self) -> u64 {
+        let (class, penalty) = match self {
+            Class::Exact => (0, 0),
+            Class::Prefix => (1, 0),
+            Class::WordStart => (2, 0),
+            Class::Anywhere => (3, 0),
+            Class::Fuzzy(score) => (4, MAX_PENALTY - score.clamp(0, MAX_PENALTY as i32) as u64),
+        };
+        class << CLASS_SHIFT | penalty << PENALTY_SHIFT
+    }
+}
+
+// A rank, from the top: class (3 bits), fuzzy penalty (10), depth (9), name
+// length in bytes (10), and 32 bits left for the slot while choosing.
+const CLASS_SHIFT: u32 = 61;
+const PENALTY_SHIFT: u32 = 51;
+const MAX_PENALTY: u64 = 0x3FF;
+const DEPTH_SHIFT: u32 = 42;
+const MAX_DEPTH: usize = 0x1FF;
+const LEN_SHIFT: u32 = 32;
+const MAX_LEN: usize = 0x3FF;
+
+/// The rank of a match: class, depth, name length.
+fn rank_key(class: Class, depth: usize, name_len: usize) -> u64 {
+    class.bits()
+        | (depth.min(MAX_DEPTH) as u64) << DEPTH_SHIFT
+        | (name_len.min(MAX_LEN) as u64) << LEN_SHIFT
 }
 
 fn classify(word: &Finder<'_>, folded: &[u8], first: usize) -> Class {
@@ -222,12 +276,10 @@ pub fn search(
         .into_iter()
         .map(|key| {
             let slot = key as Slot;
-            let class = key >> 62;
-            let name_len = (key >> 32) & 0xFFFF;
-            let depth = ix.depth(slot).min(0xFFF) as u64;
+            let depth = ix.depth(slot).min(MAX_DEPTH) as u64;
             Hit {
                 slot,
-                rank: class << 62 | depth << 48 | name_len << 32,
+                rank: (key & !0xFFFF_FFFF) | depth << DEPTH_SHIFT,
             }
         })
         .collect();
@@ -239,9 +291,10 @@ pub fn search(
     Some(Hits { total, hits })
 }
 
-/// Class, name length and slot packed so that sorting keys sorts results.
+/// Class, name length and slot packed so that sorting keys sorts results;
+/// the depth (zero here) is filled in for the chosen ones.
 fn pre_key(class: Class, name_len: usize, slot: Slot) -> u64 {
-    (class as u64) << 62 | (name_len.min(0xFFFF) as u64) << 32 | u64::from(slot)
+    rank_key(class, 0, name_len) | u64::from(slot)
 }
 
 /// Keeps the `limit` smallest keys (unordered).
@@ -364,6 +417,25 @@ mod tests {
         assert_eq!(q.rank(b"note"), None);
     }
 
+    #[test]
+    fn letters_in_order_match_fuzzily_below_the_rest() {
+        let q = Query::parse("crwexp");
+        assert!(matches!(q.rank(b"crowbar-explorer"), Some(Class::Fuzzy(_))));
+        assert_eq!(q.rank(b"explorer"), None);
+        // Any word missing makes it fuzzy; every word must still be there
+        // fuzzily.
+        let q = Query::parse("note mnrs");
+        assert!(matches!(q.rank(b"note main.rs"), Some(Class::Fuzzy(_))));
+        assert_eq!(q.rank(b"note main.txt"), None);
+        // The worst plain match beats the best fuzzy one; better fuzzy
+        // scores rank first.
+        let q = Query::parse("exp");
+        let anywhere = q.rank_name(b"zzzzzzzzzzzzzzzzzzzzzzzzzzzexp", 40);
+        let fuzzy = q.rank_name(b"e-x-p", 0);
+        assert!(anywhere < fuzzy);
+        assert!(q.rank_name(b"ex-p", 0) < q.rank_name(b"e-x-p", 0));
+    }
+
     /// C:\ with Users\Docs\{note.txt, my notes.txt, keynote.txt}, a folder
     /// Note, and Windows\note.
     fn index() -> VolumeIndex {
@@ -417,6 +489,11 @@ mod tests {
         assert_eq!(names(&ix, &capped), ["note", "Note.TXT"]);
         assert_eq!(run(&ix, "", None, 10), Hits::default());
         assert_eq!(run(&ix, "*.txt note", None, 10).total, 3);
+        // "nte": no name holds it; the four notes and "uNrelaTEd.txt" hold
+        // its letters in order.
+        let fuzzy = run(&ix, "nte", None, 10);
+        assert_eq!(fuzzy.total, 5);
+        assert_eq!(names(&ix, &fuzzy)[0], "note");
     }
 
     #[test]

@@ -14,6 +14,7 @@
 //! with its selection when the search ends (Esc, Back, or any navigation).
 
 mod commands;
+mod palette;
 
 use crate::folder::{FolderModel, LoadState};
 use crate::icons::Icons;
@@ -168,6 +169,8 @@ pub struct CrowbarApp {
     tab: ui::command_bar::Tab,
     /// Files changed lately, for the nav pane.
     recent: crate::recent::RecentWatch,
+    /// The command palette (Ctrl+P).
+    palette: crate::palette::Palette,
     /// A file to select once its folder (just opened) lists it, and when to
     /// stop waiting.
     select_after: Option<(PathBuf, std::ffi::OsString, Instant)>,
@@ -291,6 +294,7 @@ impl CrowbarApp {
             accent,
             tab: ui::command_bar::Tab::default(),
             recent: crate::recent::RecentWatch::default(),
+            palette: crate::palette::Palette::default(),
             select_after: None,
             nav_pane: true,
             places: crate::places::PlacesWatch::start({
@@ -595,6 +599,23 @@ impl CrowbarApp {
         let pressed = |ui: &mut egui::Ui, mods: Modifiers, key: Key| {
             ui.input_mut(|i| i.consume_key(mods, key))
         };
+        // The command palette: Ctrl+P (or Ctrl+Shift+P), from anywhere but
+        // a rename; again to close it.
+        if self.rename.is_none() {
+            let palette = pressed(ui, Modifiers::COMMAND | Modifiers::SHIFT, Key::P)
+                || pressed(ui, Modifiers::COMMAND, Key::P);
+            if palette {
+                if self.palette.is_open() {
+                    self.palette.close();
+                } else {
+                    self.palette.open();
+                }
+                return None;
+            }
+        }
+        if self.palette.is_open() {
+            return None;
+        }
         // Search: Ctrl+F or Ctrl+E, also from inside the search box.
         if !self.address.is_editing() && self.rename.is_none() {
             let find =
@@ -822,15 +843,7 @@ impl eframe::App for CrowbarApp {
         self.zoom_keys(ui);
         egui::Panel::top("commands").show(ui, |ui| {
             ui.add_space(3.0);
-            let state = ui::command_bar::State {
-                selected: self.selection.count(),
-                can_paste: crate::shell::clipboard::has_files(),
-                in_folder: !self.folder.is_results(),
-                view: self.view,
-                nav_pane: self.nav_pane,
-                preview_pane: self.preview,
-                material_icons: self.icons.material_on(),
-            };
+            let state = self.bar_state();
             if let Some(ask) = ui::command_bar::show(ui, &mut self.tab, &state) {
                 if let Some(c) = self.command_bar(&ctx, ask) {
                     command = Some(c);
@@ -920,11 +933,8 @@ impl eframe::App for CrowbarApp {
                             command = Some(NavCommand::Go(path));
                         }
                         Some(ui::nav_pane::Pick::File(path)) => {
-                            if let (Some(folder), Some(name)) = (path.parent(), path.file_name()) {
-                                let until = Instant::now() + std::time::Duration::from_secs(5);
-                                self.select_after =
-                                    Some((folder.to_path_buf(), name.to_owned(), until));
-                                command = Some(NavCommand::Go(folder.to_path_buf()));
+                            if let Some(c) = self.reveal(&path) {
+                                command = Some(c);
                             }
                         }
                         None => {}
@@ -1040,6 +1050,14 @@ impl eframe::App for CrowbarApp {
                 command = Some(c);
             }
         });
+        if self.palette.is_open() {
+            let entries = self.palette_entries();
+            if let Some(entry) = ui::palette::show(&ctx, &mut self.palette, &entries) {
+                if let Some(c) = self.run_palette(&ctx, entry.action) {
+                    command = Some(c);
+                }
+            }
+        }
         if let Some(command) = command {
             self.run(&ctx, command);
         }

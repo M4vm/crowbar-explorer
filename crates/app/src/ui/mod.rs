@@ -4,6 +4,7 @@ pub mod address;
 pub mod command_bar;
 pub mod grid;
 pub mod nav_pane;
+pub mod palette;
 pub mod preview;
 pub mod rename;
 pub mod search_box;

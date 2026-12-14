@@ -89,6 +89,21 @@ pub struct State {
     pub material_icons: bool,
 }
 
+/// Whether `ask` can be used now: the buttons and the command palette
+/// agree.
+pub fn enabled(ask: &Ask, state: &State) -> bool {
+    let any = state.selected > 0;
+    match ask {
+        Ask::NewFolder => state.in_folder,
+        Ask::Cut | Ask::Copy | Ask::Rename | Ask::Delete | Ask::Share | Ask::CopyPath => any,
+        Ask::Paste => state.in_folder && state.can_paste,
+        Ask::Properties => any || state.in_folder,
+        Ask::SelectAll | Ask::View(_) | Ask::NavPane | Ask::PreviewPane | Ask::MaterialIcons => {
+            true
+        }
+    }
+}
+
 /// `glyph` then `label`, the glyph in the icon font; colours follow the
 /// button's state (placeholder colour).
 pub fn label(ui: &Ui, glyph: char, label: &str) -> egui::WidgetText {
@@ -152,69 +167,49 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, state: &State) -> Option<Ask> {
         ui.add_space(6.0);
         ui.separator();
         ui.add_space(6.0);
-        let mut button = |ui: &mut Ui, on: bool, glyph: char, name: &str, what: Ask, tip: &str| {
+        let mut button = |ui: &mut Ui, glyph: char, name: &str, what: Ask, tip: &str| {
+            let on = enabled(&what, state);
             let b = egui::Button::new(label(ui, glyph, name));
             if ui.add_enabled(on, b).on_hover_text(tip).clicked() {
                 ask = Some(what);
             }
         };
-        let any = state.selected > 0;
         match tab {
             Tab::Home => {
-                let f = state.in_folder;
-                button(
-                    ui,
-                    f,
-                    glyph::NEW_FOLDER,
+                button(ui, glyph::NEW_FOLDER,
                     "New folder",
                     Ask::NewFolder,
                     "Ctrl+Shift+N",
                 );
                 ui.separator();
-                button(ui, any, glyph::CUT, "Cut", Ask::Cut, "Ctrl+X");
-                button(ui, any, glyph::COPY, "Copy", Ask::Copy, "Ctrl+C");
-                button(
-                    ui,
-                    f && state.can_paste,
-                    glyph::PASTE,
+                button(ui, glyph::CUT, "Cut", Ask::Cut, "Ctrl+X");
+                button(ui, glyph::COPY, "Copy", Ask::Copy, "Ctrl+C");
+                button(ui, glyph::PASTE,
                     "Paste",
                     Ask::Paste,
                     "Ctrl+V",
                 );
-                button(ui, any, glyph::RENAME, "Rename", Ask::Rename, "F2");
-                button(ui, any, glyph::DELETE, "Delete", Ask::Delete, "Del");
+                button(ui, glyph::RENAME, "Rename", Ask::Rename, "F2");
+                button(ui, glyph::DELETE, "Delete", Ask::Delete, "Del");
                 ui.separator();
-                let props = any || f;
-                button(
-                    ui,
-                    props,
-                    glyph::PROPERTIES,
+                button(ui, glyph::PROPERTIES,
                     "Properties",
                     Ask::Properties,
                     "Alt+Enter",
                 );
-                button(
-                    ui,
-                    true,
-                    glyph::SELECT_ALL,
+                button(ui, glyph::SELECT_ALL,
                     "Select all",
                     Ask::SelectAll,
                     "Ctrl+A",
                 );
             }
             Tab::Share => {
-                button(
-                    ui,
-                    any,
-                    glyph::SHARE,
+                button(ui, glyph::SHARE,
                     "Share",
                     Ask::Share,
                     "Windows' share window",
                 );
-                button(
-                    ui,
-                    any,
-                    glyph::LINK,
+                button(ui, glyph::LINK,
                     "Copy path",
                     Ask::CopyPath,
                     "Ctrl+Shift+C",

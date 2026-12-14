@@ -1,0 +1,192 @@
+//! What the command palette lists, and running what was picked.
+
+use super::{CrowbarApp, View};
+use crate::palette::{Action, Entry, Group};
+use crate::ui::address::NavCommand;
+use crate::ui::command_bar::{self, Ask};
+use crate::ui::grid;
+use std::path::Path;
+
+impl CrowbarApp {
+    /// Every entry, enabled as the command bar's buttons are.
+    pub(super) fn palette_entries(&mut self) -> Vec<Entry> {
+        let state = self.bar_state();
+        let ask = |title: &str, keys: &'static str, a: Ask| {
+            Entry::command(
+                title,
+                keys,
+                command_bar::enabled(&a, &state),
+                Action::Ask(a),
+            )
+        };
+        let nav = |title: &str, keys: &'static str, on: bool, c: NavCommand| {
+            Entry::command(title, keys, on, Action::Nav(c))
+        };
+        let toggle = |on: bool| if on { "Hide" } else { "Show" };
+        let mut e = vec![
+            ask("New folder", "Ctrl+Shift+N", Ask::NewFolder),
+            ask("Cut", "Ctrl+X", Ask::Cut),
+            ask("Copy", "Ctrl+C", Ask::Copy),
+            ask("Paste", "Ctrl+V", Ask::Paste),
+            ask("Rename", "F2", Ask::Rename),
+            ask("Delete (to the Recycle Bin)", "Del", Ask::Delete),
+            ask("Properties", "Alt+Enter", Ask::Properties),
+            ask("Select all", "Ctrl+A", Ask::SelectAll),
+            ask("Share", "", Ask::Share),
+            ask("Copy path", "Ctrl+Shift+C", Ask::CopyPath),
+            nav(
+                "Back",
+                "Alt+Left",
+                self.history.can_go_back(),
+                NavCommand::Back,
+            ),
+            nav(
+                "Forward",
+                "Alt+Right",
+                self.history.can_go_forward(),
+                NavCommand::Forward,
+            ),
+            nav(
+                "Up to the parent folder",
+                "Alt+Up",
+                self.history.parent().is_some(),
+                NavCommand::Up,
+            ),
+            nav("Refresh", "F5", true, NavCommand::Refresh),
+            Entry::command("Edit the address", "Ctrl+L", true, Action::EditAddress),
+            Entry::command("Search", "Ctrl+F", true, Action::Search),
+            ask(
+                "View: Extra large icons",
+                "Ctrl+Shift+1",
+                Ask::View(View::Grid(grid::EXTRA_LARGE)),
+            ),
+            ask(
+                "View: Large icons",
+                "Ctrl+Shift+2",
+                Ask::View(View::Grid(grid::LARGE)),
+            ),
+            ask(
+                "View: Medium icons",
+                "Ctrl+Shift+3",
+                Ask::View(View::Grid(grid::MEDIUM)),
+            ),
+            ask("View: Details", "Ctrl+Shift+6", Ask::View(View::Details)),
+            ask(
+                &format!("{} the navigation pane", toggle(state.nav_pane)),
+                "",
+                Ask::NavPane,
+            ),
+            ask(
+                &format!("{} the preview pane", toggle(state.preview_pane)),
+                "Alt+P",
+                Ask::PreviewPane,
+            ),
+            ask(
+                if state.material_icons {
+                    "Icons: Windows' own"
+                } else {
+                    "Icons: Material"
+                },
+                "",
+                Ask::MaterialIcons,
+            ),
+            Entry::command(
+                "Theme: Light",
+                "",
+                true,
+                Action::Theme(Some(egui::Theme::Light)),
+            ),
+            Entry::command(
+                "Theme: Dark",
+                "",
+                true,
+                Action::Theme(Some(egui::Theme::Dark)),
+            ),
+            Entry::command("Theme: As Windows", "", true, Action::Theme(None)),
+            Entry::command("Frame times", "F12", true, Action::FrameTimes),
+        ];
+        let places = self.places.get();
+        let place = |title: String, path: &Path| Entry {
+            title,
+            detail: path.display().to_string(),
+            keys: "",
+            group: Group::Place,
+            enabled: true,
+            action: Action::Nav(NavCommand::Go(path.to_path_buf())),
+        };
+        for p in &places.quick {
+            e.push(place(format!("Go to {}", p.name), &p.path));
+        }
+        for d in &places.drives {
+            e.push(place(format!("Go to {}", d.title()), &d.root));
+        }
+        for r in self.recent.items() {
+            let Some(name) = r.path.file_name() else {
+                continue;
+            };
+            e.push(Entry {
+                // Display only.
+                title: format!("Recent: {}", name.to_string_lossy()),
+                detail: r.path.display().to_string(),
+                keys: "",
+                group: Group::Recent,
+                enabled: true,
+                action: Action::Reveal(r.path.clone()),
+            });
+        }
+        e
+    }
+
+    /// What the command bar's buttons can do now.
+    pub(super) fn bar_state(&self) -> command_bar::State {
+        command_bar::State {
+            selected: self.selection.count(),
+            can_paste: crate::shell::clipboard::has_files(),
+            in_folder: !self.folder.is_results(),
+            view: self.view,
+            nav_pane: self.nav_pane,
+            preview_pane: self.preview,
+            material_icons: self.icons.material_on(),
+        }
+    }
+
+    /// Opens `path`'s folder and selects it once listed.
+    pub(super) fn reveal(&mut self, path: &Path) -> Option<NavCommand> {
+        let (folder, name) = (path.parent()?, path.file_name()?);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        self.select_after = Some((folder.to_path_buf(), name.to_owned(), until));
+        Some(NavCommand::Go(folder.to_path_buf()))
+    }
+
+    /// Runs a picked entry.
+    pub(super) fn run_palette(
+        &mut self,
+        ctx: &egui::Context,
+        action: Action,
+    ) -> Option<NavCommand> {
+        match action {
+            Action::Ask(ask) => self.command_bar(ctx, ask),
+            Action::Nav(command) => Some(command),
+            Action::Reveal(path) => self.reveal(&path),
+            Action::Search => {
+                self.search_box.focus();
+                None
+            }
+            Action::EditAddress => {
+                self.address.start_editing(self.history.current());
+                None
+            }
+            Action::Theme(theme) => {
+                ctx.set_theme(match theme {
+                    Some(t) => egui::ThemePreference::from(t),
+                    None => egui::ThemePreference::System,
+                });
+                None
+            }
+            Action::FrameTimes => {
+                self.overlay = !self.overlay;
+                None
+            }
+        }
+    }
+}

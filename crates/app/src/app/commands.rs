@@ -71,7 +71,10 @@ pub(super) struct CutMarks {
 impl CrowbarApp {
     /// A text field has the keyboard (address bar or rename): file keys are off.
     pub(super) fn typing(&self) -> bool {
-        self.address.is_editing() || self.rename.is_some() || self.search_box.has_focus()
+        self.address.is_editing()
+            || self.rename.is_some()
+            || self.search_box.has_focus()
+            || self.palette.is_open()
     }
 
     /// The selection as the shell takes it: a folder and names in it. Search

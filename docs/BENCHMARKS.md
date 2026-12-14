@@ -778,6 +778,25 @@ In the app (index in this process): E:\project, 11 folders, 10 badged,
 answered in 3.5–3.9 ms; WinSxS scroll p50 1.43–1.44 / p99 1.68–2.07 ms
 (1.48 / 1.97 ms before).
 
+## Command palette (v1.1)
+
+**Nothing while closed; at most 0.08 ms a frame while open.** The entries
+(about 40 commands, the Quick access folders, drives and recent changes)
+are listed and ranked again every frame the palette is open.
+`cargo test --release -p crowbar-app palette_timing -- --ignored --nocapture`,
+100 entries:
+
+| query | rank |
+|---|---|
+| nothing (used lately first) | 33 µs |
+| "nf" | 59 µs |
+| "folder 42" | 78 µs |
+| "zzz" (no match) | 59 µs |
+
+Closed, it costs nothing: C:\Windows ready in 52–58 ms (51–58 before),
+WinSxS scroll p50 1.33–1.41 / p99 1.96–2.33 ms (index loading in this
+process both times).
+
 ## Process memory
 
 `--scroll-bench` ends with a memory line: the process's private bytes now
@@ -944,6 +963,8 @@ cargo test --release -p crowbar-app searches_a_running_helper -- --ignored --noc
 # v1.1 folder sizes, elevated:
 cargo run --release -p crowbar-bench -- --sizes C: --runs 3
 cargo run --release -p crowbar-app -- C:\Windows\WinSxS --scroll-bench --no-vsync --wait-sizes
+# v1.1 command palette:
+cargo test --release -p crowbar-app palette_timing -- --ignored --nocapture
 # v1.1 Material icons and project folders (elevated):
 cargo test --release -p crowbar-app material_timing -- --ignored --nocapture
 cargo run --release -p crowbar-app -- C:\Windows\System32 --scroll-bench --no-vsync [--windows-icons]

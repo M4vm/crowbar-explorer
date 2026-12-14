@@ -74,7 +74,9 @@ After v1, in order:
      folder name; a folder holding a project (`Cargo.toml`, `package.json`, `.git`...)
      shows its language, found from the index's names (no disk reads; 3.0 ms more per
      sizes answer on C:). Pipe protocol 4
-  4. Command palette, Ctrl+P (1 day)
+  4. Command palette, Ctrl+P: **done**: every command-bar action, navigation, views,
+     panes, theme, Quick access, drives, recent changes and typed paths, matched by
+     letters in order (at most 0.08 ms a frame for 100 entries)
   5. Fuzzy name search: measure CPU vs GPU on the full index first, then build the
      faster one
   6. Saved searches as folders, shown in the nav pane

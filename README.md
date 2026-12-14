@@ -6,7 +6,7 @@ in the Size column, with bars, kept current by the index), and so is the mockup'
 look (nav pane with Quick access, drives and Recent changes; Home/Share/View
 command bar; Windows' light/dark mode and accent colour), and Material icons
 (each file type and folder name its own icon; project folders show their
-language). The command palette is next. Done: Phase 1
+language), and the command palette (Ctrl+P). Fuzzy name search is next. Done: Phase 1
 (listing), Phase 2 (GPU UI, p99 frame time 2.4–2.7 ms scrolling 100k rows), Phase 3
 (file operations, drag and drop, the shell's right-click menu, live updates), Phase 4
 (search across all drives in about 20 ms, from an index kept by a small Windows
@@ -62,6 +62,7 @@ also when you change them. It works like Explorer:
 | Search | Ctrl+F or Ctrl+E, then type: the open folder and below, or all drives with the toggle; Esc or Back returns to the folder |
 | Views | the buttons at the bottom right; Ctrl+Shift+1 / 2 / 3 for extra large, large and medium icons, Ctrl+Shift+6 for details; Ctrl+scroll to zoom |
 | Preview | Alt+P or its button at the bottom right: a large picture and the file's details |
+| Command palette | Ctrl+P (or Ctrl+Shift+P): type a few letters of any command, place or recent file ("nf" finds New folder, "dow" Downloads) or a path (`C:\Windows`); arrows, Enter, Esc. Commands used lately come first |
 | Nav pane | Quick access, drives with usage bars (red past 90%, free space on hover), and Recent changes: the last 8 files you changed, from the index; a click opens the folder with the file selected. View → Navigation pane hides it |
 | Command bar | Home (new folder, cut, copy, paste, rename, delete, properties, select all), Share (Windows' share window, copy path), View (layouts, panes) |
 | More keys | Alt+Enter properties (of the selection, or the folder); Ctrl+Shift+C copies the selection's paths |

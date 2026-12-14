@@ -17,6 +17,7 @@ mod format;
 mod icons;
 mod material;
 mod nav;
+mod palette;
 mod perf;
 mod places;
 mod recent;

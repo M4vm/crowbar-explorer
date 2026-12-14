@@ -245,7 +245,22 @@ pub fn show(
                                 out.rename_end = Some(end);
                             }
                         }
-                        None => name_label(ui, entry, dimmed),
+                        None => {
+                            let badge = entry.is_dir.then(|| folder.badge(&entry.name)).flatten();
+                            match badge.filter(|_| !results) {
+                                Some(b) => {
+                                    let room = ui.available_width()
+                                        - super::badge::width(ui, b)
+                                        - ui.spacing().item_spacing.x;
+                                    ui.scope(|ui| {
+                                        ui.set_max_width(room.max(20.0));
+                                        name_label(ui, entry, dimmed);
+                                    });
+                                    super::badge::show(ui, b, dimmed);
+                                }
+                                None => name_label(ui, entry, dimmed),
+                            }
+                        }
                     }
                 });
                 if results {

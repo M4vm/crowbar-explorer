@@ -211,18 +211,20 @@ impl Engine {
             .slot_of(folder.frn)
             .ok_or("That folder is not in the index (yet).")?;
         let total = ix.size(slot).unwrap_or(0);
+        let children = ix.child_folders(slot);
+        let badges = ix.marks_in(&children, crate::Badge::of_name);
         let mut bytes = 0;
-        let folders = ix
-            .child_folders(slot)
+        let folders = children
             .into_iter()
             .filter_map(|s| {
                 Some(FolderSize {
                     name: ix.name(s)?.to_vec(),
                     size: ix.size(s)?,
+                    badge: badges.get(&s).copied(),
                 })
             })
             .take_while(|f| {
-                bytes += 12 + f.name.len();
+                bytes += 13 + f.name.len();
                 bytes <= MAX_SIZE_BYTES
             })
             .collect();
@@ -579,6 +581,52 @@ mod tests {
             .search("note", Some(other), 10, &AtomicBool::new(false))
             .unwrap_err();
         assert!(err.contains("Q:"), "{err}");
+    }
+
+    #[test]
+    fn subfolders_get_the_badge_of_what_they_hold() {
+        let f = |r: u64| 1 << 48 | r;
+        let root = 5 | 5 << 48;
+        let mut ix = volume(
+            r"C:\",
+            &[
+                (f(20), root, 0x10, "code"),
+                (f(30), f(20), 0x10, "crowbar"),
+                (f(31), f(30), 0x20, "Cargo.toml"),
+                (f(32), f(30), 0x12, ".git"),
+                (f(40), f(20), 0x10, "game"),
+                (f(41), f(40), 0x20, "Game.sln"),
+                (f(42), f(40), 0x10, "ProjectSettings"),
+                (f(50), f(20), 0x10, "notes"),
+                (f(51), f(50), 0x20, "todo.txt"),
+                // Deeper down does not count, nor the open folder's own names.
+                (f(60), f(20), 0x10, "deep"),
+                (f(61), f(60), 0x10, "inner"),
+                (f(62), f(61), 0x20, "package.json"),
+                (f(70), f(20), 0x20, "go.mod"),
+            ],
+        );
+        ix.set_file_sizes(|_| Some(1));
+        let engine = Engine::with_indexes(vec![ix]);
+        let code = Scope {
+            drive: b'C',
+            frn: f(20),
+        };
+        let (_, folders) = engine.folder_sizes(code).unwrap();
+        let mut got: Vec<(String, Option<crate::Badge>)> = folders
+            .into_iter()
+            .map(|f| (String::from_utf8(f.name).unwrap(), f.badge))
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                ("crowbar".to_owned(), Some(crate::Badge::Rust)),
+                ("deep".to_owned(), None),
+                ("game".to_owned(), Some(crate::Badge::Unity)),
+                ("notes".to_owned(), None),
+            ]
+        );
     }
 
     #[test]

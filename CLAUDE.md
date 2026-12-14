@@ -44,7 +44,7 @@ command palette, fuzzy search (CPU vs GPU measured first), saved searches ·
 v1.2 copy queue, "who's locking this file?" (Restart Manager), batch rename, archives as
 folders · v1.3 tabs + split panes, GPU semantic search.
 
-**Current phase: v1.1, step 3 (project badges) next; steps 1–2 (folder sizes, look) done.** Update this line when a phase is done. (Phase 1–5 results: docs/BENCHMARKS.md.)
+**Current phase: v1.1, step 4 (command palette) next; steps 1–3 (folder sizes, look, project badges) done.** Update this line when a phase is done. (Phase 1–5 results: docs/BENCHMARKS.md.)
 
 ## Commands
 

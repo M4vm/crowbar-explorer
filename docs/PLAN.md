@@ -70,9 +70,9 @@ After v1, in order:
      slim Home/Share/View command bar, follows Windows light/dark mode and accent
      colour (numbers in BENCHMARKS, "The look"). Pipe protocol 3: the service is
      reinstalled
-  3. Project badges on folders (1 day): a folder holding `Cargo.toml`, `package.json`,
-     `.git` and the like gets a small badge, found from the index's names (no disk
-     reads)
+  3. Project badges on folders: **done**: a folder holding `Cargo.toml`,
+     `package.json`, `.git` and the like gets a small badge, found from the index's
+     names (no disk reads; 3.0 ms more per sizes answer on C:). Pipe protocol 4
   4. Command palette, Ctrl+P (1 day)
   5. Fuzzy name search: measure CPU vs GPU on the full index first, then build the
      faster one

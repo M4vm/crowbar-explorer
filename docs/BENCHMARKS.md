@@ -740,6 +740,24 @@ Windows' blue accent):
   restarts). `crowbar-helper recent --limit 8` answers in 0.08–0.10 ms over
   the pipe; the app asks every 5 s.
 
+## Project badges (v1.1)
+
+**3.0 ms more per sizes answer on C:, nothing on the UI thread.** Each
+sizes answer now also says which subfolders hold a project, from the names
+directly inside them (13 kinds: `Cargo.toml`, `package.json`, `.git`...).
+The index has no child lists, so it is one more pass over the volume that
+reads a name only when its parent is one of the open folder's subfolders.
+`crowbar-bench --sizes C:` (median of 9, the root's subfolders):
+
+| | subfolders | + badges, name first | + badges, parent first |
+|---|---|---|---|
+| C: (2.4M records) | 2.3 ms | 5.1 ms | 3.0 ms |
+| E: (1.1M records) | 1.0–1.1 ms | 1.9 ms | 1.3 ms |
+
+In the app (index in this process): E:\project, 11 folders, 10 badged,
+answered in 3.5–3.9 ms; WinSxS scroll p50 1.43–1.44 / p99 1.68–2.07 ms
+(1.48 / 1.97 ms before), one hash lookup per folder row drawn.
+
 ## Process memory
 
 `--scroll-bench` ends with a memory line: the process's private bytes now
@@ -906,6 +924,9 @@ cargo test --release -p crowbar-app searches_a_running_helper -- --ignored --noc
 # v1.1 folder sizes, elevated:
 cargo run --release -p crowbar-bench -- --sizes C: --runs 3
 cargo run --release -p crowbar-app -- C:\Windows\WinSxS --scroll-bench --no-vsync --wait-sizes
+# v1.1 project badges (elevated):
+cargo run --release -p crowbar-bench -- --sizes C: --runs 1
+cargo run --release -p crowbar-app -- E:\project --scroll-bench --no-vsync --wait-sizes
 # v1.1 look (the service installed):
 cargo run --release -p crowbar-app -- C:\Windows --scroll-bench --no-vsync
 cargo run --release -p crowbar-helper -- recent --limit 8

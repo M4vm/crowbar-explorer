@@ -24,11 +24,13 @@ pub const REFRESH: Duration = Duration::from_secs(2);
 /// How long to wait after an error (folder not indexed, drive still loading).
 const RETRY: Duration = Duration::from_secs(3);
 
-/// A folder's total and its subfolders' totals, by name.
+/// A folder's total and its subfolders' totals, by name, and the
+/// subfolders that hold a project (see [`crowbar_index::Badge`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FolderSizes {
     pub total: u64,
     pub folders: HashMap<OsString, u64>,
+    pub badges: HashMap<OsString, crowbar_index::Badge>,
 }
 
 impl FolderSizes {

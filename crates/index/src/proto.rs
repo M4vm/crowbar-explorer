@@ -10,8 +10,9 @@
 use std::io::{self, Read, Write};
 
 /// Bumped when a message changes; the app offers to update the helper when
-/// the versions differ. 2: folder sizes.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// the versions differ. 2: folder sizes. 3: recent changes. 4: project
+/// badges with folder sizes.
+pub const PROTOCOL_VERSION: u32 = 4;
 /// The largest request the helper reads.
 pub const MAX_REQUEST: usize = 64 * 1024;
 /// The largest response the app reads.
@@ -103,6 +104,8 @@ pub struct RecentChange {
 pub struct FolderSize {
     pub name: Vec<u8>,
     pub size: u64,
+    /// What kind of project the folder holds, if any.
+    pub badge: Option<crate::Badge>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -269,6 +272,7 @@ impl Response {
                 for f in folders {
                     put_bytes(&mut w, &f.name);
                     put_u64(&mut w, f.size);
+                    w.push(crate::Badge::to_u8(f.badge));
                 }
             }
             Response::Recent { id, items } => {
@@ -340,13 +344,14 @@ impl Response {
             5 => {
                 let id = r.u32()?;
                 let total = r.u64()?;
-                // Each folder takes at least 12 bytes.
-                let n = r.count(12)?;
+                // Each folder takes at least 13 bytes.
+                let n = r.count(13)?;
                 let mut folders = Vec::with_capacity(n);
                 for _ in 0..n {
                     folders.push(FolderSize {
                         name: r.bytes()?.to_vec(),
                         size: r.u64()?,
+                        badge: crate::Badge::from_u8(r.u8()?),
                     });
                 }
                 Response::Sizes { id, total, folders }
@@ -554,10 +559,12 @@ mod tests {
                     FolderSize {
                         name: b"Users".to_vec(),
                         size: 227_000_000_000,
+                        badge: None,
                     },
                     FolderSize {
                         name: "Ünï".as_bytes().to_vec(),
                         size: 0,
+                        badge: Some(crate::Badge::Rojo),
                     },
                 ],
             },

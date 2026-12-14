@@ -22,7 +22,7 @@ use crate::selection::Rows;
 use crate::sizes::FolderSizes;
 use crate::sort::{Column, SortKey, SortRequest, SortResult};
 use crowbar_fs_engine::{list_in_background, Entry, ListEvent, Lister, Listing};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -71,6 +71,8 @@ pub struct FolderModel {
     /// The folder sizes applied: the folder's own total and its largest
     /// folder's (what the size bars are measured against).
     sizes: Option<Totals>,
+    /// Subfolders that hold a project, by name, from the same answer.
+    badges: Arc<std::collections::HashMap<OsString, crowbar_index::Badge>>,
 }
 
 /// What the folder sizes add up to.
@@ -147,6 +149,7 @@ impl FolderModel {
             alive: Arc::new(()),
             search: None,
             sizes: None,
+            badges: Arc::default(),
         }
     }
 
@@ -395,6 +398,11 @@ impl FolderModel {
         self.done_after
     }
 
+    /// The project badge of subfolder `name`, if the index found one.
+    pub fn badge(&self, name: &OsStr) -> Option<crowbar_index::Badge> {
+        self.badges.get(name).copied()
+    }
+
     /// The folder sizes applied, if any.
     pub fn totals(&self) -> Option<Totals> {
         self.sizes
@@ -430,6 +438,10 @@ impl FolderModel {
         };
         changed |= self.sizes != Some(totals);
         self.sizes = Some(totals);
+        if *self.badges != sizes.badges {
+            self.badges = Arc::new(sizes.badges.clone());
+            changed = true;
+        }
         if changed && self.sort.key.column == Column::Size {
             self.sort.dirty = true;
             self.sort.last_request = None;
@@ -524,6 +536,7 @@ mod tests {
         let sizes = FolderSizes {
             total: 1_000,
             folders: [("Docs".into(), 300), ("Music".into(), 600)].into(),
+            badges: [("Music".into(), crowbar_index::Badge::Git)].into(),
         };
         assert!(m.set_folder_sizes(&sizes));
         let size = |m: &FolderModel, i| m.get(i).unwrap().size;
@@ -532,6 +545,11 @@ mod tests {
             [size(&m, 0), size(&m, 1), size(&m, 2), size(&m, 3)],
             [300, 0, 600, 0]
         );
+        assert_eq!(
+            m.badge(OsStr::new("Music")),
+            Some(crowbar_index::Badge::Git)
+        );
+        assert_eq!(m.badge(OsStr::new("Docs")), None);
         assert_eq!(
             m.totals(),
             Some(Totals {
@@ -560,6 +578,7 @@ mod tests {
         let sizes = FolderSizes {
             total: 5,
             folders: [("b".into(), 5)].into(),
+            ..Default::default()
         };
         m.set_folder_sizes(&sizes);
         assert!(

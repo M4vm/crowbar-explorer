@@ -21,6 +21,7 @@
 use std::io;
 use std::path::Path;
 
+mod badge;
 mod engine;
 mod journal;
 mod mft;
@@ -39,6 +40,7 @@ mod volumes;
 mod win;
 mod wtf8;
 
+pub use badge::Badge;
 pub use engine::{noise, Engine, MAX_RECENT, SAVE_EVERY};
 pub use journal::{apply_journal_buffer, follow, FollowEvent, Follower, Shared};
 pub use mft::{read_volume, read_volume_sized, DEFAULT_BUFFER};

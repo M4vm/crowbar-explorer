@@ -467,6 +467,22 @@ fn sizes(drives: &[String], runs: usize) -> Result<(), String> {
             let name = String::from_utf8_lossy(ix.name(*slot).unwrap_or_default()).into_owned();
             println!("  {:>8.1} GB  {name}", *size as f64 / 1e9);
         }
+        // One sizes answer = child_folders + the project badge pass.
+        let (mut plain, mut marked) = (Vec::new(), Vec::new());
+        let mut badges = 0;
+        for _ in 0..9 {
+            let t = Instant::now();
+            let children = ix.child_folders(ix.root_slot());
+            plain.push(t.elapsed());
+            let t = Instant::now();
+            badges = ix.marks_in(&children, crowbar_index::Badge::of_name).len();
+            marked.push(t.elapsed());
+        }
+        println!(
+            "  a sizes answer: subfolders {:.1} ms + project badges {:.1} ms ({badges} badged; median of 9)",
+            median(plain).as_secs_f64() * 1e3,
+            median(marked).as_secs_f64() * 1e3,
+        );
     }
     Ok(())
 }

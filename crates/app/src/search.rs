@@ -509,12 +509,17 @@ fn sizes_of(inner: &Arc<Inner>, source: Source, path: &Path) -> Result<FolderSiz
             .folder_sizes(scope)?,
         _ => return Err("no index".into()),
     };
+    let badges = folders
+        .iter()
+        .filter_map(|f| Some((os_string(&f.name), f.badge?)))
+        .collect();
     Ok(FolderSizes {
         total,
         folders: folders
             .into_iter()
             .map(|f| (os_string(&f.name), f.size))
             .collect(),
+        badges,
     })
 }
 

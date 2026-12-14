@@ -4,8 +4,8 @@ A fast, GPU-rendered file explorer for Windows, written in Rust.
 Status: v1 is done; v1.1 is under way: folder sizes are done (every folder's total
 in the Size column, with bars, kept current by the index), and so is the mockup's
 look (nav pane with Quick access, drives and Recent changes; Home/Share/View
-command bar; Windows' light/dark mode and accent colour). Project badges on
-folders are next. Done: Phase 1
+command bar; Windows' light/dark mode and accent colour), and project badges
+on folders. The command palette is next. Done: Phase 1
 (listing), Phase 2 (GPU UI, p99 frame time 2.4–2.7 ms scrolling 100k rows), Phase 3
 (file operations, drag and drop, the shell's right-click menu, live updates), Phase 4
 (search across all drives in about 20 ms, from an index kept by a small Windows
@@ -63,6 +63,7 @@ also when you change them. It works like Explorer:
 | Nav pane | Quick access, drives with usage bars (red past 90%, free space on hover), and Recent changes: the last 8 files you changed, from the index; a click opens the folder with the file selected. View → Navigation pane hides it |
 | Command bar | Home (new folder, cut, copy, paste, rename, delete, properties, select all), Share (Windows' share window, copy path), View (layouts, panes) |
 | More keys | Alt+Enter properties (of the selection, or the folder); Ctrl+Shift+C copies the selection's paths |
+| Project badges | a folder holding a project gets a pill after its name: Rust (`Cargo.toml`), Node (`package.json`), Python, Go, Java, .NET, C++, VS, Unity, Unreal, Godot, Roblox (Rojo), or Git; from the index's names, nothing read from disk |
 | Folder sizes | the Size column shows each folder's total and a bar, from the index (helper installed, or run as administrator); sort by Size to find what takes the space |
 | F12 | frame times and the last right-click menu's build time |
 

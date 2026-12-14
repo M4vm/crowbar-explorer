@@ -410,6 +410,39 @@ impl VolumeIndex {
             .collect()
     }
 
+    /// For each of `folders` (from [`Self::child_folders`]), the greatest
+    /// `mark` of the names directly inside it. One pass over the volume that
+    /// looks at a name only when its parent is one of `folders`.
+    pub fn marks_in<T>(
+        &self,
+        folders: &[Slot],
+        mark: impl Fn(&[u8]) -> Option<T> + Sync,
+    ) -> std::collections::HashMap<Slot, T>
+    where
+        T: Ord + Copy + Send,
+    {
+        use rayon::prelude::*;
+        let mut wanted = vec![false; self.nodes.len()];
+        for &f in folders {
+            if let Some(w) = wanted.get_mut(f as usize) {
+                *w = true;
+            }
+        }
+        let found: Vec<(Slot, T)> = self
+            .nodes
+            .par_iter()
+            .filter(|n| n.frn != 0 && wanted.get(n.parent as usize) == Some(&true))
+            .filter_map(|n| Some((n.parent, mark(self.bytes(&self.names, n.name))?)))
+            .collect();
+        let mut best = std::collections::HashMap::new();
+        for (folder, t) in found {
+            best.entry(folder)
+                .and_modify(|b: &mut T| *b = (*b).max(t))
+                .or_insert(t);
+        }
+        best
+    }
+
     /// Recomputes every folder's total from its files' sizes.
     fn add_up_folders(&mut self) {
         for node in self.nodes.iter_mut().filter(|n| n.frn != 0) {
@@ -1012,6 +1045,12 @@ mod tests {
         let users = slot_named(&ix, "Users");
         let children: Vec<_> = ix.child_folders(users);
         assert_eq!(children, vec![slot_named(&ix, "Docs")]);
+        // Names inside Docs mark Docs; Users' own names mark nothing.
+        let marks = ix.marks_in(&children, |name| (name.len() > 3).then_some(name.len()));
+        assert_eq!(
+            marks.into_iter().collect::<Vec<_>>(),
+            [(slot_named(&ix, "Docs"), 5)]
+        );
         assert_eq!(ix.child_folders(ix.root_slot()), vec![users]);
         assert_eq!(
             ix.file_references()

@@ -199,6 +199,13 @@ pub fn show(
                 dimmed,
             };
             paint_picture(ui, picture, look, &visuals, true);
+            // A project badge on the folder's picture, when it fits.
+            if let Some(b) = entry.is_dir.then(|| folder.badge(&entry.name)).flatten() {
+                if super::badge::width(ui, b) + 4.0 <= picture.width() {
+                    let y = picture.bottom() - ui.text_style_height(&egui::TextStyle::Small);
+                    super::badge::paint(ui, picture.left() + 2.0, y, b, dimmed, true);
+                }
+            }
             let label = Rect::from_min_max(
                 Pos2::new(rect.left() + 2.0, picture.bottom() + PAD),
                 Pos2::new(rect.right() - 2.0, rect.bottom()),

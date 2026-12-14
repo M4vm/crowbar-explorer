@@ -1,7 +1,10 @@
 //! Crowbar Explorer: a GPU-rendered file explorer.
 //!
 //! Usage: `crowbar [folder] [--no-vsync] [--scroll-bench] [--grid] [--wait-sizes]
-//! [--theme light|dark] [--windows-icons]`
+//! [--split] [--theme light|dark] [--windows-icons]`
+//!
+//! `--split` opens with two panes on the folder (F3); with `--scroll-bench`,
+//! the left one scrolls while the right one is drawn too.
 //!
 //! `--scroll-bench` lists and sorts the folder, scrolls it from top to bottom
 //! one page per frame in a fixed-size window, prints frame-time percentiles and
@@ -57,6 +60,8 @@ struct Args {
     theme: Option<egui::Theme>,
     /// Windows' icons instead of the Material ones (`--windows-icons`).
     windows_icons: bool,
+    /// Two panes from the start (`--split`).
+    split: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -65,13 +70,14 @@ fn main() -> anyhow::Result<()> {
     let args = parse_args(std::env::args_os().skip(1))?;
     let fonts = load_fonts();
     let options = native_options(&args);
-    let (start, bench, grid, wait_sizes, theme, windows_icons) = (
+    let (start, bench, grid, wait_sizes, theme, windows_icons, split) = (
         args.start,
         args.scroll_bench,
         args.grid,
         args.wait_sizes,
         args.theme,
         args.windows_icons,
+        args.split,
     );
     eframe::run_native(
         "Crowbar Explorer",
@@ -83,6 +89,9 @@ fn main() -> anyhow::Result<()> {
             let mut app = app::CrowbarApp::new(cc, start, fonts, bench, grid, wait_sizes, accent)?;
             if windows_icons {
                 app.use_windows_icons();
+            }
+            if split {
+                app.start_split(&cc.egui_ctx);
             }
             Ok(Box::new(app))
         }),
@@ -98,6 +107,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
     let mut wait_sizes = false;
     let mut theme = None;
     let mut windows_icons = false;
+    let mut split = false;
     let mut args = args;
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -113,10 +123,11 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
             Some("--grid") => grid = true,
             Some("--wait-sizes") => wait_sizes = true,
             Some("--windows-icons") => windows_icons = true,
+            Some("--split") => split = true,
             Some("--help" | "-h") => {
                 bail!(
                     "usage: crowbar [folder] [--no-vsync] [--scroll-bench] [--grid] \
-                     [--wait-sizes] [--theme light|dark] [--windows-icons]"
+                     [--wait-sizes] [--split] [--theme light|dark] [--windows-icons]"
                 )
             }
             Some(flag) if flag.starts_with("--") => bail!("unknown option {flag}"),
@@ -142,6 +153,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
         wait_sizes,
         theme,
         windows_icons,
+        split,
     })
 }
 

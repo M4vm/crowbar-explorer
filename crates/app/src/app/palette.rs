@@ -1,7 +1,8 @@
 //! What the command palette lists, and running what was picked.
 
+use super::pane::TabKey;
 use super::{CrowbarApp, View};
-use crate::palette::{Action, Entry, Group};
+use crate::palette::{Action, Entry, Group, TabAction};
 use crate::ui::address::NavCommand;
 use crate::ui::command_bar::{self, Ask};
 use crate::ui::grid;
@@ -45,23 +46,53 @@ impl CrowbarApp {
             nav(
                 "Back",
                 "Alt+Left",
-                self.history.can_go_back(),
+                self.pane.history.can_go_back(),
                 NavCommand::Back,
             ),
             nav(
                 "Forward",
                 "Alt+Right",
-                self.history.can_go_forward(),
+                self.pane.history.can_go_forward(),
                 NavCommand::Forward,
             ),
             nav(
                 "Up to the parent folder",
                 "Alt+Up",
-                self.history.parent().is_some(),
+                self.pane.history.parent().is_some(),
                 NavCommand::Up,
             ),
             nav("Refresh", "F5", true, NavCommand::Refresh),
             Entry::command("Edit the address", "Ctrl+L", true, Action::EditAddress),
+            Entry::command("New tab", "Ctrl+T", true, Action::Tab(TabAction::New)),
+            Entry::command("Close tab", "Ctrl+W", true, Action::Tab(TabAction::Close)),
+            Entry::command(
+                "Next tab",
+                "Ctrl+Tab",
+                self.tabs.len() > 1,
+                Action::Tab(TabAction::Next),
+            ),
+            Entry::command(
+                "Open in new tab",
+                "Ctrl+Enter",
+                !self.selected_folders(1).is_empty(),
+                Action::Tab(TabAction::OpenSelected),
+            ),
+            Entry::command(
+                if self.tab().split() {
+                    "Close the second pane"
+                } else {
+                    "Split view: two panes side by side"
+                },
+                "F3",
+                true,
+                Action::Tab(TabAction::Split),
+            ),
+            Entry::command(
+                "Switch to the other pane",
+                "F6",
+                self.tab().split(),
+                Action::Tab(TabAction::OtherPane),
+            ),
             Entry::command("Search", "Ctrl+F", true, Action::Search),
             ask(
                 "View: Extra large icons",
@@ -158,14 +189,14 @@ impl CrowbarApp {
     /// What the command bar's buttons can do now.
     pub(super) fn bar_state(&self) -> command_bar::State {
         command_bar::State {
-            selected: self.selection.count(),
+            selected: self.pane.selection.count(),
             can_paste: crate::shell::clipboard::has_files(),
-            in_folder: !self.folder.is_results(),
-            view: self.view,
+            in_folder: !self.pane.folder.is_results(),
+            view: self.pane.view,
             nav_pane: self.nav_pane,
             preview_pane: self.preview,
             material_icons: self.icons.material_on(),
-            searching: self.query.is_some(),
+            searching: self.pane.query.is_some(),
             search_saved: self
                 .current_search()
                 .is_some_and(|s| self.saved_searches.contains(&s)),
@@ -178,7 +209,7 @@ impl CrowbarApp {
     pub(super) fn reveal(&mut self, path: &Path) -> Option<NavCommand> {
         let (folder, name) = (path.parent()?, path.file_name()?);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        self.select_after = Some((folder.to_path_buf(), vec![name.to_owned()], until));
+        self.pane.select_after = Some((folder.to_path_buf(), vec![name.to_owned()], until));
         Some(NavCommand::Go(folder.to_path_buf()))
     }
 
@@ -193,11 +224,11 @@ impl CrowbarApp {
             Action::Nav(command) => Some(command),
             Action::Reveal(path) => self.reveal(&path),
             Action::Search => {
-                self.search_box.focus();
+                self.pane.search_box.focus();
                 None
             }
             Action::EditAddress => {
-                self.address.start_editing(self.history.current());
+                self.pane.address.start_editing(self.pane.history.current());
                 None
             }
             Action::Theme(theme) => {
@@ -213,6 +244,21 @@ impl CrowbarApp {
             }
             Action::Saved(search) => {
                 self.open_saved(ctx, search);
+                None
+            }
+            Action::Tab(TabAction::OpenSelected) => {
+                self.open_in_new_tabs(ctx);
+                None
+            }
+            Action::Tab(action) => {
+                let key = match action {
+                    TabAction::New => TabKey::New,
+                    TabAction::Close => TabKey::Close,
+                    TabAction::Next => TabKey::Next,
+                    TabAction::Split => TabKey::Split,
+                    TabAction::OtherPane | TabAction::OpenSelected => TabKey::OtherPane,
+                };
+                self.tab_command(ctx, key);
                 None
             }
         }

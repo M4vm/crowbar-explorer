@@ -1,5 +1,6 @@
 //! The window's own title row, in place of the system title bar (off in
-//! main.rs): the app's logo on the left, room to drag the window, and
+//! main.rs): the app's logo on the left, the tabs and a "+" for a new one,
+//! room to drag the window, and
 //! minimize, maximize/restore and close on the right, sized like Windows
 //! 11's (46 x 32). The system's own behaviour comes through the window
 //! manager: a drag moves the window with Snap, a double-click maximizes,
@@ -20,6 +21,45 @@ const LOGO: f32 = 18.0;
 const CLOSE_RED: Color32 = Color32::from_rgb(0xC4, 0x2B, 0x1C);
 /// The strip along each edge that resizes the window, in points.
 const EDGE: f32 = 5.0;
+/// Where the tabs start: right of the logo.
+const TABS_LEFT: f32 = 40.0;
+/// A tab's width at most and at least, the "+" button's, and room kept to
+/// drag the window by.
+const TAB_MAX: f32 = 220.0;
+const TAB_MIN: f32 = 36.0;
+const NEW_TAB: f32 = 32.0;
+const DRAG_ROOM: f32 = 48.0;
+
+/// What a tab shows.
+pub struct TabLabel {
+    /// The folder's name (both, for a split tab).
+    pub title: String,
+    /// The full path, for the tip.
+    pub tip: String,
+}
+
+/// A click on the tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabAsk {
+    Show(usize),
+    Close(usize),
+    New,
+}
+
+/// What the row did this frame.
+#[derive(Debug, Default)]
+pub struct TitleOut {
+    /// A drag handed the window to the system to move (see `show`).
+    pub moving: bool,
+    pub tab: Option<TabAsk>,
+}
+
+/// Each tab's width: shared out between `left` and `right`, the "+" after
+/// them.
+fn tab_width(count: usize, left: f32, right: f32) -> f32 {
+    let room = (right - left - NEW_TAB - DRAG_ROOM).max(0.0);
+    (room / count.max(1) as f32).clamp(TAB_MIN, TAB_MAX)
+}
 
 /// The logo drawn for the screen's pixel density, redrawn when it changes.
 #[derive(Default)]
@@ -113,10 +153,11 @@ fn buttons(maximized: bool) -> [Button; 3] {
     [Button::Close, middle, Button::Minimize]
 }
 
-/// Draws the row into `ui` (a panel `HEIGHT` tall, no margin). True when a
-/// drag handed the window to the system to move: its loop takes the
-/// button's release, which egui then has to be told of.
-pub fn show(ui: &mut Ui, logo: &mut Logo) -> bool {
+/// Draws the row into `ui` (a panel `HEIGHT` tall, no margin), with `tabs`
+/// (`active` the one shown). `moving` is set when a drag handed the window
+/// to the system to move: its loop takes the button's release, which egui
+/// then has to be told of.
+pub fn show(ui: &mut Ui, logo: &mut Logo, tabs: &[TabLabel], active: usize) -> TitleOut {
     let mut moving = false;
     let ctx = ui.ctx().clone();
     let rect = ui.max_rect();
@@ -159,6 +200,8 @@ pub fn show(ui: &mut Ui, logo: &mut Logo) -> bool {
     } else {
         text.gamma_multiply(0.5)
     };
+    let buttons_left = rect.right() - BUTTON_WIDTH * 3.0;
+    let tab = draw_tabs(ui, rect, buttons_left, tabs, active, text);
     let mut right = rect.right();
     for button in buttons(maximized) {
         let at = Rect::from_min_max(
@@ -200,7 +243,148 @@ pub fn show(ui: &mut Ui, logo: &mut Logo) -> bool {
             ctx.send_viewport_cmd(button.command());
         }
     }
-    moving
+    TitleOut { moving, tab }
+}
+
+/// The tabs from the logo on, then "+". A click shows a tab, its x or a
+/// middle click closes it.
+fn draw_tabs(
+    ui: &mut Ui,
+    rect: Rect,
+    right: f32,
+    tabs: &[TabLabel],
+    active: usize,
+    text: Color32,
+) -> Option<TabAsk> {
+    let mut ask = None;
+    let left = rect.left() + TABS_LEFT;
+    let width = tab_width(tabs.len(), left, right);
+    let visuals = ui.visuals().clone();
+    let accent = visuals.selection.stroke.color;
+    let font = FontId::proportional(12.5);
+    let (close_glyph, close_font) = if have_icons() {
+        (
+            '\u{E8BB}'.to_string(),
+            FontId::new(8.0, FontFamily::Name(ICON_FAMILY.into())),
+        )
+    } else {
+        ("\u{2715}".to_owned(), FontId::proportional(10.0))
+    };
+    let top = rect.top() + 4.0;
+    let mut x = left;
+    for (i, tab) in tabs.iter().enumerate() {
+        if x + TAB_MIN > right {
+            break; // no room: Ctrl+Tab still reaches it
+        }
+        let at = Rect::from_min_max(
+            egui::pos2(x, top),
+            egui::pos2(x + width - 2.0, rect.bottom()),
+        );
+        x += width;
+        let response = ui
+            .interact(at, Id::unique(("tab", i)), Sense::click())
+            .on_hover_text(&tab.tip);
+        let is_active = i == active;
+        let fill = if is_active {
+            visuals.widgets.inactive.weak_bg_fill
+        } else if response.hovered() {
+            visuals.widgets.hovered.weak_bg_fill.gamma_multiply(0.6)
+        } else {
+            Color32::TRANSPARENT
+        };
+        ui.painter().rect_filled(
+            at,
+            egui::CornerRadius {
+                nw: 6,
+                ne: 6,
+                sw: 0,
+                se: 0,
+            },
+            fill,
+        );
+        if is_active {
+            let line = Rect::from_min_max(
+                egui::pos2(at.left() + 8.0, at.bottom() - 2.0),
+                egui::pos2(at.right() - 8.0, at.bottom()),
+            );
+            ui.painter().rect_filled(line, 1.0, accent);
+        }
+        // The x, on the shown tab and under the pointer.
+        let close = Rect::from_center_size(
+            egui::pos2(at.right() - 14.0, at.center().y),
+            Vec2::splat(18.0),
+        );
+        let show_close = (is_active || response.hovered()) && at.width() > 60.0;
+        let mut close_clicked = false;
+        if show_close {
+            let r = ui.interact(close, Id::unique(("tab close", i)), Sense::click());
+            if r.hovered() {
+                ui.painter()
+                    .rect_filled(close, 3.0, visuals.widgets.hovered.weak_bg_fill);
+            }
+            ui.painter().text(
+                close.center(),
+                Align2::CENTER_CENTER,
+                &close_glyph,
+                close_font.clone(),
+                text,
+            );
+            close_clicked = r.on_hover_text("Close tab (Ctrl+W)").clicked();
+        }
+        let text_right = if show_close {
+            close.left() - 2.0
+        } else {
+            at.right() - 8.0
+        };
+        let galley = ui.painter().layout(
+            tab.title.clone(),
+            font.clone(),
+            if is_active {
+                text
+            } else {
+                text.gamma_multiply(0.8)
+            },
+            f32::INFINITY,
+        );
+        let room = Rect::from_min_max(
+            egui::pos2(at.left() + 10.0, at.top()),
+            egui::pos2(text_right, at.bottom()),
+        );
+        let pos = egui::pos2(room.left(), at.center().y - galley.size().y / 2.0);
+        ui.painter().with_clip_rect(room).galley(pos, galley, text);
+        if close_clicked || response.middle_clicked() {
+            ask = Some(TabAsk::Close(i));
+        } else if response.clicked() {
+            ask = Some(TabAsk::Show(i));
+        }
+    }
+    if x + NEW_TAB <= right {
+        let at = Rect::from_min_size(
+            egui::pos2(x + 2.0, top + 2.0),
+            Vec2::new(NEW_TAB - 4.0, 24.0),
+        );
+        let r = ui
+            .interact(at, Id::unique("new tab"), Sense::click())
+            .on_hover_text("New tab (Ctrl+T)");
+        if r.hovered() {
+            ui.painter()
+                .rect_filled(at, 4.0, visuals.widgets.hovered.weak_bg_fill);
+        }
+        let (plus, plus_font) = if have_icons() {
+            (
+                '\u{E710}'.to_string(),
+                FontId::new(10.0, FontFamily::Name(ICON_FAMILY.into())),
+            )
+        } else {
+            ("+".to_owned(), FontId::proportional(16.0))
+        };
+        ui.painter()
+            .text(at.center(), Align2::CENTER_CENTER, plus, plus_font, text);
+        if r.clicked() {
+            ask = Some(TabAsk::New);
+        }
+    }
+    ask
 }
 
 /// Which way an edge or corner at `pos` resizes a window filling `screen`,
@@ -316,6 +500,16 @@ mod tests {
         );
         assert_eq!(buttons(true)[1], Button::Restore);
         assert_eq!(Button::Restore.command(), ViewportCommand::Maximized(false));
+    }
+
+    #[test]
+    fn tabs_share_the_row_within_limits() {
+        // Plenty of room: as wide as allowed.
+        assert_eq!(tab_width(2, 40.0, 1800.0), TAB_MAX);
+        // Many tabs: shared out, but never thinner than the least.
+        let w = tab_width(8, 40.0, 1000.0);
+        assert!(w < TAB_MAX && w > TAB_MIN, "{w}");
+        assert_eq!(tab_width(30, 40.0, 600.0), TAB_MIN);
     }
 
     #[test]

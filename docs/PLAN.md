@@ -114,6 +114,13 @@ After v1, in order:
      Rust: LZMA/LZMA2, PPMd, BZip2, Deflate, BCJ) and RAR 1.5–5 (`unrar-ng`, RARLAB's
      UnRAR built from its C++ source; Windows only). No passwords yet
 - **v1.3**: tabs + split panes, GPU semantic search
+  1. Tabs + split panes: **done**. A `Pane` holds one folder view (listing, watcher,
+     history, selection, search, view); a tab holds one or two. The focused pane is
+     swapped into the app, so every command works unchanged; each frame every pane's
+     listing, watcher and sorting is served, the thumbnails of all panes drawn are
+     asked for at once, and the drop target knows each pane's area. Ctrl+T/W/Tab/1-9,
+     F3, F6, Ctrl+Enter (docs/BENCHMARKS.md, "Tabs and split panes")
+  2. GPU semantic search
 
 ## UI
 

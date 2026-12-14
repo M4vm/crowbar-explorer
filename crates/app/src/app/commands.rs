@@ -82,9 +82,9 @@ pub(super) struct CutMarks {
 impl CrowbarApp {
     /// A text field has the keyboard (address bar or rename): file keys are off.
     pub(super) fn typing(&self) -> bool {
-        self.address.is_editing()
-            || self.rename.is_some()
-            || self.search_box.has_focus()
+        self.pane.address.is_editing()
+            || self.pane.rename.is_some()
+            || self.pane.search_box.has_focus()
             || self.palette.is_open()
             // A window over the list has the keys.
             || self.locks.is_some()
@@ -96,13 +96,14 @@ impl CrowbarApp {
     /// (an empty path) with full paths.
     fn shell_items(&self) -> (PathBuf, Vec<OsString>) {
         let entries: Vec<&crowbar_fs_engine::Entry> = self
+            .pane
             .selection
             .flats()
-            .filter_map(|flat| self.folder.get(flat))
+            .filter_map(|flat| self.pane.folder.get(flat))
             .collect();
-        if !self.folder.is_results() {
+        if !self.pane.folder.is_results() {
             let names = entries.iter().map(|e| e.name.clone()).collect();
-            return (self.folder.path().to_path_buf(), names);
+            return (self.pane.folder.path().to_path_buf(), names);
         }
         let first = entries.first().map(|e| parent(&e.name));
         let shared =
@@ -129,7 +130,7 @@ impl CrowbarApp {
             Ask::Rename => self.start_rename(ctx),
             Ask::Delete => self.delete(true),
             Ask::Properties => self.shell_verb("properties", "Properties"),
-            Ask::SelectAll => self.selection.select_all(self.folder.len()),
+            Ask::SelectAll => self.pane.selection.select_all(self.pane.folder.len()),
             Ask::Share => self.shell_verb("Windows.ModernShare", "Share"),
             Ask::CopyPath => self.copy_paths(ctx),
             Ask::View(view) => self.set_view(view),
@@ -153,14 +154,14 @@ impl CrowbarApp {
         if self.read_only(what) {
             return;
         }
-        let items = self.selection.count() > 0;
-        if !items && self.folder.is_results() {
+        let items = self.pane.selection.count() > 0;
+        if !items && self.pane.folder.is_results() {
             return;
         }
         let (folder, names) = if items {
             self.shell_items()
         } else {
-            (self.folder.path().to_path_buf(), Vec::new())
+            (self.pane.folder.path().to_path_buf(), Vec::new())
         };
         // The folder itself: its parent's menu for it (the background menu
         // has no Properties for the folder).
@@ -213,7 +214,7 @@ impl CrowbarApp {
     /// Commands that need a folder say so in search results.
     /// The folder shown is an archive or in one (not search results).
     pub(super) fn in_archive(&self) -> bool {
-        !self.folder.is_results() && archive::is_inside(self.folder.path())
+        !self.pane.folder.is_results() && archive::is_inside(self.pane.folder.path())
     }
 
     /// Inside an archive nothing changes: says so. True when refused.
@@ -227,18 +228,19 @@ impl CrowbarApp {
 
     /// The selected archive files, at most `limit` looked at.
     pub(super) fn selected_archives(&self, limit: usize) -> Vec<PathBuf> {
-        self.selection
+        self.pane
+            .selection
             .flats()
             .take(limit)
-            .filter_map(|flat| self.folder.get(flat))
+            .filter_map(|flat| self.pane.folder.get(flat))
             .filter(|e| !e.is_dir && archive::kind_of(&e.name).is_some())
-            .map(|e| self.folder.path().join(&e.name))
+            .map(|e| self.pane.folder.path().join(&e.name))
             .collect()
     }
 
     /// Extracts `paths` (in the archive shown) for `purpose`.
     fn extract(&mut self, purpose: Purpose, paths: Vec<PathBuf>) {
-        let Some((archive, _)) = archive::split(self.folder.path()) else {
+        let Some((archive, _)) = archive::split(self.pane.folder.path()) else {
             return;
         };
         let items: Vec<PathBuf> = paths
@@ -262,7 +264,7 @@ impl CrowbarApp {
     /// Extract all: the archive shown, or each archive selected, into a new
     /// folder beside it.
     fn extract_all(&mut self) {
-        let archives = match archive::split(self.folder.path()) {
+        let archives = match archive::split(self.pane.folder.path()) {
             Some((archive, _)) if self.in_archive() => vec![archive],
             _ => self.selected_archives(usize::MAX),
         };
@@ -299,7 +301,7 @@ impl CrowbarApp {
                 if let Err(e) = clipboard::put_files(self.hwnd, &made, Effect::Copy) {
                     self.message = Some(format!("Cannot use the clipboard: {e}"));
                 }
-                self.cut = None;
+                self.pane.cut = None;
                 None
             }
             Purpose::All => {
@@ -310,7 +312,7 @@ impl CrowbarApp {
     }
 
     fn needs_folder(&mut self, what: &str) -> bool {
-        if self.folder.is_results() {
+        if self.pane.folder.is_results() {
             self.message = Some(format!("{what} works in a folder, not in search results"));
             return true;
         }
@@ -343,6 +345,8 @@ impl CrowbarApp {
             self.put_on_clipboard(Effect::Move);
         } else if pressed(Modifiers::COMMAND, Key::V) || pressed(Modifiers::SHIFT, Key::Insert) {
             self.paste();
+        } else if pressed(Modifiers::COMMAND, Key::Enter) {
+            self.open_in_new_tabs(&ui.ctx().clone());
         } else if pressed(Modifiers::NONE, Key::Enter) {
             return self.open_selection();
         } else if pressed(Modifiers::SHIFT, Key::F10) || pressed(Modifiers::NONE, Key::Menu) {
@@ -357,8 +361,8 @@ impl CrowbarApp {
         if self.read_only("The right-click menu") {
             return;
         }
-        let flat = self.folder.flat(row);
-        let mods = if self.selection.contains(flat) {
+        let flat = self.pane.folder.flat(row);
+        let mods = if self.pane.selection.contains(flat) {
             Mods {
                 ctrl: true,
                 shift: false,
@@ -366,8 +370,8 @@ impl CrowbarApp {
         } else {
             Mods::default()
         };
-        self.selection.move_to(&self.folder, row, mods);
-        self.type_ahead.reset();
+        self.pane.selection.move_to(&self.pane.folder, row, mods);
+        self.pane.type_ahead.reset();
         let at = context_menu::cursor_pos();
         self.ask_menu(
             ctx,
@@ -385,8 +389,8 @@ impl CrowbarApp {
         if self.read_only("The right-click menu") {
             return;
         }
-        self.selection.clear();
-        self.type_ahead.reset();
+        self.pane.selection.clear();
+        self.pane.type_ahead.reset();
         let at = context_menu::cursor_pos();
         self.ask_menu(
             ctx,
@@ -405,10 +409,10 @@ impl CrowbarApp {
         if self.read_only("The right-click menu") {
             return;
         }
-        let items = self.selection.count() > 0;
-        let point = match (items, self.focus_rect) {
+        let items = self.pane.selection.count() > 0;
+        let point = match (items, self.pane.focus_rect) {
             (true, Some(rect)) => rect.left_bottom() + egui::vec2(24.0, 0.0),
-            _ => self.list_origin.unwrap_or_default() + egui::vec2(8.0, 8.0),
+            _ => self.pane.list_origin.unwrap_or_default() + egui::vec2(8.0, 8.0),
         };
         let ppp = ctx.pixels_per_point();
         let at = context_menu::client_to_screen(
@@ -446,13 +450,13 @@ impl CrowbarApp {
             return;
         }
         // Search results have no folder of their own to show a menu for.
-        if !ask.items && self.folder.is_results() {
+        if !ask.items && self.pane.folder.is_results() {
             return;
         }
         let (folder, names) = if ask.items {
             self.shell_items()
         } else {
-            (self.folder.path().to_path_buf(), Vec::new())
+            (self.pane.folder.path().to_path_buf(), Vec::new())
         };
         if ask.items && names.is_empty() {
             return;
@@ -482,10 +486,10 @@ impl CrowbarApp {
                     Choice::Copy => self.put_on_clipboard(Effect::Copy),
                     Choice::Cut => self.put_on_clipboard(Effect::Move),
                     Choice::Paste => self.paste(),
-                    Choice::Refresh => self.refresh.now(now),
+                    Choice::Refresh => self.pane.refresh.now(now),
                     // The shell did it (delete, new, send to...): a folder
                     // that is not watched shows the result too.
-                    Choice::Ran(_) => self.refresh.changed(now),
+                    Choice::Ran(_) => self.pane.refresh.changed(now),
                     Choice::WhoUses => self.who_uses(ctx, self.selected_paths()),
                 }
             }
@@ -499,10 +503,12 @@ impl CrowbarApp {
         if self.read_only("Dragging out") {
             return;
         }
-        let flat = self.folder.flat(row);
-        if !self.selection.contains(flat) {
-            self.selection.move_to(&self.folder, row, Mods::default());
-            self.type_ahead.reset();
+        let flat = self.pane.folder.flat(row);
+        if !self.pane.selection.contains(flat) {
+            self.pane
+                .selection
+                .move_to(&self.pane.folder, row, Mods::default());
+            self.pane.type_ahead.reset();
         }
         self.drag = Some(DragAsk { wait: 1 });
         ctx.request_repaint();
@@ -541,28 +547,43 @@ impl CrowbarApp {
     /// Carries out drops onto the window (sent by the drop target).
     pub(super) fn poll_drops(&mut self) {
         while let Ok(dropped) = self.drops.try_recv() {
-            let here = same_path(&dropped.into, self.folder.path());
+            let here = same_path(&dropped.into, self.pane.folder.path());
             self.copy_or_submit(dropped.op, here, None);
         }
     }
 
     /// Tells the drop target where things are, as drawn this frame.
-    pub(super) fn update_zone(&self, scale: f32, folder_rows: &[(usize, egui::Rect)]) {
+    /// Starts the frame's zone: no pane drawn yet; a drop on none goes into
+    /// the focused pane's folder.
+    pub(super) fn begin_zone(&self, scale: f32) {
         let Ok(mut zone) = self.zone.lock() else {
             return;
         };
         let zone: &mut Zone = &mut zone;
-        if zone.folder != self.folder.path() {
-            zone.folder = self.folder.path().to_path_buf();
+        if zone.folder != self.pane.folder.path() {
+            zone.folder = self.pane.folder.path().to_path_buf();
         }
         zone.scale = scale;
+        zone.panes.clear();
         zone.rows.clear();
+    }
+
+    /// Adds the pane just drawn in `area` (and its folder rows) to the zone.
+    pub(super) fn update_zone(&self, area: egui::Rect, folder_rows: &[(usize, egui::Rect)]) {
+        let Ok(mut zone) = self.zone.lock() else {
+            return;
+        };
+        let zone: &mut Zone = &mut zone;
+        let id = self.pane.id;
+        zone.panes
+            .push((id, area, self.pane.folder.path().to_path_buf()));
         for &(flat, rect) in folder_rows {
-            if let Some(entry) = self.folder.get(flat) {
+            if let Some(entry) = self.pane.folder.get(flat) {
                 zone.rows.push(ZoneRow {
+                    pane: id,
                     flat,
                     rect,
-                    path: self.folder.path().join(&entry.name),
+                    path: self.pane.folder.path().join(&entry.name),
                 });
             }
         }
@@ -570,13 +591,19 @@ impl CrowbarApp {
 
     /// The folder row a drag over the window would drop into.
     pub(super) fn drop_on(&self) -> Option<usize> {
-        self.zone.lock().ok().and_then(|zone| zone.hover)
+        let id = self.pane.id;
+        self.zone
+            .lock()
+            .ok()
+            .and_then(|zone| zone.hover)
+            .filter(|&(pane, _)| pane == id)
+            .map(|(_, flat)| flat)
     }
 
     /// Double-click: a folder opens in place, a file with its program.
     pub(super) fn activate(&mut self, flat: usize) -> Option<NavCommand> {
-        let entry = self.folder.get(flat)?;
-        let path = self.folder.path().join(&entry.name);
+        let entry = self.pane.folder.get(flat)?;
+        let path = self.pane.folder.path().join(&entry.name);
         // An archive opens as a folder (not one inside another archive:
         // that one is extracted and opened with its program).
         let is_archive = archive::kind_of(&entry.name).is_some() && !self.in_archive();
@@ -595,15 +622,16 @@ impl CrowbarApp {
     /// focused folder.
     fn open_selection(&mut self) -> Option<NavCommand> {
         let files: Vec<PathBuf> = self
+            .pane
             .selection
             .flats()
-            .filter_map(|flat| self.folder.get(flat))
+            .filter_map(|flat| self.pane.folder.get(flat))
             .filter(|entry| !entry.is_dir)
-            .map(|entry| self.folder.path().join(&entry.name))
+            .map(|entry| self.pane.folder.path().join(&entry.name))
             .collect();
         if files.is_empty() {
-            let focus = self.selection.focus();
-            let flat = focus.filter(|&flat| self.selection.contains(flat))?;
+            let focus = self.pane.selection.focus();
+            let flat = focus.filter(|&flat| self.pane.selection.contains(flat))?;
             return self.activate(flat);
         }
         if files.len() > MAX_OPEN {
@@ -628,20 +656,20 @@ impl CrowbarApp {
         if self.read_only("Rename") {
             return;
         }
-        let mut flats: Vec<usize> = self.selection.flats().collect();
-        flats.sort_by_key(|&flat| self.folder.row_of(flat));
+        let mut flats: Vec<usize> = self.pane.selection.flats().collect();
+        flats.sort_by_key(|&flat| self.pane.folder.row_of(flat));
         let items: Vec<crowbar_fs_engine::rename::Item> = flats
             .into_iter()
-            .filter_map(|flat| self.folder.get(flat))
+            .filter_map(|flat| self.pane.folder.get(flat))
             .map(|entry| crowbar_fs_engine::rename::Item {
-                path: self.folder.path().join(&entry.name),
+                path: self.pane.folder.path().join(&entry.name),
                 is_dir: entry.is_dir,
             })
             .collect();
         if items.is_empty() {
             return;
         }
-        self.rename = None;
+        self.pane.rename = None;
         match crate::batch_rename::BatchRename::open(items, ctx) {
             Ok(batch) => self.batch_rename = Some(batch),
             Err(e) => self.message = Some(format!("Cannot rename: {e}")),
@@ -660,10 +688,11 @@ impl CrowbarApp {
 
     /// The selected items' full paths.
     fn selected_paths(&self) -> Vec<PathBuf> {
-        self.selection
+        self.pane
+            .selection
             .flats()
-            .filter_map(|flat| self.folder.get(flat))
-            .map(|entry| self.folder.path().join(&entry.name))
+            .filter_map(|flat| self.pane.folder.get(flat))
+            .map(|entry| self.pane.folder.path().join(&entry.name))
             .collect()
     }
 
@@ -685,27 +714,27 @@ impl CrowbarApp {
         if self.read_only("Rename") {
             return;
         }
-        if self.selection.count() > 1 {
+        if self.pane.selection.count() > 1 {
             self.batch_rename(ctx);
             return;
         }
-        let focus = self.selection.focus();
-        let Some(flat) = focus.filter(|&flat| self.selection.contains(flat)) else {
+        let focus = self.pane.selection.focus();
+        let Some(flat) = focus.filter(|&flat| self.pane.selection.contains(flat)) else {
             return;
         };
         self.begin_rename(flat);
     }
 
     fn begin_rename(&mut self, flat: usize) {
-        let Some(entry) = self.folder.get(flat) else {
+        let Some(entry) = self.pane.folder.get(flat) else {
             return;
         };
         // In search results the field edits the file name, not the full path.
         match Rename::new(flat, leaf(&entry.name), entry.is_dir) {
             Some(mut rename) => {
                 rename.key = entry.name.clone();
-                self.rename = Some(rename);
-                self.scroll = Scroll::Row(self.folder.row_of(flat));
+                self.pane.rename = Some(rename);
+                self.pane.scroll = Scroll::Row(self.pane.folder.row_of(flat));
             }
             None => {
                 self.message =
@@ -716,7 +745,7 @@ impl CrowbarApp {
 
     /// The rename field closed: rename, or reopen it if the name is not allowed.
     pub(super) fn end_rename(&mut self, end: RenameEnd) {
-        let Some(mut rename) = self.rename.take() else {
+        let Some(mut rename) = self.pane.rename.take() else {
             return;
         };
         let RenameEnd::Commit(text) = end else {
@@ -726,14 +755,14 @@ impl CrowbarApp {
             Ok(None) => {}
             Ok(Some(new_name)) => {
                 // The full path: the key is a full path in search results.
-                let item = self.folder.path().join(&rename.key);
+                let item = self.pane.folder.path().join(&rename.key);
                 let op = self.submit(Op::Rename { item, new_name });
                 self.want_select(op, false);
             }
             Err(why) => {
                 self.message = Some(why);
                 rename.refocus();
-                self.rename = Some(rename);
+                self.pane.rename = Some(rename);
             }
         }
     }
@@ -746,7 +775,7 @@ impl CrowbarApp {
         if self.needs_folder("New folder") {
             return;
         }
-        let parent = self.folder.path().to_path_buf();
+        let parent = self.pane.folder.path().to_path_buf();
         let op = self.submit(Op::NewFolder {
             parent,
             name: "New folder".into(),
@@ -772,8 +801,8 @@ impl CrowbarApp {
         self.message = None;
         match clipboard::put_files(self.hwnd, &paths, effect) {
             Ok(sequence) => {
-                self.cut = (effect == Effect::Move).then(|| CutMarks {
-                    items: self.selection.clone(),
+                self.pane.cut = (effect == Effect::Move).then(|| CutMarks {
+                    items: self.pane.selection.clone(),
                     sequence,
                 });
             }
@@ -798,7 +827,7 @@ impl CrowbarApp {
             }
         };
         let sequence = clipboard::sequence();
-        let Some(op) = paste_op(files, self.folder.path()) else {
+        let Some(op) = paste_op(files, self.pane.folder.path()) else {
             return;
         };
         let moving = matches!(op, Op::Move { .. });
@@ -831,7 +860,7 @@ impl CrowbarApp {
         if let Some((id, dest)) = job {
             self.message = None;
             self.queue_open = true;
-            let here = select && !self.folder.is_results();
+            let here = select && !self.pane.folder.is_results();
             self.queue_watch.push(QueueWatch {
                 id,
                 select_in: here.then_some(dest),
@@ -864,23 +893,23 @@ impl CrowbarApp {
     }
 
     fn queue_ended(&mut self, job: &JobView, watch: QueueWatch, now: Instant) {
-        self.refresh.changed(now);
+        self.pane.refresh.changed(now);
         let clean = job.phase == CopyPhase::Done && job.problem_count == 0;
         if let Some(sequence) = watch.clipboard {
             if clean {
                 clipboard::clear_if_unchanged(self.hwnd, sequence);
             }
         }
-        let shown = watch
-            .select_in
-            .filter(|folder| same_path(folder, self.folder.path()) && !self.folder.is_results());
+        let shown = watch.select_in.filter(|folder| {
+            same_path(folder, self.pane.folder.path()) && !self.pane.folder.is_results()
+        });
         if let Some(folder) = shown {
             let names = job
                 .created
                 .iter()
                 .filter_map(|p| p.file_name().map(OsString::from))
                 .collect();
-            self.want = Some(WantSelect {
+            self.pane.want = Some(WantSelect {
                 // Matches no operation of `self.ops`: ids start at 1.
                 op: 0,
                 folder,
@@ -939,12 +968,12 @@ impl CrowbarApp {
 
     fn want_select(&mut self, op: OpId, rename: bool) {
         // Search results re-run instead; what changed may not match any more.
-        if self.folder.is_results() {
+        if self.pane.folder.is_results() {
             return;
         }
-        self.want = Some(WantSelect {
+        self.pane.want = Some(WantSelect {
             op,
-            folder: self.folder.path().to_path_buf(),
+            folder: self.pane.folder.path().to_path_buf(),
             names: Vec::new(),
             rename,
             until: None,
@@ -959,7 +988,7 @@ impl CrowbarApp {
                 OpEvent::Started(_) => {}
                 // Only items directly in the destination are reported.
                 OpEvent::Created { id, path } => {
-                    if let (Some(want), Some(name)) = (&mut self.want, path.file_name()) {
+                    if let (Some(want), Some(name)) = (&mut self.pane.want, path.file_name()) {
                         if want.op == id {
                             want.names.push(name.to_owned());
                         }
@@ -970,11 +999,12 @@ impl CrowbarApp {
         }
         // Cut marks go once something else is put on the clipboard.
         if self
+            .pane
             .cut
             .as_ref()
             .is_some_and(|cut| cut.sequence != clipboard::sequence())
         {
-            self.cut = None;
+            self.pane.cut = None;
         }
     }
 
@@ -1004,9 +1034,9 @@ impl CrowbarApp {
         }
         // A folder that is not watched still shows the result.
         if what != Some("Open") {
-            self.refresh.changed(now);
+            self.pane.refresh.changed(now);
         }
-        if let Some(want) = &mut self.want {
+        if let Some(want) = &mut self.pane.want {
             if want.op == id {
                 want.until = Some(now + SELECT_WAIT);
             }
@@ -1018,66 +1048,70 @@ impl CrowbarApp {
     /// rename gave new names, once the folder lists them all (or, when the
     /// wait is over, those it lists).
     pub(super) fn select_waiting(&mut self, now: Instant) {
-        let Some((folder, names, until)) = &self.select_after else {
+        let Some((folder, names, until)) = &self.pane.select_after else {
             return;
         };
         let over = now > *until;
-        if self.folder.path() != folder.as_path() || self.folder.is_results() {
+        if self.pane.folder.path() != folder.as_path() || self.pane.folder.is_results() {
             if over {
-                self.select_after = None;
+                self.pane.select_after = None;
             }
             return;
         }
-        let found = Selection::find_names(&self.folder, names);
+        let found = Selection::find_names(&self.pane.folder, names);
         if found.len() < names.len() && !over {
             return; // not all listed yet
         }
-        self.select_after = None;
-        let Some(focus) = found.iter().copied().min_by_key(|&f| self.folder.row_of(f)) else {
+        self.pane.select_after = None;
+        let Some(focus) = found
+            .iter()
+            .copied()
+            .min_by_key(|&f| self.pane.folder.row_of(f))
+        else {
             return;
         };
-        self.selection.select_only(found, focus);
-        self.scroll = Scroll::Row(self.folder.row_of(focus));
-        self.type_ahead.reset();
+        self.pane.selection.select_only(found, focus);
+        self.pane.scroll = Scroll::Row(self.pane.folder.row_of(focus));
+        self.pane.type_ahead.reset();
     }
 
     /// After a batch rename (or its undo): the items under their names now
     /// are selected once listed, when they are in the folder shown.
     pub(super) fn select_landed(&mut self, paths: &[PathBuf]) {
-        if self.folder.is_results() {
+        if self.pane.folder.is_results() {
             return;
         }
-        let folder = self.folder.path().to_path_buf();
+        let folder = self.pane.folder.path().to_path_buf();
         let names: Vec<OsString> = paths
             .iter()
             .filter(|p| p.parent() == Some(folder.as_path()))
             .filter_map(|p| p.file_name().map(ToOwned::to_owned))
             .collect();
         if !names.is_empty() {
-            self.select_after = Some((folder, names, Instant::now() + SELECT_WAIT));
+            self.pane.select_after = Some((folder, names, Instant::now() + SELECT_WAIT));
         }
     }
 
     /// Selects what the last operation created, once it ended and the list
     /// shows all of it (or the wait is over).
     pub(super) fn try_select(&mut self, now: Instant) {
-        let Some(want) = &self.want else {
+        let Some(want) = &self.pane.want else {
             return;
         };
         let Some(until) = want.until else {
             return; // still running
         };
-        if want.names.is_empty() || want.folder != self.folder.path() {
-            self.want = None;
+        if want.names.is_empty() || want.folder != self.pane.folder.path() {
+            self.pane.want = None;
             return;
         }
-        let found = Selection::find_names(&self.folder, &want.names);
+        let found = Selection::find_names(&self.pane.folder, &want.names);
         if found.len() < want.names.len() && now < until {
             return; // the next refresh should have the rest
         }
         let rename = want.rename;
-        self.want = None;
-        let folder = &self.folder;
+        self.pane.want = None;
+        let folder = &self.pane.folder;
         let Some(focus) = found
             .iter()
             .copied()
@@ -1085,9 +1119,11 @@ impl CrowbarApp {
         else {
             return;
         };
-        self.selection.select_only(found.iter().copied(), focus);
-        self.scroll = Scroll::Row(self.folder.row_of(focus));
-        self.type_ahead.reset();
+        self.pane
+            .selection
+            .select_only(found.iter().copied(), focus);
+        self.pane.scroll = Scroll::Row(self.pane.folder.row_of(focus));
+        self.pane.type_ahead.reset();
         if rename && found.len() == 1 {
             self.begin_rename(focus);
         }
@@ -1095,14 +1131,14 @@ impl CrowbarApp {
 
     /// A refresh replaced the list: carries the cut marks and the rename over.
     pub(super) fn carry_marks(&mut self, new: &crate::folder::FolderModel) {
-        if let Some(cut) = &mut self.cut {
-            cut.items = cut.items.carry_over(&self.folder, new);
+        if let Some(cut) = &mut self.pane.cut {
+            cut.items = cut.items.carry_over(&self.pane.folder, new);
         }
-        if let Some(rename) = &mut self.rename {
+        if let Some(rename) = &mut self.pane.rename {
             match find_flat(new, &rename.key, rename.flat) {
                 Some(flat) => rename.flat = flat,
                 // Renamed or deleted by someone else meanwhile.
-                None => self.rename = None,
+                None => self.pane.rename = None,
             }
         }
     }
@@ -1110,27 +1146,27 @@ impl CrowbarApp {
     /// Once per run, after the first listing: load the shell extensions in
     /// the background with one file's menu, one folder's and the background's.
     pub(super) fn warm_up_menu(&mut self) {
-        if self.menu_warmed || *self.folder.state() != crate::folder::LoadState::Done {
+        if self.menu_warmed || *self.pane.folder.state() != crate::folder::LoadState::Done {
             return;
         }
         self.menu_warmed = true;
         let first = |dirs: bool| {
-            (0..self.folder.len())
-                .filter_map(|flat| self.folder.get(flat))
+            (0..self.pane.folder.len())
+                .filter_map(|flat| self.pane.folder.get(flat))
                 .find(|entry| entry.is_dir == dirs)
                 .map(|entry| entry.name.clone())
         };
         let names = [first(false), first(true)].into_iter().flatten().collect();
-        context_menu::warm_up(self.folder.path().to_path_buf(), names);
+        context_menu::warm_up(self.pane.folder.path().to_path_buf(), names);
     }
 
     /// Navigating away: what belonged to the old folder goes.
     pub(super) fn reset_commands(&mut self) {
         self.menu = None;
         self.drag = None;
-        self.rename = None;
-        self.cut = None;
-        self.want = None;
+        self.pane.rename = None;
+        self.pane.cut = None;
+        self.pane.want = None;
         self.message = None;
     }
 }

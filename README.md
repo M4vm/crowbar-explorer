@@ -8,7 +8,7 @@ command bar; Windows' light/dark mode and accent colour), and Material icons
 (each file type and folder name its own icon; project folders show their
 language), the command palette (Ctrl+P), fuzzy name search and saved searches: v1.1 is done. v1.2 is done too: the copy queue
 (pause, resume, verify), "who's using this file?", batch rename and archives as folders.
-v1.3 (tabs and split panes) is next. Done: Phase 1
+v1.3 is under way: tabs and split panes are done; GPU semantic search is next. Done: Phase 1
 (listing), Phase 2 (GPU UI, p99 frame time 2.4–2.7 ms scrolling 100k rows), Phase 3
 (file operations, drag and drop, the shell's right-click menu, live updates), Phase 4
 (search across all drives in about 20 ms, from an index kept by a small Windows
@@ -71,7 +71,9 @@ also when you change them. It works like Explorer:
 | Command palette | Ctrl+P (or Ctrl+Shift+P): type a few letters of any command, place or recent file ("nf" finds New folder, "dow" Downloads) or a path (`C:\Windows`); arrows, Enter, Esc. Commands used lately come first |
 | Nav pane | Quick access, drives with usage bars (red past 90%, free space on hover), Saved searches, and Recent changes: the last 8 files you changed, from the index; a click opens the folder with the file selected. View → Navigation pane hides it |
 | Saved searches | While results are shown, Ctrl+S (or Home → Save search) keeps the search in the nav pane; a click opens it again, in its folder or on all drives, after a restart too. Right-click → Remove. Also in the command palette ("saved …"). Kept in `%LOCALAPPDATA%\Crowbar Explorer\saved-searches.txt` |
-| Window | its own title row: the logo, then room to drag the window (Snap works; double-click maximizes), and minimize, maximize and close on the right. The edges resize it; Windows 11 rounds its corners |
+| Tabs | in the title row: Ctrl+T opens a new tab on the folder you are in, Ctrl+W (or Ctrl+F4, its x, or a middle click) closes one (the last closes the window), Ctrl+Tab / Ctrl+Shift+Tab move between them, Ctrl+1 to 8 pick one and Ctrl+9 the last. Ctrl+Enter opens the selected folders in new tabs. Each tab keeps its own folder, history, selection, search, view and scroll. Tabs are not remembered after closing yet |
+| Split panes | F3 puts a second pane beside the one you are in (`crowbar --split` starts so), each with its own address bar and search; F3 again closes the other one. Click a pane, or F6, to give it the keys: the accent line marks it, and the command bar, preview and status bar follow it. Drag files from one pane to the other to move them (Ctrl copies), or onto a folder row there |
+| Window | its own title row: the logo and the tabs, then room to drag the window (Snap works; double-click maximizes), and minimize, maximize and close on the right. The edges resize it; Windows 11 rounds its corners |
 | Command bar | Home (new folder, cut, copy, paste, rename, delete, properties, select all), Share (Windows' share window, copy path), View (layouts, panes) |
 | More keys | Alt+Enter properties (of the selection, or the folder); Ctrl+Shift+C copies the selection's paths |
 | Icons | Material Icon Theme's icons: one per file type (about 1,400 extensions and 2,000 file names) and per folder name (`src`, `docs`, `node_modules`...); programs, shortcuts and types it does not know keep Windows' icon. A folder holding a project shows it: Rust (`Cargo.toml`), Node (`package.json`), Python, Go, Java, Unity, Godot, Git as their own folder icons; .NET, C++, Visual Studio and Roblox (Rojo) as a mark in the corner. Found from the index's names, nothing read from disk. View → Material icons turns them off (not remembered yet) |

@@ -778,6 +778,25 @@ In the app (index in this process): E:\project, 11 folders, 10 badged,
 answered in 3.5–3.9 ms; WinSxS scroll p50 1.43–1.44 / p99 1.68–2.07 ms
 (1.48 / 1.97 ms before).
 
+## Tabs and split panes (v1.3)
+
+`crowbar <folder> --scroll-bench --no-vsync [--split]`: with `--split` the left pane
+scrolls through `fixtures\100k` while the right one, the same 100,000 files, is drawn
+too every frame.
+
+| | ready (C:\Windows) | scroll p50 | p99 | max |
+|---|---|---|---|---|
+| one pane (as before) | 46–51 ms | 1.11 ms | 1.47–1.55 ms | 2.27–2.40 ms |
+| split, both 100k | 58 ms | 1.64–1.65 ms | 2.11–2.12 ms | 3.41–3.65 ms |
+
+- One pane costs what it did (v1.2: ready 47–51 ms, p99 1.49–1.81 ms): every frame
+  swaps each pane in to serve its listing, watcher and sorting, which is a few moves
+  of a struct per tab.
+- A split draws two lists: +0.55 ms p50, still a third of the 7 ms budget. The grid
+  view (`--grid`, one pane): p99 1.32 ms.
+- Hidden tabs keep their watcher and refresh when their folder changes, so a tab is
+  up to date when shown.
+
 ## Archives as folders (v1.2)
 
 `crowbar-bench --archive <file>`: the archive's index read from nothing (what opening
@@ -1191,6 +1210,7 @@ cargo run --release -p crowbar-bench -- --sizes C: --runs 1
 cargo run --release -p crowbar-app -- E:\project --scroll-bench --no-vsync --wait-sizes
 # v1.1 look (the service installed):
 cargo run --release -p crowbar-app -- C:\Windows --scroll-bench --no-vsync
+cargo run --release -p crowbar-app -- fixtures\100k --scroll-bench --no-vsync --split
 cargo run --release -p crowbar-helper -- recent --limit 8
 # Phase 5:
 cargo run --release -p crowbar-bench -- --make-fixture-photos E:\crowbar-photos 80

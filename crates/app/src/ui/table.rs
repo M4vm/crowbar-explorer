@@ -156,6 +156,10 @@ pub fn show(
     ui.style_mut().interaction.selectable_labels = false;
     // Stripes separate the rows; without lines a row's stride is its height.
     ui.visuals_mut().table.row_stroke = Stroke::NONE;
+    // The first widths fit a narrow list (a split pane) as well; after that
+    // they are the user's.
+    let wide = if results { 260.0 + 320.0 } else { 380.0 } + 150.0 + 130.0 + 90.0;
+    let fit = (ui.available_width() / wide).clamp(0.5, 1.0);
     let mut table = TableBuilder::new(ui);
     match scroll {
         Scroll::Keep => {}
@@ -187,16 +191,16 @@ pub fn show(
         .sense(Sense::CLICK | Sense::DRAG)
         .cell_layout(Layout::left_to_right(Align::Center))
         .column(
-            Column::initial(if results { 260.0 } else { 380.0 })
-                .at_least(140.0)
+            Column::initial(if results { 260.0 } else { 380.0 } * fit)
+                .at_least(100.0)
                 .clip(true),
         );
     if results {
-        table = table.column(Column::initial(320.0).at_least(80.0).clip(true));
+        table = table.column(Column::initial(320.0 * fit).at_least(80.0).clip(true));
     }
     table
-        .column(Column::initial(150.0).at_least(80.0).clip(true))
-        .column(Column::initial(130.0).at_least(60.0).clip(true))
+        .column(Column::initial(150.0 * fit).at_least(80.0).clip(true))
+        .column(Column::initial(130.0 * fit).at_least(60.0).clip(true))
         .column(Column::remainder().at_least(70.0))
         .header(row_height, |mut header| {
             for &(column, title) in columns {

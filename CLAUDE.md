@@ -39,7 +39,8 @@ Data flow: `fs-engine` / `index` / `thumbs` → channels (crossbeam or flume) �
    elevated helper service, "Run as administrator" fallback, rkyv-saved index.
 5. **GPU thumbnails** — CPU decode (WIC, measured faster in 5a), video frames via Media Foundation, BC7 cache, grid view, preview pane.
 
-After v1: v1.1 GPU fuzzy search, command palette, instant folder sizes, saved searches ·
+After v1: v1.1 instant folder sizes, look (nav pane, command bar, light/dark + accent),
+command palette, fuzzy search (CPU vs GPU measured first), saved searches ·
 v1.2 copy queue, "who's locking this file?" (Restart Manager), batch rename, archives as
 folders · v1.3 tabs + split panes, GPU semantic search.
 

@@ -62,8 +62,15 @@ v1 (phases 1–5) is done: docs/BENCHMARKS.md has the numbers for each phase.
 
 After v1, in order:
 
-- **v1.1 search wins**: GPU fuzzy name search, command palette (Ctrl+P), instant folder
-  sizes, saved searches as folders
+- **v1.1 search wins + the mockup's look**, in this order:
+  1. Instant folder sizes, with size bars in the details view (2–3 days; changes the
+     helper and pipe protocol, so the service is reinstalled)
+  2. Look (3–4 days): nav pane (Quick access, drives with usage bars, Recent changes),
+     slim Home/Share/View command bar, follows Windows light/dark mode and accent colour
+  3. Command palette, Ctrl+P (1 day)
+  4. Fuzzy name search: measure CPU vs GPU on the full index first, then build the
+     faster one
+  5. Saved searches as folders, shown in the nav pane
 - **v1.2 file handling**: better copy queue (pause/resume/verify), "who's locking this
   file?" (Restart Manager API), batch rename with regex, archives as folders
 - **v1.3**: tabs + split panes, GPU semantic search

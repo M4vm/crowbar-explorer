@@ -76,6 +76,8 @@ pub(super) struct Pane {
     /// A file to select once its folder (just opened) lists it, and when to
     /// stop waiting.
     pub(super) select_after: Option<(PathBuf, Vec<std::ffi::OsString>, Instant)>,
+    /// A selection box being drawn.
+    pub(super) marquee: Option<ui::marquee::Marquee>,
 }
 
 impl Pane {
@@ -117,6 +119,7 @@ impl Pane {
             zoom: 1.0,
             sizes: crate::sizes::SizesWatch::default(),
             select_after: None,
+            marquee: None,
         }
     }
 
@@ -522,6 +525,7 @@ impl CrowbarApp {
     /// (a rename, a menu or drag about to open) is dropped.
     pub(super) fn leave_pane(&mut self) {
         self.pane.rename = None;
+        self.pane.marquee = None;
         self.menu = None;
         self.drag = None;
     }

@@ -196,6 +196,41 @@ impl Selection {
             .collect()
     }
 
+    /// A selection box over display rows `inside` (in display order),
+    /// from `base`, the selection when the box started: plain, only those
+    /// rows; Shift, added to `base`; Ctrl, each one toggled from `base`.
+    /// The focus and anchor go to the first row in the box.
+    pub fn boxed(
+        base: &Selection,
+        rows: &dyn Rows,
+        inside: impl IntoIterator<Item = usize>,
+        mods: Mods,
+    ) -> Selection {
+        let mut out = if mods.ctrl || mods.shift {
+            base.clone()
+        } else {
+            Selection {
+                focus: base.focus,
+                anchor: base.anchor,
+                ..Selection::default()
+            }
+        };
+        let mut first = None;
+        for row in inside {
+            if row >= rows.len() {
+                break;
+            }
+            let flat = rows.flat(row);
+            first.get_or_insert(flat);
+            out.set(flat, !(mods.ctrl && base.contains(flat)));
+        }
+        if let Some(flat) = first {
+            out.focus = Some(flat);
+            out.anchor = Some(flat);
+        }
+        out
+    }
+
     /// Ctrl+Space: toggles the focused item.
     pub fn toggle_focus(&mut self) {
         if let Some(flat) = self.focus {
@@ -527,6 +562,33 @@ mod tests {
         s.click(&t, 3, CTRL_SHIFT);
         assert_eq!(selected(&s, 5), [0, 1, 3, 4]);
         assert_eq!(s.focus(), Some(1));
+    }
+
+    #[test]
+    fn a_box_selects_replaces_adds_or_toggles() {
+        // Display order is reversed: row 0 shows flat 4.
+        let t = Table::new(&["a", "b", "c", "d", "e"], &[4, 3, 2, 1, 0]);
+        let mut base = Selection::default();
+        base.click(&t, 0, PLAIN); // flat 4
+        base.click(&t, 2, CTRL); // flat 2
+                                 // Plain: only the rows in the box (rows 1..=2: flats 3, 2).
+        let s = Selection::boxed(&base, &t, [1, 2], PLAIN);
+        assert_eq!(selected(&s, 5), [2, 3]);
+        assert_eq!(s.count(), 2);
+        assert_eq!(s.focus(), Some(3), "the first row in the box");
+        // Shift: added to what was selected.
+        let s = Selection::boxed(&base, &t, [1, 2], SHIFT);
+        assert_eq!(selected(&s, 5), [2, 3, 4]);
+        // Ctrl: each toggled from what was selected (flat 2 goes off).
+        let s = Selection::boxed(&base, &t, [1, 2], CTRL);
+        assert_eq!(selected(&s, 5), [3, 4]);
+        // An empty box: nothing, the focus where it was.
+        let s = Selection::boxed(&base, &t, [], PLAIN);
+        assert_eq!(s.count(), 0);
+        assert_eq!(s.focus(), base.focus());
+        // Rows past the end are ignored.
+        let s = Selection::boxed(&base, &t, [4, 5, 6], PLAIN);
+        assert_eq!(selected(&s, 5), [0]);
     }
 
     #[test]

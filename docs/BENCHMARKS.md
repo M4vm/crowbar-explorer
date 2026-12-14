@@ -812,6 +812,22 @@ others list in the background. Each frame the tab state is compared with what wa
 kept (a few paths) and written on a thread when it changes; `--scroll-bench` keeps
 nothing.
 
+## Selection box and dark menus (v1.4)
+
+`crowbar fixtures\100k --scroll-bench --no-vsync [--grid]`, the build before (main,
+7834e3f) and after run in turn, 3 times each:
+
+| | details p50 | p99 | grid p50 | p99 |
+|---|---|---|---|---|
+| before | 1.19–1.20 ms | 2.10–2.15 ms | 1.04 ms | 1.89–1.99 ms |
+| after | 1.20–1.22 ms | 2.10–2.37 ms | 1.02–1.03 ms | 1.82–1.95 ms |
+
+The same within noise. Each drawn row now keeps its icon and name rectangle (to tell a
+file drag from a box) and the list reports where its items lie; the box itself only
+costs while it is drawn: the rows it covers come from arithmetic on the row or tile
+stride, not from a walk over the listing. The dark menus are one call into uxtheme when
+the theme changes.
+
 ## Archives as folders (v1.2)
 
 `crowbar-bench --archive <file>`: the archive's index read from nothing (what opening

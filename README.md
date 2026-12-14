@@ -8,7 +8,8 @@ command bar; Windows' light/dark mode and accent colour), and Material icons
 (each file type and folder name its own icon; project folders show their
 language), the command palette (Ctrl+P), fuzzy name search and saved searches: v1.1 is done. v1.2 is done too: the copy queue
 (pause, resume, verify), "who's using this file?", batch rename and archives as folders.
-v1.3 is done too: tabs and split panes, remembered between runs. Done: Phase 1
+v1.3 is done too: tabs and split panes, remembered between runs. Then a selection box,
+and Windows' menus and dialogs in dark mode. Done: Phase 1
 (listing), Phase 2 (GPU UI, p99 frame time 2.4–2.7 ms scrolling 100k rows), Phase 3
 (file operations, drag and drop, the shell's right-click menu, live updates), Phase 4
 (search across all drives in about 20 ms, from an index kept by a small Windows
@@ -55,10 +56,10 @@ also when you change them. It works like Explorer:
 |---|---|
 | Open | double-click or Enter (folders open in place, files in their program) |
 | Navigate | Alt+Left / Backspace, Alt+Right, Alt+Up, mouse back/forward buttons; Ctrl+L or Alt+D to type a path |
-| Select | click, Ctrl/Shift+click, arrows, PgUp/PgDn, Home/End, Ctrl+A, type a name |
+| Select | click, Ctrl/Shift+click, arrows, PgUp/PgDn, Home/End, Ctrl+A, type a name; or press on empty space (in details, anywhere on a row but its icon and name) and drag a box over the files: Ctrl toggles what it covers, Shift adds it, and the list scrolls when you drag past its top or bottom |
 | Files | F2 rename, Del to Recycle Bin, Shift+Del permanently, Ctrl+Shift+N new folder |
 | Clipboard | Ctrl+C / Ctrl+X / Ctrl+V, working with Explorer both ways |
-| Right-click | Windows' own menu (Open with, Send to, Properties, your extensions); Shift for more; Shift+F10 or the menu key from the keyboard |
+| Right-click | Windows' own menu (Open with, Send to, Properties, your extensions); Shift for more; Shift+F10 or the menu key from the keyboard. The menu and the shell's dialogs (delete, progress) follow the app's light or dark look |
 | Copy queue | pasting or dropping files to copy or move them puts the job in a queue docked at the bottom: progress, speed and time left; pause, resume or cancel each job; "Verify copies" reads each copy back and compares it. Jobs run one after another. Nothing is overwritten: a name taken gets " (2)", a copy into its own folder " - Copy". Problems (a missing or locked file) are listed and the rest is copied; Retry hands the files that failed to Windows' copy. The status bar shows the queue when it is hidden. Closing the app cancels a running job (files already copied stay); "Verify copies" is not remembered yet |
 | Archives | ZIP, 7z, RAR, TAR and .tar.gz/.tgz files open like folders (double-click, Enter, or a path typed into the address bar, such as `C:\photos.zip\2024`). Read-only: opening a file in one extracts it to a temporary folder first; Copy (Ctrl+C) extracts the selection and then puts it on the clipboard, to paste anywhere; Extract all (Home bar, or the palette, inside an archive or with archives selected) unpacks into a new folder beside it and goes there. Nothing is overwritten, nothing is written outside that folder, and online-only (cloud) archives are not read. Password-protected archives say so and are not opened. Reading a file late in a large "solid" 7z or RAR unpacks what comes before it |
 | Batch rename | F2 (or Home → Rename, or right-click → Rename) with several items selected opens the batch rename window: Find and Replace as text or a regular expression (`$1` is a group), in the name, the extension or both, then lower/UPPER/Title case. In Replace, `{n}` counts in the order shown (`{n:3}` → 001, from any number) and `{name}` is the old text. A live preview shows every new name and marks the ones that can't be used (taken, the same as another, characters Windows refuses, reserved names); those stay as they are. Names that swap or chain rename through a temporary name, nothing is ever overwritten, and Undo puts the old names back |

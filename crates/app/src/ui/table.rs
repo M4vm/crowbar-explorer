@@ -60,6 +60,11 @@ pub struct TableOutput {
     pub visible: std::ops::Range<usize>,
     /// The thumbnail size the grid asked for, in pixels.
     pub thumb_edge: u32,
+    /// Where the items lie, for a selection box.
+    pub space: Option<crate::ui::marquee::Space>,
+    /// A left-button drag started on a row away from its name (details):
+    /// a selection box, as in Explorer, not a drag of the files.
+    pub box_start: bool,
 }
 
 /// Per-row state from the file commands.
@@ -222,6 +227,8 @@ pub fn show(
                 first_drawn = first_drawn.min(index);
                 last_drawn = last_drawn.max(index + 1);
                 row.set_selected(selection.contains(flat) || drop_on == Some(flat));
+                // The icon and name: a drag from there moves the files.
+                let mut name_rect = Rect::NOTHING;
                 let mut renaming = marks.rename.as_deref_mut().filter(|r| r.flat == flat);
                 let dimmed = entry.hidden || marks.cut.is_some_and(|cut| cut.contains(flat));
                 let edges = |ui: &Ui, first: bool, last: bool| {
@@ -252,7 +259,7 @@ pub fn show(
                                 out.rename_end = Some(end);
                             }
                         }
-                        None => name_label(ui, entry, dimmed),
+                        None => name_rect = square.union(name_label(ui, entry, dimmed)),
                     }
                 });
                 if results {
@@ -293,6 +300,16 @@ pub fn show(
                 let response = row.response();
                 // The first row actually laid out tells where the body is.
                 let rect = response.rect;
+                if out.space.is_none() && rect.is_finite() {
+                    out.space = Some(crate::ui::marquee::Space {
+                        origin: Pos2::new(rect.left(), rect.top() - index as f32 * rect.height()),
+                        clip: body_clip,
+                        kind: crate::ui::marquee::Kind::Rows {
+                            stride: rect.height(),
+                        },
+                        items: folder.len(),
+                    });
+                }
                 if out.viewport.is_none() && rect.is_finite() {
                     let clip = body_clip;
                     out.viewport = Some(Viewport {
@@ -316,7 +333,12 @@ pub fn show(
                     out.middle_on = Some(flat);
                 }
                 if response.drag_started_by(egui::PointerButton::Primary) && renaming.is_none() {
-                    out.drag_from = Some(index);
+                    let pressed = ui_press_origin(&response);
+                    if pressed.is_some_and(|p| name_rect.contains(p)) {
+                        out.drag_from = Some(index);
+                    } else {
+                        out.box_start = true;
+                    }
                 }
                 if entry.is_dir && rect.is_finite() {
                     out.folder_rows.push((flat, rect));
@@ -437,15 +459,21 @@ fn paint_arrow(ui: &Ui, rect: Rect, ascending: bool) {
 }
 
 /// The name, dimmed for hidden and cut items.
-fn name_label(ui: &mut Ui, entry: &Entry, dimmed: bool) {
+/// Draws the name; where it went.
+fn name_label(ui: &mut Ui, entry: &Entry, dimmed: bool) -> Rect {
     // Display only: the OsString in `entry` is what navigation uses.
     let name = crate::search::leaf(&entry.name);
     let label = egui::Label::new(name.to_string_lossy()).truncate();
     if dimmed {
-        ui.add_enabled(false, label);
+        ui.add_enabled(false, label).rect
     } else {
-        ui.add(label);
+        ui.add(label).rect
     }
+}
+
+/// Where the button went down for the drag `response` started.
+fn ui_press_origin(response: &egui::Response) -> Option<Pos2> {
+    response.ctx.input(|i| i.pointer.press_origin())
 }
 
 /// A small outline folder or page, while the shell's icon is being made

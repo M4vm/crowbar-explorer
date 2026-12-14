@@ -147,11 +147,13 @@ pub fn show(
     let visuals = ui.visuals().clone();
     let focus = selection.focus();
     let drop_on = marks.drop_on;
+    let mut origin_seen = None;
     let shown = area.show_viewport(ui, |ui, viewport| {
         ui.style_mut().interaction.selectable_labels = false;
         let total = Vec2::new(ui.available_width(), layout.rows(items) as f32 * stride);
         ui.set_min_size(total);
         let origin = ui.max_rect().min;
+        origin_seen = Some(origin);
         let range = layout.items_between(viewport.min.y, viewport.max.y, items);
         for item in range.clone() {
             let Some((flat, entry)) = folder.row(item) else {
@@ -248,6 +250,12 @@ pub fn show(
     });
     out.visible = shown.inner;
     out.thumb_edge = size;
+    out.space = origin_seen.map(|origin| crate::ui::marquee::Space {
+        origin,
+        clip: shown.inner_rect,
+        kind: crate::ui::marquee::Kind::Tiles(layout),
+        items,
+    });
     out
 }
 

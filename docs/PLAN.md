@@ -126,6 +126,13 @@ After v1, in order:
      folder keeps them). Drag a tab to move it; a middle click or right-click → Open
      in new tab opens a folder behind; Shift+F5 / Shift+F6 copy or move the selection
      into the other pane through the copy queue
+- **v1.4** (not planned as a whole; steps as asked)
+  1. Dark menus + selection box: **done**. Windows' right-click menu, its submenus and
+     the shell's dialogs (confirm, progress) follow the app's dark or light look
+     (uxtheme's `SetPreferredAppMode` + `FlushMenuThemes`, ordinals 135/136, as
+     Explorer does; nothing if they are missing). A press on empty space, or on a
+     details row away from its name, draws a box that selects what it touches (Ctrl
+     toggles, Shift adds), kept in content coordinates so the list scrolls under it
 
 ## UI
 

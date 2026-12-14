@@ -145,6 +145,8 @@ pub struct CrowbarApp {
     accent: crate::theme::AccentWatch,
     /// Quick access and the drives, for the nav pane.
     places: crate::places::PlacesWatch,
+    /// Whether Windows' menus and dialogs were last set dark (none: not yet).
+    menus_dark: Option<bool>,
     /// The tabs, kept for the next run as they change (only in a window
     /// started without a folder: see `keep_tabs`).
     session: crate::session::SessionSaver,
@@ -288,6 +290,7 @@ impl CrowbarApp {
                 move || notify.request_repaint()
             }),
             session: crate::session::SessionSaver::start(None),
+            menus_dark: None,
             places: crate::places::PlacesWatch::start({
                 let notify = cc.egui_ctx.clone();
                 move || notify.request_repaint()
@@ -850,6 +853,12 @@ impl eframe::App for CrowbarApp {
         if let Some(accent) = self.accent.changed() {
             crate::theme::apply(ctx, &accent);
         }
+        // Windows' menus and dialogs follow the app's light or dark look.
+        let dark = ctx.global_style().visuals.dark_mode;
+        if self.menus_dark != Some(dark) {
+            crate::shell::dark::set(dark);
+            self.menus_dark = Some(dark);
+        }
         self.thumbs.poll();
         self.icons.poll();
         // The focused pane's: menus, drags and drops act on it.
@@ -1217,7 +1226,7 @@ impl CrowbarApp {
         let background = ui.interact(
             ui.max_rect(),
             ui.scope_id().with("table-background"),
-            egui::Sense::CLICK,
+            egui::Sense::CLICK | egui::Sense::DRAG,
         );
         let scroll = std::mem::replace(&mut self.pane.scroll, Scroll::Keep);
         let drop_on = self.drop_on();
@@ -1257,6 +1266,8 @@ impl CrowbarApp {
         if let Some(end) = out.rename_end {
             self.end_rename(end);
         }
+        let box_start = out.box_start || background.drag_started_by(egui::PointerButton::Primary);
+        self.marquee(ui, box_start, out.space);
         // Explorer: a plain click on empty space clears the selection.
         let plain = ui.input(|i| !i.modifiers.command && !i.modifiers.shift);
         if background.clicked() && out.clicked.is_none() && plain {
@@ -1297,6 +1308,76 @@ impl CrowbarApp {
             self.open_flat_behind(ui.ctx(), flat);
         }
         out.activated.and_then(|flat| self.activate(flat))
+    }
+
+    /// The selection box: started by a drag from empty space (or a row
+    /// away from its name), it selects what it touches until the button is
+    /// let go, and scrolls the list when the pointer goes past its edges.
+    fn marquee(&mut self, ui: &egui::Ui, start: bool, space: Option<ui::marquee::Space>) {
+        let Some(space) = space else {
+            self.pane.marquee = None;
+            return;
+        };
+        let (down, pressed_at, pointer, modifiers) = ui.input(|i| {
+            (
+                i.pointer.primary_down(),
+                i.pointer.press_origin(),
+                i.pointer.latest_pos(),
+                i.modifiers,
+            )
+        });
+        if start && self.pane.marquee.is_none() && self.pane.rename.is_none() {
+            if let Some(at) = pressed_at {
+                self.pane.marquee = Some(ui::marquee::Marquee {
+                    start: space.to_content(at),
+                    base: self.pane.selection.clone(),
+                    mods: Mods {
+                        ctrl: modifiers.command,
+                        shift: modifiers.shift,
+                    },
+                });
+                self.pane.type_ahead.reset();
+            }
+        }
+        let Some(marquee) = &self.pane.marquee else {
+            return;
+        };
+        let (true, Some(pointer)) = (down, pointer) else {
+            self.pane.marquee = None;
+            return;
+        };
+        let area = egui::Rect::from_two_pos(marquee.start, space.to_content(pointer));
+        self.pane.selection = crate::selection::Selection::boxed(
+            &marquee.base,
+            &self.pane.folder,
+            space.items_in(area),
+            marquee.mods,
+        );
+        let visuals = ui.visuals();
+        let on_screen = egui::Rect::from_two_pos(space.to_screen(marquee.start), pointer);
+        let painter = ui.painter().with_clip_rect(space.clip);
+        painter.rect_filled(
+            on_screen,
+            0.0,
+            visuals.selection.bg_fill.gamma_multiply(0.35),
+        );
+        painter.rect_stroke(
+            on_screen,
+            0.0,
+            egui::Stroke::new(1.0, visuals.selection.stroke.color),
+            egui::StrokeKind::Inside,
+        );
+        // As far per second at any frame rate (the step is per 60th).
+        let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.1);
+        let step = space.edge_scroll(pointer.y) * dt * 60.0;
+        if step != 0.0 {
+            if let Some(v) = self.pane.viewport {
+                self.pane.scroll = Scroll::Offset((v.offset + step).max(0.0));
+            }
+        }
+        // Keep drawing while the button is held: the box follows the pointer
+        // and the list keeps scrolling with it still.
+        ui.ctx().request_repaint();
     }
 
     /// A split tab: the two panes side by side, each with its own address

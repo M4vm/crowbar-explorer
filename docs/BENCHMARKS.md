@@ -778,6 +778,16 @@ In the app (index in this process): E:\project, 11 folders, 10 badged,
 answered in 3.5–3.9 ms; WinSxS scroll p50 1.43–1.44 / p99 1.68–2.07 ms
 (1.48 / 1.97 ms before).
 
+## Own title row (v1.2)
+
+**Nothing measurable.** The system title bar is off and the app draws a
+32 pt row: the logo (drawn from `icon-small.svg` at the screen's pixel
+size, once), a drag area and three buttons. Moving, Snap, maximizing and
+resizing are handed to Windows (`StartDrag`, `BeginResize`). C:\Windows
+ready in 51–57 ms (50–64 before); `fixtures\100k` scroll p99 1.64–1.75 ms
+(1.65 before), now 20 rows a page instead of 22 in the benchmark's fixed
+1280x800 window, the row taking 32 pt of it.
+
 ## Who's using it (v1.2)
 
 **A file: 7–80 ms. A folder of 5,000 files: 0.5 s. Under C:\Windows,

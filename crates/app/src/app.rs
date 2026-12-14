@@ -141,6 +141,8 @@ pub struct CrowbarApp {
     drag: Option<commands::DragAsk>,
     /// A drag just ended: egui must hear the left button's release it took.
     release_left: bool,
+    /// The logo in the title row.
+    logo: ui::title_bar::Logo,
     /// What the drop target sees of the window, and the drops it sends.
     zone: Arc<std::sync::Mutex<crate::shell::dragdrop::Zone>>,
     drops: crossbeam_channel::Receiver<crate::shell::dragdrop::Dropped>,
@@ -216,6 +218,7 @@ impl CrowbarApp {
         let (watcher, watch) = start_watch(&cc.egui_ctx, &start);
         let hwnd = window_handle(cc);
         crate::window_icon::use_exe_icon(hwnd);
+        ui::title_bar::round_corners(hwnd);
         let ops = commands::spawn_ops(&cc.egui_ctx, hwnd)?;
         let zone = Arc::new(std::sync::Mutex::new(
             crate::shell::dragdrop::Zone::default(),
@@ -288,6 +291,7 @@ impl CrowbarApp {
             list_origin: None,
             drag: None,
             release_left: false,
+            logo: ui::title_bar::Logo::default(),
             zone,
             drops,
             _drop_target: drop_target,
@@ -904,6 +908,15 @@ impl eframe::App for CrowbarApp {
         }
         self.selection_keys(ui);
         self.zoom_keys(ui);
+        let title = egui::Panel::top("title bar")
+            .exact_size(ui::title_bar::HEIGHT)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE.fill(ui.visuals().panel_fill))
+            .show(ui, |ui| ui::title_bar::show(ui, &mut self.logo));
+        if title.inner {
+            self.release_left = true;
+        }
         egui::Panel::top("commands").show(ui, |ui| {
             ui.add_space(3.0);
             let state = self.bar_state();
@@ -1182,6 +1195,9 @@ impl eframe::App for CrowbarApp {
         }
         if self.overlay {
             self.show_overlay(&ctx);
+        }
+        if ui::title_bar::resize_edges(&ctx) {
+            self.release_left = true;
         }
         self.last_app_ms = self.times.end().map(|d| d.as_secs_f32() * 1e3);
     }

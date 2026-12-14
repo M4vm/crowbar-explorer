@@ -12,6 +12,7 @@ pub mod rename;
 pub mod search_box;
 pub mod status;
 pub mod table;
+pub mod title_bar;
 
 /// What draws a file's picture: its thumbnail, else its type's icon.
 pub struct Art<'a> {

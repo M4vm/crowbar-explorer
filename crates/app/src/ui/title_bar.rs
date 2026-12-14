@@ -1,0 +1,345 @@
+//! The window's own title row, in place of the system title bar (off in
+//! main.rs): the app's logo on the left, room to drag the window, and
+//! minimize, maximize/restore and close on the right, sized like Windows
+//! 11's (46 x 32). The system's own behaviour comes through the window
+//! manager: a drag moves the window with Snap, a double-click maximizes,
+//! and the edges resize it (`resize_edges`).
+
+use crate::ui::command_bar::{have_icons, ICON_FAMILY};
+use egui::{
+    Align2, Color32, CursorIcon, FontFamily, FontId, Id, Rect, ResizeDirection, Sense,
+    TextureHandle, TextureOptions, Ui, Vec2, ViewportCommand,
+};
+
+/// The row's height, in points.
+pub const HEIGHT: f32 = 32.0;
+const BUTTON_WIDTH: f32 = 46.0;
+/// The logo's side, in points.
+const LOGO: f32 = 18.0;
+/// Windows' "danger" red, behind a hovered close button.
+const CLOSE_RED: Color32 = Color32::from_rgb(0xC4, 0x2B, 0x1C);
+/// The strip along each edge that resizes the window, in points.
+const EDGE: f32 = 5.0;
+
+/// The logo drawn for the screen's pixel density, redrawn when it changes.
+#[derive(Default)]
+pub struct Logo {
+    texture: Option<(TextureHandle, u32)>,
+}
+
+impl Logo {
+    fn texture(&mut self, ctx: &egui::Context) -> Option<&TextureHandle> {
+        let px = (LOGO * ctx.pixels_per_point()).round().max(1.0) as u32;
+        if self.texture.as_ref().is_none_or(|(_, at)| *at != px) {
+            let image = draw_logo(px)?;
+            let texture = ctx.load_texture("crowbar logo", image, TextureOptions::LINEAR);
+            self.texture = Some((texture, px));
+        }
+        self.texture.as_ref().map(|(t, _)| t)
+    }
+}
+
+/// The app icon at `px` square: the simplified drawing made for small
+/// sizes up to 24 px, the full one above.
+fn draw_logo(px: u32) -> Option<egui::ColorImage> {
+    use resvg::{tiny_skia, usvg};
+    let svg: &[u8] = if px <= 24 {
+        include_bytes!("../../../../assets/icon-small.svg")
+    } else {
+        include_bytes!("../../../../assets/icon.svg")
+    };
+    let tree =
+        usvg::Tree::from_data(svg, &usvg::Options::default(), &usvg::Resolvers::default()).ok()?;
+    let mut pixmap = tiny_skia::Pixmap::new(px, px)?;
+    let s = tree.size();
+    let scale = px as f32 / s.width().max(s.height());
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    Some(egui::ColorImage::from_rgba_premultiplied(
+        [px as usize, px as usize],
+        pixmap.data(),
+    ))
+}
+
+/// A window button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Button {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+impl Button {
+    /// Segoe Fluent Icons' glyph, and text without the icon font.
+    fn glyph(self) -> (char, &'static str) {
+        match self {
+            Button::Minimize => ('\u{E921}', "\u{2013}"),
+            Button::Maximize => ('\u{E922}', "\u{25A1}"),
+            Button::Restore => ('\u{E923}', "\u{2750}"),
+            Button::Close => ('\u{E8BB}', "\u{2715}"),
+        }
+    }
+
+    fn tip(self) -> &'static str {
+        match self {
+            Button::Minimize => "Minimize",
+            Button::Maximize => "Maximize",
+            Button::Restore => "Restore down",
+            Button::Close => "Close",
+        }
+    }
+
+    fn command(self) -> ViewportCommand {
+        match self {
+            Button::Minimize => ViewportCommand::Minimized(true),
+            Button::Maximize => ViewportCommand::Maximized(true),
+            Button::Restore => ViewportCommand::Maximized(false),
+            Button::Close => ViewportCommand::Close,
+        }
+    }
+}
+
+/// The buttons, right to left as drawn.
+fn buttons(maximized: bool) -> [Button; 3] {
+    let middle = if maximized {
+        Button::Restore
+    } else {
+        Button::Maximize
+    };
+    [Button::Close, middle, Button::Minimize]
+}
+
+/// Draws the row into `ui` (a panel `HEIGHT` tall, no margin). True when a
+/// drag handed the window to the system to move: its loop takes the
+/// button's release, which egui then has to be told of.
+pub fn show(ui: &mut Ui, logo: &mut Logo) -> bool {
+    let mut moving = false;
+    let ctx = ui.ctx().clone();
+    let rect = ui.max_rect();
+    let (maximized, focused) = ctx.input(|i| {
+        let v = i.viewport();
+        (v.maximized.unwrap_or(false), v.focused.unwrap_or(true))
+    });
+
+    // The whole row drags the window; the logo and buttons, added after,
+    // take their clicks first.
+    let row = ui.interact(rect, Id::unique("title bar drag"), Sense::click_and_drag());
+    if row.double_clicked() {
+        ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+    } else if row.drag_started_by(egui::PointerButton::Primary) {
+        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        moving = true;
+    }
+
+    if let Some(texture) = logo.texture(&ctx) {
+        let at = Rect::from_center_size(
+            egui::pos2(rect.left() + 12.0 + LOGO / 2.0, rect.center().y),
+            Vec2::splat(LOGO),
+        );
+        let tint = if focused {
+            Color32::WHITE
+        } else {
+            Color32::from_white_alpha(150)
+        };
+        ui.painter().image(
+            texture.id(),
+            at,
+            Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            tint,
+        );
+    }
+
+    let text = ui.visuals().text_color();
+    let text = if focused {
+        text
+    } else {
+        text.gamma_multiply(0.5)
+    };
+    let mut right = rect.right();
+    for button in buttons(maximized) {
+        let at = Rect::from_min_max(
+            egui::pos2(right - BUTTON_WIDTH, rect.top()),
+            egui::pos2(right, rect.bottom()),
+        );
+        right -= BUTTON_WIDTH;
+        let response = ui
+            .interact(
+                at,
+                Id::unique(("window button", button as u8)),
+                Sense::click(),
+            )
+            .on_hover_text(button.tip());
+        let (fill, color) = match (
+            button,
+            response.is_pointer_button_down_on(),
+            response.hovered(),
+        ) {
+            (Button::Close, true, _) => (CLOSE_RED.gamma_multiply(0.8), Color32::WHITE),
+            (Button::Close, false, true) => (CLOSE_RED, Color32::WHITE),
+            (_, true, _) => (ui.visuals().widgets.active.weak_bg_fill, text),
+            (_, false, true) => (ui.visuals().widgets.hovered.weak_bg_fill, text),
+            _ => (Color32::TRANSPARENT, text),
+        };
+        ui.painter().rect_filled(at, 0.0, fill);
+        let (glyph, fallback) = button.glyph();
+        let (label, font) = if have_icons() {
+            (
+                glyph.to_string(),
+                FontId::new(10.0, FontFamily::Name(ICON_FAMILY.into())),
+            )
+        } else {
+            (fallback.to_owned(), FontId::proportional(13.0))
+        };
+        ui.painter()
+            .text(at.center(), Align2::CENTER_CENTER, label, font, color);
+        if response.clicked() {
+            ctx.send_viewport_cmd(button.command());
+        }
+    }
+    moving
+}
+
+/// Which way an edge or corner at `pos` resizes a window filling `screen`,
+/// if `pos` is within `EDGE` of one.
+fn edge_at(screen: Rect, pos: egui::Pos2) -> Option<ResizeDirection> {
+    if !screen.contains(pos) {
+        return None;
+    }
+    // Corners take a little more room, as Windows' do.
+    let corner = EDGE * 3.0;
+    let left = pos.x - screen.left() < EDGE;
+    let right = screen.right() - pos.x < EDGE;
+    let top = pos.y - screen.top() < EDGE;
+    let bottom = screen.bottom() - pos.y < EDGE;
+    let near_left = pos.x - screen.left() < corner;
+    let near_right = screen.right() - pos.x < corner;
+    let near_top = pos.y - screen.top() < corner;
+    let near_bottom = screen.bottom() - pos.y < corner;
+    Some(match () {
+        _ if (top && near_left) || (left && near_top) => ResizeDirection::NorthWest,
+        _ if (top && near_right) || (right && near_top) => ResizeDirection::NorthEast,
+        _ if (bottom && near_left) || (left && near_bottom) => ResizeDirection::SouthWest,
+        _ if (bottom && near_right) || (right && near_bottom) => ResizeDirection::SouthEast,
+        _ if top => ResizeDirection::North,
+        _ if bottom => ResizeDirection::South,
+        _ if left => ResizeDirection::West,
+        _ if right => ResizeDirection::East,
+        _ => return None,
+    })
+}
+
+fn cursor(direction: ResizeDirection) -> CursorIcon {
+    match direction {
+        ResizeDirection::North => CursorIcon::ResizeNorth,
+        ResizeDirection::South => CursorIcon::ResizeSouth,
+        ResizeDirection::East => CursorIcon::ResizeEast,
+        ResizeDirection::West => CursorIcon::ResizeWest,
+        ResizeDirection::NorthEast => CursorIcon::ResizeNorthEast,
+        ResizeDirection::SouthEast => CursorIcon::ResizeSouthEast,
+        ResizeDirection::NorthWest => CursorIcon::ResizeNorthWest,
+        ResizeDirection::SouthWest => CursorIcon::ResizeSouthWest,
+    }
+}
+
+/// Resizes the window from its edges, as the system frame did: a thin
+/// strip on top of everything else, so a press there resizes rather than
+/// reaching the list under it. Not while maximized or full screen. True
+/// when a resize started (the system's loop takes the button's release).
+pub fn resize_edges(ctx: &egui::Context) -> bool {
+    let (maximized, fullscreen) = ctx.input(|i| {
+        let v = i.viewport();
+        (v.maximized.unwrap_or(false), v.fullscreen.unwrap_or(false))
+    });
+    if maximized || fullscreen {
+        return false;
+    }
+    let screen = ctx.content_rect();
+    let Some(pos) = ctx.pointer_hover_pos() else {
+        return false;
+    };
+    let Some(direction) = edge_at(screen, pos) else {
+        return false;
+    };
+    let mut resizing = false;
+    // A small area under the pointer, above everything: it takes the press.
+    egui::Area::new(Id::unique("resize edge"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(pos - Vec2::splat(EDGE))
+        .show(ctx, |ui| {
+            let (_, response) = ui.allocate_exact_size(Vec2::splat(EDGE * 2.0), Sense::drag());
+            let response = response.on_hover_cursor(cursor(direction));
+            // On the press itself: the system's loop then has the mouse.
+            if response.hovered() && ctx.input(|i| i.pointer.primary_pressed()) {
+                ctx.send_viewport_cmd(ViewportCommand::BeginResize(direction));
+                resizing = true;
+            }
+        });
+    resizing
+}
+
+/// Windows 11 rounds the corners of a window without the system frame only
+/// when asked; Windows 10 has no such setting and ignores it.
+#[cfg(windows)]
+pub fn round_corners(hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    };
+    let preference = DWMWCP_ROUND;
+    // SAFETY: our own window, and a value of the attribute's type and size.
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            HWND(hwnd as *mut _),
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const preference).cast(),
+            size_of_val(&preference) as u32,
+        )
+    };
+}
+
+#[cfg(not(windows))]
+pub fn round_corners(_hwnd: isize) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_middle_button_maximizes_or_restores() {
+        assert_eq!(
+            buttons(false),
+            [Button::Close, Button::Maximize, Button::Minimize]
+        );
+        assert_eq!(buttons(true)[1], Button::Restore);
+        assert_eq!(Button::Restore.command(), ViewportCommand::Maximized(false));
+    }
+
+    #[test]
+    fn edges_and_corners_resize_their_way() {
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(800.0, 600.0));
+        let at = |x, y| edge_at(screen, egui::pos2(x, y));
+        assert_eq!(at(400.0, 300.0), None);
+        assert_eq!(at(400.0, 1.0), Some(ResizeDirection::North));
+        assert_eq!(at(400.0, 598.0), Some(ResizeDirection::South));
+        assert_eq!(at(1.0, 300.0), Some(ResizeDirection::West));
+        assert_eq!(at(799.0, 300.0), Some(ResizeDirection::East));
+        assert_eq!(at(1.0, 1.0), Some(ResizeDirection::NorthWest));
+        // Along the top edge, near the corner, is still the corner.
+        assert_eq!(at(10.0, 2.0), Some(ResizeDirection::NorthWest));
+        assert_eq!(at(798.0, 598.0), Some(ResizeDirection::SouthEast));
+        assert_eq!(at(900.0, 300.0), None);
+    }
+
+    #[test]
+    fn the_logo_draws_at_small_and_large_sizes() {
+        for px in [18, 27, 36] {
+            let image = draw_logo(px).expect("the logo draws");
+            assert_eq!(image.resolution(), [px as usize; 2]);
+            assert!(image.pixels().iter().any(|p| p.a() > 0));
+        }
+    }
+}

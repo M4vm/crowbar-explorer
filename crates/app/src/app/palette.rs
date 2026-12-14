@@ -29,6 +29,11 @@ impl CrowbarApp {
             ask("Copy", "Ctrl+C", Ask::Copy),
             ask("Paste", "Ctrl+V", Ask::Paste),
             ask("Rename", "F2", Ask::Rename),
+            ask(
+                "Batch rename (find and replace, regex, numbering)",
+                "F2 on many",
+                Ask::BatchRename,
+            ),
             ask("Delete (to the Recycle Bin)", "Del", Ask::Delete),
             ask("Properties", "Alt+Enter", Ask::Properties),
             ask("Select all", "Ctrl+A", Ask::SelectAll),
@@ -170,7 +175,7 @@ impl CrowbarApp {
     pub(super) fn reveal(&mut self, path: &Path) -> Option<NavCommand> {
         let (folder, name) = (path.parent()?, path.file_name()?);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        self.select_after = Some((folder.to_path_buf(), name.to_owned(), until));
+        self.select_after = Some((folder.to_path_buf(), vec![name.to_owned()], until));
         Some(NavCommand::Go(folder.to_path_buf()))
     }
 

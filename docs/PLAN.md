@@ -100,7 +100,11 @@ After v1, in order:
      Show, Close (WM_CLOSE) and End task (checked against the process's start time).
      Off the UI thread, in batches with progress and Stop: under C:\Windows Restart
      Manager takes about 8.5 ms a file (docs/BENCHMARKS.md, "Who's using it")
-  3. Batch rename with regex
+  3. Batch rename with regex: **done**. F2 on several items (or the palette): Find
+     and Replace as text or regex, name/extension/both, case, `{n}`/`{n:3}` counters
+     and `{name}`; live preview on a worker thread with the problems marked (taken,
+     duplicate, invalid, reserved); renames that swap or chain go through temporary
+     names, never overwriting; Undo in the window (docs/BENCHMARKS.md, "Batch rename")
   4. Archives as folders
 - **v1.3**: tabs + split panes, GPU semantic search
 

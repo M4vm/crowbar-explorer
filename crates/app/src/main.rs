@@ -12,6 +12,7 @@
 
 mod app;
 mod atlas;
+mod batch_rename;
 mod folder;
 mod format;
 mod icons;

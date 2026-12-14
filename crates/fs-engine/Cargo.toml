@@ -25,4 +25,5 @@ windows-core = "0.101.0"
 
 [dependencies]
 crossbeam-channel = "0.5.17"
+regex = "1.13.2"
 rayon = "1.12.0"

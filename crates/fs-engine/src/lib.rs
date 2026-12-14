@@ -21,7 +21,8 @@
 //! [`FileOps`] runs copy, move, delete (Recycle Bin or permanent), rename, new
 //! folder and open on its own thread, through the Windows shell; [`CopyQueue`]
 //! copies and moves with pause, resume and verify. [`locks`] finds the
-//! programs using a file.
+//! programs using a file. [`rename`] renames many items by rules (regular
+//! expressions, counters, case), with a preview.
 
 use std::ffi::OsString;
 use std::io;
@@ -38,6 +39,7 @@ pub mod locks;
 mod ntquery;
 mod ops;
 mod queue;
+pub mod rename;
 mod stream;
 mod walk;
 mod watch;

@@ -125,6 +125,8 @@ pub struct CrowbarApp {
     queue_watch: Vec<commands::QueueWatch>,
     /// The "Who's using it?" window, when open.
     locks: Option<crate::locks::Locks>,
+    /// The batch rename window, while open.
+    batch_rename: Option<crate::batch_rename::BatchRename>,
     /// The last command's error, until the next command.
     message: Option<String>,
     /// A right-click menu to show next frame.
@@ -186,7 +188,7 @@ pub struct CrowbarApp {
     saved_searches: crate::saved::SavedSearches,
     /// A file to select once its folder (just opened) lists it, and when to
     /// stop waiting.
-    select_after: Option<(PathBuf, std::ffi::OsString, Instant)>,
+    select_after: Option<(PathBuf, Vec<std::ffi::OsString>, Instant)>,
     nav_pane: bool,
 }
 
@@ -283,6 +285,7 @@ impl CrowbarApp {
             queue_open: false,
             queue_watch: Vec::new(),
             locks: None,
+            batch_rename: None,
             message,
             menu: None,
             menu_build: None,
@@ -673,7 +676,7 @@ impl CrowbarApp {
                 return None;
             }
         }
-        if self.palette.is_open() || self.locks.is_some() {
+        if self.palette.is_open() || self.locks.is_some() || self.batch_rename.is_some() {
             return None;
         }
         // Search: Ctrl+F or Ctrl+E, also from inside the search box.
@@ -1183,6 +1186,19 @@ impl eframe::App for CrowbarApp {
                     self.locks = None;
                 }
             }
+        }
+        let mut renamed = Vec::new();
+        if let Some(batch) = &mut self.batch_rename {
+            batch.update();
+            renamed = batch.take_landed();
+            if let Some(ask) = ui::batch_rename::show(&ctx, batch) {
+                if !batch.ask(ask) {
+                    self.batch_rename = None;
+                }
+            }
+        }
+        if !renamed.is_empty() {
+            self.select_landed(&renamed);
         }
         if let Some(command) = command {
             self.run(&ctx, command);

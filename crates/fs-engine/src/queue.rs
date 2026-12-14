@@ -873,6 +873,12 @@ struct Meta {
     size: u64,
 }
 
+/// Renames without ever replacing what is at `to` (a change of case only is
+/// the same file, and allowed). Blocks: off the UI thread.
+pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    imp::rename(from, to)
+}
+
 // The copy queue's own thread, never the UI thread: these are the file
 // system calls it makes.
 #[allow(clippy::disallowed_methods)]

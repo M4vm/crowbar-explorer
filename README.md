@@ -7,7 +7,8 @@ look (nav pane with Quick access, drives and Recent changes; Home/Share/View
 command bar; Windows' light/dark mode and accent colour), and Material icons
 (each file type and folder name its own icon; project folders show their
 language), the command palette (Ctrl+P), fuzzy name search and saved searches: v1.1 is done. v1.2 is under way: the copy queue
-(pause, resume, verify) and "who's using this file?" are done; batch rename is next. Done: Phase 1
+(pause, resume, verify), "who's using this file?" and batch rename are done; archives as
+folders are next. Done: Phase 1
 (listing), Phase 2 (GPU UI, p99 frame time 2.4–2.7 ms scrolling 100k rows), Phase 3
 (file operations, drag and drop, the shell's right-click menu, live updates), Phase 4
 (search across all drives in about 20 ms, from an index kept by a small Windows
@@ -59,6 +60,7 @@ also when you change them. It works like Explorer:
 | Clipboard | Ctrl+C / Ctrl+X / Ctrl+V, working with Explorer both ways |
 | Right-click | Windows' own menu (Open with, Send to, Properties, your extensions); Shift for more; Shift+F10 or the menu key from the keyboard |
 | Copy queue | pasting or dropping files to copy or move them puts the job in a queue docked at the bottom: progress, speed and time left; pause, resume or cancel each job; "Verify copies" reads each copy back and compares it. Jobs run one after another. Nothing is overwritten: a name taken gets " (2)", a copy into its own folder " - Copy". Problems (a missing or locked file) are listed and the rest is copied; Retry hands the files that failed to Windows' copy. The status bar shows the queue when it is hidden. Closing the app cancels a running job (files already copied stay); "Verify copies" is not remembered yet |
+| Batch rename | F2 (or Home → Rename, or right-click → Rename) with several items selected opens the batch rename window: Find and Replace as text or a regular expression (`$1` is a group), in the name, the extension or both, then lower/UPPER/Title case. In Replace, `{n}` counts in the order shown (`{n:3}` → 001, from any number) and `{name}` is the old text. A live preview shows every new name and marks the ones that can't be used (taken, the same as another, characters Windows refuses, reserved names); those stay as they are. Names that swap or chain rename through a temporary name, nothing is ever overwritten, and Undo puts the old names back |
 | Who's using it | right-click → Who's using it? (or Home → Who's using it, or the palette) lists the programs that have the selection open: each with Show (its window to the front), Close (as its X button does, so it can ask to save) and End task (after a second click; never for parts of Windows or this window). A folder is checked with what is inside it (up to 20,000 items), including a terminal whose current folder it is. A copy that fails on a file in use names the program, with the same button |
 | Drag and drop | to and from Explorer, the desktop and other programs; onto a folder row to drop inside it; Ctrl copies, Shift moves |
 | Refresh | automatic when the folder changes; F5 by hand |

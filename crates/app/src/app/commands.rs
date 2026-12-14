@@ -85,6 +85,9 @@ impl CrowbarApp {
             || self.rename.is_some()
             || self.search_box.has_focus()
             || self.palette.is_open()
+            // A window over the list has the keys.
+            || self.locks.is_some()
+            || self.batch_rename.is_some()
     }
 
     /// The selection as the shell takes it: a folder and names in it. Search
@@ -122,7 +125,7 @@ impl CrowbarApp {
             Ask::Cut => self.put_on_clipboard(Effect::Move),
             Ask::Copy => self.put_on_clipboard(Effect::Copy),
             Ask::Paste => self.paste(),
-            Ask::Rename => self.start_rename(),
+            Ask::Rename => self.start_rename(ctx),
             Ask::Delete => self.delete(true),
             Ask::Properties => self.shell_verb("properties", "Properties"),
             Ask::SelectAll => self.selection.select_all(self.folder.len()),
@@ -133,6 +136,7 @@ impl CrowbarApp {
             Ask::PreviewPane => self.preview = !self.preview,
             Ask::SaveSearch => self.save_search(),
             Ask::WhoUses => self.who_uses(ctx, self.selected_paths()),
+            Ask::BatchRename => self.batch_rename(ctx),
             Ask::MaterialIcons => {
                 let on = !self.icons.material_on();
                 self.icons.set_material(on);
@@ -223,7 +227,7 @@ impl CrowbarApp {
         } else if pressed(Modifiers::NONE, Key::Delete) {
             self.delete(true);
         } else if pressed(Modifiers::NONE, Key::F2) {
-            self.start_rename();
+            self.start_rename(&ui.ctx().clone());
         } else if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::N) {
             self.new_folder();
         } else if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::C) {
@@ -362,7 +366,7 @@ impl CrowbarApp {
                 self.menu_build = Some(outcome.build);
                 match outcome.choice {
                     Choice::Nothing => {}
-                    Choice::Rename => self.start_rename(),
+                    Choice::Rename => self.start_rename(ctx),
                     Choice::Copy => self.put_on_clipboard(Effect::Copy),
                     Choice::Cut => self.put_on_clipboard(Effect::Move),
                     Choice::Paste => self.paste(),
@@ -493,7 +497,28 @@ impl CrowbarApp {
         None
     }
 
-    /// The selected items' full paths.
+    /// The batch rename window for the selection, in the order shown.
+    pub(super) fn batch_rename(&mut self, ctx: &egui::Context) {
+        let mut flats: Vec<usize> = self.selection.flats().collect();
+        flats.sort_by_key(|&flat| self.folder.row_of(flat));
+        let items: Vec<crowbar_fs_engine::rename::Item> = flats
+            .into_iter()
+            .filter_map(|flat| self.folder.get(flat))
+            .map(|entry| crowbar_fs_engine::rename::Item {
+                path: self.folder.path().join(&entry.name),
+                is_dir: entry.is_dir,
+            })
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        self.rename = None;
+        match crate::batch_rename::BatchRename::open(items, ctx) {
+            Ok(batch) => self.batch_rename = Some(batch),
+            Err(e) => self.message = Some(format!("Cannot rename: {e}")),
+        }
+    }
+
     /// Opens the "Who's using it?" window for `paths`.
     pub(super) fn who_uses(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
         if !paths.is_empty() {
@@ -501,6 +526,7 @@ impl CrowbarApp {
         }
     }
 
+    /// The selected items' full paths.
     fn selected_paths(&self) -> Vec<PathBuf> {
         self.selection
             .flats()
@@ -518,7 +544,13 @@ impl CrowbarApp {
     }
 
     /// F2: edit the focused item's name in place.
-    fn start_rename(&mut self) {
+    /// F2 with one item: its name in place; with more: the batch rename
+    /// window.
+    fn start_rename(&mut self, ctx: &egui::Context) {
+        if self.selection.count() > 1 {
+            self.batch_rename(ctx);
+            return;
+        }
         let focus = self.selection.focus();
         let Some(flat) = focus.filter(|&flat| self.selection.contains(flat)) else {
             return;
@@ -829,26 +861,48 @@ impl CrowbarApp {
         self.try_select(now);
     }
 
-    /// Selects the file picked in "Recent changes" once its folder lists it.
+    /// Selects the file picked in "Recent changes", or the items a batch
+    /// rename gave new names, once the folder lists them all (or, when the
+    /// wait is over, those it lists).
     pub(super) fn select_waiting(&mut self, now: Instant) {
-        let Some((folder, name, until)) = &self.select_after else {
+        let Some((folder, names, until)) = &self.select_after else {
             return;
         };
-        if now > *until {
-            self.select_after = None;
-            return;
-        }
+        let over = now > *until;
         if self.folder.path() != folder.as_path() || self.folder.is_results() {
+            if over {
+                self.select_after = None;
+            }
             return;
         }
-        let found = Selection::find_names(&self.folder, std::slice::from_ref(name));
-        let Some(&flat) = found.first() else {
-            return; // not listed yet
-        };
+        let found = Selection::find_names(&self.folder, names);
+        if found.len() < names.len() && !over {
+            return; // not all listed yet
+        }
         self.select_after = None;
-        self.selection.select_only([flat], flat);
-        self.scroll = Scroll::Row(self.folder.row_of(flat));
+        let Some(focus) = found.iter().copied().min_by_key(|&f| self.folder.row_of(f)) else {
+            return;
+        };
+        self.selection.select_only(found, focus);
+        self.scroll = Scroll::Row(self.folder.row_of(focus));
         self.type_ahead.reset();
+    }
+
+    /// After a batch rename (or its undo): the items under their names now
+    /// are selected once listed, when they are in the folder shown.
+    pub(super) fn select_landed(&mut self, paths: &[PathBuf]) {
+        if self.folder.is_results() {
+            return;
+        }
+        let folder = self.folder.path().to_path_buf();
+        let names: Vec<OsString> = paths
+            .iter()
+            .filter(|p| p.parent() == Some(folder.as_path()))
+            .filter_map(|p| p.file_name().map(ToOwned::to_owned))
+            .collect();
+        if !names.is_empty() {
+            self.select_after = Some((folder, names, Instant::now() + SELECT_WAIT));
+        }
     }
 
     /// Selects what the last operation created, once it ended and the list

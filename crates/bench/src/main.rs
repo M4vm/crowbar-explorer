@@ -20,6 +20,9 @@
 //!                                               read from the disk, not the file cache (Windows)
 //!   crowbar-bench --thumbs-sources <folder>     time each thumbnail source (pictures, video,
 //!                                               shell) on the files in <folder> (Windows)
+//!   crowbar-bench --rename <folder> [--apply] [--runs N]  batch rename preview of every
+//!                                               item in <folder>; with --apply, renames them
+//!                                               all and back (use a fixture)
 //!   crowbar-bench --make-fixture <folder> <N>   create N empty files to test with
 //!   crowbar-bench --make-fixture-photos <folder> <N>  create N 12 MP test photos (Windows)
 //!
@@ -112,6 +115,14 @@ fn main() -> ExitCode {
                     parse_runs(rest, 5).and_then(|runs| locks(&paths, runs))
                 }
             }
+            Some("--rename") => match args.get(1) {
+                Some(folder) => {
+                    let apply = args.get(2).is_some_and(|a| a == "--apply");
+                    let rest = &args[if apply { 3 } else { 2 }..];
+                    parse_runs(rest, 5).and_then(|runs| rename(Path::new(folder), apply, runs))
+                }
+                None => Err(usage()),
+            },
             #[cfg(windows)]
             Some("--copy") => {
                 let paths: Vec<&String> = args[1..]
@@ -167,6 +178,7 @@ fn usage() -> String {
      crowbar-bench --fuzzy [drive] [--runs N]\n  \
      crowbar-bench --copy <work folder> [dest folder] [--runs N]\n  \
      crowbar-bench --locks <file or folder>... [--runs N]\n  \
+     crowbar-bench --rename <folder> [--apply] [--runs N]\n  \
      crowbar-bench --thumbs <folder> [--runs N]\n  \
      crowbar-bench --thumbs-cold <folder> [--runs N]\n  \
      crowbar-bench --thumbs-sources <folder>\n  \
@@ -210,6 +222,109 @@ fn locks(paths: &[PathBuf], runs: usize) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Batch rename: the preview of every item in `folder` under three rules
+/// (listing the folder once, then as each keystroke costs), and with
+/// `apply`, renaming them all and back. Medians of `runs`.
+#[allow(clippy::disallowed_methods)] // A benchmark: it lists the folder itself.
+fn rename(folder: &Path, apply: bool, runs: usize) -> Result<(), String> {
+    use crowbar_fs_engine::rename::{self, Item, Rules, Taken};
+    let mut items: Vec<Item> = std::fs::read_dir(folder)
+        .map_err(|e| format!("{}: {e}", folder.display()))?
+        .filter_map(Result::ok)
+        .map(|e| Item {
+            path: e.path(),
+            is_dir: e.file_type().is_ok_and(|t| t.is_dir()),
+        })
+        .collect();
+    items.sort_by(|a, b| a.path.cmp(&b.path));
+    println!("{} items in {}", items.len(), folder.display());
+    let plain = Rules {
+        find: "file".into(),
+        replace: "doc".into(),
+        ..Rules::default()
+    };
+    let counter = Rules {
+        replace: "Trip {n:7}".into(),
+        ..Rules::default()
+    };
+    let regex = Rules {
+        find: r"_(\d+)$".into(),
+        replace: " ($1)".into(),
+        regex: true,
+        ..Rules::default()
+    };
+    let taken = Taken::default();
+    let t = Instant::now();
+    rename::preview(&items, &plain.compile()?, &|d, n| taken.has(d, n));
+    println!(
+        "{:<34} {:>8.1} ms",
+        "first preview (lists the folder)",
+        ms(t.elapsed())
+    );
+    for (what, rules) in [
+        ("plain text", &plain),
+        ("counter", &counter),
+        ("regex", &regex),
+    ] {
+        let compiled = rules.compile()?;
+        let mut times = Vec::new();
+        let mut ok = 0;
+        for _ in 0..runs {
+            let t = Instant::now();
+            let p = rename::preview(&items, &compiled, &|d, n| taken.has(d, n));
+            times.push(t.elapsed());
+            ok = p.iter().filter(|p| p.ok()).count();
+        }
+        println!(
+            "{:<34} {:>8.1} ms  ({ok} would change)",
+            format!("preview, {what}"),
+            ms(median(times))
+        );
+    }
+    if !apply {
+        return Ok(());
+    }
+    let compiled = counter.compile()?;
+    let preview = rename::preview(&items, &compiled, &|d, n| taken.has(d, n));
+    let renames: Vec<_> = items
+        .iter()
+        .zip(&preview)
+        .filter_map(|(item, p)| {
+            let new = p.new.as_deref().filter(|_| p.ok())?;
+            Some((item.path.clone(), item.path.with_file_name(new)))
+        })
+        .collect();
+    let (mut there, mut back) = (Vec::new(), Vec::new());
+    for _ in 0..runs {
+        let t = Instant::now();
+        let done: Vec<_> = rename::apply(&renames)
+            .into_iter()
+            .collect::<std::io::Result<_>>()
+            .map_err(|e| format!("rename: {e}"))?;
+        there.push(t.elapsed());
+        let t = Instant::now();
+        for r in rename::undo(&done) {
+            r.map_err(|e| format!("undo: {e}"))?;
+        }
+        back.push(t.elapsed());
+    }
+    let n = renames.len().max(1) as f64;
+    for (what, times) in [("rename", there), ("undo", back)] {
+        let m = median(times);
+        println!(
+            "{:<34} {:>8.1} ms  ({:.0} items/s)",
+            format!("{what} {} items", renames.len()),
+            ms(m),
+            n / m.as_secs_f64()
+        );
+    }
+    Ok(())
+}
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1e3
 }
 
 fn parse_runs(rest: &[String], default: usize) -> Result<usize, String> {

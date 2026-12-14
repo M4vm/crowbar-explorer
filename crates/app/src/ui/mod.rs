@@ -1,6 +1,7 @@
 //! Panels and widgets. Each module draws one part of the window.
 
 pub mod address;
+pub mod batch_rename;
 pub mod command_bar;
 pub mod grid;
 pub mod locks;

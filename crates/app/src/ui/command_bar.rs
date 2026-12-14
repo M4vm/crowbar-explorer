@@ -84,6 +84,8 @@ pub enum Ask {
     SaveSearch,
     /// The programs using the selection.
     WhoUses,
+    /// Rename the selection by rules.
+    BatchRename,
 }
 
 /// What can be used right now.
@@ -116,7 +118,8 @@ pub fn enabled(ask: &Ask, state: &State) -> bool {
         | Ask::Delete
         | Ask::Share
         | Ask::CopyPath
-        | Ask::WhoUses => any,
+        | Ask::WhoUses
+        | Ask::BatchRename => any,
         Ask::Paste => state.in_folder && state.can_paste,
         Ask::Properties => any || state.in_folder,
         Ask::SaveSearch => state.searching && !state.search_saved,

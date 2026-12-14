@@ -778,6 +778,28 @@ In the app (index in this process): E:\project, 11 folders, 10 badged,
 answered in 3.5–3.9 ms; WinSxS scroll p50 1.43–1.44 / p99 1.68–2.07 ms
 (1.48 / 1.97 ms before).
 
+## Batch rename (v1.2)
+
+`crowbar-bench --rename <folder> [--apply]`: the preview of every item in the folder
+(the folder listed once, for names already taken; then what each change of the rules
+costs), median of 5; with `--apply`, everything renamed with a counter and back,
+median of 3.
+
+| folder | first preview | plain text | counter | regex | rename | undo |
+|---|---|---|---|---|---|---|
+| `fixtures\5k` (E:) | 10.2 ms | 6.9 ms | 6.8 ms | 8.5 ms | 1.64 s (3,040/s) | 1.74 s (2,872/s) |
+| `fixtures\100k` (E:) | 222 ms | 161 ms | 160 ms | 191 ms | – | – |
+
+- The preview runs on the window's own thread ("crowbar-rename"), never the UI
+  thread, and skips to the newest rules: typing in a 100,000-item window does not
+  wait for it. The window draws only the visible rows.
+- The duplicate and taken checks hash names per folder number (no path copies);
+  that took the 100k preview from 230 to 140 ms in the engine's own test.
+- Renaming is one `MoveFileExW` a file (never replacing); a swap or chain costs one
+  more for the items involved.
+- Idle, nothing changed: C:\Windows ready 49–51 ms; `fixtures\100k` scroll p99
+  1.64–1.73 ms.
+
 ## Own title row (v1.2)
 
 **Nothing measurable.** The system title bar is off and the app draws a
@@ -1112,6 +1134,8 @@ cargo run --release -p crowbar-bench -- --fuzzy C:\
 cargo run --release -p crowbar-bench -- --search C:\Windows
 # v1.2 who's using it:
 cargo run --release -p crowbar-bench -- --locks <file or folder>... --runs 5
+cargo run --release -p crowbar-bench -- --rename fixtures\100k
+cargo run --release -p crowbar-bench -- --rename fixtures\5k --apply --runs 3
 # v1.2 copy queue (makes 1.2 GB of sources in <work>\copy-source once):
 cargo run --release -p crowbar-bench -- --copy <work folder> [dest folder] --runs 3
 # v1.1 command palette:

@@ -20,6 +20,7 @@ eframe = "0.38.0"
 egui = "0.38.0"
 egui_extras = "0.38.0"
 rayon = "1.12.0"
+resvg = { version = "0.51.0", default-features = false }
 
 [build-dependencies]
 winresource = "0.1.34"

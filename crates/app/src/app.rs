@@ -178,6 +178,11 @@ pub struct CrowbarApp {
 const SEARCH_WIDTH: f32 = 330.0;
 
 impl CrowbarApp {
+    /// Windows' icons instead of the Material ones (`--windows-icons`).
+    pub fn use_windows_icons(&mut self) {
+        self.icons.set_material(false);
+    }
+
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         start: PathBuf,
@@ -824,6 +829,7 @@ impl eframe::App for CrowbarApp {
                 view: self.view,
                 nav_pane: self.nav_pane,
                 preview_pane: self.preview,
+                material_icons: self.icons.material_on(),
             };
             if let Some(ask) = ui::command_bar::show(ui, &mut self.tab, &state) {
                 if let Some(c) = self.command_bar(&ctx, ask) {

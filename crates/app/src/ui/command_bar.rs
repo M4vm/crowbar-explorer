@@ -40,6 +40,7 @@ pub mod glyph {
     pub const EXTRA_LARGE_ICONS: char = '\u{E91B}';
     pub const NAV_PANE: char = '\u{E90C}';
     pub const PREVIEW_PANE: char = '\u{E90D}';
+    pub const COLOR: char = '\u{E790}';
     pub const BACK: char = '\u{E72B}';
     pub const FORWARD: char = '\u{E72A}';
     pub const UP: char = '\u{E74A}';
@@ -70,6 +71,7 @@ pub enum Ask {
     View(View),
     NavPane,
     PreviewPane,
+    MaterialIcons,
 }
 
 /// What can be used right now.
@@ -83,6 +85,8 @@ pub struct State {
     pub view: View,
     pub nav_pane: bool,
     pub preview_pane: bool,
+    /// Material icons instead of the shell's.
+    pub material_icons: bool,
 }
 
 /// `glyph` then `label`, the glyph in the icon font; colours follow the
@@ -252,6 +256,13 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, state: &State) -> Option<Ask> {
                         "Preview pane",
                         Ask::PreviewPane,
                         "Alt+P",
+                    ),
+                    (
+                        state.material_icons,
+                        glyph::COLOR,
+                        "Material icons",
+                        Ask::MaterialIcons,
+                        "Icons for each file type and folder name (Material Icon Theme); off: Windows' icons",
                     ),
                 ];
                 for (on, g, name, what, tip) in panes {

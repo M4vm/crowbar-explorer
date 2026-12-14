@@ -1,7 +1,7 @@
 //! Crowbar Explorer: a GPU-rendered file explorer.
 //!
 //! Usage: `crowbar [folder] [--no-vsync] [--scroll-bench] [--grid] [--wait-sizes]
-//! [--theme light|dark]`
+//! [--theme light|dark] [--windows-icons]`
 //!
 //! `--scroll-bench` lists and sorts the folder, scrolls it from top to bottom
 //! one page per frame in a fixed-size window, prints frame-time percentiles and
@@ -15,6 +15,7 @@ mod atlas;
 mod folder;
 mod format;
 mod icons;
+mod material;
 mod nav;
 mod perf;
 mod places;
@@ -49,6 +50,8 @@ struct Args {
     wait_sizes: bool,
     /// Light or dark whatever Windows uses (`--theme light|dark`).
     theme: Option<egui::Theme>,
+    /// Windows' icons instead of the Material ones (`--windows-icons`).
+    windows_icons: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -57,12 +60,13 @@ fn main() -> anyhow::Result<()> {
     let args = parse_args(std::env::args_os().skip(1))?;
     let fonts = load_fonts();
     let options = native_options(&args);
-    let (start, bench, grid, wait_sizes, theme) = (
+    let (start, bench, grid, wait_sizes, theme, windows_icons) = (
         args.start,
         args.scroll_bench,
         args.grid,
         args.wait_sizes,
         args.theme,
+        args.windows_icons,
     );
     eframe::run_native(
         "Crowbar Explorer",
@@ -71,9 +75,11 @@ fn main() -> anyhow::Result<()> {
             if let Some(theme) = theme {
                 cc.egui_ctx.set_theme(theme);
             }
-            Ok(Box::new(app::CrowbarApp::new(
-                cc, start, fonts, bench, grid, wait_sizes, accent,
-            )?))
+            let mut app = app::CrowbarApp::new(cc, start, fonts, bench, grid, wait_sizes, accent)?;
+            if windows_icons {
+                app.use_windows_icons();
+            }
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| anyhow::anyhow!("cannot open the window: {e}"))
@@ -86,6 +92,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
     let mut grid = false;
     let mut wait_sizes = false;
     let mut theme = None;
+    let mut windows_icons = false;
     let mut args = args;
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -100,10 +107,11 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
             Some("--scroll-bench") => scroll_bench = true,
             Some("--grid") => grid = true,
             Some("--wait-sizes") => wait_sizes = true,
+            Some("--windows-icons") => windows_icons = true,
             Some("--help" | "-h") => {
                 bail!(
                     "usage: crowbar [folder] [--no-vsync] [--scroll-bench] [--grid] \
-                     [--wait-sizes] [--theme light|dark]"
+                     [--wait-sizes] [--theme light|dark] [--windows-icons]"
                 )
             }
             Some(flag) if flag.starts_with("--") => bail!("unknown option {flag}"),
@@ -128,6 +136,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
         grid,
         wait_sizes,
         theme,
+        windows_icons,
     })
 }
 
@@ -236,6 +245,8 @@ mod tests {
         assert_eq!(light.theme, Some(egui::Theme::Light));
         assert!(parse(&["--theme"]).is_err());
         assert!(parse(&["--theme", "blue"]).is_err());
+        assert!(!light.windows_icons);
+        assert!(parse(&["--windows-icons"]).unwrap().windows_icons);
         assert!(a.start.is_absolute());
         assert!(a.start.ends_with("some/dir") || a.start.ends_with(r"some\dir"));
         assert!(parse(&["--bogus"]).is_err());

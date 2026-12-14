@@ -740,11 +740,31 @@ Windows' blue accent):
   restarts). `crowbar-helper recent --limit 8` answers in 0.08–0.10 ms over
   the pipe; the app asks every 5 s.
 
-## Project badges (v1.1)
+## Material icons and project folders (v1.1)
 
-**3.0 ms more per sizes answer on C:, nothing on the UI thread.** Each
-sizes answer now also says which subfolders hold a project, from the names
-directly inside them (13 kinds: `Cargo.toml`, `package.json`, `.git`...).
+**No measurable cost on screen; 3.0 ms more per sizes answer on C:.**
+
+Icons: Material Icon Theme 5.41.0, 903 SVGs (676 KB) built into the exe,
+drawn with resvg on their own thread, once per icon and size.
+`cargo test --release -p crowbar-app material_timing -- --ignored --nocapture`:
+
+| | |
+|---|---|
+| name table (8,016 names), once, on the icon thread | 1.48 ms |
+| picking a row's icon (`look_of`), each frame | 128 ns |
+| drawing an icon: 16 / 32 / 48 / 256 px | 38 / 46 / 57 / 319 µs |
+
+Same binary, `C:\Windows\System32 --scroll-bench --no-vsync`, 3 runs each
+(the index loading in this process, as the service was not updated yet):
+
+| | ready | p50 | p99 |
+|---|---|---|---|
+| Material icons | 55–56 ms | 2.43–2.65 ms | 3.81–4.85 ms |
+| `--windows-icons` | 51–59 ms | 2.48–2.61 ms | 4.40–4.57 ms |
+
+Project folders: each sizes answer also says which subfolders hold a
+project, from the names directly inside them (13 kinds: `Cargo.toml`,
+`package.json`, `.git`...).
 The index has no child lists, so it is one more pass over the volume that
 reads a name only when its parent is one of the open folder's subfolders.
 `crowbar-bench --sizes C:` (median of 9, the root's subfolders):
@@ -756,7 +776,7 @@ reads a name only when its parent is one of the open folder's subfolders.
 
 In the app (index in this process): E:\project, 11 folders, 10 badged,
 answered in 3.5–3.9 ms; WinSxS scroll p50 1.43–1.44 / p99 1.68–2.07 ms
-(1.48 / 1.97 ms before), one hash lookup per folder row drawn.
+(1.48 / 1.97 ms before).
 
 ## Process memory
 
@@ -924,7 +944,9 @@ cargo test --release -p crowbar-app searches_a_running_helper -- --ignored --noc
 # v1.1 folder sizes, elevated:
 cargo run --release -p crowbar-bench -- --sizes C: --runs 3
 cargo run --release -p crowbar-app -- C:\Windows\WinSxS --scroll-bench --no-vsync --wait-sizes
-# v1.1 project badges (elevated):
+# v1.1 Material icons and project folders (elevated):
+cargo test --release -p crowbar-app material_timing -- --ignored --nocapture
+cargo run --release -p crowbar-app -- C:\Windows\System32 --scroll-bench --no-vsync [--windows-icons]
 cargo run --release -p crowbar-bench -- --sizes C: --runs 1
 cargo run --release -p crowbar-app -- E:\project --scroll-bench --no-vsync --wait-sizes
 # v1.1 look (the service installed):

@@ -109,6 +109,10 @@ pub struct Icons {
     known: HashMap<(Kind, Size), Slot>,
     /// Per-file entries in `known`, oldest first.
     own_order: Vec<(Kind, Size)>,
+    /// Material icons in front of the shell's, when they are on.
+    material: Option<crate::material::Material>,
+    /// Light mode: the theme has lighter variants of a few icons.
+    light: bool,
 }
 
 impl Icons {
@@ -122,11 +126,43 @@ impl Icons {
             answers,
             known: HashMap::new(),
             own_order: Vec::new(),
+            material: Some(crate::material::Material::new(ctx)),
+            light: false,
         }
+    }
+
+    /// Material icons on or off (the shell's icons alone).
+    pub fn set_material(&mut self, on: bool) {
+        if on != self.material.is_some() {
+            self.material = on.then(|| crate::material::Material::new(&self.ctx));
+        }
+    }
+
+    pub fn material_on(&self) -> bool {
+        self.material.is_some()
+    }
+
+    /// The Material icon for a file or folder called `name`, once drawn.
+    fn material(
+        &mut self,
+        name: &std::ffi::OsStr,
+        is_dir: bool,
+        badge: Option<crowbar_index::Badge>,
+        size: Size,
+    ) -> Option<TextureId> {
+        let material = self.material.as_mut()?;
+        // Display only: the name picks the icon. A name that is not Unicode
+        // keeps the shell's icon.
+        let look = crate::material::look_of(name.to_str()?, is_dir, badge, self.light)?;
+        material.get(look, size.px())
     }
 
     /// Turns finished icons into textures. Call once per frame.
     pub fn poll(&mut self) {
+        self.light = self.ctx.theme() == egui::Theme::Light;
+        if let Some(material) = &mut self.material {
+            material.poll();
+        }
         for (kind, size, pixels) in self.answers.try_iter() {
             let slot = match pixels {
                 Some(p) => {
@@ -144,6 +180,11 @@ impl Icons {
     /// time it is wanted): its own icon for the types in [`OWN`], with the
     /// type's icon until then or when it has none.
     pub fn get(&mut self, folder: &FolderModel, entry: &Entry, size: Size) -> Option<TextureId> {
+        let leaf = crate::search::leaf(&entry.name);
+        let badge = entry.is_dir.then(|| folder.badge(&entry.name)).flatten();
+        if let Some(id) = self.material(leaf, entry.is_dir, badge, size) {
+            return Some(id);
+        }
         if let Some(own) = Kind::own(folder.path(), entry) {
             if let Some(id) = self.lookup(own, size) {
                 return Some(id);
@@ -155,12 +196,20 @@ impl Icons {
     /// The shell's icon for a folder or drive itself (Downloads, Pictures
     /// and drives have their own), with the plain folder icon until then.
     pub fn of_path(&mut self, path: &Path, size: Size) -> Option<TextureId> {
+        if let Some(name) = path.file_name() {
+            if let Some(id) = self.material(name, true, None, size) {
+                return Some(id);
+            }
+        }
         self.lookup(Kind::Own(path.to_path_buf()), size)
             .or_else(|| self.lookup(Kind::Folder, size))
     }
 
     /// The type icon for a file called `name` (from its extension alone).
     pub fn of_name(&mut self, name: &std::ffi::OsStr, size: Size) -> Option<TextureId> {
+        if let Some(id) = self.material(name, false, None, size) {
+            return Some(id);
+        }
         // Display only: the name decides the type, nothing more.
         let ext = Path::new(name)
             .extension()

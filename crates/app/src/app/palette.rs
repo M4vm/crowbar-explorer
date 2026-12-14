@@ -34,6 +34,7 @@ impl CrowbarApp {
             ask("Select all", "Ctrl+A", Ask::SelectAll),
             ask("Share", "", Ask::Share),
             ask("Copy path", "Ctrl+Shift+C", Ask::CopyPath),
+            ask("Save this search", "Ctrl+S", Ask::SaveSearch),
             nav(
                 "Back",
                 "Alt+Left",
@@ -120,6 +121,16 @@ impl CrowbarApp {
         for d in &places.drives {
             e.push(place(format!("Go to {}", d.title()), &d.root));
         }
+        for s in self.saved_searches.list() {
+            e.push(Entry {
+                title: format!("Saved search: {}", s.text),
+                detail: s.describe(),
+                keys: "",
+                group: Group::Place,
+                enabled: true,
+                action: Action::Saved(s.clone()),
+            });
+        }
         for r in self.recent.items() {
             let Some(name) = r.path.file_name() else {
                 continue;
@@ -147,6 +158,10 @@ impl CrowbarApp {
             nav_pane: self.nav_pane,
             preview_pane: self.preview,
             material_icons: self.icons.material_on(),
+            searching: self.query.is_some(),
+            search_saved: self
+                .current_search()
+                .is_some_and(|s| self.saved_searches.contains(&s)),
         }
     }
 
@@ -185,6 +200,10 @@ impl CrowbarApp {
             }
             Action::FrameTimes => {
                 self.overlay = !self.overlay;
+                None
+            }
+            Action::Saved(search) => {
+                self.open_saved(ctx, search);
                 None
             }
         }

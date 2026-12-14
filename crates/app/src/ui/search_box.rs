@@ -46,6 +46,12 @@ impl SearchBox {
         self.all_drives
     }
 
+    /// Fills the box (a saved search being opened).
+    pub fn set(&mut self, text: &str, all_drives: bool) {
+        self.text = text.to_owned();
+        self.all_drives = all_drives;
+    }
+
     /// Empties the box (leaving search).
     pub fn clear(&mut self) {
         self.text.clear();

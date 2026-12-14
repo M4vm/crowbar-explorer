@@ -22,6 +22,11 @@ pub fn icons_installed() {
     HAVE_ICONS.store(true, Ordering::Relaxed);
 }
 
+/// The icon font is there.
+pub fn have_icons() -> bool {
+    HAVE_ICONS.load(Ordering::Relaxed)
+}
+
 /// Glyphs of Segoe Fluent Icons / Segoe MDL2 Assets (same code points).
 pub mod glyph {
     pub const NEW_FOLDER: char = '\u{E8F4}';
@@ -45,6 +50,8 @@ pub mod glyph {
     pub const FORWARD: char = '\u{E72A}';
     pub const UP: char = '\u{E74A}';
     pub const REFRESH: char = '\u{E72C}';
+    pub const SAVE: char = '\u{E74E}';
+    pub const SEARCH: char = '\u{E721}';
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -72,6 +79,8 @@ pub enum Ask {
     NavPane,
     PreviewPane,
     MaterialIcons,
+    /// Keep the search shown in the nav pane.
+    SaveSearch,
 }
 
 /// What can be used right now.
@@ -87,6 +96,9 @@ pub struct State {
     pub preview_pane: bool,
     /// Material icons instead of the shell's.
     pub material_icons: bool,
+    /// Search results are shown, and whether that search is saved.
+    pub searching: bool,
+    pub search_saved: bool,
 }
 
 /// Whether `ask` can be used now: the buttons and the command palette
@@ -98,6 +110,7 @@ pub fn enabled(ask: &Ask, state: &State) -> bool {
         Ask::Cut | Ask::Copy | Ask::Rename | Ask::Delete | Ask::Share | Ask::CopyPath => any,
         Ask::Paste => state.in_folder && state.can_paste,
         Ask::Properties => any || state.in_folder,
+        Ask::SaveSearch => state.searching && !state.search_saved,
         Ask::SelectAll | Ask::View(_) | Ask::NavPane | Ask::PreviewPane | Ask::MaterialIcons => {
             true
         }
@@ -202,6 +215,18 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, state: &State) -> Option<Ask> {
                     Ask::SelectAll,
                     "Ctrl+A",
                 );
+                if state.searching {
+                    ui.separator();
+                    button(ui, glyph::SAVE,
+                        "Save search",
+                        Ask::SaveSearch,
+                        if state.search_saved {
+                            "This search is in the navigation pane"
+                        } else {
+                            "Keep this search in the navigation pane (Ctrl+S)"
+                        },
+                    );
+                }
             }
             Tab::Share => {
                 button(ui, glyph::SHARE,

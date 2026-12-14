@@ -778,6 +778,14 @@ In the app (index in this process): E:\project, 11 folders, 10 badged,
 answered in 3.5–3.9 ms; WinSxS scroll p50 1.43–1.44 / p99 1.68–2.07 ms
 (1.48 / 1.97 ms before).
 
+## Saved searches (v1.1)
+
+**Nothing measurable.** The list is read on its own thread at start and
+written there on each change; the UI thread only reads a list of at most 50.
+C:\Windows ready in 43–49 ms (44–46 before), WinSxS scroll p50 1.55 / p99
+2.12 ms (1.51 / 2.06 before). Opening a saved search costs what typing it
+does: `*.toml` in E:\project\crowbar-explorer, 24 results in 19.8–27.6 ms.
+
 ## Fuzzy name search (v1.1)
 
 **CPU, not GPU. A search on C: costs 2.7 ms more than before; on E:,

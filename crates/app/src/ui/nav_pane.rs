@@ -1,5 +1,5 @@
-//! The nav pane: Quick access, the drives with usage bars, and the files
-//! changed lately (from the index).
+//! The nav pane: Quick access, the drives with usage bars, saved searches,
+//! and the files changed lately (from the index).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,6 +12,9 @@ use crate::format;
 use crate::icons::{Icons, Size};
 use crate::places::{Places, Space};
 use crate::recent::{ago, Recent};
+use crate::saved::SavedSearch;
+use crate::search::Scope;
+use crate::ui::command_bar::{self, glyph, ICON_FAMILY};
 
 /// A drive under this share of free space gets a red bar, as in Explorer.
 const NEARLY_FULL: f32 = 0.9;
@@ -23,16 +26,35 @@ pub enum Pick {
     Folder(PathBuf),
     /// A changed file: open its folder and select it.
     File(PathBuf),
+    /// A saved search (by its place in the list): open it.
+    Saved(usize),
+    /// Forget a saved search (its context menu).
+    Unsave(usize),
+}
+
+/// What the window shows, to highlight it.
+#[derive(Clone, Copy)]
+pub struct Shown<'a> {
+    pub folder: &'a Path,
+    /// The search, when results are shown.
+    pub search: Option<&'a (String, Scope)>,
 }
 
 /// Draws the pane; what was clicked, if anything.
 pub fn show(
     ui: &mut Ui,
     places: &Places,
+    saved: &[SavedSearch],
     recent: &[Recent],
-    current: &Path,
+    shown: Shown<'_>,
     icons: &mut Icons,
 ) -> Option<Pick> {
+    // A folder is highlighted only while no search is shown.
+    let current = if shown.search.is_some() {
+        Path::new("")
+    } else {
+        shown.folder
+    };
     let mut pick = None;
     let px = ui.text_style_height(&TextStyle::Body) * ui.ctx().pixels_per_point();
     let size = Size::for_px(px);
@@ -49,6 +71,7 @@ pub fn show(
                     here: same_path(&place.path, current),
                     space: None,
                     icon: icons.of_path(&place.path, size),
+                    glyph: None,
                     side: None,
                 };
                 if item(ui, row) {
@@ -72,10 +95,43 @@ pub fn show(
                     here: same_path(&drive.root, current),
                     space: drive.space,
                     icon: icons.of_path(&drive.root, size),
+                    glyph: None,
                     side: None,
                 };
                 if item(ui, row) {
                     pick = Some(Pick::Folder(drive.root.clone()));
+                }
+            }
+            if !saved.is_empty() {
+                ui.add_space(10.0);
+                heading(ui, "Saved searches");
+                for (i, search) in saved.iter().enumerate() {
+                    let here = shown.search.is_some_and(|(text, scope)| {
+                        *text == search.text && *scope == search.scope
+                    });
+                    let place = search.place();
+                    let row = Row {
+                        name: &search.text,
+                        tip: format!(
+                            "{}\nRight-click to remove it from the list",
+                            search.describe()
+                        ),
+                        here,
+                        space: None,
+                        icon: None,
+                        glyph: Some(glyph::SEARCH),
+                        side: Some(&place),
+                    };
+                    let response = row_response(ui, row);
+                    if response.clicked() {
+                        pick = Some(Pick::Saved(i));
+                    }
+                    response.context_menu(|ui| {
+                        if ui.button("Remove from saved searches").clicked() {
+                            pick = Some(Pick::Unsave(i));
+                            ui.close();
+                        }
+                    });
                 }
             }
             if !recent.is_empty() {
@@ -93,6 +149,7 @@ pub fn show(
                         here: false,
                         space: None,
                         icon: icons.of_name(name, size),
+                        glyph: None,
                         side: Some(&ago(change.time, now)),
                     };
                     if item(ui, row) {
@@ -127,12 +184,19 @@ struct Row<'a> {
     space: Option<Space>,
     /// The shell's icon, once made; an outline folder until then.
     icon: Option<TextureId>,
+    /// An icon-font glyph instead (when the font is there).
+    glyph: Option<char>,
     /// Weak text on the right ("5 min").
     side: Option<&'a str>,
 }
 
 /// Draws `row`; true when clicked.
 fn item(ui: &mut Ui, row: Row<'_>) -> bool {
+    row_response(ui, row).clicked()
+}
+
+/// Draws `row`; its response, with the tooltip.
+fn row_response(ui: &mut Ui, row: Row<'_>) -> egui::Response {
     let body = ui.text_style_height(&TextStyle::Body);
     let height = body + if row.space.is_some() { 16.0 } else { 10.0 };
     let (rect, response) =
@@ -159,12 +223,21 @@ fn item(ui: &mut Ui, row: Row<'_>) -> bool {
         Pos2::new(line.left() + 10.0 + body / 2.0, line.center().y),
         Vec2::splat(body),
     );
-    match row.icon {
-        Some(id) => {
+    match (row.glyph.filter(|_| command_bar::have_icons()), row.icon) {
+        (Some(g), _) => {
+            ui.painter().text(
+                icon_rect.center(),
+                Align2::CENTER_CENTER,
+                g,
+                FontId::new(body * 0.9, egui::FontFamily::Name(ICON_FAMILY.into())),
+                visuals.text_color(),
+            );
+        }
+        (None, Some(id)) => {
             let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
             ui.painter().image(id, icon_rect, uv, Color32::WHITE);
         }
-        None => super::table::paint_icon(ui, icon_rect, true, visuals.text_color()),
+        (None, None) => super::table::paint_icon(ui, icon_rect, true, visuals.text_color()),
     }
     let text_left = icon_rect.right() + 8.0;
     let mut text_right = inner.right() - 6.0;
@@ -202,7 +275,7 @@ fn item(ui: &mut Ui, row: Row<'_>) -> bool {
         ui.painter().rect_filled(full, 2.0, ink);
     }
 
-    response.on_hover_text(row.tip).clicked()
+    response.on_hover_text(row.tip)
 }
 
 /// `text` on one line, cut with "…" at `width`.

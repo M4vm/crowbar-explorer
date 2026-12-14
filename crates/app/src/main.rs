@@ -22,6 +22,7 @@ mod perf;
 mod places;
 mod recent;
 mod refresh;
+mod saved;
 mod search;
 mod selection;
 mod shell;

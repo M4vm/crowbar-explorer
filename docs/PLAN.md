@@ -82,7 +82,10 @@ After v1, in order:
      would need the GPU in the SYSTEM service and 127 MB of video memory kept in step
      with the journal. On the CPU, letters in order are checked first, so a search
      costs 2.7 ms more than before on C: and nothing more on E:
-  6. Saved searches as folders, shown in the nav pane
+  6. Saved searches as folders, shown in the nav pane: **done**: Ctrl+S or Home →
+     Save search while results are shown; a click opens the search again in its
+     folder or on all drives; right-click removes it. Read and written on a thread of
+     its own (`saved-searches.txt` in %LOCALAPPDATA%), never on the UI thread
 - **v1.2 file handling**: better copy queue (pause/resume/verify), "who's locking this
   file?" (Restart Manager API), batch rename with regex, archives as folders
 - **v1.3**: tabs + split panes, GPU semantic search

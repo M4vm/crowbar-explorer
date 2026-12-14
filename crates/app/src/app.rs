@@ -171,6 +171,8 @@ pub struct CrowbarApp {
     recent: crate::recent::RecentWatch,
     /// The command palette (Ctrl+P).
     palette: crate::palette::Palette,
+    /// Searches kept in the nav pane.
+    saved_searches: crate::saved::SavedSearches,
     /// A file to select once its folder (just opened) lists it, and when to
     /// stop waiting.
     select_after: Option<(PathBuf, std::ffi::OsString, Instant)>,
@@ -297,6 +299,10 @@ impl CrowbarApp {
             palette: crate::palette::Palette::default(),
             select_after: None,
             nav_pane: true,
+            saved_searches: crate::saved::SavedSearches::start({
+                let notify = cc.egui_ctx.clone();
+                move || notify.request_repaint()
+            }),
             places: crate::places::PlacesWatch::start({
                 let notify = cc.egui_ctx.clone();
                 move || notify.request_repaint()
@@ -371,6 +377,39 @@ impl CrowbarApp {
             Source::Starting | Source::Walk(_) => self.refresh.changed(now),
         }
         ctx.request_repaint();
+    }
+
+    /// The search shown, as it would be saved.
+    fn current_search(&self) -> Option<crate::saved::SavedSearch> {
+        let (text, scope) = self.query.as_ref()?;
+        Some(crate::saved::SavedSearch {
+            text: text.clone(),
+            scope: scope.clone(),
+        })
+    }
+
+    /// Keeps the search shown in the nav pane (and shows the pane).
+    pub(super) fn save_search(&mut self) {
+        if let Some(search) = self.current_search() {
+            if self.saved_searches.add(search) {
+                self.nav_pane = true;
+            }
+        }
+    }
+
+    /// Opens a saved search: its folder first, for a folder's search.
+    fn open_saved(&mut self, ctx: &egui::Context, search: crate::saved::SavedSearch) {
+        let all_drives = match search.scope {
+            Scope::AllDrives => true,
+            Scope::Folder(path) => {
+                if self.history.current() != path {
+                    self.run(ctx, NavCommand::Go(path));
+                }
+                false
+            }
+        };
+        self.search_box.set(&search.text, all_drives);
+        self.search_changed(ctx, Instant::now());
     }
 
     /// Starts a search into a new results model.
@@ -624,6 +663,11 @@ impl CrowbarApp {
                 self.search_box.focus();
                 return None;
             }
+            // Ctrl+S keeps the search shown, also from the search box.
+            if self.query.is_some() && pressed(ui, Modifiers::COMMAND, Key::S) {
+                self.save_search();
+                return None;
+            }
         }
         if self.typing() {
             return None;
@@ -808,6 +852,7 @@ impl eframe::App for CrowbarApp {
         self.step_refresh(ctx, now);
         self.sizes.step(&mut self.folder, &self.searcher, ctx, now);
         self.recent.step(&self.searcher, ctx, now);
+        self.saved_searches.poll();
         self.select_waiting(now);
         self.bench_step(ctx, previous_frame);
     }
@@ -915,6 +960,7 @@ impl eframe::App for CrowbarApp {
             self.index_ask(&ctx, ask);
         }
         let places = self.places.get();
+        let (mut open_saved, mut unsave) = (None, None);
         if self.nav_pane {
             let pane = egui::Frame::side_top_panel(ui.style())
                 .fill(crate::theme::content_fill(ui.visuals()))
@@ -926,9 +972,17 @@ impl eframe::App for CrowbarApp {
                 .min_size(140.0)
                 .max_size(420.0)
                 .show(ui, |ui| {
-                    let current = self.history.current();
+                    let shown = ui::nav_pane::Shown {
+                        folder: self.history.current(),
+                        search: self.query.as_ref(),
+                    };
                     let recent = self.recent.items();
-                    match ui::nav_pane::show(ui, &places, recent, current, &mut self.icons) {
+                    let saved = self.saved_searches.list();
+                    match ui::nav_pane::show(ui, &places, saved, recent, shown, &mut self.icons) {
+                        Some(ui::nav_pane::Pick::Saved(i)) => {
+                            open_saved = saved.get(i).cloned();
+                        }
+                        Some(ui::nav_pane::Pick::Unsave(i)) => unsave = Some(i),
                         Some(ui::nav_pane::Pick::Folder(path)) => {
                             command = Some(NavCommand::Go(path));
                         }
@@ -1060,6 +1114,12 @@ impl eframe::App for CrowbarApp {
         }
         if let Some(command) = command {
             self.run(&ctx, command);
+        }
+        if let Some(i) = unsave {
+            self.saved_searches.remove(i);
+        }
+        if let Some(search) = open_saved {
+            self.open_saved(&ctx, search);
         }
         if self.overlay {
             self.show_overlay(&ctx);
@@ -1271,7 +1331,7 @@ fn window_handle(_cc: &eframe::CreationContext<'_>) -> isize {
 
 /// A folder's name for display: the last component, or the whole path for a
 /// drive root.
-fn folder_name(path: &std::path::Path) -> String {
+pub(crate) fn folder_name(path: &std::path::Path) -> String {
     path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),

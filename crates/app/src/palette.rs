@@ -27,6 +27,8 @@ pub enum Action {
     Theme(Option<egui::Theme>),
     /// Frame times (F12).
     FrameTimes,
+    /// Open a saved search.
+    Saved(crate::saved::SavedSearch),
 }
 
 /// What kind of entry: shown on the right of commands, and orders the list

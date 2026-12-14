@@ -121,6 +121,7 @@ impl CrowbarApp {
             Ask::View(view) => self.set_view(view),
             Ask::NavPane => self.nav_pane = !self.nav_pane,
             Ask::PreviewPane => self.preview = !self.preview,
+            Ask::SaveSearch => self.save_search(),
             Ask::MaterialIcons => {
                 let on = !self.icons.material_on();
                 self.icons.set_material(on);

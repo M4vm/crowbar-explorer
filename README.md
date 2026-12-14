@@ -6,7 +6,7 @@ in the Size column, with bars, kept current by the index), and so is the mockup'
 look (nav pane with Quick access, drives and Recent changes; Home/Share/View
 command bar; Windows' light/dark mode and accent colour), and Material icons
 (each file type and folder name its own icon; project folders show their
-language), the command palette (Ctrl+P) and fuzzy name search. Saved searches are next. Done: Phase 1
+language), the command palette (Ctrl+P), fuzzy name search and saved searches: v1.1 is done. The copy queue (v1.2) is next. Done: Phase 1
 (listing), Phase 2 (GPU UI, p99 frame time 2.4–2.7 ms scrolling 100k rows), Phase 3
 (file operations, drag and drop, the shell's right-click menu, live updates), Phase 4
 (search across all drives in about 20 ms, from an index kept by a small Windows
@@ -63,7 +63,8 @@ also when you change them. It works like Explorer:
 | Views | the buttons at the bottom right; Ctrl+Shift+1 / 2 / 3 for extra large, large and medium icons, Ctrl+Shift+6 for details; Ctrl+scroll to zoom |
 | Preview | Alt+P or its button at the bottom right: a large picture and the file's details |
 | Command palette | Ctrl+P (or Ctrl+Shift+P): type a few letters of any command, place or recent file ("nf" finds New folder, "dow" Downloads) or a path (`C:\Windows`); arrows, Enter, Esc. Commands used lately come first |
-| Nav pane | Quick access, drives with usage bars (red past 90%, free space on hover), and Recent changes: the last 8 files you changed, from the index; a click opens the folder with the file selected. View → Navigation pane hides it |
+| Nav pane | Quick access, drives with usage bars (red past 90%, free space on hover), Saved searches, and Recent changes: the last 8 files you changed, from the index; a click opens the folder with the file selected. View → Navigation pane hides it |
+| Saved searches | While results are shown, Ctrl+S (or Home → Save search) keeps the search in the nav pane; a click opens it again, in its folder or on all drives, after a restart too. Right-click → Remove. Also in the command palette ("saved …"). Kept in `%LOCALAPPDATA%\Crowbar Explorer\saved-searches.txt` |
 | Command bar | Home (new folder, cut, copy, paste, rename, delete, properties, select all), Share (Windows' share window, copy path), View (layouts, panes) |
 | More keys | Alt+Enter properties (of the selection, or the folder); Ctrl+Shift+C copies the selection's paths |
 | Icons | Material Icon Theme's icons: one per file type (about 1,400 extensions and 2,000 file names) and per folder name (`src`, `docs`, `node_modules`...); programs, shortcuts and types it does not know keep Windows' icon. A folder holding a project shows it: Rust (`Cargo.toml`), Node (`package.json`), Python, Go, Java, Unity, Godot, Git as their own folder icons; .NET, C++, Visual Studio and Roblox (Rojo) as a mark in the corner. Found from the index's names, nothing read from disk. View → Material icons turns them off (not remembered yet) |

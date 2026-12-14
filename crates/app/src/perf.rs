@@ -1,7 +1,9 @@
 //! Frame-time measurement: a ring buffer for the F12 overlay and the
 //! `--scroll-bench` run that scrolls a whole folder and prints percentiles.
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// Percentiles of a set of frame times, in milliseconds.
@@ -125,6 +127,9 @@ pub struct ScrollBench {
     /// (listed, sorted, and in the grid the first screen of thumbnails).
     opened: Instant,
     ready_after: Option<std::time::Duration>,
+    /// Private bytes once the window and the GPU device were made: the part
+    /// of the process that is not the folder (docs/BENCHMARKS.md, "Process memory").
+    window_private: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,6 +166,7 @@ impl ScrollBench {
             started: None,
             opened: Instant::now(),
             ready_after: None,
+            window_private: peak_memory().map(|(_, private)| private),
         }
     }
 
@@ -242,6 +248,33 @@ impl ScrollBench {
     }
 }
 
+impl ScrollBench {
+    /// The process's memory for the report: private bytes now and once the
+    /// window was made, the working-set peak, and the part that is Rust's heap.
+    pub fn memory(&self) -> String {
+        let (heap, heap_peak) = heap();
+        let process = match (peak_memory(), self.window_private) {
+            (Some((peak, private)), Some(window)) => format!(
+                "working set peak {} MB, private {} MB ({} MB with the window)",
+                peak >> 20,
+                private >> 20,
+                window >> 20
+            ),
+            (Some((peak, private)), None) => format!(
+                "working set peak {} MB, private {} MB",
+                peak >> 20,
+                private >> 20
+            ),
+            (None, _) => "process not measured".into(),
+        };
+        format!(
+            "{process}; Rust heap {} MB, peak {} MB",
+            heap >> 20,
+            heap_peak >> 20
+        )
+    }
+}
+
 /// The process's peak working set and its private memory now, in bytes.
 /// The working set includes the GPU driver's shared pages.
 #[cfg(windows)]
@@ -261,6 +294,68 @@ pub fn peak_memory() -> Option<(usize, usize)> {
 #[cfg(not(windows))]
 pub fn peak_memory() -> Option<(usize, usize)> {
     None
+}
+
+/// The global allocator: the system's, counting the bytes Rust code holds,
+/// so the memory line can tell our heap from the GPU driver's and the
+/// system's. Two relaxed atomic adds per allocation: no change in the scroll
+/// benchmark (docs/BENCHMARKS.md, "Process memory").
+pub struct CountingAlloc;
+
+static HEAP_NOW: AtomicUsize = AtomicUsize::new(0);
+static HEAP_PEAK: AtomicUsize = AtomicUsize::new(0);
+
+fn counted(added: usize) {
+    let now = HEAP_NOW.fetch_add(added, Ordering::Relaxed) + added;
+    if now > HEAP_PEAK.load(Ordering::Relaxed) {
+        HEAP_PEAK.fetch_max(now, Ordering::Relaxed);
+    }
+}
+
+// SAFETY: every call is passed on unchanged to `System`, which upholds the
+// `GlobalAlloc` contract; the counters only add and subtract sizes.
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's guarantees for `layout` are System's.
+        let p = unsafe { System.alloc(layout) };
+        if !p.is_null() {
+            counted(layout.size());
+        }
+        p
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: as for `alloc`.
+        let p = unsafe { System.alloc_zeroed(layout) };
+        if !p.is_null() {
+            counted(layout.size());
+        }
+        p
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` came from this allocator (that is, System) with `layout`.
+        unsafe { System.dealloc(ptr, layout) };
+        HEAP_NOW.fetch_sub(layout.size(), Ordering::Relaxed);
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: as for `dealloc`, and `new_size` is the caller's.
+        let p = unsafe { System.realloc(ptr, layout, new_size) };
+        if !p.is_null() {
+            HEAP_NOW.fetch_sub(layout.size(), Ordering::Relaxed);
+            counted(new_size);
+        }
+        p
+    }
+}
+
+/// Bytes Rust code holds on the heap now, and the most it has held.
+pub fn heap() -> (usize, usize) {
+    (
+        HEAP_NOW.load(Ordering::Relaxed),
+        HEAP_PEAK.load(Ordering::Relaxed),
+    )
 }
 
 #[cfg(test)]

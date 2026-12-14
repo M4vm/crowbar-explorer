@@ -406,8 +406,8 @@ screenshots/s, and the grid scrolls with p99 frames of 3–7 ms.** Summary
 
 Process memory did not change with thumbnails: 530–540 MB private in
 System32 or Screenshots, 660–730 MB with 100,000 rows, the same with the
-thumbnail pool switched off (5g, `--scroll-bench` now prints it). See open
-questions.
+thumbnail pool switched off (5g, `--scroll-bench` now prints it). Most of it
+was not thumbnails, and it is now 160–255 MB: see "Process memory".
 
 **Decision (5a): thumbnails are made on the CPU.** WIC decodes straight to
 thumbnail size, and Intel's ISPC encoder makes the BC7 for the cache: "ultra
@@ -590,6 +590,89 @@ cached.
 - Still under the 7 ms goal with room to spare. Screenshots (461 PNG) in
   details: ready 89 ms, app p99 2.4 ms.
 
+## Process memory
+
+`--scroll-bench` ends with a memory line: the process's private bytes now
+and once the window was made, the working-set peak, and the part that is
+Rust's heap (the app's global allocator counts it). Private bytes are the
+commit charge (`PagefileUsage`); they include the GPU driver's memory.
+
+Runs: release build, elevated terminal with the `CrowbarIndex` service
+running, GTX 1660 SUPER on DirectX 12. Before is `2d26367` (5g), after is
+this change, run in turns on the same machine.
+
+| Folder | Private before | Private after | Frame p50 before → after | Frame p99 before → after |
+|---|---|---|---|---|
+| System32, details, 5,140 rows (8 runs) | 531–544 MB | 172–175 MB | 2.43–2.67 → 2.35–2.86 ms | 3.3–5.0 → 3.7–5.8 ms (one 11.2) |
+| `fixtures\100k`, details (3 runs) | 602–725 MB | 159–161 MB | 1.16–1.44 → 1.13–1.40 ms | 2.0–2.5 → 2.0–2.7 ms |
+| Screenshots, grid, 462 tiles (8 runs) | 531–644 MB | 254–255 MB | 4.6–11.5 → 4.2–5.6 ms | 6.7–8.7 → 7.5–10.3 ms (two runs before: 42, 68) |
+
+The p99 of the grid run is its slowest frame (12 frames). Frame times on
+this machine moved by ±0.3 ms between runs of the same build that day.
+
+### Where the 530 MB went
+
+| Part | Private | How it was found |
+|---|---|---|
+| The MFT index, loaded a second time | 190 MB of Rust heap, more while it saved | counting allocator; backtraces of allocations over 1 MB |
+| wgpu's allocator blocks (128–256 MB by default) | 180 MB | empty window: 338 MB, 157 MB with `MemoryHints::MemoryUsage` |
+| DirectX 12 descriptor heap for 1,000,000 views | 31 MB | ETW VirtualAlloc stacks (`xperf`) |
+| Driver, device and adapters (left) | 125 MB with the window | the same |
+| Our threads, fonts, icons, rows | 2–15 MB | counting allocator, threads stopped one by one |
+
+**The index.** Run as administrator, the app built its own index in the
+process even with the helper service running: it loaded both drives' saved
+index (156 MB), rebuilt it (142 MB), followed the journal and saved it again.
+That was the "extra 200 MB for 100,000 rows": making `fixtures\100k` on E:
+gave the journal 100,000 changes to apply and save. The rows themselves take
+11 MB of heap (about 110 bytes a row: the `Entry`, its name, the sort order).
+Now the app always looks for the helper first and only indexes in the process
+when the helper is not there (search.rs). Not elevated, it never did this:
+with that fix alone, System32 was 417 MB and `fixtures\100k` 428 MB.
+
+**The GPU allocator.** wgpu suballocates from blocks of 128–256 MB of video
+memory and 64–128 MB of upload memory by default. Windows charges them to the
+process's private bytes. `MemoryHints::MemoryUsage` (8–64 MB) halves an empty
+egui window (`--example empty_window`):
+
+| Empty window, 300 frames | Private |
+|---|---|
+| wgpu defaults, DirectX 12 | 336–340 MB |
+| wgpu defaults, Vulkan | 327–342 MB |
+| wgpu defaults, OpenGL | 192 MB |
+| `MemoryUsage`, DirectX 12 | 156–158 MB |
+| `MemoryUsage` and 65,536 views (the app's settings) | 130 MB |
+
+The cost is in the grid: each thumbnail is a texture of its own with a
+staging buffer, both 64 KB-aligned. A screen of new thumbnails grows the small
+blocks, so the grid's worst frame is 2–3 ms slower and the grid ends 130 MB
+above the window (26 MB with the default blocks). Other block sizes measured
+on the grid (4 runs each):
+
+| Blocks | With the window | Grid at the end | Slowest grid frame |
+|---|---|---|---|
+| 8–64 MB (`MemoryUsage`, chosen) | 124–125 MB | 254–256 MB | 7.8–9.7 ms |
+| 32–128 MB | 158–159 MB | 216–217 MB | 7.0–10.6 ms |
+| 64–256 MB | 206 MB | 296–297 MB | 10.0–12.0 ms |
+| 128–256 MB (default) | 302–304 MB | 328–330 MB | 5.5–6.5 ms |
+
+**The descriptor heap.** wgpu's DirectX 12 backend makes one shader-visible
+heap of `max_non_sampler_bindings` views up front, 32 bytes each. The app asks
+for 65,536 (2 MB). Thumbnails are now also capped at 16,384 textures, since
+small row thumbnails would otherwise fit hundreds of thousands in the 256 MB
+budget (thumbs.rs).
+
+**What is left** (System32, 173 MB): the device the app draws with (21 MB),
+the adapters egui-wgpu enumerates and keeps (42 MB: it opens a DirectX 12
+device on each to list them), buffers and textures (37 MB), the shader
+compiler and the driver. Our part is 4 MB of Rust heap, 15 MB with
+100,000 rows. Thread stacks are reserved, not committed: all committed
+allocations under 1 MB together came to 3–7 MB.
+
+Two traps when measuring. Capturing a `Backtrace` loads `dbghelp.dll` and the
+app's symbols: 60 MB of private bytes. And `peak_memory` reads
+`PagefileUsage`, which is the commit charge now, not a peak.
+
 ## Open questions
 
 - **First batch on big real folders.** `std` delivers its first 512 entries 2 ms
@@ -618,9 +701,13 @@ cached.
 - **Cold cache** and **network drives** are not measured for listing yet. Listing on
   a network share also needs a timeout (CLAUDE.md), which cancellation alone does not
   give: a syscall already waiting is not interrupted. (Thumbnails have one: 5d.)
-- **Process memory.** 530 MB private with a small folder open, 730 MB with
-  100,000 rows, thumbnails or not. Most of the base is likely the DirectX 12
-  driver; the 200 MB for 100,000 rows (2 KB a row) is ours and worth a look.
+- **Process memory** is 160–175 MB private in the details view and 255 MB in
+  a grid of 462 screenshots (was 530–730 MB; see "Process memory"). What is
+  left in the grid is ours to cut: one texture and one staging buffer per
+  thumbnail, 64 KB-aligned each. An atlas texture per tile size, filled from
+  one staging buffer per frame, would remove most of the 130 MB and the 2–3 ms
+  it adds to the grid's worst frame. The 42 MB of enumerated adapters is
+  egui-wgpu's (`RenderState::available_adapters`).
 - **Row thumbnails in a fresh session** cost 0.3 ms a frame while the workers
   try types that have none (5f). Remembering those types across sessions
   would remove it.
@@ -654,6 +741,9 @@ $env:WGPU_BACKEND = "vulkan"; cargo run --release -p crowbar-bench -- --thumbs E
 cargo run --release -p crowbar-bench -- --thumbs-sources $env:USERPROFILE\Downloads
 cargo run --release -p crowbar-app -- C:\Windows\System32 --scroll-bench --no-vsync --grid
 cargo run --release -p crowbar-app -- $env:USERPROFILE\Pictures\Screenshots --scroll-bench --no-vsync --grid
+# Process memory: the empty egui window, with the app's GPU settings or wgpu's:
+cargo run --release -p crowbar-app --example empty_window
+cargo run --release -p crowbar-app --example empty_window -- --wgpu-defaults
 ```
 
 In the app, F12 shows the same two numbers for the last 300 frames drawn, and

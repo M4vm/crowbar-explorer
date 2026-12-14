@@ -86,6 +86,8 @@ struct Inner {
     lister: Arc<dyn Lister>,
     notify: Notify,
     engine: OnceLock<Arc<Engine>>,
+    /// Running as administrator: without the helper, index in this process.
+    elevated: bool,
     #[cfg(windows)]
     hub: Mutex<Option<Arc<hub::Hub>>>,
 }
@@ -98,6 +100,7 @@ impl Inner {
             lister,
             notify,
             engine: OnceLock::new(),
+            elevated: false,
             #[cfg(windows)]
             hub: Mutex::new(None),
         }
@@ -108,30 +111,65 @@ impl Inner {
         (self.notify)();
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn set_volumes(&self, volumes: Vec<VolumeStatus>) {
         *self.volumes.lock().unwrap_or_else(PoisonError::into_inner) = volumes;
         (self.notify)();
     }
+
+    /// The index in this process (administrator, no helper): kept in the
+    /// user's local app data, separate from the service's. Started once.
+    #[cfg(windows)]
+    fn start_engine(self: &Arc<Self>) {
+        if self.engine.get().is_none() {
+            let dir = std::env::var_os("LOCALAPPDATA")
+                .map(|d| PathBuf::from(d).join("Crowbar Explorer").join("index"));
+            let weak = Arc::downgrade(self);
+            let notify = move || {
+                if let Some(inner) = weak.upgrade() {
+                    if let Some(engine) = inner.engine.get() {
+                        inner.set_volumes(engine.status());
+                    }
+                }
+            };
+            let roots = crowbar_index::fixed_ntfs_volumes();
+            let engine = Engine::start(dir.as_deref(), roots, notify);
+            let _ = self.engine.set(Arc::new(engine));
+        }
+        self.set_source(Source::InProcess);
+    }
+
+    /// The helper is not there (`why`): index in this process when elevated,
+    /// else walk folders.
+    #[cfg(windows)]
+    fn no_helper(self: &Arc<Self>, why: NoIndex) {
+        if self.elevated {
+            self.start_engine();
+        } else {
+            self.set_source(Source::Walk(why));
+        }
+    }
 }
 
 impl Searcher {
-    /// Starts looking for a source: the in-process index when `elevated`,
-    /// else the helper. `notify` wakes the UI when the source or the index
-    /// status changes.
+    /// Starts looking for a source: the helper, or when it is not there and
+    /// `elevated`, the index in this process. `notify` wakes the UI when the
+    /// source or the index status changes.
+    ///
+    /// The helper comes first even as administrator: a second index in this
+    /// process would hold the whole MFT index again (190 MB of heap for 3.4M
+    /// records, docs/BENCHMARKS.md "Process memory") and read the volumes again.
     pub fn start(
         elevated: bool,
         lister: Arc<dyn Lister>,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        let inner = Inner::new(Source::Starting, lister, Arc::new(notify));
+        let mut inner = Inner::new(Source::Starting, lister, Arc::new(notify));
+        inner.elevated = elevated;
         let searcher = Self {
             inner: Arc::new(inner),
         };
-        if elevated {
-            searcher.start_engine();
-        } else {
-            searcher.connect();
-        }
+        searcher.connect();
         searcher
     }
 
@@ -169,25 +207,6 @@ impl Searcher {
         }
         #[cfg(not(windows))]
         self.inner.set_source(Source::Walk(NoIndex::Unsupported));
-    }
-
-    /// The index in this process (administrator): kept in the user's local
-    /// app data, separate from the service's.
-    fn start_engine(&self) {
-        let dir = std::env::var_os("LOCALAPPDATA")
-            .map(|d| PathBuf::from(d).join("Crowbar Explorer").join("index"));
-        let weak = Arc::downgrade(&self.inner);
-        let notify = move || {
-            if let Some(inner) = weak.upgrade() {
-                if let Some(engine) = inner.engine.get() {
-                    inner.set_volumes(engine.status());
-                }
-            }
-        };
-        let roots = crowbar_index::fixed_ntfs_volumes();
-        let engine = Engine::start(dir.as_deref(), roots, notify);
-        let _ = self.inner.engine.set(Arc::new(engine));
-        self.inner.set_source(Source::InProcess);
     }
 
     /// Starts a search. Dropping the returned run cancels it.
@@ -722,13 +741,11 @@ mod hub {
     pub fn connect(inner: &Arc<Inner>) {
         let client = match Client::connect(Duration::from_secs(2)) {
             Ok(c) => Arc::new(c),
-            Err(ConnectError::NotRunning(_)) => {
-                return inner.set_source(Source::Walk(NoIndex::NotRunning))
-            }
+            Err(ConnectError::NotRunning(_)) => return inner.no_helper(NoIndex::NotRunning),
             Err(ConnectError::Version { helper }) => {
-                return inner.set_source(Source::Walk(NoIndex::Version { helper }))
+                return inner.no_helper(NoIndex::Version { helper })
             }
-            Err(e) => return inner.set_source(Source::Walk(NoIndex::Failed(e.to_string()))),
+            Err(e) => return inner.no_helper(NoIndex::Failed(e.to_string())),
         };
         let (requests, queue) = crossbeam_channel::unbounded::<Request>();
         let hub = Arc::new(Hub {

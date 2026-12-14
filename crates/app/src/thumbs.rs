@@ -1,6 +1,6 @@
 //! Thumbnails on screen: asks `crowbar-thumbs` for what is visible, uploads
 //! the answers as GPU textures, and frees the ones off screen longest once
-//! over [`BUDGET`].
+//! over [`BUDGET`] or [`MAX_SHOWN`].
 //!
 //! The UI thread never decodes and never reads the disk: the pool's workers
 //! do, and the disk cache is opened on a thread of its own. Uploading is a
@@ -15,6 +15,16 @@ use std::sync::Arc;
 
 /// Video memory for thumbnails: about 4,000 at 256 px in BC7.
 pub const BUDGET: usize = 256 << 20;
+/// Thumbnails kept as textures at most, whatever their size: small row
+/// thumbnails would fit hundreds of thousands into [`BUDGET`], and each one
+/// takes a slot of [`GPU_TEXTURE_VIEWS`]. A screen shows at most a few thousand.
+pub const MAX_SHOWN: usize = 16_384;
+/// Texture views the GPU device is made for (`max_non_sampler_bindings`):
+/// on DirectX 12 wgpu makes a descriptor heap of this many up front, 32 bytes
+/// each, and the default of 1,000,000 is 31 MB of private memory
+/// (docs/BENCHMARKS.md, "Process memory"). Thumbnails ([`MAX_SHOWN`]), type
+/// icons and egui's own textures stay far below it.
+pub const GPU_TEXTURE_VIEWS: u32 = 65_536;
 /// Thumbnails that could not be made, remembered so they are not asked for
 /// again every frame. Forgotten all at once past this many.
 const MAX_FAILED: usize = 50_000;
@@ -72,6 +82,7 @@ pub struct Thumbs {
     asked: HashSet<Request>,
     bytes: usize,
     budget: usize,
+    max_shown: usize,
     frame: u64,
 }
 
@@ -106,6 +117,7 @@ impl Thumbs {
             asked: HashSet::new(),
             bytes: 0,
             budget: BUDGET,
+            max_shown: MAX_SHOWN,
             frame: 0,
         }
     }
@@ -118,6 +130,12 @@ impl Thumbs {
     #[cfg(test)]
     fn with_budget(mut self, budget: usize) -> Self {
         self.budget = budget;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_max_shown(mut self, max_shown: usize) -> Self {
+        self.max_shown = max_shown;
         self
     }
 
@@ -232,9 +250,10 @@ impl Thumbs {
             .all(|r| self.shown.contains_key(r) || self.failed.contains(r) || !self.worth_asking(r))
     }
 
-    /// Frees the textures off screen longest until under the budget.
+    /// Frees the textures off screen longest until under the budget and
+    /// the count.
     fn evict(&mut self) {
-        if self.bytes <= self.budget {
+        if self.bytes <= self.budget && self.shown.len() <= self.max_shown {
             return;
         }
         let mut old: Vec<(u64, Request)> = self
@@ -245,9 +264,9 @@ impl Thumbs {
             .collect();
         old.sort_by_key(|(used, _)| *used);
         // Down to 90%, so the next few uploads do not evict again.
-        let target = self.budget / 10 * 9;
+        let (target, max_count) = (self.budget / 10 * 9, self.max_shown / 10 * 9);
         for (_, request) in old {
-            if self.bytes <= target {
+            if self.bytes <= target && self.shown.len() <= max_count {
                 break;
             }
             if let Some(slot) = self.shown.remove(&request) {
@@ -539,6 +558,19 @@ mod tests {
             .filter(|r| !t.shown.contains_key(r))
             .count();
         assert_eq!(gone, 1);
+    }
+
+    #[test]
+    fn over_the_count_the_longest_unseen_are_freed() {
+        let mut t = thumbs(FakeGpu::default()).with_max_shown(10);
+        let names: Vec<String> = (0..12).map(|i| format!("{i}.png")).collect();
+        for name in &names {
+            settle(&mut t, &[name.as_str()]);
+        }
+        // The 11th went over: down to 90% (9), the oldest first; then the 12th.
+        assert_eq!(t.usage().0, 10);
+        assert!(!t.shown.contains_key(&req("0.png")) && !t.shown.contains_key(&req("1.png")));
+        assert!(t.get(&req("11.png")).is_some() && t.get(&req("2.png")).is_some());
     }
 
     #[test]

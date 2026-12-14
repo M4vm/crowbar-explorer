@@ -29,6 +29,10 @@ use eframe::egui_wgpu::wgpu;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+/// Counts Rust's heap for the `--scroll-bench` memory line (perf.rs).
+#[global_allocator]
+static ALLOC: perf::CountingAlloc = perf::CountingAlloc;
+
 struct Args {
     start: PathBuf,
     no_vsync: bool,
@@ -125,12 +129,19 @@ fn native_options(args: &Args) -> eframe::NativeOptions {
     }
     // BC7 textures for thumbnails (docs/BENCHMARKS.md, "Thumbnails"): every
     // DirectX 12 GPU has them; without them thumbnails are uploaded as RGBA.
+    // Less private memory (BENCHMARKS.md, "Process memory"): small allocator
+    // blocks (8-64 MB, not 128-256 MB) save 180 MB, and a descriptor heap for
+    // 65,536 texture views, not 1,000,000, saves 30 MB. The small blocks make
+    // the grid's worst frame 2-3 ms slower: each thumbnail is a texture of its
+    // own with a 64 KB staging buffer, so a screen of them grows the heaps.
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         let base = std::sync::Arc::clone(&setup.device_descriptor);
         setup.device_descriptor = std::sync::Arc::new(move |adapter| {
             let mut descriptor = base(adapter);
             descriptor.required_features |=
                 adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC;
+            descriptor.memory_hints = wgpu::MemoryHints::MemoryUsage;
+            descriptor.required_limits.max_non_sampler_bindings = thumbs::GPU_TEXTURE_VIEWS;
             descriptor
         });
     }

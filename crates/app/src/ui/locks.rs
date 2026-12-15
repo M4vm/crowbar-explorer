@@ -10,66 +10,76 @@ const WIDTH: f32 = 480.0;
 /// Draws the window; what was asked, if anything.
 pub fn show(ctx: &egui::Context, locks: &Locks) -> Option<LocksAsk> {
     let mut ask = None;
-    let modal = egui::Modal::new(egui::Id::unique("who is using it")).show(ctx, |ui| {
-        ui.set_width(WIDTH.min(ctx.content_rect().width() - 40.0));
-        ui.heading(format!("Who's using {}", locks.what()));
-        ui.add_space(6.0);
-        match &locks.found {
-            None => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(looking_text(locks.progress));
-                });
-            }
-            Some(Err(e)) => {
-                ui.colored_label(ui.visuals().error_fg_color, format!("Cannot look: {e}"));
-            }
-            Some(Ok(found)) if found.lockers.is_empty() => {
-                ui.label("Nothing is using it now.");
-                limits(ui, found);
-            }
-            Some(Ok(found)) => {
-                egui::ScrollArea::vertical()
-                    .max_height(320.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for l in &found.lockers {
-                            let confirm = locks.confirm_end == Some((l.pid, l.started));
-                            if let Some(a) = row(ui, l, confirm) {
-                                ask = Some(a);
-                            }
-                            ui.separator();
-                        }
+    let frame = crate::ui::dialog_frame(&ctx.global_style());
+    let modal = egui::Modal::new(egui::Id::unique("who is using it"))
+        .frame(frame)
+        .show(ctx, |ui| {
+            crate::ui::dialog_style(ui);
+            ui.set_width(WIDTH.min(ctx.content_rect().width() - 64.0));
+            crate::ui::dialog_title(ui, format!("Who's using {}", locks.what()));
+            match &locks.found {
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(looking_text(locks.progress));
                     });
-                limits(ui, found);
-            }
-        }
-        match &locks.note {
-            Some(Ok(note)) if !note.is_empty() => {
-                ui.label(note);
-            }
-            Some(Err(e)) => {
-                ui.colored_label(ui.visuals().error_fg_color, e);
-            }
-            _ => {}
-        }
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let check = ui.add_enabled(!locks.looking, egui::Button::new("Check again"));
-            if check.clicked() {
-                ask = Some(LocksAsk::Refresh);
-            }
-            if locks.looking && locks.found.is_some() {
-                ui.spinner();
-                ui.weak(looking_text(locks.progress));
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Done").clicked() {
-                    ask = Some(LocksAsk::Dismiss);
                 }
+                Some(Err(e)) => {
+                    ui.colored_label(ui.visuals().error_fg_color, format!("Cannot look: {e}"));
+                }
+                Some(Ok(found)) if found.lockers.is_empty() => {
+                    let weak = ui.visuals().weak_text_color();
+                    ui.label(RichText::new("Nothing is using it now").color(weak));
+                    limits(ui, found);
+                }
+                Some(Ok(found)) => {
+                    egui::ScrollArea::vertical()
+                        .max_height(320.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for l in &found.lockers {
+                                let confirm = locks.confirm_end == Some((l.pid, l.started));
+                                if let Some(a) = row(ui, l, confirm) {
+                                    ask = Some(a);
+                                }
+                                let y = ui.cursor().top();
+                                ui.painter().hline(
+                                    ui.max_rect().x_range(),
+                                    y,
+                                    egui::Stroke::new(1.0, crate::theme::hairline(ui.visuals())),
+                                );
+                                ui.add_space(8.0);
+                            }
+                        });
+                    limits(ui, found);
+                }
+            }
+            match &locks.note {
+                Some(Ok(note)) if !note.is_empty() => {
+                    ui.label(note);
+                }
+                Some(Err(e)) => {
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                }
+                _ => {}
+            }
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                let check = ui.add_enabled(!locks.looking, egui::Button::new("Check again"));
+                if check.clicked() {
+                    ask = Some(LocksAsk::Refresh);
+                }
+                if locks.looking && locks.found.is_some() {
+                    ui.spinner();
+                    ui.weak(looking_text(locks.progress));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if crate::ui::primary_button(ui, "Done", true).clicked() {
+                        ask = Some(LocksAsk::Dismiss);
+                    }
+                });
             });
         });
-    });
     if modal.should_close() && ask.is_none() {
         ask = Some(LocksAsk::Dismiss);
     }
@@ -127,11 +137,18 @@ fn row(ui: &mut Ui, l: &Locker, confirm: bool) -> Option<LocksAsk> {
     let mut ask = None;
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            let name = ui.label(RichText::new(&l.name).strong());
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let name = ui.label(RichText::new(&l.name).font(crate::ui::semibold(14.0)));
             if let Some(exe) = &l.exe {
                 name.on_hover_text(exe.display().to_string());
             }
-            ui.weak(detail(l));
+            // "window · PID 4312": the PID in mono like every figure.
+            let muted = crate::theme::muted(ui.visuals());
+            ui.label(
+                RichText::new(detail(l))
+                    .font(egui::FontId::monospace(11.0))
+                    .color(muted),
+            );
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if confirm {

@@ -111,3 +111,63 @@ pub fn keycap(ui: &egui::Ui, left: f32, y: f32, keys: &str) -> f32 {
     painter.galley(at, text, crate::theme::muted(visuals));
     size.x
 }
+
+/// A dialog's frame: the flyout surface, 24 inside, rounded 12, a hairline
+/// and the window shadow.
+pub fn dialog_frame(style: &egui::Style) -> egui::Frame {
+    let v = &style.visuals;
+    egui::Frame::new()
+        .fill(v.window_fill)
+        .stroke(egui::Stroke::new(1.0, crate::theme::control_line(v)))
+        .corner_radius(12)
+        .inner_margin(24)
+        .shadow(v.window_shadow)
+}
+
+/// Inside a dialog: fields, boxes and buttons get edges, the focused field
+/// the accent, and controls room to aim at.
+pub fn dialog_style(ui: &mut egui::Ui) {
+    let line = crate::theme::control_line(ui.visuals());
+    let accent = crate::theme::accent(ui.visuals());
+    let style = ui.style_mut();
+    style.visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, line);
+    style.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, line);
+    style.visuals.selection.stroke = egui::Stroke::new(1.0, accent);
+    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+    style.spacing.button_padding = egui::vec2(14.0, 6.0);
+    style.spacing.interact_size.y = 32.0;
+}
+
+/// A dialog's title: semibold 17, 16 above what follows.
+pub fn dialog_title(ui: &mut egui::Ui, text: impl Into<String>) {
+    ui.label(egui::RichText::new(text.into()).font(semibold(17.0)));
+    ui.add_space(12.0);
+}
+
+/// The one button that does the dialog's job: filled in the strong text
+/// colour, its label in the surface's.
+pub fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
+    let v = ui.visuals();
+    let label = egui::RichText::new(text)
+        .font(semibold(14.0))
+        .color(v.window_fill);
+    let button = egui::Button::new(label)
+        .fill(v.strong_text_color())
+        .stroke(egui::Stroke::NONE)
+        .min_size(egui::vec2(96.0, 32.0));
+    ui.add_enabled(enabled, button)
+}
+
+/// A field in the dialog style: framed, 32 tall.
+pub fn field<'t>(text: &'t mut String) -> egui::TextEdit<'t> {
+    egui::TextEdit::singleline(text).margin(egui::vec2(10.0, 7.0))
+}
+
+/// The 3 px mark beside a chosen row, in the accent.
+pub fn row_mark(painter: &egui::Painter, row: egui::Rect, visuals: &egui::Visuals) {
+    let mark = egui::Rect::from_min_size(
+        egui::pos2(row.left(), row.center().y - 8.0),
+        egui::vec2(3.0, 16.0),
+    );
+    painter.rect_filled(mark, 1.5, crate::theme::accent(visuals));
+}

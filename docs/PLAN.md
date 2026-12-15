@@ -230,10 +230,13 @@ After v1, in order:
         modes, in CI
      7. Docs: GUIDE.md "Open folders in Crowbar", README
 
-     Still to do: click the switch through in the real app (clicks were
-     blocked here); real mouse double-clicks; the install test in CI; later,
-     one window for many folders (a second start hands its folder to the
-     running Crowbar over a pipe)
+     Checked after: the switch clicked through in the app (Win+E opened
+     Crowbar); real mouse double-clicks on a desktop folder and on a folder
+     in a File Explorer window each started Crowbar with the whole path
+     (both names with a space); the install test in CI passed both install
+     modes, keys set and then gone after each uninstall. Later: one window
+     for many folders (a second start hands its folder to the running
+     Crowbar over a pipe)
 - **Next**: not decided. Open ideas: undo for operations chosen in Windows'
   right-click menu; search from the last keystroke's matches in the service
   (below 16 ms); compare the two panes

@@ -8,6 +8,10 @@
 //! gone (moved or deleted: a double-click then shows "Application not
 //! found" and the folder does not open), or half there.
 
+// Reads and changes run on Windows only; the rest builds everywhere so
+// its tests also run on Linux.
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use crate::explorer_default::Status;
 use std::ffi::OsString;
 use std::io;

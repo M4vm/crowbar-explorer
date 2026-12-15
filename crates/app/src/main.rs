@@ -320,6 +320,7 @@ fn for_explorer(arg: &std::ffi::OsStr) -> bool {
 
 /// `args` as Explorer reads them: a switch's path after the comma is
 /// quoted on its own (`/select,"C:\a b\x"`), other words whole.
+#[cfg_attr(not(windows), allow(dead_code))] // Tested everywhere, used on Windows.
 fn explorer_command_line(args: &[OsString]) -> Vec<OsString> {
     let quote = |s: &str| {
         if s.contains(' ') && !s.starts_with('"') {

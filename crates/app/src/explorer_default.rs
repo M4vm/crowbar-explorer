@@ -18,6 +18,10 @@
 //! itself is [`Registry`] (Windows only). Registry calls are short but are
 //! still I/O: callers run them on a thread of their own.
 
+// The registry is Windows only; the logic builds everywhere so its tests
+// also run on Linux, where nothing calls it.
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::Path;
@@ -211,11 +215,13 @@ fn command_exe(command: &OsStr) -> Option<OsString> {
 }
 
 /// Whether a command starts a file named crowbar.exe (any copy).
+/// The name is taken by hand: these are Windows paths, also in tests run
+/// on Linux, where `Path` does not split at a backslash.
 fn starts_crowbar(command: &OsStr) -> bool {
     command_exe(command).is_some_and(|exe| {
-        Path::new(&exe)
-            .file_name()
-            .is_some_and(|n| n.eq_ignore_ascii_case("crowbar.exe"))
+        exe.to_str()
+            .and_then(|text| text.rsplit(['\\', '/']).next())
+            .is_some_and(|name| name.eq_ignore_ascii_case("crowbar.exe"))
     })
 }
 

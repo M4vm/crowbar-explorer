@@ -6,9 +6,10 @@
 //! memory) and read again when it changes; free space and the pinned
 //! folders every 30 s, and the pins at once when asked (`refresh`). Network
 //! drives can take many seconds to answer, so each is asked on a short-lived
-//! thread and left behind after a timeout.
+//! thread and left behind after a timeout, one at a time per drive.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -195,15 +196,34 @@ pub fn unpin(path: &std::path::Path) -> std::io::Result<()> {
 
 /// Runs `ask` on a thread of its own and waits up to `timeout` for it: a
 /// network drive that hangs is left to finish on its own.
+///
+/// At most one call per `bit` of `busy` (a drive letter) runs at a time:
+/// while one is left behind, the next asks nothing and answers `None` at
+/// once, so a drive that never answers holds one thread, not one per read.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn with_timeout<T: Send + 'static>(
+    busy: &'static AtomicU32,
+    bit: u32,
     timeout: Duration,
     ask: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
+    /// Frees the bit once the call is over, even if it panicked.
+    struct Done(&'static AtomicU32, u32);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            self.0.fetch_and(!self.1, Ordering::AcqRel);
+        }
+    }
+    let mask = 1u32 << bit;
+    if busy.fetch_or(mask, Ordering::AcqRel) & mask != 0 {
+        return None; // still waiting on the last one
+    }
+    let done = Done(busy, mask);
     let (send, answer) = crossbeam_channel::bounded(1);
     std::thread::Builder::new()
         .name("crowbar-places-remote".into())
         .spawn(move || {
+            let _done = done;
             let _ = send.send(ask());
         })
         .ok()?;
@@ -215,6 +235,7 @@ mod imp {
     use super::{with_timeout, Drive, DriveKind, Place, Space, REMOTE_TIMEOUT};
     use std::os::windows::ffi::OsStringExt;
     use std::path::PathBuf;
+    use std::sync::atomic::AtomicU32;
     use windows::core::{w, Interface};
     use windows::core::{GUID, PCWSTR};
     use windows::Win32::Foundation::PROPERTYKEY;
@@ -325,6 +346,9 @@ mod imp {
         Some((label, space))
     }
 
+    /// The network drives still being read, one bit per letter.
+    static REMOTE_BUSY: AtomicU32 = AtomicU32::new(0);
+
     pub fn drives(mask: u32) -> Vec<Drive> {
         let mut out = Vec::new();
         for (bit, letter) in ('A'..='Z').enumerate() {
@@ -337,7 +361,7 @@ mod imp {
             };
             let read = if kind == DriveKind::Network {
                 let r = root.clone();
-                with_timeout(REMOTE_TIMEOUT, move || volume(&r)).flatten()
+                with_timeout(&REMOTE_BUSY, bit as u32, REMOTE_TIMEOUT, move || volume(&r)).flatten()
             } else {
                 volume(&root)
             };
@@ -582,15 +606,39 @@ mod tests {
     }
 
     #[test]
-    fn a_hung_call_is_left_behind() {
+    fn a_hung_call_is_left_behind_and_not_asked_again() {
+        static BUSY: AtomicU32 = AtomicU32::new(0);
         let t = std::time::Instant::now();
-        let slow = with_timeout(Duration::from_millis(50), || {
-            std::thread::sleep(Duration::from_secs(2));
+        let slow = with_timeout(&BUSY, 3, Duration::from_millis(50), || {
+            std::thread::sleep(Duration::from_millis(500));
             1
         });
         assert_eq!(slow, None);
-        assert!(t.elapsed() < Duration::from_secs(1));
-        assert_eq!(with_timeout(Duration::from_secs(1), || 2), Some(2));
+        assert!(t.elapsed() < Duration::from_millis(400));
+        // Still running: the next read of that drive starts no thread.
+        let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let a = Arc::clone(&asked);
+        let again = with_timeout(&BUSY, 3, Duration::from_secs(1), move || {
+            a.store(true, Ordering::SeqCst);
+            2
+        });
+        assert_eq!(again, None);
+        assert!(!asked.load(Ordering::SeqCst));
+        // Another drive is asked as usual.
+        assert_eq!(
+            with_timeout(&BUSY, 4, Duration::from_secs(1), || 3),
+            Some(3)
+        );
+        // Once the hung call ends, its drive is asked again.
+        let t = std::time::Instant::now();
+        while BUSY.load(Ordering::SeqCst) != 0 {
+            assert!(t.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            with_timeout(&BUSY, 3, Duration::from_secs(1), || 4),
+            Some(4)
+        );
     }
 
     #[test]

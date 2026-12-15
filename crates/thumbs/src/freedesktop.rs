@@ -17,6 +17,8 @@ use crate::{thumb_size, Decoder, Error, Image, MAX_PIXELS};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::UNIX_EPOCH;
 
 /// The shared cache's folders and their longest side, smallest first.
@@ -300,7 +302,11 @@ fn write_shared(
     straight: &image::RgbaImage,
 ) -> io::Result<()> {
     make_private_dirs(folder)?;
-    let temp = folder.join(format!(".{name}.crowbar-{}", std::process::id()));
+    // Each write its own temporary name: two workers may share the same
+    // thumbnail at once (one picture shown at two sizes).
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let n = WRITES.fetch_add(1, Ordering::Relaxed);
+    let temp = folder.join(format!(".{name}.crowbar-{}-{n}", std::process::id()));
     let result = (|| {
         let file = create_private(&temp)?;
         let mut out = io::BufWriter::new(file);
@@ -358,6 +364,40 @@ fn create_private(path: &Path) -> io::Result<File> {
 /// A picture decoded and scaled for `edge`: the thumbnail (premultiplied)
 /// and, when it was scaled from something larger, the same picture with
 /// straight alpha for the shared cache.
+/// Pictures over this many pixels (about 80 MB decoded) take a turn.
+const LARGE_PIXELS: u64 = 20_000_000;
+/// How many large pictures are decoded at once.
+const LARGE_AT_ONCE: usize = 2;
+
+/// One of the `LARGE_AT_ONCE` turns to decode a large picture; given back
+/// when dropped.
+struct LargeTurn;
+
+static LARGE_BUSY: Mutex<usize> = Mutex::new(0);
+static LARGE_FREED: Condvar = Condvar::new();
+
+impl LargeTurn {
+    /// Waits for a turn.
+    fn take() -> Self {
+        let mut busy = LARGE_BUSY.lock().unwrap_or_else(PoisonError::into_inner);
+        while *busy >= LARGE_AT_ONCE {
+            busy = LARGE_FREED
+                .wait(busy)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        *busy += 1;
+        LargeTurn
+    }
+}
+
+impl Drop for LargeTurn {
+    fn drop(&mut self) {
+        let mut busy = LARGE_BUSY.lock().unwrap_or_else(PoisonError::into_inner);
+        *busy -= 1;
+        LARGE_FREED.notify_one();
+    }
+}
+
 fn decode_picture(path: &Path, edge: u32) -> Result<(Image, Option<image::RgbaImage>), Error> {
     use image::ImageDecoder;
     let fail = |e: image::ImageError| Error::Decode(e.to_string());
@@ -376,6 +416,9 @@ fn decode_picture(path: &Path, edge: u32) -> Result<(Image, Option<image::RgbaIm
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
+    // The whole picture is decoded before it is shrunk: a few large ones at
+    // a time, so a folder of 45 MP photos never holds a picture per worker.
+    let _turn = (w as u64 * h as u64 > LARGE_PIXELS).then(LargeTurn::take);
     let picture = image::DynamicImage::from_decoder(decoder).map_err(fail)?;
     let (tw, th) = thumb_size(w, h, edge);
     let scaled = (tw, th) != (w, h);
@@ -487,6 +530,29 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn no_more_than_two_large_pictures_decode_at_once() {
+        use std::sync::atomic::AtomicUsize;
+        static NOW: AtomicUsize = AtomicUsize::new(0);
+        static MOST: AtomicUsize = AtomicUsize::new(0);
+        let workers: Vec<_> = (0..6)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let _turn = LargeTurn::take();
+                    let now = NOW.fetch_add(1, Ordering::SeqCst) + 1;
+                    MOST.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    NOW.fetch_sub(1, Ordering::SeqCst);
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        assert_eq!(MOST.load(Ordering::SeqCst), LARGE_AT_ONCE);
+        assert_eq!(*LARGE_BUSY.lock().unwrap(), 0);
     }
 
     #[test]

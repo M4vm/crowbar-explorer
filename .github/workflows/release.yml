@@ -70,7 +70,7 @@ jobs:
           v=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="crowbar-app") | .version')
           echo "APP_VERSION=$v" >> "$GITHUB_ENV"
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
       - name: Build
         run: cargo build --release -p crowbar-app
       - name: Packages

@@ -42,6 +42,7 @@ Every number comes from `crowbar-bench` and is written down, with how it was mea
 - **Batch rename** with regex, counters and a live preview of every new name.
 - **"Who's using this file?"** names the program holding it, and can close it.
 - **Still Windows**: its right-click menu, drag and drop with Explorer, dark menus, your accent colour.
+- **Win+E and folder double-clicks**, if you want them: View → Open folders in Crowbar. One click turns it back off, and uninstalling does too.
 
 ## Install
 

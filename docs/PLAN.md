@@ -209,6 +209,31 @@ After v1, in order:
        opened Explorer's Home again
      - Not tried with a real mouse: double-clicks in an Explorer window and
        on the desktop (the same default verb was run through the shell)
+
+     Built in steps, each checked on the real HKCU and put back after:
+     1. `explorer_default.rs`: the keys over a small `Hive` trait (tests in
+        memory, one ignored test on a scratch HKCU key); turning off removes
+        only ours; status On / Off / Elsewhere (another copy) / Partial, and
+        another program's default named before it is replaced
+     2. Arguments: `X:"` repaired; `::{CLSID}`, `shell:` and Explorer's
+        switches (`/select,`, `/e,`, `/root,`, `/n`) handed to explorer.exe,
+        and Crowbar exits
+     3. `crowbar --set-explorer` / `--unset-explorer`, no window, the
+        registry read back after
+     4. View menu and palette: "Open folders in Crowbar" (asks before turning
+        on), "Open in File Explorer"; registry work on a thread; the registry
+        is the only record (nothing in settings.txt)
+     5. Keys naming a Crowbar that is gone, or half there: the status bar
+        offers Fix and Turn off
+     6. The uninstaller runs `--unset-explorer` (as the account uninstalling:
+        another account's keys stay); test-install.ps1 checks both install
+        modes, in CI
+     7. Docs: GUIDE.md "Open folders in Crowbar", README
+
+     Still to do: click the switch through in the real app (clicks were
+     blocked here); real mouse double-clicks; the install test in CI; later,
+     one window for many folders (a second start hands its folder to the
+     running Crowbar over a pipe)
 - **Next**: not decided. Open ideas: undo for operations chosen in Windows'
   right-click menu; search from the last keystroke's matches in the service
   (below 16 ms); compare the two panes

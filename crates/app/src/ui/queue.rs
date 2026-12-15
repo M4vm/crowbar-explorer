@@ -446,6 +446,7 @@ mod tests {
             problem_count: 0,
             failed_sources: Vec::new(),
             created: Vec::new(),
+            created_from: Vec::new(),
             active: Duration::from_secs(4),
         }
     }

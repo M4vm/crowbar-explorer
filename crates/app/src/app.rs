@@ -19,6 +19,7 @@ mod pane;
 
 use pane::Pane;
 
+use crate::batch_rename::BatchNote;
 use crate::folder::{FolderModel, LoadState};
 use crate::icons::Icons;
 use crate::perf::{BenchStep, FrameTimes, ScrollBench, Summary};
@@ -33,6 +34,7 @@ use crate::ui::grid;
 use crate::ui::search_box::SearchAsk;
 use crate::ui::status::IndexAsk;
 use crate::ui::table::{Marks, Scroll};
+use crate::undo::Action;
 use commands::MenuAsk;
 use crowbar_fs_engine::{default_lister, watch_folder, FileOps, Lister, OpId, WatchEvent, Watcher};
 use egui::{
@@ -95,6 +97,8 @@ pub struct CrowbarApp {
     ops: FileOps,
     /// Operations not finished yet, and what they are called in messages.
     running: Vec<(OpId, &'static str)>,
+    /// What Ctrl+Z and Ctrl+Y take back and do again, across every tab.
+    history: crate::undo::History,
     /// A paste that moves cut files, and the clipboard it read them from.
     paste_move: Option<(OpId, u32)>,
     /// Copies and moves (paste, drop): none if its thread could not start,
@@ -316,6 +320,7 @@ impl CrowbarApp {
             hwnd,
             ops,
             running: Vec::new(),
+            history: crate::undo::History::default(),
             paste_move: None,
             copy_queue: crowbar_fs_engine::CopyQueue::start({
                 let notify = cc.egui_ctx.clone();
@@ -1247,6 +1252,15 @@ impl eframe::App for CrowbarApp {
         if let Some(batch) = &mut self.batch_rename {
             batch.update();
             renamed = batch.take_landed();
+            match batch.take_note() {
+                Some(BatchNote::Renamed(renamed)) => {
+                    self.history.record(Action::Rename { renamed })
+                }
+                Some(BatchNote::Undone(renamed)) => {
+                    self.history.forget(&Action::Rename { renamed })
+                }
+                None => {}
+            }
             if let Some(ask) = ui::batch_rename::show(&ctx, batch) {
                 if !batch.ask(ask) {
                     self.batch_rename = None;

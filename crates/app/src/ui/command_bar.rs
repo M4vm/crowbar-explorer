@@ -57,6 +57,10 @@ pub mod glyph {
 /// What a button asks for.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Ask {
+    /// Take the last file operation back (Ctrl+Z).
+    Undo,
+    /// Do the last undone one again (Ctrl+Y).
+    Redo,
     NewFolder,
     Cut,
     Copy,
@@ -111,6 +115,9 @@ pub struct State {
     pub archive_selected: bool,
     /// The view is split in two panes.
     pub split: bool,
+    /// What Ctrl+Z and Ctrl+Y would take back or do again: "rename"...
+    pub undo: Option<&'static str>,
+    pub redo: Option<&'static str>,
 }
 
 /// Whether `ask` can be used now: the buttons and the command palette
@@ -119,6 +126,8 @@ pub fn enabled(ask: &Ask, state: &State) -> bool {
     let any = state.selected > 0;
     let writable = !state.in_archive;
     match ask {
+        Ask::Undo => state.undo.is_some(),
+        Ask::Redo => state.redo.is_some(),
         Ask::NewFolder => state.in_folder && writable,
         Ask::Cut | Ask::Rename | Ask::Delete | Ask::Share | Ask::WhoUses | Ask::BatchRename => {
             any && writable
@@ -523,6 +532,15 @@ fn home_menu(ui: &mut Ui, state: &State) -> Option<Ask> {
             ask = Some(what);
         }
     };
+    let undo = state
+        .undo
+        .map_or("Undo".to_owned(), |what| format!("Undo {what}"));
+    let redo = state
+        .redo
+        .map_or("Redo".to_owned(), |what| format!("Redo {what}"));
+    item(ui, Ask::Undo, &undo, "Ctrl+Z");
+    item(ui, Ask::Redo, &redo, "Ctrl+Y");
+    group_line(ui);
     item(ui, Ask::NewFolder, "New folder", "Ctrl+Shift+N");
     group_line(ui);
     item(ui, Ask::Cut, "Cut", "Ctrl+X");

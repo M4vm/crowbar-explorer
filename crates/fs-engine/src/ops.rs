@@ -42,15 +42,40 @@ pub enum Op {
     NewFolder { parent: PathBuf, name: OsString },
     /// Open `item` with its default program (or the "Open with" dialog).
     Open { item: PathBuf },
+    /// Move each `from` to exactly `to` (its folder and name): for undo and
+    /// redo. An item no longer there is skipped.
+    MoveTo { pairs: Vec<(PathBuf, PathBuf)> },
+    /// Rename each `from` to `to`, never replacing; a swap or a chain goes
+    /// through a temporary name (`rename::apply`). For undo and redo.
+    Renames { pairs: Vec<(PathBuf, PathBuf)> },
+    /// Put items back from the Recycle Bin, each at the path it had.
+    Restore { items: Vec<(BinItem, PathBuf)> },
 }
+
+/// An item in the Recycle Bin: the file that holds it there (`$R…` in
+/// `$Recycle.Bin`), enough to find it and put it back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct BinItem(PathBuf);
 
 #[derive(Debug)]
 pub enum OpEvent {
     /// The operation left the queue and is running.
     Started(OpId),
-    /// The operation created or renamed an item; this is its final path (after
-    /// any "- Copy" or conflict renaming), so a UI can select it.
-    Created { id: OpId, path: PathBuf },
+    /// The operation created, moved or renamed an item; `path` is its final
+    /// path (after any "- Copy" or conflict renaming), so a UI can select it,
+    /// and `from` what it came from (none for a new folder).
+    Created {
+        id: OpId,
+        from: Option<PathBuf>,
+        path: PathBuf,
+    },
+    /// `from` went to the Recycle Bin, as `bin`.
+    Recycled {
+        id: OpId,
+        from: PathBuf,
+        bin: BinItem,
+    },
     /// The operation ended. A user who cancels gets `ErrorKind::Interrupted`.
     Finished { id: OpId, result: io::Result<()> },
 }
@@ -122,6 +147,11 @@ fn worker(
     let com = shell::Com::init();
     for (id, op) in jobs {
         send(OpEvent::Started(id));
+        if let Op::Renames { pairs } = &op {
+            let result = renames(id, pairs, &send);
+            send(OpEvent::Finished { id, result });
+            continue;
+        }
         #[cfg(windows)]
         let result = match &com {
             Ok(_) => shell::run(id, &op, options, events, notify),
@@ -134,6 +164,24 @@ fn worker(
         let result = portable::run(id, &op, options, &send);
         send(OpEvent::Finished { id, result });
     }
+}
+
+/// `Op::Renames`: the same on every platform (no shell).
+fn renames(id: OpId, pairs: &[(PathBuf, PathBuf)], send: &dyn Fn(OpEvent)) -> io::Result<()> {
+    let mut first = None;
+    for result in crate::rename::apply(pairs) {
+        match result {
+            Ok(done) => send(OpEvent::Created {
+                id,
+                from: Some(done.from),
+                path: done.to,
+            }),
+            Err(e) => {
+                first.get_or_insert(e);
+            }
+        }
+    }
+    first.map_or(Ok(()), Err)
 }
 
 #[cfg(windows)]
@@ -162,7 +210,7 @@ pub fn shell_path(path: &std::path::Path) -> PathBuf {
 
 #[cfg(windows)]
 mod shell {
-    use super::{cancelled, shell_path, Notify, Op, OpEvent, OpId, OpsOptions};
+    use super::{cancelled, shell_path, BinItem, Notify, Op, OpEvent, OpId, OpsOptions};
     use crossbeam_channel::Sender;
     use std::ffi::OsString;
     use std::io;
@@ -177,13 +225,14 @@ mod shell {
         COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
     };
     use windows::Win32::UI::Shell::{
-        FileOperation, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl,
-        IShellItem, SHCreateItemFromParsingName, ShellExecuteExW, COPYENGINE_E_USER_CANCELLED,
-        FILEOPERATION_FLAGS, FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
-        FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOF_SILENT, SEE_MASK_FLAG_NO_UI,
-        SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH,
+        BHID_EnumItems, BHID_SFUIObject, FileOperation, IContextMenu, IEnumShellItems,
+        IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem,
+        SHCreateItemFromParsingName, ShellExecuteExW, CMF_NORMAL, CMINVOKECOMMANDINFO,
+        COPYENGINE_E_USER_CANCELLED, FILEOPERATION_FLAGS, FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO,
+        FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOF_SILENT,
+        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH,
     };
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, SW_SHOWNORMAL};
 
     /// COM initialized as a single-threaded apartment for this thread (the
     /// shell's copy engine and dialogs need one).
@@ -216,6 +265,9 @@ mod shell {
         if let Op::Open { item } = op {
             return open(item, options);
         }
+        if let Op::Restore { items } = op {
+            return restore(id, items, options, events, notify);
+        }
         // SAFETY: COM is initialized on this thread (see `Com`).
         let fo: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) }?;
         let mut flags = FOF_NOCONFIRMMKDIR | FOF_ALLOWUNDO;
@@ -242,18 +294,27 @@ mod shell {
             flags |= FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI;
         }
         // Copies and moves report every nested item too; only those created
-        // directly in the destination are results to select.
-        let top = match op {
-            Op::Copy { dest, .. } | Op::Move { dest, .. } => item_path(&item(dest)?),
-            _ => None,
+        // directly in the destinations are results to select.
+        let mut tops = Vec::new();
+        let dests: Vec<&Path> = match op {
+            Op::Copy { dest, .. } | Op::Move { dest, .. } => vec![dest.as_path()],
+            Op::MoveTo { pairs } => pairs.iter().filter_map(|(_, to)| to.parent()).collect(),
+            _ => Vec::new(),
         };
+        for dest in dests {
+            if let Some(top) = item_path(&item(dest)?) {
+                if !tops.contains(&top) {
+                    tops.push(top);
+                }
+            }
+        }
         let first_error = Arc::new(Mutex::new(None));
         let sink: IFileOperationProgressSink = Sink {
             id,
             events: events.clone(),
             notify: Arc::clone(notify),
             first_error: Arc::clone(&first_error),
-            top,
+            tops,
         }
         .into();
         // SAFETY: `fo` is a live IFileOperation on this STA thread; every
@@ -263,8 +324,11 @@ mod shell {
             if options.owner != 0 {
                 fo.SetOwnerWindow(HWND(options.owner as *mut _))?;
             }
+            // Nothing left to do (every item is gone): done.
+            if queue(&fo, op)? == 0 {
+                return Ok(());
+            }
             let cookie = fo.Advise(&sink)?;
-            queue(&fo, op)?;
             let performed = fo.PerformOperations();
             let aborted = fo.GetAnyOperationsAborted().is_ok_and(|b| b.as_bool());
             (cookie, performed, aborted)
@@ -286,10 +350,12 @@ mod shell {
     }
 
     /// Adds the items of `op` to `fo`; the shell runs them all in one go.
+    /// Returns how many were added.
     ///
     /// # Safety
     /// `fo` must be a live IFileOperation on the current STA thread.
-    unsafe fn queue(fo: &IFileOperation, op: &Op) -> io::Result<()> {
+    unsafe fn queue(fo: &IFileOperation, op: &Op) -> io::Result<usize> {
+        let mut added = 0;
         // SAFETY: as documented; every wide string lives until its call returns.
         unsafe {
             match op {
@@ -297,25 +363,43 @@ mod shell {
                     let dest = item(dest)?;
                     for source in sources {
                         fo.CopyItem(&item(source)?, &dest, PCWSTR::null(), None)?;
+                        added += 1;
                     }
                 }
                 Op::Move { sources, dest } => {
                     let dest = item(dest)?;
                     for source in sources {
                         fo.MoveItem(&item(source)?, &dest, PCWSTR::null(), None)?;
+                        added += 1;
                     }
                 }
+                // Items gone already are skipped: nothing to delete.
                 Op::Delete { items, .. } => {
                     for path in items {
-                        fo.DeleteItem(&item(path)?, None)?;
+                        if let Ok(it) = item(path) {
+                            fo.DeleteItem(&it, None)?;
+                            added += 1;
+                        }
                     }
                 }
+                Op::MoveTo { pairs } => {
+                    for (from, to) in pairs {
+                        let Ok(source) = item(from) else {
+                            continue;
+                        };
+                        let (dest, name) = place(to)?;
+                        fo.MoveItem(&source, &dest, PCWSTR(name.as_ptr()), None)?;
+                        added += 1;
+                    }
+                }
+
                 Op::Rename {
                     item: path,
                     new_name,
                 } => {
                     let name = wide(new_name);
                     fo.RenameItem(&item(path)?, PCWSTR(name.as_ptr()), None)?;
+                    added += 1;
                 }
                 Op::NewFolder { parent, name } => {
                     let name = wide(name);
@@ -326,11 +410,124 @@ mod shell {
                         PCWSTR::null(),
                         None,
                     )?;
+                    added += 1;
                 }
-                Op::Open { .. } => {}
+                // Run elsewhere: `open`, `restore` and `renames`.
+                Op::Open { .. } | Op::Restore { .. } | Op::Renames { .. } => {}
             }
         }
-        Ok(())
+        Ok(added)
+    }
+
+    /// Each item back from the Recycle Bin by the bin's own Restore command:
+    /// moving its file out would leave the bin listing it. The bin puts it
+    /// where it was (asking on a conflict), so `to` is only for the report.
+    fn restore(
+        id: OpId,
+        items: &[(BinItem, PathBuf)],
+        options: OpsOptions,
+        events: &Sender<OpEvent>,
+        notify: &Notify,
+    ) -> io::Result<()> {
+        let mut listed = bin_items()?;
+        let mut first = None;
+        for (bin, to) in items {
+            let at = listed
+                .iter()
+                .position(|(file, _)| file.as_os_str().eq_ignore_ascii_case(bin.0.as_os_str()));
+            let found = at.map(|at| listed.swap_remove(at).1).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "it is no longer in the Recycle Bin",
+                )
+            });
+            match found.and_then(|item| undelete(&item, options)) {
+                Ok(()) => {
+                    if events
+                        .send(OpEvent::Created {
+                            id,
+                            from: None,
+                            path: to.clone(),
+                        })
+                        .is_ok()
+                    {
+                        notify();
+                    }
+                }
+                Err(e) => {
+                    first.get_or_insert(e);
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    /// Runs the "undelete" command of a Recycle Bin item.
+    fn undelete(item: &IShellItem, options: OpsOptions) -> io::Result<()> {
+        // SAFETY: a plain COM call on a live item; no bind context.
+        let menu: IContextMenu = unsafe { item.BindToHandler(None, &BHID_SFUIObject) }?;
+        // SAFETY: a menu we create, fill and destroy here; its ids are ours;
+        // the verb is a static string.
+        unsafe {
+            let popup = CreatePopupMenu()?;
+            let filled = menu.QueryContextMenu(popup, 0, 1, 0x7FFF, CMF_NORMAL).ok();
+            let info = CMINVOKECOMMANDINFO {
+                cbSize: std::mem::size_of::<CMINVOKECOMMANDINFO>() as u32,
+                // CMIC_MASK_FLAG_NO_UI has the same value as SEE_MASK_FLAG_NO_UI.
+                fMask: if options.quiet {
+                    SEE_MASK_FLAG_NO_UI
+                } else {
+                    0
+                },
+                hwnd: HWND(options.owner as *mut _),
+                lpVerb: windows::core::s!("undelete"),
+                nShow: SW_SHOWNORMAL.0,
+                ..Default::default()
+            };
+            let ran = filled.and_then(|()| menu.InvokeCommand(&info));
+            let _ = DestroyMenu(popup);
+            match ran {
+                Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => Err(cancelled()),
+                Err(e) if e.code() == COPYENGINE_E_USER_CANCELLED => Err(cancelled()),
+                ran => Ok(ran?),
+            }
+        }
+    }
+
+    /// The folder `to` goes into, and its name there (NUL-terminated).
+    fn place(to: &Path) -> io::Result<(IShellItem, Vec<u16>)> {
+        let (Some(parent), Some(name)) = (to.parent(), to.file_name()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "no folder or name",
+            ));
+        };
+        Ok((item(parent)?, wide(name)))
+    }
+
+    /// The Recycle Bin's items, each with the file that holds it.
+    fn bin_items() -> io::Result<Vec<(PathBuf, IShellItem)>> {
+        // SAFETY: a NUL-terminated literal; no bind context.
+        let bin: IShellItem = unsafe {
+            SHCreateItemFromParsingName(windows::core::w!("shell:RecycleBinFolder"), None)
+        }?;
+        // SAFETY: a plain COM call on a live item; no bind context.
+        let items: IEnumShellItems = unsafe { bin.BindToHandler(None, &BHID_EnumItems) }?;
+        let mut out = Vec::new();
+        loop {
+            let mut next = [None];
+            // SAFETY: a one-slot array; the shell fills it or returns S_FALSE.
+            let got = unsafe { items.Next(&mut next, None) };
+            match next[0].take() {
+                Some(item) if got.is_ok() => {
+                    if let Some(file) = item_path(&item) {
+                        out.push((file, item));
+                    }
+                }
+                _ => break,
+            }
+        }
+        Ok(out)
     }
 
     fn open(path: &Path, options: OpsOptions) -> io::Result<()> {
@@ -392,12 +589,20 @@ mod shell {
         events: Sender<OpEvent>,
         notify: Notify,
         first_error: Arc<Mutex<Option<HRESULT>>>,
-        /// For copies and moves: the destination folder, as the shell names it.
-        top: Option<PathBuf>,
+        /// For copies and moves: the destination folders, as the shell names
+        /// them.
+        tops: Vec<PathBuf>,
     }
 
     impl Sink {
-        fn report(&self, hr: HRESULT, created: Option<&IShellItem>) {
+        fn send(&self, event: OpEvent) {
+            if self.events.send(event).is_ok() {
+                (self.notify)();
+            }
+        }
+
+        /// Remembers a failure, or reports what `from` became.
+        fn report(&self, hr: HRESULT, from: Option<&IShellItem>, created: Option<&IShellItem>) {
             if hr.is_err() {
                 if let Ok(mut first) = self.first_error.lock() {
                     first.get_or_insert(hr);
@@ -405,23 +610,29 @@ mod shell {
                 return;
             }
             if let Some(path) = created.and_then(item_path) {
-                if self
-                    .events
-                    .send(OpEvent::Created { id: self.id, path })
-                    .is_ok()
-                {
-                    (self.notify)();
-                }
+                let from = from.and_then(item_path);
+                self.send(OpEvent::Created {
+                    id: self.id,
+                    from,
+                    path,
+                });
             }
         }
-    }
 
-    impl Sink {
-        /// `report` for an item created in `dest`, skipped unless `dest` is the
-        /// operation's own destination (failures always count).
-        fn report_in(&self, dest: Option<&IShellItem>, hr: HRESULT, created: Option<&IShellItem>) {
-            let nested = self.top.is_some() && dest.and_then(item_path) != self.top;
-            self.report(hr, if nested { None } else { created });
+        /// `report` for an item created in `dest`, skipped unless `dest` is
+        /// one of the operation's own destinations (failures always count).
+        fn report_in(
+            &self,
+            dest: Option<&IShellItem>,
+            hr: HRESULT,
+            from: Option<&IShellItem>,
+            created: Option<&IShellItem>,
+        ) {
+            let nested = !self.tops.is_empty()
+                && !dest
+                    .and_then(item_path)
+                    .is_some_and(|d| self.tops.contains(&d));
+            self.report(hr, from, if nested { None } else { created });
         }
     }
 
@@ -444,12 +655,12 @@ mod shell {
         fn PostRenameItem(
             &self,
             _: u32,
-            _: Ref<IShellItem>,
+            from: Ref<IShellItem>,
             _: &PCWSTR,
             hr: HRESULT,
             created: Ref<IShellItem>,
         ) -> windows::core::Result<()> {
-            self.report(hr, created.as_ref());
+            self.report(hr, from.as_ref(), created.as_ref());
             Ok(())
         }
         fn PreMoveItem(
@@ -464,13 +675,13 @@ mod shell {
         fn PostMoveItem(
             &self,
             _: u32,
-            _: Ref<IShellItem>,
+            from: Ref<IShellItem>,
             dest: Ref<IShellItem>,
             _: &PCWSTR,
             hr: HRESULT,
             created: Ref<IShellItem>,
         ) -> windows::core::Result<()> {
-            self.report_in(dest.as_ref(), hr, created.as_ref());
+            self.report_in(dest.as_ref(), hr, from.as_ref(), created.as_ref());
             Ok(())
         }
         fn PreCopyItem(
@@ -485,13 +696,13 @@ mod shell {
         fn PostCopyItem(
             &self,
             _: u32,
-            _: Ref<IShellItem>,
+            from: Ref<IShellItem>,
             dest: Ref<IShellItem>,
             _: &PCWSTR,
             hr: HRESULT,
             created: Ref<IShellItem>,
         ) -> windows::core::Result<()> {
-            self.report_in(dest.as_ref(), hr, created.as_ref());
+            self.report_in(dest.as_ref(), hr, from.as_ref(), created.as_ref());
             Ok(())
         }
         fn PreDeleteItem(&self, _: u32, _: Ref<IShellItem>) -> windows::core::Result<()> {
@@ -500,13 +711,24 @@ mod shell {
         fn PostDeleteItem(
             &self,
             _: u32,
-            _: Ref<IShellItem>,
+            from: Ref<IShellItem>,
             hr: HRESULT,
-            _: Ref<IShellItem>,
+            created: Ref<IShellItem>,
         ) -> windows::core::Result<()> {
             // The "created" item of a delete is its Recycle Bin entry: not a
-            // result to select, but failures still count.
-            self.report(hr, None);
+            // result to select, but what an undo puts back.
+            self.report(hr, None, None);
+            if hr.is_ok() {
+                let from = from.as_ref().and_then(item_path);
+                let bin = created.as_ref().and_then(item_path).map(BinItem);
+                if let (Some(from), Some(bin)) = (from, bin) {
+                    self.send(OpEvent::Recycled {
+                        id: self.id,
+                        from,
+                        bin,
+                    });
+                }
+            }
             Ok(())
         }
         fn PreNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> windows::core::Result<()> {
@@ -522,7 +744,7 @@ mod shell {
             hr: HRESULT,
             created: Ref<IShellItem>,
         ) -> windows::core::Result<()> {
-            self.report(hr, created.as_ref());
+            self.report(hr, None, created.as_ref());
             Ok(())
         }
         fn UpdateProgress(&self, _: u32, _: u32) -> windows::core::Result<()> {
@@ -550,21 +772,46 @@ mod portable {
     use std::path::{Path, PathBuf};
 
     pub fn run(id: OpId, op: &Op, _: OpsOptions, send: &dyn Fn(OpEvent)) -> io::Result<()> {
-        let created = |path: PathBuf| send(OpEvent::Created { id, path });
+        let created = |from: Option<&Path>, path: PathBuf| {
+            send(OpEvent::Created {
+                id,
+                from: from.map(Path::to_path_buf),
+                path,
+            })
+        };
         match op {
             Op::Copy { sources, dest } => {
                 for source in sources {
                     let target = into(dest, source)?;
                     copy_tree(source, &target)?;
-                    created(target);
+                    created(Some(source), target);
                 }
             }
             Op::Move { sources, dest } => {
                 for source in sources {
                     let target = into(dest, source)?;
                     fs::rename(source, &target)?;
-                    created(target);
+                    created(Some(source), target);
                 }
+            }
+            // Same drive only, as `fs::rename` is; never replacing.
+            Op::MoveTo { pairs } => {
+                for (from, to) in pairs {
+                    if fs::symlink_metadata(from).is_err() {
+                        continue; // gone already
+                    }
+                    if to.exists() {
+                        return Err(io::ErrorKind::AlreadyExists.into());
+                    }
+                    fs::rename(from, to)?;
+                    created(Some(from), to.clone());
+                }
+            }
+            Op::Restore { .. } => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "no Recycle Bin on this platform",
+                ));
             }
             Op::Delete { recycle: true, .. } => {
                 return Err(io::Error::new(
@@ -577,7 +824,10 @@ mod portable {
                 recycle: false,
             } => {
                 for item in items {
-                    if fs::symlink_metadata(item)?.is_dir() {
+                    let Ok(meta) = fs::symlink_metadata(item) else {
+                        continue; // gone already
+                    };
+                    if meta.is_dir() {
                         fs::remove_dir_all(item)?;
                     } else {
                         fs::remove_file(item)?;
@@ -590,7 +840,7 @@ mod portable {
                     return Err(io::ErrorKind::AlreadyExists.into());
                 }
                 fs::rename(item, &target)?;
-                created(target);
+                created(Some(item), target);
             }
             Op::NewFolder { parent, name } => {
                 // Like the shell: a taken name becomes "name (2)", "name (3)"...
@@ -603,8 +853,10 @@ mod portable {
                     n += 1;
                 }
                 fs::create_dir(&target)?;
-                created(target);
+                created(None, target);
             }
+            // Run by the worker itself.
+            Op::Renames { .. } => {}
             Op::Open { .. } => {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
@@ -689,10 +941,11 @@ mod tests {
                 .expect("operation timed out")
             {
                 OpEvent::Started(started) => assert_eq!(started, id),
-                OpEvent::Created { id: of, path } => {
+                OpEvent::Created { id: of, path, .. } => {
                     assert_eq!(of, id);
                     created.push(path);
                 }
+                OpEvent::Recycled { id: of, .. } => assert_eq!(of, id),
                 OpEvent::Finished { id: of, result } => {
                     assert_eq!(of, id);
                     return (created, result);
@@ -788,6 +1041,148 @@ mod tests {
         result.unwrap();
         assert!(!dst.join("sub").exists());
         assert!(!src.join("renamed.txt").exists());
+    }
+
+    /// Runs `op` and returns each `(from, to)` it reported.
+    fn moves(ops: &mut FileOps, op: Op) -> (Vec<(Option<PathBuf>, PathBuf)>, io::Result<()>) {
+        let id = ops.submit(op);
+        let mut made = Vec::new();
+        loop {
+            match ops.events().recv_timeout(Duration::from_secs(30)).unwrap() {
+                OpEvent::Created { id: of, from, path } if of == id => made.push((from, path)),
+                OpEvent::Finished { id: of, result } if of == id => return (made, result),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn undo_steps_move_back_rename_back_and_skip_what_is_gone() {
+        let s = Scratch::new("undo");
+        let (a, b) = (s.0.join("a"), s.0.join("b"));
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        write(&b.join("one (2).txt"), "1");
+        write(&a.join("x.txt"), "x");
+        write(&a.join("y.txt"), "y");
+        let mut ops = quiet_ops();
+
+        // A move back, to the name it had (not "one (2)").
+        let (made, result) = moves(
+            &mut ops,
+            Op::MoveTo {
+                pairs: vec![
+                    (b.join("one (2).txt"), a.join("one.txt")),
+                    (b.join("gone.txt"), a.join("gone.txt")),
+                ],
+            },
+        );
+        result.unwrap();
+        assert_eq!(fs::read_to_string(a.join("one.txt")).unwrap(), "1");
+        assert_eq!(made.len(), 1, "the missing item is skipped");
+        assert_eq!(names(&[made[0].1.clone()]), ["one.txt"]);
+        assert_eq!(
+            made[0].0.as_deref().and_then(Path::file_name),
+            Some("one (2).txt".as_ref())
+        );
+
+        // A swap of two names, through a temporary one.
+        let (made, result) = moves(
+            &mut ops,
+            Op::Renames {
+                pairs: vec![
+                    (a.join("x.txt"), a.join("y.txt")),
+                    (a.join("y.txt"), a.join("x.txt")),
+                ],
+            },
+        );
+        result.unwrap();
+        assert_eq!(made.len(), 2);
+        assert_eq!(fs::read_to_string(a.join("x.txt")).unwrap(), "y");
+        assert_eq!(fs::read_to_string(a.join("y.txt")).unwrap(), "x");
+
+        // Deleting what is gone already does nothing, and is no failure.
+        let (_, result) = run(
+            &mut ops,
+            Op::Delete {
+                items: vec![a.join("never.txt")],
+                recycle: false,
+            },
+        );
+        result.unwrap();
+    }
+
+    /// Puts a file in the Recycle Bin and back. Ignored: it uses the real
+    /// Recycle Bin. Run with `cargo test -p crowbar-fs-engine -- --ignored
+    /// recycle`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "uses the Recycle Bin"]
+    fn recycled_items_come_back() {
+        let s = Scratch::new("bin");
+        let name = format!("crowbar-bin-{}.txt", std::process::id());
+        let file = s.0.join(&name);
+        write(&file, "keep me");
+        let mut ops = quiet_ops();
+        let id = ops.submit(Op::Delete {
+            items: vec![file.clone()],
+            recycle: true,
+        });
+        let mut bin = None;
+        loop {
+            match ops.events().recv_timeout(Duration::from_secs(30)).unwrap() {
+                OpEvent::Recycled {
+                    id: of,
+                    from,
+                    bin: b,
+                } if of == id => {
+                    assert_eq!(from.file_name(), file.file_name());
+                    bin = Some(b);
+                }
+                OpEvent::Finished { id: of, result } if of == id => {
+                    result.unwrap();
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(!file.exists());
+        assert!(in_bin(&name), "the bin lists it");
+        let (_, result) = run(
+            &mut ops,
+            Op::Restore {
+                items: vec![(bin.expect("the bin item"), file.clone())],
+            },
+        );
+        result.unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "keep me");
+        assert!(
+            !in_bin(&name),
+            "restored, not copied: the bin no longer lists it"
+        );
+    }
+
+    /// Whether the Recycle Bin on C: lists `name`: a `$I` record holds the
+    /// original path in UTF-16, and its `$R` file the item. A record whose
+    /// `$R` is gone is not listed (Windows' own Restore leaves those).
+    #[cfg(windows)]
+    fn in_bin(name: &str) -> bool {
+        let wanted: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let Ok(users) = fs::read_dir(r"C:\$Recycle.Bin") else {
+            return false;
+        };
+        users
+            .flatten()
+            .filter_map(|user| fs::read_dir(user.path()).ok())
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("$I"))
+            .filter(|e| {
+                let r = e.file_name().to_string_lossy().replacen("$I", "$R", 1);
+                e.path().with_file_name(r).exists()
+            })
+            .filter_map(|e| fs::read(e.path()).ok())
+            .any(|bytes| bytes.windows(wanted.len()).any(|w| w == wanted))
     }
 
     #[test]

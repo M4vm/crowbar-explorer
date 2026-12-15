@@ -113,6 +113,8 @@ pub struct JobView {
     pub failed_sources: Vec<PathBuf>,
     /// What each source became in the destination (its final name).
     pub created: Vec<PathBuf>,
+    /// The source of each of `created`, in the same order.
+    pub created_from: Vec<PathBuf>,
     /// Time spent running, pauses left out.
     pub active: Duration,
 }
@@ -293,6 +295,7 @@ struct Progress {
     problem_count: usize,
     failed: Vec<usize>,
     created: Vec<PathBuf>,
+    created_from: Vec<PathBuf>,
 }
 
 struct Job {
@@ -336,6 +339,7 @@ impl Job {
                 problem_count: 0,
                 failed: Vec::new(),
                 created: Vec::new(),
+                created_from: Vec::new(),
             }),
             files_done: AtomicU64::new(0),
             bytes_done: AtomicU64::new(0),
@@ -375,6 +379,7 @@ impl Job {
             problem_count: p.problem_count,
             failed_sources: p.failed.iter().map(|&i| self.sources[i].clone()).collect(),
             created: p.created.clone(),
+            created_from: p.created_from.clone(),
             active,
         }
     }
@@ -541,7 +546,9 @@ fn plan(job: &Job, notify: &Notify) -> Result<Vec<Item>, Stop> {
             match imp::rename(source, &to) {
                 Ok(()) => {
                     job.files_done.fetch_add(1, Ordering::Relaxed);
-                    job.progress().created.push(to);
+                    let mut p = job.progress();
+                    p.created.push(to);
+                    p.created_from.push(source.clone());
                     continue;
                 }
                 Err(e) if imp::other_drive(&e) => {}
@@ -556,7 +563,11 @@ fn plan(job: &Job, notify: &Notify) -> Result<Vec<Item>, Stop> {
             job.problem(top, source, &e, notify);
             continue;
         }
-        job.progress().created.push(to.clone());
+        {
+            let mut p = job.progress();
+            p.created.push(to.clone());
+            p.created_from.push(source.clone());
+        }
         count.add(&meta);
         items.push(Item {
             from: source.clone(),
@@ -1240,6 +1251,7 @@ mod tests {
         // Again: the name is taken, so " (2)"; nothing is overwritten.
         let again = wait(&q, q.add(Kind::Copy, vec![src.clone()], dest.clone()));
         assert_eq!(again.created, [dest.join("src (2)")]);
+        assert_eq!(again.created_from, std::slice::from_ref(&src));
         assert!(exists(&src.join("a.txt")));
         clean(&root);
     }
@@ -1392,6 +1404,7 @@ mod tests {
             problem_count: 0,
             failed_sources: Vec::new(),
             created: Vec::new(),
+            created_from: Vec::new(),
             active: Duration::from_secs(1),
         };
         assert_eq!(v.rate(), Some(100.0));

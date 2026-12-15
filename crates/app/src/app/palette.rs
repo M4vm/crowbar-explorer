@@ -24,7 +24,12 @@ impl CrowbarApp {
             Entry::command(title, keys, on, Action::Nav(c))
         };
         let toggle = |on: bool| if on { "Hide" } else { "Show" };
+        let (undo, redo) = self.undo_names();
+        let undo = undo.map_or("Undo".to_owned(), |what| format!("Undo {what}"));
+        let redo = redo.map_or("Redo".to_owned(), |what| format!("Redo {what}"));
         let mut e = vec![
+            ask(&undo, "Ctrl+Z", Ask::Undo),
+            ask(&redo, "Ctrl+Y", Ask::Redo),
             ask("New folder", "Ctrl+Shift+N", Ask::NewFolder),
             ask("Cut", "Ctrl+X", Ask::Cut),
             ask("Copy", "Ctrl+C", Ask::Copy),
@@ -220,6 +225,8 @@ impl CrowbarApp {
             in_archive: self.in_archive(),
             archive_selected: !self.selected_archives(64).is_empty(),
             split: self.tab().split(),
+            undo: self.history_verbs().0,
+            redo: self.history_verbs().1,
         }
     }
 

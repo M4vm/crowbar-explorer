@@ -66,6 +66,8 @@ pub struct BatchRename {
     undoing: Vec<Done>,
     /// The items' paths after the last rename or undo, not yet taken.
     landed: Vec<PathBuf>,
+    /// What was done to the disk, for the undo history.
+    note: Option<BatchNote>,
     generation: u64,
     jobs: Sender<Job>,
     answers: Receiver<Answer>,
@@ -105,6 +107,7 @@ impl BatchRename {
             sent: None,
             undoing: Vec::new(),
             landed: Vec::new(),
+            note: None,
             generation: 0,
             jobs,
             answers,
@@ -141,9 +144,13 @@ impl BatchRename {
                 }
                 Answer::Applied(done, failed) => {
                     self.landed = done.iter().map(|d| d.to.clone()).collect();
+                    if !done.is_empty() {
+                        self.note = Some(BatchNote::Renamed(pairs(&done)));
+                    }
                     self.stage = Stage::Renamed { done, failed };
                 }
                 Answer::Undone(failed) => {
+                    self.note = Some(BatchNote::Undone(pairs(&self.undoing)));
                     self.landed = std::mem::take(&mut self.undoing)
                         .into_iter()
                         .filter(|d| !failed.iter().any(|(at, _)| *at == d.to))
@@ -153,6 +160,11 @@ impl BatchRename {
                 }
             }
         }
+    }
+
+    /// What the window did to the disk, once: for the undo history.
+    pub fn take_note(&mut self) -> Option<BatchNote> {
+        self.note.take()
     }
 
     /// The items' paths after a rename or undo, once: to select them.
@@ -211,6 +223,21 @@ impl BatchRename {
             RenameAsk::Dismiss => matches!(self.stage, Stage::Renaming | Stage::Undoing),
         }
     }
+}
+
+/// What the window did to the disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchNote {
+    /// Renamed: `(old path, new path)`.
+    Renamed(Vec<(PathBuf, PathBuf)>),
+    /// Its own Undo took these renames back.
+    Undone(Vec<(PathBuf, PathBuf)>),
+}
+
+fn pairs(done: &[Done]) -> Vec<(PathBuf, PathBuf)> {
+    done.iter()
+        .map(|d| (d.from.clone(), d.to.clone()))
+        .collect()
 }
 
 /// The worker: the newest preview only, renames in order. Ends when the

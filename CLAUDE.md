@@ -42,9 +42,11 @@ Data flow: `fs-engine` / `index` / `thumbs` → channels (crossbeam or flume) �
 After v1: v1.1 instant folder sizes, look (nav pane, command bar, light/dark + accent),
 command palette, fuzzy search (CPU vs GPU measured first), saved searches ·
 v1.2 copy queue, "who's locking this file?" (Restart Manager), batch rename, archives as
-folders · v1.3 tabs + split panes (semantic search dropped).
+folders · v1.3 tabs + split panes (semantic search dropped) · v1.4 dark menus, selection
+box, the mockup's look, settings and window remembered, network timeout · v1.5 a new look,
+Quick access pins, narrow windows, undo/redo, faster search drop-down.
 
-**Current phase: v1.5 in progress (a new look: graphite and one signal-orange accent, gauges, mono figures, preview spec sheet; Quick access shows Windows' pins; narrow windows fold the command bar into ⋯ and hide list columns; Ctrl+Z / Ctrl+Y undo and redo of file operations, deletes back from the Recycle Bin; the search drop-down twice as fast; a quiet status line for notices); v1.4 steps 1–3 done (Windows' menus and dialogs dark in dark mode, selection box; the mockup's look: menus, search drop-down, folded copy line; settings and the window's place remembered between runs; network folders give up after 15 s); v1.3 done (tabs + split panes, then tabs remembered, dragged, middle-click and copy/move to the other pane; GPU semantic search dropped); next not decided; v1.2 done (copy queue, "who's locking this file?", batch rename, archives as folders); v1.1 done.** Update this line when a phase is done. (Phase 1–5 results: docs/BENCHMARKS.md.)
+**Current phase: next not decided (open ideas in docs/PLAN.md). v1.5 done (a new look: graphite and one signal-orange accent, gauges, mono figures, preview spec sheet; Quick access shows Windows' pins; narrow windows fold the command bar into ⋯ and hide list columns; Ctrl+Z / Ctrl+Y undo and redo of file operations, deletes back from the Recycle Bin; the search drop-down twice as fast; a quiet status line for notices); v1.4 done (Windows' menus and dialogs dark in dark mode, selection box; the mockup's look: menus, search drop-down, folded copy line; settings and the window's place remembered between runs; network folders give up after 15 s); v1.3 done (tabs + split panes, then tabs remembered, dragged, middle-click and copy/move to the other pane; GPU semantic search dropped); v1.2 done (copy queue, "who's locking this file?", batch rename, archives as folders); v1.1 done.** Update this line when a phase is done. (Phase 1–5 results: docs/BENCHMARKS.md.)
 
 ## Commands
 

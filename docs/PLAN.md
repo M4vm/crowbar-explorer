@@ -126,7 +126,7 @@ After v1, in order:
      folder keeps them). Drag a tab to move it; a middle click or right-click → Open
      in new tab opens a folder behind; Shift+F5 / Shift+F6 copy or move the selection
      into the other pane through the copy queue
-- **v1.4** (not planned as a whole; steps as asked)
+- **v1.4**: done (not planned as a whole; steps as asked)
   1. Dark menus + selection box: **done**. Windows' right-click menu, its submenus and
      the shell's dialogs (confirm, progress) follow the app's dark or light look
      (uxtheme's `SetPreferredAppMode` + `FlushMenuThemes`, ordinals 135/136, as
@@ -154,6 +154,31 @@ After v1, in order:
      not answer in 15 s"; its stuck thread is left to end on its own. Any
      folder still empty after 2 s says what it waits for; a folder that
      failed shows Try again, which lists it again in place
+- **v1.5**: done (steps as asked)
+  1. A new look: **done**. Graphite neutrals and one signal-orange accent;
+     selection as a neutral fill with an accent mark; gauges for drive space,
+     folder sizes and copy progress; Cascadia Mono for figures and keycaps; the
+     preview as a spec sheet. Then every screen in it: dialogs (batch rename,
+     who's using it), the palette, the search drop-down, the copy queue
+  2. Quick access shows Windows' own pins (`shell:::{679f85cb-...}`, pinned ones
+     by `System.Home.IsPinned`), read again after Pin or Unpin; Unpin runs the
+     `unpinfromhome` verb on the item inside Quick access
+  3. Narrow windows: the command bar folds its buttons into a ⋯ menu as room
+     runs out (names, then glyphs only), and the list drops Type, Modified and
+     Folder columns in that order before the name gets cut
+  4. Undo and redo: **done**. Ctrl+Z / Ctrl+Y across every tab, the last 100
+     steps, recorded from what each operation reported item by item: renames
+     (also by rules) back, moves back to their old names, copies and new folders
+     to the Recycle Bin, deletes back from it by the bin's own Restore
+     (`Op::MoveTo`, `Op::Renames`, `Op::Restore`). Permanent deletes are not
+     undoable; operations from Windows' right-click menu are not recorded
+  5. A faster search drop-down: **done**. It asks the index for 32 paths, not
+     10,000 with dates: `rep` 58.5 → 29.6 ms; one letter no longer searches all
+     drives (docs/BENCHMARKS.md, "A faster search drop-down"). A quiet status
+     line says what worked ("Copied the path", "Undone: …") and fades
+- **Next**: not decided. Open ideas: undo for operations chosen in Windows'
+  right-click menu; search from the last keystroke's matches in the service
+  (below 16 ms); compare the two panes
 
 ## UI
 

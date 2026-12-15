@@ -1987,6 +1987,21 @@ fn current_user_sid() -> std::io::Result<String> {
 /// (CJK, Arabic, ...) still cover what it lacks.
 fn install_fonts(ctx: &egui::Context, loaded: crate::Fonts) {
     let mut fonts = FontDefinitions::default();
+    // Last, after every text font: the menus' triangles where the system's
+    // fonts may lack them (a bare Linux). Not on Windows, whose symbol font
+    // has them filled, as they are meant to look.
+    #[cfg(not(windows))]
+    {
+        fonts.font_data.insert(
+            "Crowbar Icons".into(),
+            Arc::new(FontData::from_static(crate::BUNDLED_ICONS)),
+        );
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .push("Crowbar Icons".into());
+    }
     if let Some(bytes) = loaded.ui {
         fonts
             .font_data

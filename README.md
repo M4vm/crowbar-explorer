@@ -49,9 +49,10 @@ Every number comes from `crowbar-bench` and is written down, with how it was mea
 |---|---|
 | **Windows 10 / 11** | Run `CrowbarExplorer-…-setup-x64.exe` from [Releases](https://github.com/M4vm/crowbar-explorer/releases/latest). Choose *For everyone* to add instant search on every drive. |
 | **Ubuntu / Debian** | `sudo apt install ./crowbar-explorer_…_amd64.deb` |
+| **Fedora** | `sudo dnf install ./crowbar-explorer-…x86_64.rpm` |
 | **Other Linux** | Unpack the `.tar.gz` and run `./install.sh` |
 
-To uninstall, use Settings → Apps on Windows. On Linux, run `sudo apt remove crowbar-explorer` or `crowbar-explorer-uninstall`. The Linux build is younger and has no Windows shell parts; see [the guide](docs/GUIDE.md#linux).
+To uninstall, use Settings → Apps on Windows. On Linux, run `sudo apt remove crowbar-explorer`, `sudo dnf remove crowbar-explorer` or `crowbar-explorer-uninstall`. The Linux build is younger and has no Windows shell parts; see [the guide](docs/GUIDE.md#linux).
 
 ## Keys to start with
 
@@ -77,4 +78,8 @@ You need Rust and the Visual Studio C++ build tools. [BUILDING.md](docs/BUILDING
 
 ## Credits
 
-File and folder icons come from [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme) (MIT). The idea of marking project folders by what they hold comes from [Iconizer](https://github.com/NexusOnePlus/Iconizer).
+File and folder icons come from [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme) (MIT); where Windows' icon font is missing, the interface icons come from [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) (MIT). The idea of marking project folders by what they hold comes from [Iconizer](https://github.com/NexusOnePlus/Iconizer).
+
+## License
+
+[MIT](LICENSE)

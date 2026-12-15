@@ -53,9 +53,10 @@ pub enum Op {
 }
 
 /// An item in the Recycle Bin: the file that holds it there (`$R…` in
-/// `$Recycle.Bin`), enough to find it and put it back.
+/// `$Recycle.Bin`; on Linux, in the trash's `files/`), enough to find it
+/// and put it back.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub struct BinItem(PathBuf);
 
 #[derive(Debug)]
@@ -762,10 +763,14 @@ mod shell {
     }
 }
 
-/// `std::fs` stand-ins for platforms without the Windows shell. No Recycle Bin,
-/// no conflict renaming (an existing target is an error), no opening files.
+/// `std::fs` stand-ins for platforms without the Windows shell: no conflict
+/// renaming (an existing target is an error). On Linux the freedesktop
+/// trash stands in for the Recycle Bin and `xdg-open` opens files; elsewhere
+/// neither is there.
 #[cfg(not(windows))]
 mod portable {
+    #[cfg(target_os = "linux")]
+    use super::BinItem;
     use super::{Op, OpEvent, OpId, OpsOptions};
     use std::fs;
     use std::io;
@@ -807,13 +812,38 @@ mod portable {
                     created(Some(from), to.clone());
                 }
             }
-            Op::Restore { .. } => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "no Recycle Bin on this platform",
-                ));
+            #[cfg(target_os = "linux")]
+            Op::Restore { items } => {
+                for (BinItem(bin), to) in items {
+                    if fs::symlink_metadata(bin).is_err() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "it is no longer in the trash",
+                        ));
+                    }
+                    crate::trash::restore(bin, to)?;
+                    created(None, to.clone());
+                }
             }
-            Op::Delete { recycle: true, .. } => {
+            #[cfg(target_os = "linux")]
+            Op::Delete {
+                items,
+                recycle: true,
+            } => {
+                for item in items {
+                    if fs::symlink_metadata(item).is_err() {
+                        continue; // gone already
+                    }
+                    let bin = crate::trash::trash(item)?;
+                    send(OpEvent::Recycled {
+                        id,
+                        from: item.clone(),
+                        bin: BinItem(bin),
+                    });
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            Op::Restore { .. } | Op::Delete { recycle: true, .. } => {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "no Recycle Bin on this platform",
@@ -857,6 +887,9 @@ mod portable {
             }
             // Run by the worker itself.
             Op::Renames { .. } => {}
+            #[cfg(target_os = "linux")]
+            Op::Open { item } => open(item)?,
+            #[cfg(not(target_os = "linux"))]
             Op::Open { .. } => {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
@@ -864,6 +897,22 @@ mod portable {
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// Opens `item` in its default program through `xdg-open`, which the
+    /// desktop provides. Not waited for: a thread reaps it.
+    #[cfg(target_os = "linux")]
+    fn open(item: &Path) -> io::Result<()> {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("xdg-open")
+            .arg(item)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| io::Error::new(e.kind(), format!("cannot run xdg-open: {e}")))?;
+        std::thread::spawn(move || child.wait());
         Ok(())
     }
 

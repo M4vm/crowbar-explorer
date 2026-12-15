@@ -58,7 +58,9 @@ Name: indexservice; Description: "Install the index service: instant search on e
 Source: "{#BinDir}\crowbar.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\crowbar-helper.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 Source: "..\..\assets\material-icons\LICENSE"; DestDir: "{app}\licenses"; DestName: "material-icon-theme.txt"; Flags: ignoreversion
+Source: "..\..\assets\fonts\LICENSE-fluent-system-icons.txt"; DestDir: "{app}\licenses"; DestName: "fluent-system-icons.txt"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\crowbar.exe"; Comment: "A fast file explorer"

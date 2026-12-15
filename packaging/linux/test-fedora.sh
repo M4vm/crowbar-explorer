@@ -1,0 +1,51 @@
+#!/bin/sh
+# Runs inside a Fedora container, as root: installs and removes the .rpm
+# and the tarball, and starts the app once on a virtual screen.
+#   docker run --rm -v "$PWD:/src:ro" -v "$OUT:/out" fedora:latest \
+#       sh /src/packaging/linux/test-fedora.sh 1.5.0
+set -eu
+version="${1:?usage: $0 VERSION}"
+src=/src
+out=/out
+check() { if eval "$1"; then echo "ok: $2"; else echo "FAILED: $2" >&2; exit 1; fi; }
+
+# What a desktop has and the test needs: a virtual screen, software GPU
+# drivers, a screenshot tool.
+dnf install -yq desktop-file-utils xorg-x11-server-Xvfb mesa-vulkan-drivers \
+    mesa-dri-drivers ImageMagick procps-ng tar gzip findutils >/dev/null
+
+# 1. The .rpm, through dnf (it pulls what the package requires).
+rpm=$(ls "$src"/target/installer/crowbar-explorer-"$version"-*.x86_64.rpm)
+dnf install -yq "$rpm"
+check 'command -v crowbar-explorer >/dev/null' "rpm: crowbar-explorer on PATH"
+check '[ "$(crowbar-explorer --version)" = "Crowbar Explorer $version" ]' "rpm: version $version"
+check 'desktop-file-validate /usr/share/applications/crowbar-explorer.desktop' "rpm: desktop entry valid"
+check '[ -f /usr/share/icons/hicolor/256x256/apps/crowbar-explorer.png ]' "rpm: icon"
+check '[ -f /usr/share/licenses/crowbar-explorer/LICENSE ]' "rpm: license"
+check 'rpm -q --requires crowbar-explorer | grep -q xdg-utils' "rpm: requires xdg-utils"
+
+export XDG_RUNTIME_DIR=/tmp/runtime-root
+mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 &
+xvfb=$!
+sleep 2
+DISPLAY=:99 crowbar-explorer /usr --theme dark >"$out/fedora-app.log" 2>&1 &
+app=$!
+sleep 12
+check 'kill -0 $app 2>/dev/null' "rpm: the app is running after 12 s"
+DISPLAY=:99 import -window root "$out/fedora-app.png" || true
+kill $app; kill $xvfb
+wait $app 2>/dev/null || true
+
+dnf remove -yq crowbar-explorer
+check '[ ! -e /usr/bin/crowbar-explorer ]' "rpm: removed"
+check '[ ! -e /usr/share/applications/crowbar-explorer.desktop ]' "rpm: desktop entry removed"
+
+# 2. The tarball, for everyone, on Fedora.
+work=$(mktemp -d)
+tar -C "$work" -xzf "$src/target/installer/crowbar-explorer-$version-linux-x86_64.tar.gz"
+"$work/crowbar-explorer-$version-linux-x86_64/install.sh" --system
+check '[ "$(/usr/local/bin/crowbar-explorer --version)" = "Crowbar Explorer $version" ]' "tar --system: runs, version $version"
+/usr/local/bin/crowbar-explorer-uninstall
+check '[ ! -e /usr/local/bin/crowbar-explorer ] && [ ! -e /usr/local/lib/crowbar-explorer ]' "tar --system: removed"
+echo "All Fedora install checks passed"

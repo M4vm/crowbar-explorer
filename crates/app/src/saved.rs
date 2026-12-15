@@ -375,17 +375,20 @@ mod tests {
             assert!(!saved.add(all("*.rs")), "already saved");
             assert!(saved.add(below("todo", r"C:\Work")));
             saved.remove(0);
-        } // The writer finishes once the store is dropped.
+        }
+        // The writer finishes once the store is dropped, on its own thread:
+        // until then the file can still hold an earlier list (just "*.rs").
+        let want = [below("todo", r"C:\Work")];
         let mut tries = 0;
         let mut again = SavedSearches::with_file(Some(file.clone()), || {});
         again.wait_loaded();
-        while again.list().is_empty() && tries < 100 {
+        while again.list() != want && tries < 100 {
             std::thread::sleep(std::time::Duration::from_millis(20));
             again = SavedSearches::with_file(Some(file.clone()), || {});
             again.wait_loaded();
             tries += 1;
         }
-        assert_eq!(again.list(), [below("todo", r"C:\Work")]);
+        assert_eq!(again.list(), want);
         let _ = std::fs::remove_dir_all(dir);
     }
 

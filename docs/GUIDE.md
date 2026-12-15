@@ -22,6 +22,8 @@ From [Releases](https://github.com/M4vm/crowbar-explorer/releases):
   remove your settings too. Silent: `/VERYSILENT /ALLUSERS /TASKS=indexservice`.
 - **Ubuntu / Debian**: `sudo apt install ./crowbar-explorer_<version>-1_amd64.deb`;
   `sudo apt remove crowbar-explorer` to uninstall.
+- **Fedora** (and other RPM systems): `sudo dnf install ./crowbar-explorer-<version>-1.x86_64.rpm`;
+  `sudo dnf remove crowbar-explorer` to uninstall.
 - **Other Linux**: unpack `crowbar-explorer-<version>-linux-x86_64.tar.gz`, run
   `./install.sh` (into `~/.local`) or `sudo ./install.sh --system` (into `/usr/local`);
   `crowbar-explorer-uninstall` removes it (`--purge` also your settings, kept in
@@ -203,4 +205,11 @@ programs into an administrator window does not work.
 
 ## Linux
 
-The Linux build lists, sorts, tabs, splits, copies, moves, renames and opens archives like the Windows one. Missing there: the shell's right-click menu, the Recycle Bin (Del refuses; Shift+Del deletes permanently), the index service (search walks the open folder), live updates (F5 refreshes a folder), Windows' thumbnails, type icons and fonts. Settings, tabs and saved searches are kept in `~/.local/share/crowbar-explorer`.
+The Linux build lists, sorts, tabs, splits, copies, moves, renames and opens archives like the Windows one, and:
+
+- **Live updates** through inotify: a folder changed by another program updates by itself.
+- **The trash** (Del): the desktop's own, by the freedesktop.org spec, so GNOME Files, Dolphin and the rest list and restore what Crowbar trashed, and Ctrl+Z brings it back. Files on another drive go to that drive's `.Trash-<uid>`.
+- **Opening files** in their default program, through `xdg-open`.
+- **Icons**: Windows' icon font is not there, so the app carries its own (Fluent UI System Icons).
+
+Missing there: the shell's right-click menu, the index service (search walks the open folder), Windows' thumbnails, type icons and fonts. Settings, tabs and saved searches are kept in `~/.local/share/crowbar-explorer`.

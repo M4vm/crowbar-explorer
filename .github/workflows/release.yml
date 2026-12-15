@@ -1,7 +1,8 @@
 # Builds the installers, installs and uninstalls each, and on a v* tag
 # publishes them as a GitHub release.
 #   Windows: CrowbarExplorer-<v>-setup-x64.exe (Inno Setup; uninstaller inside)
-#   Linux:   crowbar-explorer_<v>-1_amd64.deb, crowbar-explorer-<v>-linux-x86_64.tar.gz
+#   Linux:   crowbar-explorer_<v>-1_amd64.deb (Ubuntu, Debian),
+#            crowbar-explorer-<v>-1.x86_64.rpm (Fedora), crowbar-explorer-<v>-linux-x86_64.tar.gz
 name: release
 
 on:
@@ -75,25 +76,35 @@ jobs:
         run: cargo build --release -p crowbar-app
       - name: Packages
         run: |
-          cargo install cargo-deb --locked
+          # The symbols are for profiling here, not for the packages.
+          strip -s target/release/crowbar
+          cargo install cargo-deb cargo-generate-rpm --locked
           mkdir -p target/installer
           cargo deb -p crowbar-app --no-build --output target/installer/
+          cargo generate-rpm -p crates/app -o target/installer/
           packaging/linux/make-tarball.sh "$APP_VERSION"
           ls -l target/installer
       - name: Install and uninstall
         run: packaging/linux/test-install.sh "$APP_VERSION"
+      - name: Install and uninstall on Fedora
+        run: |
+          docker run --rm -v "$PWD:/src:ro" -v "$RUNNER_TEMP:/out" fedora:latest \
+            sh /src/packaging/linux/test-fedora.sh "$APP_VERSION"
       - uses: actions/upload-artifact@v4
         with:
           name: linux
           path: |
             target/installer/*.deb
+            target/installer/*.rpm
             target/installer/*.tar.gz
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: linux-checks
-          path: ${{ runner.temp }}/*.png
+          path: |
+            ${{ runner.temp }}/*.png
+            ${{ runner.temp }}/*.log
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')

@@ -31,7 +31,7 @@ Every performance claim needs a number from `crowbar-bench`; they are collected 
 
 ## Packages
 
-`.github/workflows/release.yml` builds the Windows installer and the Linux `.deb` and tarball, installs and uninstalls each on a clean machine, and starts the app once. A push to a `release/**` branch checks them; pushing a `v*` tag also publishes a GitHub release with the notes from `docs/releases/<tag>.md`.
+`.github/workflows/release.yml` builds the Windows installer and the Linux `.deb`, `.rpm` and tarball, installs and uninstalls each on a clean machine (the `.rpm` and the tarball also in a Fedora container), and starts the app once. A push to a `release/**` branch checks them; pushing a `v*` tag also publishes a GitHub release with the notes from `docs/releases/<tag>.md`.
 
 ```powershell
 # the Windows installer by hand (Inno Setup 6)

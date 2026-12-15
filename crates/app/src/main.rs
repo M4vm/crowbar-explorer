@@ -44,6 +44,7 @@ mod sort;
 mod theme;
 mod thumbs;
 mod ui;
+mod undo;
 mod window_icon;
 
 use anyhow::{bail, Context as _};

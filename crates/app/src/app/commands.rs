@@ -18,6 +18,7 @@ use crate::ui::command_bar::Ask;
 use crate::ui::queue::QueueAsk;
 use crate::ui::rename::{validate, Rename, RenameEnd};
 use crate::ui::table::Scroll;
+use crate::undo::{Action, Origin, Plan, Track};
 use crowbar_fs_engine::{archive, CopyKind, CopyPhase, FileOps, JobId, JobView, Op, OpEvent, OpId};
 use egui::{Event, Key, Modifiers};
 use std::ffi::OsString;
@@ -123,6 +124,8 @@ impl CrowbarApp {
     /// A command bar button.
     pub(super) fn command_bar(&mut self, ctx: &egui::Context, ask: Ask) -> Option<NavCommand> {
         match ask {
+            Ask::Undo => self.undo(),
+            Ask::Redo => self.redo(),
             Ask::NewFolder => self.new_folder(),
             Ask::Cut => self.put_on_clipboard(Effect::Move),
             Ask::Copy => self.put_on_clipboard(Effect::Copy),
@@ -332,15 +335,21 @@ impl CrowbarApp {
         false
     }
 
-    /// Del, Shift+Del, F2, Ctrl+Shift+N, Ctrl+C/X/V (and Ctrl/Shift+Insert),
-    /// Enter.
+    /// Ctrl+Z, Ctrl+Y (and Ctrl+Shift+Z), Del, Shift+Del, F2, Ctrl+Shift+N,
+    /// Ctrl+C/X/V (and Ctrl/Shift+Insert), Enter.
     pub(super) fn file_keys(&mut self, ui: &mut egui::Ui) -> Option<NavCommand> {
         if self.typing() {
             return None;
         }
         let pressed = |mods: Modifiers, key: Key| ui.input_mut(|i| i.consume_key(mods, key));
         // Shift+Del before Del: a pattern without Shift also matches with it.
-        if pressed(Modifiers::SHIFT, Key::Delete) {
+        if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+            || pressed(Modifiers::COMMAND, Key::Y)
+        {
+            self.redo();
+        } else if pressed(Modifiers::COMMAND, Key::Z) {
+            self.undo();
+        } else if pressed(Modifiers::SHIFT, Key::Delete) {
             self.delete(false);
         } else if pressed(Modifiers::NONE, Key::Delete) {
             self.delete(true);
@@ -570,7 +579,7 @@ impl CrowbarApp {
     pub(super) fn poll_drops(&mut self) {
         while let Ok(dropped) = self.drops.try_recv() {
             let here = same_path(&dropped.into, self.pane.folder.path());
-            self.copy_or_submit(dropped.op, here, None);
+            self.copy_or_submit(dropped.op, here, None, false);
         }
     }
 
@@ -752,7 +761,7 @@ impl CrowbarApp {
         } else {
             Op::Copy { sources, dest }
         };
-        self.copy_or_submit(op, false, None);
+        self.copy_or_submit(op, false, None, false);
     }
 
     /// The other pane's folder, if the view is split (none if not); an
@@ -920,23 +929,38 @@ impl CrowbarApp {
             return;
         };
         let moving = matches!(op, Op::Move { .. });
-        self.copy_or_submit(op, true, moving.then_some(sequence));
+        self.copy_or_submit(op, true, moving.then_some(sequence), false);
     }
 
     /// Copies and moves go to the copy queue; anything else (or everything,
     /// if the queue could not start) to Windows' own operations.
     /// `select`: select what it makes once done (this folder only).
-    fn copy_or_submit(&mut self, op: Op, select: bool, clipboard: Option<u32>) {
+    /// `redo`: it does an undone step again.
+    fn copy_or_submit(&mut self, op: Op, select: bool, clipboard: Option<u32>, redo: bool) {
+        let origin = |plan| {
+            if redo {
+                Origin::Redo(plan)
+            } else {
+                Origin::New(plan)
+            }
+        };
         let job = match (&self.copy_queue, op) {
             (Some(queue), Op::Copy { sources, dest }) => {
-                Some((queue.add(CopyKind::Copy, sources, dest.clone()), dest))
+                let id = queue.add(CopyKind::Copy, sources, dest.clone());
+                self.history
+                    .track(Track::Job(id), origin(Plan::job(false, &dest)));
+                Some((id, dest))
             }
             (Some(queue), Op::Move { sources, dest }) => {
-                Some((queue.add(CopyKind::Move, sources, dest.clone()), dest))
+                let id = queue.add(CopyKind::Move, sources, dest.clone());
+                self.history
+                    .track(Track::Job(id), origin(Plan::job(true, &dest)));
+                Some((id, dest))
             }
             (_, op) => {
                 let moving = matches!(op, Op::Move { .. });
-                let id = self.submit(op);
+                let plan = Plan::of(&op).map(origin);
+                let id = self.submit_as(op, plan);
                 if select {
                     self.want_select(id, false);
                 }
@@ -973,7 +997,7 @@ impl CrowbarApp {
             match jobs.iter().find(|j| j.id == w.id) {
                 Some(job) if !job.phase.ended() => self.queue_watch.push(w),
                 Some(job) => self.queue_ended(job, w, now),
-                None => {} // dismissed
+                None => self.history.finished(Track::Job(w.id), false), // dismissed
             }
         }
         if jobs.iter().any(|j| !j.phase.ended()) {
@@ -984,6 +1008,11 @@ impl CrowbarApp {
     fn queue_ended(&mut self, job: &JobView, watch: QueueWatch, now: Instant) {
         self.pane.refresh.changed(now);
         let clean = job.phase == CopyPhase::Done && job.problem_count == 0;
+        let track = Track::Job(job.id);
+        for (from, to) in job.created_from.iter().zip(&job.created) {
+            self.history.made(track, Some(from.clone()), to.clone());
+        }
+        self.history.finished(track, clean);
         if let Some(sequence) = watch.clipboard {
             if clean {
                 clipboard::clear_if_unchanged(self.hwnd, sequence);
@@ -1048,12 +1077,67 @@ impl CrowbarApp {
         }
     }
 
+    /// Runs `op`; once done, it can be undone (if it can be at all).
     fn submit(&mut self, op: Op) -> OpId {
+        let origin = Plan::of(&op).map(Origin::New);
+        self.submit_as(op, origin)
+    }
+
+    /// Runs `op`, recorded in the undo history as `origin` says.
+    fn submit_as(&mut self, op: Op, origin: Option<Origin>) -> OpId {
         self.message = None;
-        let what = describe(&op);
+        let what = match &origin {
+            Some(Origin::Undo(_)) => "Undo",
+            Some(Origin::Redo(_)) => "Redo",
+            _ => describe(&op),
+        };
         let id = self.ops.submit(op);
         self.running.push((id, what));
+        if let Some(origin) = origin {
+            self.history.track(Track::Op(id), origin);
+        }
         id
+    }
+
+    /// Ctrl+Z: takes the last file operation back (from any tab).
+    pub(super) fn undo(&mut self) {
+        let Some(action) = self.history.take_undo() else {
+            return;
+        };
+        let op = action.undo_op();
+        let id = self.submit_as(op, Some(Origin::Undo(action)));
+        self.want_select(id, false);
+    }
+
+    /// Ctrl+Y: does the last undone operation again.
+    pub(super) fn redo(&mut self) {
+        let Some(action) = self.history.take_redo() else {
+            return;
+        };
+        let op = action.redo_op();
+        if matches!(op, Op::Copy { .. }) {
+            self.copy_or_submit(op, true, None, true);
+            return;
+        }
+        let origin = Plan::of(&op).map(Origin::Redo);
+        let id = self.submit_as(op, origin);
+        self.want_select(id, false);
+    }
+
+    /// "rename of “a.txt”": what the palette says Ctrl+Z and Ctrl+Y do.
+    pub(super) fn undo_names(&self) -> (Option<String>, Option<String>) {
+        (
+            self.history.next_undo().map(Action::describe),
+            self.history.next_redo().map(Action::describe),
+        )
+    }
+
+    /// "rename": what the Home menu says Ctrl+Z and Ctrl+Y do.
+    pub(super) fn history_verbs(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (
+            self.history.next_undo().map(Action::verb),
+            self.history.next_redo().map(Action::verb),
+        )
     }
 
     fn want_select(&mut self, op: OpId, rename: bool) {
@@ -1077,14 +1161,25 @@ impl CrowbarApp {
             match event {
                 OpEvent::Started(_) => {}
                 // Only items directly in the destination are reported.
-                OpEvent::Created { id, path } => {
+                OpEvent::Created { id, from, path } => {
                     if let (Some(want), Some(name)) = (&mut self.pane.want, path.file_name()) {
-                        if want.op == id {
+                        // An undo may put items back in several folders.
+                        let here = path
+                            .parent()
+                            .is_some_and(|parent| same_path(parent, &want.folder));
+                        if want.op == id && here {
                             want.names.push(name.to_owned());
                         }
                     }
+                    self.history.made(Track::Op(id), from, path);
                 }
-                OpEvent::Finished { id, result } => self.finished(id, result, now),
+                OpEvent::Recycled { id, from, bin } => {
+                    self.history.recycled(Track::Op(id), from, bin);
+                }
+                OpEvent::Finished { id, result } => {
+                    self.history.finished(Track::Op(id), result.is_ok());
+                    self.finished(id, result, now);
+                }
             }
         }
         // Cut marks go once something else is put on the clipboard.
@@ -1279,6 +1374,9 @@ fn describe(op: &Op) -> &'static str {
         Op::Rename { .. } => "Rename",
         Op::NewFolder { .. } => "New folder",
         Op::Open { .. } => "Open",
+        Op::MoveTo { .. } => "Move",
+        Op::Renames { .. } => "Rename",
+        Op::Restore { .. } => "Restore",
     }
 }
 

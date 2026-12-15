@@ -31,7 +31,7 @@ pub fn show(
             if n == 1 { "item" } else { "items" }
         ),
     };
-    let count = ui.label(count);
+    let count = ui.label(egui::RichText::new(count).color(ui.visuals().weak_text_color()));
     if let Some(times) = timings(folder) {
         count.on_hover_text(times);
     }
@@ -41,7 +41,7 @@ pub fn show(
         if let Some(bytes) = selected_bytes {
             text.push_str(&format!(" \u{B7} {}", crate::format::total(bytes)));
         }
-        ui.label(text);
+        ui.label(egui::RichText::new(text).color(ui.visuals().weak_text_color()));
     }
     match folder.state() {
         LoadState::Loading => {
@@ -153,7 +153,21 @@ pub fn index(
         }
         Source::Helper | Source::InProcess => {
             let (text, tip) = volumes_line(volumes);
-            let label = ui.weak(format!("\u{25CF} {text}")).on_hover_text(tip);
+            let muted = crate::theme::muted(ui.visuals());
+            let label = ui
+                .label(egui::RichText::new(&text).color(muted))
+                .on_hover_text(tip);
+            // A live dot: green when every drive is current, amber while
+            // one is being read.
+            let ready = !text.starts_with("Indexing") && !text.ends_with("starting");
+            let dark = ui.visuals().dark_mode;
+            let color = match (ready, dark) {
+                (true, true) => egui::Color32::from_rgb(0x4C, 0xC3, 0x8A),
+                (true, false) => egui::Color32::from_rgb(0x16, 0xA3, 0x4A),
+                (false, _) => ui.visuals().warn_fg_color,
+            };
+            let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 16.0), egui::Sense::hover());
+            ui.painter().circle_filled(dot.center(), 3.0, color);
             if *source == Source::InProcess {
                 label.on_hover_text("Running as administrator: the index lives in this window, and dropping files from other programs does not work.");
             }

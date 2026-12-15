@@ -7,6 +7,7 @@
 //! `ColorValuesChanged` event, which arrives on a thread pool thread.
 
 use std::sync::{Arc, OnceLock};
+#[cfg(test)]
 use std::time::Duration;
 
 use crossbeam_channel::Receiver;
@@ -14,6 +15,7 @@ use egui::{Color32, CornerRadius, Stroke, Theme, Visuals};
 
 /// How long the first frame waits for the accent before using the default
 /// blue (the real one then follows as a change).
+#[cfg(test)]
 const FIRST_WAIT: Duration = Duration::from_millis(200);
 
 /// The accent colour and its shades, as Windows computes them.
@@ -45,13 +47,34 @@ impl Default for Accent {
     }
 }
 
-/// The neutral colours of one theme (Windows 11's, approximately).
+impl Accent {
+    /// Crowbar's own: signal orange, the safety paint on a steel bar.
+    pub fn signal() -> Accent {
+        Accent {
+            base: Color32::from_rgb(0xE8, 0x6A, 0x1E),
+            light: [
+                Color32::from_rgb(0xF5, 0x7F, 0x2E),
+                Color32::from_rgb(0xFF, 0x8A, 0x3D),
+                Color32::from_rgb(0xFF, 0xB0, 0x7A),
+            ],
+            dark: [
+                Color32::from_rgb(0xC2, 0x41, 0x0C),
+                Color32::from_rgb(0x9A, 0x34, 0x12),
+                Color32::from_rgb(0x7C, 0x2D, 0x12),
+            ],
+        }
+    }
+}
+
+/// The neutral colours of one theme: one graphite ramp. The frame around
+/// the work (title row, bars, nav pane, status bar) is the deeper step; the
+/// list and the preview sit on a lighter sheet, like work under a lamp.
 struct Neutrals {
-    /// The file list.
+    /// The sheet: the file list and the preview pane.
     content: Color32,
-    /// Bars and panes around it.
+    /// The frame around the sheet: bars, nav pane, status bar.
     chrome: Color32,
-    /// The title row (tabs), a shade off the bars under it.
+    /// The title row (tabs), the deepest step.
     title: Color32,
     /// The preview pane and the copy queue.
     side: Color32,
@@ -59,61 +82,71 @@ struct Neutrals {
     row_line: Color32,
     /// Menus and pop-ups.
     flyout: Color32,
-    /// Text fields.
+    /// Text fields, raised a step off the frame.
     field: Color32,
+    /// Hairlines between areas.
     line: Color32,
+    /// Outlines of boxes and framed buttons.
     control_line: Color32,
     hover: Color32,
     row_hover: Color32,
     pressed: Color32,
+    /// The selection: a raised step, the accent marks it.
+    selected: Color32,
     stripe: Color32,
     text: Color32,
     strong: Color32,
     weak: Color32,
+    /// Meta and captions only.
+    muted: Color32,
     warn: Color32,
     error: Color32,
 }
 
 const DARK: Neutrals = Neutrals {
-    content: Color32::from_rgb(0x1F, 0x1F, 0x1F),
-    chrome: Color32::from_rgb(0x1F, 0x1F, 0x1F),
-    title: Color32::from_rgb(0x1A, 0x1A, 0x1A),
-    side: Color32::from_rgb(0x1C, 0x1C, 0x1C),
-    row_line: Color32::from_rgb(0x2A, 0x2A, 0x2A),
-    flyout: Color32::from_rgb(0x22, 0x22, 0x22),
-    field: Color32::from_rgb(0x1F, 0x1F, 0x1F),
-    line: Color32::from_rgb(0x33, 0x33, 0x33),
-    control_line: Color32::from_rgb(0x48, 0x48, 0x48),
-    hover: Color32::from_rgb(0x2D, 0x2D, 0x2D),
-    row_hover: Color32::from_rgb(0x26, 0x26, 0x26),
-    pressed: Color32::from_rgb(0x29, 0x29, 0x29),
-    stripe: Color32::from_rgb(0x1D, 0x1D, 0x1D),
-    text: Color32::from_rgb(0xF0, 0xF0, 0xF0),
-    strong: Color32::WHITE,
-    weak: Color32::from_rgb(0xA8, 0xA8, 0xA8),
-    warn: Color32::from_rgb(0xFC, 0xE1, 0x00),
-    error: Color32::from_rgb(0xFF, 0x99, 0xA4),
+    content: Color32::from_rgb(0x19, 0x19, 0x1B),
+    chrome: Color32::from_rgb(0x12, 0x12, 0x14),
+    title: Color32::from_rgb(0x0D, 0x0D, 0x0E),
+    side: Color32::from_rgb(0x19, 0x19, 0x1B),
+    row_line: Color32::from_rgb(0x21, 0x21, 0x24),
+    flyout: Color32::from_rgb(0x1E, 0x1E, 0x21),
+    field: Color32::from_rgb(0x1B, 0x1B, 0x1E),
+    line: Color32::from_rgb(0x26, 0x26, 0x2A),
+    control_line: Color32::from_rgb(0x30, 0x30, 0x35),
+    hover: Color32::from_rgb(0x25, 0x25, 0x29),
+    row_hover: Color32::from_rgb(0x1F, 0x1F, 0x22),
+    pressed: Color32::from_rgb(0x2C, 0x2C, 0x31),
+    selected: Color32::from_rgb(0x29, 0x29, 0x2E),
+    stripe: Color32::from_rgb(0x1C, 0x1C, 0x1E),
+    text: Color32::from_rgb(0xED, 0xED, 0xED),
+    strong: Color32::from_rgb(0xFA, 0xFA, 0xFA),
+    weak: Color32::from_rgb(0xA1, 0xA1, 0xA6),
+    muted: Color32::from_rgb(0x8A, 0x8A, 0x90),
+    warn: Color32::from_rgb(0xF5, 0xC5, 0x4A),
+    error: Color32::from_rgb(0xFF, 0x6B, 0x6E),
 };
 
 const LIGHT: Neutrals = Neutrals {
     content: Color32::WHITE,
-    chrome: Color32::WHITE,
-    title: Color32::from_rgb(0xEE, 0xEE, 0xEE),
-    side: Color32::from_rgb(0xF7, 0xF7, 0xF7),
-    row_line: Color32::from_rgb(0xF0, 0xF0, 0xF0),
-    flyout: Color32::from_rgb(0xF9, 0xF9, 0xF9),
+    chrome: Color32::from_rgb(0xF4, 0xF4, 0xF5),
+    title: Color32::from_rgb(0xE9, 0xE9, 0xEB),
+    side: Color32::WHITE,
+    row_line: Color32::from_rgb(0xF0, 0xF0, 0xF2),
+    flyout: Color32::WHITE,
     field: Color32::WHITE,
-    line: Color32::from_rgb(0xE5, 0xE5, 0xE5),
-    control_line: Color32::from_rgb(0xD1, 0xD1, 0xD1),
-    hover: Color32::from_rgb(0xE9, 0xE9, 0xE9),
-    row_hover: Color32::from_rgb(0xF3, 0xF3, 0xF3),
-    pressed: Color32::from_rgb(0xE0, 0xE0, 0xE0),
+    line: Color32::from_rgb(0xE4, 0xE4, 0xE7),
+    control_line: Color32::from_rgb(0xD6, 0xD6, 0xDB),
+    hover: Color32::from_rgb(0xEA, 0xEA, 0xEC),
+    row_hover: Color32::from_rgb(0xF6, 0xF6, 0xF7),
+    pressed: Color32::from_rgb(0xE2, 0xE2, 0xE5),
+    selected: Color32::from_rgb(0xEC, 0xEC, 0xEF),
     stripe: Color32::from_rgb(0xFA, 0xFA, 0xFA),
-    text: Color32::from_rgb(0x1B, 0x1B, 0x1B),
+    text: Color32::from_rgb(0x17, 0x17, 0x17),
     strong: Color32::BLACK,
-    weak: Color32::from_rgb(0x5D, 0x5D, 0x5D),
+    weak: Color32::from_rgb(0x52, 0x52, 0x56),
+    muted: Color32::from_rgb(0x6E, 0x6E, 0x74),
     warn: Color32::from_rgb(0x9D, 0x5D, 0x00),
-    error: Color32::from_rgb(0xC4, 0x2B, 0x1C),
+    error: Color32::from_rgb(0xDC, 0x26, 0x26),
 };
 
 fn neutrals(theme: Theme) -> &'static Neutrals {
@@ -124,6 +157,7 @@ fn neutrals(theme: Theme) -> &'static Neutrals {
 }
 
 /// `a` moved `t` of the way to `b` (0 = a, 1 = b).
+#[cfg(test)]
 fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let channel = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
@@ -150,12 +184,19 @@ pub fn visuals(theme: Theme, accent: &Accent) -> Visuals {
         Theme::Light => Visuals::light(),
     };
     let ink = accent_ink(theme, accent);
-    let radius = CornerRadius::same(4);
+    let radius = CornerRadius::same(6);
     v.panel_fill = n.chrome;
     v.window_fill = n.flyout;
     v.window_stroke = Stroke::new(1.0, n.control_line);
-    v.window_corner_radius = CornerRadius::same(8);
-    v.menu_corner_radius = CornerRadius::same(8);
+    v.window_corner_radius = CornerRadius::same(10);
+    v.menu_corner_radius = CornerRadius::same(10);
+    v.window_shadow = egui::Shadow {
+        offset: [0, 8],
+        blur: 24,
+        spread: 0,
+        color: Color32::from_black_alpha(if theme == Theme::Dark { 110 } else { 28 }),
+    };
+    v.popup_shadow = v.window_shadow;
     v.extreme_bg_color = n.field;
     v.faint_bg_color = n.stripe;
     v.weak_text_color = Some(n.weak);
@@ -194,13 +235,10 @@ pub fn visuals(theme: Theme, accent: &Accent) -> Visuals {
         widget.expansion = 0.0;
     }
 
-    // The selection is the accent, toned down so the names stay readable:
-    // its darker shade over the dark list, as Windows 11 does.
-    v.selection.bg_fill = match theme {
-        Theme::Dark => mix(n.content, accent.dark[0], 0.42),
-        Theme::Light => mix(n.content, accent.base, 0.22),
-    };
-    v.selection.stroke = Stroke::new(1.0, ink);
+    // The selection is a raised step of the ramp, the names on it stay
+    // the text colour; the accent is the mark beside it (`accent`).
+    v.selection.bg_fill = n.selected;
+    v.selection.stroke = Stroke::new(1.0, n.strong);
     v.table.hovered_row_fill = Some(n.row_hover);
     v
 }
@@ -233,6 +271,32 @@ pub fn side_fill(visuals: &Visuals) -> Color32 {
     neutrals(theme_of(visuals)).side
 }
 
+/// The one accent: for the selection's mark, focus, progress and the
+/// boxes being typed in. A few percent of the screen at most.
+pub fn accent(visuals: &Visuals) -> Color32 {
+    visuals.hyperlink_color
+}
+
+/// Meta and captions: counts, dates, free space.
+pub fn muted(visuals: &Visuals) -> Color32 {
+    neutrals(theme_of(visuals)).muted
+}
+
+/// The frame around the sheet: bars, nav pane, status bar.
+pub fn chrome_fill(visuals: &Visuals) -> Color32 {
+    neutrals(theme_of(visuals)).chrome
+}
+
+/// Hairlines between areas.
+pub fn hairline(visuals: &Visuals) -> Color32 {
+    neutrals(theme_of(visuals)).line
+}
+
+/// A surface raised a step: a hovered row, the stage under a picture.
+pub fn raised(visuals: &Visuals) -> Color32 {
+    neutrals(theme_of(visuals)).row_hover
+}
+
 /// The line under each row of the list.
 pub fn row_line(visuals: &Visuals) -> Color32 {
     neutrals(theme_of(visuals)).row_line
@@ -243,22 +307,14 @@ pub fn control_line(visuals: &Visuals) -> Color32 {
     neutrals(theme_of(visuals)).control_line
 }
 
-/// The item picked with the keys in a drop-down: a grey with a touch of
-/// the accent, quieter than the selection.
+/// The item picked with the keys in a drop-down: the selection's step.
 pub fn pick_fill(visuals: &Visuals) -> Color32 {
-    mix(
-        neutrals(theme_of(visuals)).line,
-        visuals.selection.bg_fill,
-        0.45,
-    )
+    visuals.selection.bg_fill
 }
 
-/// Folders drawn by the app itself (tabs, drop-down): Explorer's yellow.
-pub const FOLDER_YELLOW: Color32 = Color32::from_rgb(0xF5, 0xC6, 0x42);
-
-/// Folder-size bars: the accent, see-through.
+/// The gauges' fill (sizes, free space): the secondary text, quiet.
 pub fn bar_fill(visuals: &Visuals) -> Color32 {
-    visuals.selection.stroke.color.gamma_multiply(0.4)
+    neutrals(theme_of(visuals)).weak.gamma_multiply(0.55)
 }
 
 /// Gives both of egui's themes these colours.
@@ -312,6 +368,7 @@ impl AccentWatch {
     }
 
     /// The accent for the first frame: waits up to 200 ms for the read.
+    #[cfg(test)]
     pub fn first(&mut self, ctx: &egui::Context) -> Accent {
         let _ = self.notify.set(ctx.clone());
         if self.pending.is_some() {
@@ -319,6 +376,17 @@ impl AccentWatch {
                 self.current = accent;
             }
         }
+        self.current
+    }
+
+    /// Who to wake when Windows' accent changes; no waiting (the signal
+    /// orange needs no read).
+    pub fn attach(&mut self, ctx: &egui::Context) {
+        let _ = self.notify.set(ctx.clone());
+    }
+
+    /// Windows' accent as last read.
+    pub fn current(&self) -> Accent {
         self.current
     }
 

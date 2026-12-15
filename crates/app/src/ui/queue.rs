@@ -261,18 +261,22 @@ pub fn line(ui: &mut Ui, jobs: &[JobView]) -> Option<QueueAsk> {
         ui.label(crate::ui::strong(ui, title(job)));
         let ended = job.phase.ended();
         if !ended {
-            let (bar, _) = ui.allocate_exact_size(egui::vec2(220.0, 6.0), egui::Sense::hover());
+            let (bar, _) = ui.allocate_exact_size(egui::vec2(220.0, 4.0), egui::Sense::hover());
             let visuals = ui.visuals();
-            ui.painter()
-                .rect_filled(bar, 3.0, crate::theme::control_line(visuals));
-            let mut done = bar;
-            done.set_width(bar.width() * job.fraction().clamp(0.0, 1.0) as f32);
+            // The gauge, in the accent: the one live thing on the screen.
             let ink = if job.paused {
                 visuals.weak_text_color()
             } else {
-                visuals.selection.stroke.color
+                crate::theme::accent(visuals)
             };
-            ui.painter().rect_filled(done, 3.0, ink);
+            crate::ui::gauge(
+                ui.painter(),
+                bar,
+                job.fraction() as f32,
+                ink,
+                crate::theme::control_line(visuals),
+                visuals.panel_fill,
+            );
             ui.label(short_progress(job));
             let (word, a) = if job.paused {
                 ("Resume", QueueAsk::Resume(job.id))

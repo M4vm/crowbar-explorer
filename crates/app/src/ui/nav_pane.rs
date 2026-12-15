@@ -11,7 +11,7 @@ use egui::{Align2, Color32, FontId, Galley, Pos2, Rect, Sense, TextStyle, Textur
 
 use crate::format;
 use crate::icons::{Icons, Size};
-use crate::places::{Places, Space};
+use crate::places::{DriveKind, Places, Space};
 use crate::recent::{ago, Recent};
 use crate::saved::SavedSearch;
 use crate::search::Scope;
@@ -65,8 +65,7 @@ pub fn show(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            ui.add_space(4.0);
-            heading(ui, "Quick access");
+            heading(ui, "Quick access", true);
             for place in &places.quick {
                 let row = Row {
                     name: &place.name,
@@ -74,15 +73,14 @@ pub fn show(
                     here: same_path(&place.path, current),
                     space: None,
                     icon: None,
-                    glyph: Some(glyph::STAR),
+                    glyph: Some(place_glyph(&place.path)),
                     side: None,
                 };
                 if let Some(p) = folder_click(ui, row, &place.path) {
                     pick = Some(p);
                 }
             }
-            ui.add_space(8.0);
-            heading(ui, "This PC");
+            heading(ui, "This PC", false);
             for drive in &places.drives {
                 let tip = match drive.space {
                     Some(s) => format!(
@@ -98,7 +96,7 @@ pub fn show(
                     here: same_path(&drive.root, current),
                     space: drive.space,
                     icon: None,
-                    glyph: None,
+                    glyph: Some(drive_glyph(drive.kind)),
                     side: None,
                 };
                 if let Some(p) = folder_click(ui, row, &drive.root) {
@@ -106,8 +104,7 @@ pub fn show(
                 }
             }
             if !saved.is_empty() {
-                ui.add_space(8.0);
-                heading(ui, "Saved searches");
+                heading(ui, "Saved searches", false);
                 for (i, search) in saved.iter().enumerate() {
                     let here = shown.search.is_some_and(|(text, scope)| {
                         *text == search.text && *scope == search.scope
@@ -137,8 +134,7 @@ pub fn show(
                     });
                 }
             }
-            ui.add_space(8.0);
-            heading(ui, "Activity");
+            heading(ui, "Activity", false);
             // Recent changes: one row, its files under it once opened.
             let open_id = ui.make_persistent_id("recent changes open");
             let open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
@@ -181,20 +177,57 @@ pub fn show(
                     }
                 }
             }
-            ui.add_space(6.0);
+            ui.add_space(12.0);
         });
     pick
 }
 
-fn heading(ui: &mut Ui, text: &str) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
+/// A section's name: small and muted, nearer its own rows (8) than the
+/// section above (24; 12 for the first).
+fn heading(ui: &mut Ui, text: &str, first: bool) {
+    let above = if first { 12.0 } else { 24.0 };
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), above + 16.0 + 6.0),
+        Sense::hover(),
+    );
     ui.painter().text(
-        Pos2::new(rect.left() + 14.0, rect.center().y),
+        Pos2::new(rect.left() + 20.0, rect.top() + above + 8.0),
         Align2::LEFT_CENTER,
         text,
-        TextStyle::Body.resolve(ui.style()),
-        ui.visuals().weak_text_color(),
+        TextStyle::Small.resolve(ui.style()),
+        crate::theme::muted(ui.visuals()),
     );
+}
+
+/// The Quick access folder's glyph, from the known folder its path ends in.
+fn place_glyph(path: &Path) -> char {
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    if home.as_deref().is_some_and(|h| same_path(h, path)) {
+        return glyph::HOME;
+    }
+    // Display only: the known folders keep their English folder names.
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    match name.as_str() {
+        "desktop" => glyph::DESKTOP,
+        "downloads" => glyph::DOWNLOADS,
+        "documents" => glyph::DOCUMENTS,
+        "pictures" => glyph::PICTURES,
+        "music" => glyph::MUSIC,
+        "videos" => glyph::VIDEOS,
+        _ => glyph::FOLDER,
+    }
+}
+
+fn drive_glyph(kind: DriveKind) -> char {
+    match kind {
+        DriveKind::Removable => glyph::USB,
+        DriveKind::Network => glyph::NETWORK_DRIVE,
+        DriveKind::Optical => glyph::DISC,
+        DriveKind::Fixed | DriveKind::Ram | DriveKind::Other => glyph::DRIVE,
+    }
 }
 
 /// One row of the pane.
@@ -231,14 +264,23 @@ fn folder_click(ui: &mut Ui, row: Row<'_>, path: &std::path::Path) -> Option<Pic
     }
 }
 
+/// Row height: 32, with a 2 gap; a drive adds its gauge under the name.
+const ROW: f32 = 32.0;
+const GAP: f32 = 2.0;
+
 /// Draws `row`; its response, with the tooltip.
 fn row_response(ui: &mut Ui, row: Row<'_>) -> egui::Response {
-    let body = ui.text_style_height(&TextStyle::Body);
-    // A drive: its name, the bar, then the free space.
-    let height = if row.space.is_some() { 60.0 } else { 30.0 };
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
+    let height = if row.space.is_some() { ROW + 12.0 } else { ROW };
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), height + GAP),
+        Sense::click(),
+    );
     let visuals = ui.visuals().clone();
+    let muted = crate::theme::muted(&visuals);
+    let inner = Rect::from_min_size(
+        rect.min + Vec2::new(8.0, 0.0),
+        Vec2::new(rect.width() - 16.0, height),
+    );
     let fill = if row.here {
         visuals.selection.bg_fill
     } else if response.hovered() {
@@ -246,48 +288,60 @@ fn row_response(ui: &mut Ui, row: Row<'_>) -> egui::Response {
     } else {
         Color32::TRANSPARENT
     };
-    let inner = rect.shrink2(Vec2::new(7.0, 1.0));
-    ui.painter().rect_filled(inner, 4.0, fill);
+    let painter = ui.painter();
+    painter.rect_filled(inner, 6.0, fill);
+    if row.here {
+        // The mark of the place shown: the one accent in the pane.
+        let mark = Rect::from_min_size(
+            Pos2::new(inner.left(), inner.center().y - 8.0),
+            Vec2::new(3.0, 16.0),
+        );
+        painter.rect_filled(mark, 1.5, crate::theme::accent(&visuals));
+    }
 
-    // The name row sits at the top of a drive's row, the bar below it.
-    let line_height = if row.space.is_some() {
-        26.0
-    } else {
-        inner.height()
-    };
-    let line = Rect::from_min_size(inner.min, Vec2::new(inner.width(), line_height));
-    let icon_rect = Rect::from_center_size(
-        Pos2::new(line.left() + 7.0 + body / 2.0, line.center().y),
-        Vec2::splat(body),
+    let line = Rect::from_min_size(inner.min, Vec2::new(inner.width(), ROW));
+    let icon = Rect::from_center_size(
+        Pos2::new(line.left() + 12.0 + 8.0, line.center().y),
+        Vec2::splat(16.0),
     );
-    let text_left = match (row.glyph.filter(|_| command_bar::have_icons()), row.icon) {
+    let text_left = icon.right() + 10.0;
+    match (row.glyph.filter(|_| command_bar::have_icons()), row.icon) {
         (Some(g), _) => {
-            ui.painter().text(
-                icon_rect.center(),
+            painter.text(
+                icon.center(),
                 Align2::CENTER_CENTER,
                 g,
-                FontId::new(body * 0.75, egui::FontFamily::Name(ICON_FAMILY.into())),
-                visuals.text_color(),
+                FontId::new(16.0, egui::FontFamily::Name(ICON_FAMILY.into())),
+                if row.here {
+                    visuals.text_color()
+                } else {
+                    muted
+                },
             );
-            icon_rect.right() + 6.0
         }
         (None, Some(id)) => {
             let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-            ui.painter().image(id, icon_rect, uv, Color32::WHITE);
-            icon_rect.right() + 6.0
+            painter.image(id, icon, uv, Color32::WHITE);
         }
-        // Drives: no icon, as in the reference look.
-        (None, None) => line.left() + 7.0,
+        (None, None) => {}
+    }
+    let mut text_right = inner.right() - 10.0;
+    let side = match (row.side, row.space) {
+        (Some(side), _) => Some(side.to_owned()),
+        // A drive's free space, in figures, beside its name.
+        (None, Some(space)) => Some(format!("{} free", format::total(space.free))),
+        (None, None) => None,
     };
-    let mut text_right = inner.right() - 6.0;
-    if let Some(side) = row.side {
-        let galley = one_line(ui, side, 80.0, visuals.weak_text_color());
+    if let Some(side) = side {
+        let galley = ui
+            .painter()
+            .layout_no_wrap(side, FontId::monospace(11.0), muted);
         let at = Pos2::new(
             text_right - galley.size().x,
             line.center().y - galley.size().y / 2.0,
         );
         text_right = at.x - 8.0;
-        ui.painter().galley(at, galley, visuals.weak_text_color());
+        ui.painter().galley(at, galley, muted);
     }
     let galley = one_line(ui, row.name, text_right - text_left, visuals.text_color());
     ui.painter().galley(
@@ -298,32 +352,26 @@ fn row_response(ui: &mut Ui, row: Row<'_>) -> egui::Response {
 
     if let Some(space) = row.space {
         let bar = Rect::from_min_max(
-            Pos2::new(text_left, line.bottom() + 2.0),
-            Pos2::new(inner.right() - 14.0, line.bottom() + 8.0),
+            Pos2::new(text_left, line.bottom() - 2.0),
+            Pos2::new(inner.right() - 10.0, line.bottom() + 2.0),
         );
         let used = space.used();
-        let track = crate::theme::control_line(&visuals);
-        let ink = if used >= NEARLY_FULL {
+        let fill = if used >= NEARLY_FULL {
             visuals.error_fg_color
         } else {
-            visuals.selection.stroke.color
+            crate::theme::bar_fill(&visuals)
         };
-        ui.painter().rect_filled(bar, 3.0, track);
-        let mut full = bar;
-        full.set_width(bar.width() * used);
-        ui.painter().rect_filled(full, 3.0, ink);
-        let free = format!(
-            "{} free of {}",
-            format::total(space.free),
-            format::total(space.total)
-        );
-        ui.painter().text(
-            Pos2::new(text_left, bar.bottom() + 10.0),
-            Align2::LEFT_CENTER,
-            free,
-            TextStyle::Small.resolve(ui.style()),
-            visuals.weak_text_color(),
-        );
+        let track = crate::theme::control_line(&visuals).gamma_multiply(0.6);
+        let surface = if row.here || response.hovered() {
+            if row.here {
+                visuals.selection.bg_fill
+            } else {
+                visuals.widgets.hovered.weak_bg_fill
+            }
+        } else {
+            visuals.panel_fill
+        };
+        crate::ui::gauge(ui.painter(), bar, used, fill, track, surface);
     }
 
     response.on_hover_text(row.tip)

@@ -38,8 +38,19 @@ pub mod glyph {
     pub const SEARCH: char = '\u{E721}';
     pub const PALETTE: char = '\u{E756}';
     pub const DUAL_PANE: char = '\u{E89A}';
-    pub const STAR: char = '\u{E735}';
     pub const HISTORY: char = '\u{E81C}';
+    pub const HOME: char = '\u{E80F}';
+    pub const DESKTOP: char = '\u{E7F4}';
+    pub const DOWNLOADS: char = '\u{E896}';
+    pub const DOCUMENTS: char = '\u{E8A5}';
+    pub const PICTURES: char = '\u{E8B9}';
+    pub const MUSIC: char = '\u{E8D6}';
+    pub const VIDEOS: char = '\u{E714}';
+    pub const FOLDER: char = '\u{E8B7}';
+    pub const DRIVE: char = '\u{EDA2}';
+    pub const USB: char = '\u{E88E}';
+    pub const NETWORK_DRIVE: char = '\u{E8CE}';
+    pub const DISC: char = '\u{E958}';
 }
 
 /// What a button asks for.
@@ -175,7 +186,7 @@ pub fn show(ui: &mut Ui, state: &State) -> Option<Ask> {
     let mut ask = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
-        ui.spacing_mut().button_padding = egui::vec2(10.0, 7.0);
+        ui.spacing_mut().button_padding = egui::vec2(12.0, 8.0);
         ui.add_space(4.0);
         let menu = |name: &str| format!("{name}  \u{25BE}");
         ui.menu_button(menu("Home"), |ui| {
@@ -241,17 +252,13 @@ pub fn show(ui: &mut Ui, state: &State) -> Option<Ask> {
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.add_space(4.0);
-            let framed = |ui: &mut Ui, g: char, name: &str, keys: &str, on: bool| {
-                let text = keyed_label(ui, g, name, keys);
-                let stroke = egui::Stroke::new(1.0, crate::theme::control_line(ui.visuals()));
-                ui.add(egui::Button::new(text).stroke(stroke).selected(on))
-            };
-            let split = framed(ui, glyph::DUAL_PANE, "Dual pane", "F3", state.split)
+            let framed = keyed_button;
+            let split = framed(ui, glyph::DUAL_PANE, "Dual pane", Some("F3"), state.split)
                 .on_hover_text("Two folders side by side");
             if split.clicked() {
                 ask = Some(Ask::DualPane);
             }
-            let palette = framed(ui, glyph::PALETTE, "Command palette", "Ctrl+P", false)
+            let palette = framed(ui, glyph::PALETTE, "Command palette", Some("Ctrl+P"), false)
                 .on_hover_text("Every command, by name");
             if palette.clicked() {
                 ask = Some(Ask::Palette);
@@ -261,23 +268,57 @@ pub fn show(ui: &mut Ui, state: &State) -> Option<Ask> {
     ask
 }
 
-/// `glyph`, `label`, then `keys` in the weak colour.
-fn keyed_label(ui: &Ui, glyph: char, label: &str, keys: &str) -> egui::WidgetText {
-    let mut job = match self::label(ui, glyph, label) {
-        egui::WidgetText::LayoutJob(job) => (*job).clone(),
-        _ => LayoutJob::default(),
-    };
-    job.append(
-        keys,
-        8.0,
-        TextFormat {
-            font_id: TextStyle::Body.resolve(ui.style()),
-            color: ui.visuals().weak_text_color(),
-            valign: Align::Center,
-            ..Default::default()
-        },
+/// A framed button: `glyph` and `name`, then its `keys` as a keycap (if
+/// any). A glyph alone makes a square.
+fn keyed_button(
+    ui: &mut Ui,
+    glyph: char,
+    name: &str,
+    keys: Option<&str>,
+    on: bool,
+) -> egui::Response {
+    let galley = label(ui, glyph, name).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Button,
     );
-    job.into()
+    let key_width = keys.map_or(0.0, |k| crate::ui::keycap_width(ui, k) + 8.0);
+    let width = if name.is_empty() {
+        32.0
+    } else {
+        12.0 + galley.size().x + 12.0 + key_width
+    };
+    let size = egui::vec2(width, 32.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let visuals = ui.visuals();
+    let fill = if on {
+        visuals.selection.bg_fill
+    } else if response.hovered() {
+        visuals.widgets.hovered.weak_bg_fill
+    } else {
+        Color32::TRANSPARENT
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 6.0, fill);
+    painter.rect_stroke(
+        rect,
+        6.0,
+        egui::Stroke::new(1.0, crate::theme::control_line(visuals)),
+        egui::StrokeKind::Inside,
+    );
+    let left = if name.is_empty() {
+        rect.center().x - galley.size().x / 2.0
+    } else {
+        rect.left() + 12.0
+    };
+    let text_at = egui::pos2(left, rect.center().y - galley.size().y / 2.0);
+    painter.galley(text_at, galley, visuals.text_color());
+    if let Some(keys) = keys {
+        let width = crate::ui::keycap_width(ui, keys);
+        crate::ui::keycap(ui, rect.right() - 8.0 - width, rect.center().y, keys);
+    }
+    response
 }
 
 /// A menu's rows: tall enough to aim at, with a gap between them.
@@ -293,11 +334,16 @@ fn group_line(ui: &mut Ui) {
     ui.add(egui::Separator::default().spacing(14.0));
 }
 
+/// A menu's keys: small mono figures in the muted colour.
+fn shortcut(keys: &str) -> egui::RichText {
+    egui::RichText::new(keys).font(FontId::monospace(11.0))
+}
+
 /// One command in a menu, its keys on the right; true when picked.
 fn menu_item(ui: &mut Ui, state: &State, what: Ask, name: &str, keys: &str) -> bool {
     let on = enabled(&what, state);
     let picked = ui
-        .add_enabled(on, egui::Button::new(name).shortcut_text(keys))
+        .add_enabled(on, egui::Button::new(name).shortcut_text(shortcut(keys)))
         .clicked();
     if picked {
         ui.close();
@@ -364,7 +410,7 @@ fn view_menu(ui: &mut Ui, state: &State) -> Option<Ask> {
     ];
     for (view, name, keys) in views {
         let b = egui::Button::new(name)
-            .shortcut_text(keys)
+            .shortcut_text(shortcut(keys))
             .selected(state.view == view);
         if ui.add(b).clicked() {
             ask = Some(Ask::View(view));
@@ -389,7 +435,9 @@ fn view_menu(ui: &mut Ui, state: &State) -> Option<Ask> {
         ),
     ];
     for (on, name, what, keys) in panes {
-        let b = egui::Button::new(name).shortcut_text(keys).selected(on);
+        let b = egui::Button::new(name)
+            .shortcut_text(shortcut(keys))
+            .selected(on);
         let r = ui.add(b);
         let r = if what == Ask::MaterialIcons {
             r.on_hover_text(

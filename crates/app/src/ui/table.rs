@@ -132,7 +132,8 @@ pub fn show(
     mut marks: Marks<'_>,
     art: Art<'_>,
 ) -> TableOutput {
-    let row_height = ui.text_style_height(&egui::TextStyle::Body) + 8.0;
+    // Rows on the 4 grid: 32, the default for a list read all day.
+    let row_height = 32.0;
     let icon_pt = ui.text_style_height(&egui::TextStyle::Body);
     let icon_px = icon_pt * ui.ctx().pixels_per_point();
     let thumb_size = grid::thumb_edge(icon_px);
@@ -153,7 +154,7 @@ pub fn show(
     };
     let mods = click_mods(ui);
     let focus = selection.focus();
-    let focus_stroke = Stroke::new(1.0, ui.visuals().selection.stroke.color);
+    let focus_stroke = Stroke::new(1.0, crate::theme::muted(ui.visuals()));
     out.page_rows = match last {
         Some(v) => (v.height / v.stride) as usize,
         // Not drawn yet: estimate, leaving out the header row.
@@ -165,9 +166,14 @@ pub fn show(
     // A thin line under each row (painted here, so a row's stride stays its
     // height), as in the reference look; no stripes.
     ui.visuals_mut().table.row_stroke = Stroke::NONE;
+    // Column edges show only under the pointer, where they can be dragged.
+    ui.visuals_mut().widgets.noninteractive.bg_stroke.color = Color32::TRANSPARENT;
     let lines = ui.painter().clone();
+    let accent = crate::theme::accent(&visuals);
+    let muted = crate::theme::muted(&visuals);
+    let figures = egui::FontId::monospace(12.0);
     let row_line = Stroke::new(1.0, crate::theme::row_line(&visuals));
-    let header_line = Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color);
+    let header_line = Stroke::new(1.0, crate::theme::control_line(&visuals));
     let half_gap = ui.spacing().item_spacing.x / 2.0;
     // The first widths fit a narrow list (a split pane) as well; after that
     // they are the user's.
@@ -237,7 +243,8 @@ pub fn show(
                 };
                 first_drawn = first_drawn.min(index);
                 last_drawn = last_drawn.max(index + 1);
-                row.set_selected(selection.contains(flat) || drop_on == Some(flat));
+                let selected = selection.contains(flat) || drop_on == Some(flat);
+                row.set_selected(selected);
                 // The icon and name: a drag from there moves the files.
                 let mut name_rect = Rect::NOTHING;
                 let mut renaming = marks.rename.as_deref_mut().filter(|r| r.flat == flat);
@@ -280,32 +287,50 @@ pub fn show(
                         edges(ui, false, false);
                         // Display only, like the name.
                         let folder = crate::search::parent(&entry.name).to_string_lossy();
-                        ui.add(egui::Label::new(egui::RichText::new(folder).weak()).truncate());
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(folder).color(muted)).truncate(),
+                        );
                     });
                 }
                 row.col(|ui| {
                     edges(ui, false, false);
-                    ui.label(format::modified(entry));
+                    let date = egui::RichText::new(format::modified(entry))
+                        .font(figures.clone())
+                        .color(visuals.weak_text_color());
+                    ui.label(date);
                 });
                 row.col(|ui| {
                     edges(ui, false, false);
-                    ui.label(format::type_name(entry));
+                    let kind = egui::RichText::new(format::type_name(entry))
+                        .color(visuals.weak_text_color());
+                    ui.add(egui::Label::new(kind).truncate());
                 });
                 // The last column is not clipped to its cell: its clip is the body's.
                 let mut body_clip = Rect::NOTHING;
                 row.col(|ui| {
                     body_clip = ui.clip_rect();
                     edges(ui, false, true);
+                    let figure = |text: String| {
+                        egui::RichText::new(text)
+                            .font(figures.clone())
+                            .color(visuals.weak_text_color())
+                    };
                     match totals.filter(|_| entry.is_dir && !entry.link) {
                         Some(t) => {
-                            size_bar(ui, entry.size, t.largest);
+                            let surface = if selected {
+                                visuals.selection.bg_fill
+                            } else {
+                                crate::theme::content_fill(&visuals)
+                            };
+                            size_gauge(ui, entry.size, t.largest, surface);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(format::total(entry.size));
+                                ui.label(figure(format::total(entry.size)));
                             });
                         }
+                        None if entry.is_dir => {}
                         None => {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(format::size(entry));
+                                ui.label(figure(format::total(entry.size)));
                             });
                         }
                     }
@@ -313,11 +338,16 @@ pub fn show(
                 let response = row.response();
                 // The first row actually laid out tells where the body is.
                 let rect = response.rect;
-                lines.with_clip_rect(body_clip).hline(
-                    rect.x_range(),
-                    rect.bottom() - 0.5,
-                    row_line,
-                );
+                let body = lines.with_clip_rect(body_clip);
+                body.hline(rect.x_range(), rect.bottom() - 0.5, row_line);
+                if selected {
+                    // The selection's mark: the one accent in the list.
+                    let mark = Rect::from_min_size(
+                        Pos2::new(rect.left(), rect.center().y - 8.0),
+                        Vec2::new(3.0, 16.0),
+                    );
+                    body.rect_filled(mark, 1.5, accent);
+                }
                 if out.space.is_none() && rect.is_finite() {
                     out.space = Some(crate::ui::marquee::Space {
                         origin: Pos2::new(rect.left(), rect.top() - index as f32 * rect.height()),
@@ -398,27 +428,33 @@ pub(crate) fn click_mods(ui: &Ui) -> Mods {
 
 /// The focused row's outline, drawn one cell at a time so each piece is
 /// clipped like its cell: top and bottom everywhere, left and right at the ends.
-/// A bar across the cell, as long against the cell as `size` is against
-/// `largest`, behind the size text: the folders' sizes at a glance.
-fn size_bar(ui: &Ui, size: u64, largest: u64) {
-    if size == 0 || largest == 0 {
+/// The folder's gauge, left of its size: as full as `size` is against the
+/// `largest` folder here, so the folders' sizes read at a glance.
+fn size_gauge(ui: &Ui, size: u64, largest: u64, surface: Color32) {
+    if largest == 0 {
         return;
     }
     let cell = ui.max_rect();
     let share = (size as f64 / largest as f64).clamp(0.0, 1.0) as f32;
     // Room on the right for the size itself ("999 MB").
-    let room = ui.text_style_height(&egui::TextStyle::Body) * 4.5;
-    let width = (cell.width() - room).max(0.0) * share;
-    if width < 1.0 {
-        return; // A sliver says nothing next to the large ones.
+    let width = (cell.width() - 76.0).min(96.0);
+    if width < 24.0 {
+        return;
     }
-    let height = (cell.height() * 0.5).round();
     let bar = Rect::from_min_size(
-        Pos2::new(cell.left(), cell.center().y - height / 2.0),
-        Vec2::new(width, height),
+        Pos2::new(cell.left(), cell.center().y - 2.0),
+        Vec2::new(width, 4.0),
     );
-    let color = crate::theme::bar_fill(ui.visuals());
-    ui.painter().rect_filled(bar, 2.0, color);
+    let visuals = ui.visuals();
+    let track = crate::theme::control_line(visuals).gamma_multiply(0.5);
+    crate::ui::gauge(
+        ui.painter(),
+        bar,
+        share,
+        crate::theme::bar_fill(visuals),
+        track,
+        surface,
+    );
 }
 
 fn paint_focus_edges(ui: &Ui, stroke: Stroke, first: bool, last: bool) {
@@ -445,7 +481,12 @@ fn header_cell(ui: &mut Ui, column: sort::Column, title: &str, key: SortKey) {
         Layout::left_to_right(Align::Center)
     };
     ui.with_layout(layout, |ui| {
-        ui.label(egui::RichText::new(title).color(ui.visuals().weak_text_color()));
+        let muted = crate::theme::muted(ui.visuals());
+        ui.label(
+            egui::RichText::new(title)
+                .text_style(egui::TextStyle::Small)
+                .color(muted),
+        );
         if key.column == column {
             let size = Vec2::new(10.0, ui.text_style_height(&egui::TextStyle::Body));
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
@@ -471,7 +512,7 @@ fn paint_arrow(ui: &Ui, rect: Rect, ascending: bool) {
             Pos2::new(c.x, c.y + h),
         ]
     };
-    let color = ui.visuals().strong_text_color();
+    let color = crate::theme::muted(ui.visuals());
     ui.painter()
         .add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
 }

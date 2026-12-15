@@ -231,11 +231,10 @@ impl History {
         }
     }
 
-    /// The operation ended (`done`: without an error). Records what it did.
-    pub fn finished(&mut self, track: Track, done: bool) {
-        let Some(at) = self.pending.iter().position(|p| p.track == track) else {
-            return;
-        };
+    /// The operation ended (`done`: without an error). Records what it did;
+    /// for an undo or a redo, says what it took back or did again.
+    pub fn finished(&mut self, track: Track, done: bool) -> Option<String> {
+        let at = self.pending.iter().position(|p| p.track == track)?;
         let Pending {
             origin, changes, ..
         } = self.pending.remove(at);
@@ -245,19 +244,24 @@ impl History {
                     self.redo.clear();
                     self.push_undo(action);
                 }
+                None
             }
             Origin::Redo(plan) => {
-                if let Some(action) = action(&plan, changes) {
-                    self.push_undo(action);
-                }
+                let action = action(&plan, changes)?;
+                let note = format!("Redone: {}", action.describe());
+                self.push_undo(action);
+                Some(note)
             }
             // Something came back: it can be done again. Nothing at all
             // (cancelled, or it failed outright): it is still to undo.
             Origin::Undo(action) => {
                 if done || !changes.is_empty() {
+                    let note = format!("Undone: {}", action.describe());
                     self.redo.push(action);
+                    Some(note)
                 } else {
                     self.push_undo(action);
+                    None
                 }
             }
         }
@@ -368,7 +372,11 @@ mod tests {
         h.track(Track::Op(2), Origin::Undo(undo));
         assert!(h.next_undo().is_none() && h.next_redo().is_none());
         h.made(Track::Op(2), Some(p("C:/a/y.txt")), p("C:/a/x.txt"));
-        h.finished(Track::Op(2), true);
+        let note = h.finished(Track::Op(2), true);
+        assert_eq!(
+            note.as_deref(),
+            Some("Undone: rename of \u{201C}x.txt\u{201D}")
+        );
         assert_eq!(h.next_redo(), Some(&step));
 
         // Redo: undoable again, from what the redo did.
@@ -376,7 +384,11 @@ mod tests {
         let op = redo.redo_op();
         h.track(Track::Op(3), Origin::Redo(Plan::of(&op).unwrap()));
         h.made(Track::Op(3), Some(p("C:/a/x.txt")), p("C:/a/y.txt"));
-        h.finished(Track::Op(3), true);
+        let note = h.finished(Track::Op(3), true);
+        assert_eq!(
+            note.as_deref(),
+            Some("Redone: rename of \u{201C}x.txt\u{201D}")
+        );
         assert_eq!(h.next_undo(), Some(&step));
 
         // Undo again, then something new: nothing left to redo.
@@ -394,7 +406,7 @@ mod tests {
         rename(&mut h, 1, "C:/a/x.txt", "C:/a/y.txt");
         let undo = h.take_undo().unwrap();
         h.track(Track::Op(2), Origin::Undo(undo));
-        h.finished(Track::Op(2), false); // cancelled
+        assert_eq!(h.finished(Track::Op(2), false), None); // cancelled
         assert!(h.next_undo().is_some());
         assert!(h.next_redo().is_none());
     }

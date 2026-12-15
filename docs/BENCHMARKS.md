@@ -828,6 +828,36 @@ costs while it is drawn: the rows it covers come from arithmetic on the row or t
 stride, not from a walk over the listing. The dark menus are one call into uxtheme when
 the theme changes.
 
+## A faster search drop-down (v1.5)
+
+**The drop-down's all-drives row answers in half the time: `rep` 58.5 →
+29.6 ms.** It used to run the whole search: the best 10,000 of every drive,
+each made into a full path, sent through the pipe, then sizes and dates read
+for them, to show three names. It now asks the index for the best 32, paths
+only. A single letter no longer searches all drives (millions of matches);
+the folder's own matches show until the second letter.
+
+`cargo test --release -p crowbar-app drop_down_timings -- --ignored
+--nocapture`, the installed service, C: + E: (3.4M names), median of 5, until
+the first rows (the end of the drop-down's search is the same moment):
+
+| typed | full search, first rows | drop-down now |
+|---|---|---|
+| `r` | 61.7 ms | 32.9 ms (no longer asked) |
+| `re` | 79.3 ms | 36.6 ms |
+| `rep` | 58.5 ms | 29.6 ms |
+| `repo` | 59.0 ms | 28.4 ms |
+| `report` | 42.1 ms | 22.1 ms |
+| `e` | 73.3 ms | 39.8 ms (no longer asked) |
+| `explorer` | 25.2 ms | 23.9 ms |
+| `zzqxj` (no match) | 16.9 ms | 16.7 ms |
+
+What is left is the scan of every name itself (no match: 16.7 ms, the same as
+C: 11.3 ms + E: 4.7 ms in the index); a short word costs more because more
+names match. Going below that needs the folded copy of the names (Phase 4:
+77 MB for 4.5 ms) or searching on from the last keystroke's matches, both in
+the service.
+
 ## The mockup's look (v1.4)
 
 The build before (961e87e) and after run in turn, 3 times each, this machine busier
@@ -1250,6 +1280,8 @@ cargo run --release -p crowbar-bench -- --archive fixtures\100k.zip
 "C:\Program Files\7-Zip\7z.exe" a fixtures\100k.7z fixtures\100k
 cargo run --release -p crowbar-bench -- --archive fixtures\100k.7z
 cargo run --release -p crowbar-bench -- --archive fixtures\100k.7z --extract %TEMP%
+# v1.5 search drop-down (the service installed):
+cargo test --release -p crowbar-app drop_down_timings -- --ignored --nocapture
 # v1.2 copy queue (makes 1.2 GB of sources in <work>\copy-source once):
 cargo run --release -p crowbar-bench -- --copy <work folder> [dest folder] --runs 3
 # v1.1 command palette:

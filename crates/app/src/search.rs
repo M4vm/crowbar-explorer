@@ -25,6 +25,9 @@ use std::time::SystemTime;
 
 /// Results asked for per search; the total says how many match in all.
 pub const LIMIT: u32 = 10_000;
+/// Results the search drop-down asks for: it shows a few, minus those in
+/// the folder shown.
+pub const SUGGEST_LIMIT: u32 = 32;
 /// Entries per batch, and per metadata update.
 pub const CHUNK: usize = 512;
 
@@ -264,12 +267,31 @@ impl Searcher {
         scope: &Scope,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> SearchRun {
+        self.start_job(text, scope, LIMIT, true, notify)
+    }
+
+    /// Starts a search for the drop-down: the best [`SUGGEST_LIMIT`] on
+    /// every drive, paths only (no sizes or dates read).
+    pub fn suggest(&self, text: &str, notify: impl Fn() + Send + Sync + 'static) -> SearchRun {
+        self.start_job(text, &Scope::AllDrives, SUGGEST_LIMIT, false, notify)
+    }
+
+    fn start_job(
+        &self,
+        text: &str,
+        scope: &Scope,
+        limit: u32,
+        fill: bool,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) -> SearchRun {
         let (reply, events) = crossbeam_channel::unbounded();
         let cancel = Arc::new(AtomicBool::new(false));
         let notify: Notify = Arc::new(notify);
         let job = Job {
             text: text.to_owned(),
             scope: scope.clone(),
+            limit,
+            fill,
             cancel: Arc::clone(&cancel),
             reply: reply.clone(),
             notify: Arc::clone(&notify),
@@ -334,6 +356,10 @@ impl Drop for SearchRun {
 struct Job {
     text: String,
     scope: Scope,
+    /// Results asked for.
+    limit: u32,
+    /// Read sizes and dates for index results.
+    fill: bool,
     cancel: Arc<AtomicBool>,
     reply: Sender<SearchEvent>,
     notify: Notify,
@@ -378,9 +404,11 @@ fn run_job(inner: &Arc<Inner>, source: Source, job: Job) {
         Source::InProcess => match inner.engine.get() {
             Some(engine) => {
                 let engine = Arc::clone(engine);
-                let (text, scope) = (job.text.clone(), job.scope.clone());
+                let (text, scope, limit) = (job.text.clone(), job.scope.clone(), job.limit);
                 let cancel = Arc::clone(&job.cancel);
-                std::thread::spawn(move || engine_search(&engine, &text, &scope, &cancel, &found));
+                std::thread::spawn(move || {
+                    engine_search(&engine, &text, &scope, limit, &cancel, &found)
+                });
                 true
             }
             None => walk_or_refuse(inner, &job, found),
@@ -421,7 +449,7 @@ fn run_job(inner: &Arc<Inner>, source: Source, job: Job) {
             }
         }
     }
-    if !needs_fill {
+    if !needs_fill || !job.fill {
         return;
     }
     for (i, mut entries) in chunks.into_iter().enumerate() {
@@ -459,6 +487,7 @@ fn engine_search(
     engine: &Engine,
     text: &str,
     scope: &Scope,
+    limit: u32,
     cancel: &AtomicBool,
     found: &Sender<Found>,
 ) {
@@ -472,7 +501,7 @@ fn engine_search(
             }
         },
     };
-    match engine.search(text, scope, LIMIT as usize, cancel) {
+    match engine.search(text, scope, limit as usize, cancel) {
         Ok(Some((total, items))) => {
             let entries = items
                 .into_iter()
@@ -821,7 +850,7 @@ pub fn is_elevated() -> bool {
 /// answers sent to each search by id.
 #[cfg(windows)]
 mod hub {
-    use super::{entry_of, index_scope, Found, Inner, Job, NoIndex, Scope, Source, LIMIT};
+    use super::{entry_of, index_scope, Found, Inner, Job, NoIndex, Scope, Source};
     use crossbeam_channel::{RecvTimeoutError, Sender};
     use crowbar_index::proto::{FolderSize, Request, Response};
     use crowbar_index::remote::{Client, ConnectError};
@@ -1018,7 +1047,7 @@ mod hub {
             id,
             text: job.text.clone(),
             scope,
-            limit: LIMIT,
+            limit: job.limit,
         };
         let _ = hub.requests.send(request);
         // Tell the helper to stop once the run is dropped before it is done.
@@ -1180,6 +1209,64 @@ mod tests {
                 started.elapsed(),
             );
             assert!(sized * 10 >= filled * 9, "most results get a date");
+        }
+    }
+
+    /// What the drop-down waits for on each keystroke: the full search it
+    /// used to run against `suggest`, both to the first rows and to the end,
+    /// median of 5. Typing "report" letter by letter, then a few more.
+    #[test]
+    #[ignore = "needs a running crowbar-helper"]
+    fn drop_down_timings() {
+        let lister: Arc<dyn Lister> = Arc::from(crowbar_fs_engine::default_lister());
+        let searcher = Searcher::start(false, lister, || {});
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while searcher.source() == Source::Starting && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(searcher.source(), Source::Helper);
+        // (first rows, done) of one run.
+        let time = |run: SearchRun, started: Instant| {
+            let mut first = None;
+            loop {
+                match run.events().recv_timeout(Duration::from_secs(20)).unwrap() {
+                    SearchEvent::Batch { .. } => {
+                        first.get_or_insert(started.elapsed());
+                    }
+                    SearchEvent::Done(r) => {
+                        r.unwrap();
+                        let done = started.elapsed();
+                        return (first.unwrap_or(done), done);
+                    }
+                    SearchEvent::Filled { .. } => {}
+                }
+            }
+        };
+        let median = |mut v: Vec<Duration>| {
+            v.sort();
+            v[v.len() / 2]
+        };
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        for text in ["r", "re", "rep", "repo", "report", "e", "explorer", "zzqxj"] {
+            let (mut full, mut suggest) = (Vec::new(), Vec::new());
+            for _ in 0..5 {
+                let started = Instant::now();
+                full.push(time(
+                    searcher.search(text, &Scope::AllDrives, || {}),
+                    started,
+                ));
+                let started = Instant::now();
+                suggest.push(time(searcher.suggest(text, || {}), started));
+            }
+            let first = |v: &[(Duration, Duration)]| median(v.iter().map(|t| t.0).collect());
+            let done = |v: &[(Duration, Duration)]| median(v.iter().map(|t| t.1).collect());
+            println!(
+                "{text:>9}: full search first {:6.1} ms, done {:6.1} ms | drop-down first {:5.1} ms, done {:5.1} ms",
+                ms(first(&full)),
+                ms(done(&full)),
+                ms(first(&suggest)),
+                ms(done(&suggest)),
+            );
         }
     }
 

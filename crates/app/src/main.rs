@@ -84,6 +84,9 @@ struct Args {
     /// What only File Explorer can show (`::{CLSID}`, `shell:Downloads`,
     /// `/select,...`): handed to it, and Crowbar exits. Empty normally.
     explorer: Vec<OsString>,
+    /// `--set-explorer` (true) or `--unset-explorer` (false): change the
+    /// registry (explorer_default.rs) and exit, no window.
+    set_explorer: Option<bool>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -94,6 +97,9 @@ fn main() -> anyhow::Result<()> {
     let args = parse_args(std::env::args_os().skip(1))?;
     if !args.explorer.is_empty() {
         return hand_to_explorer(&args.explorer);
+    }
+    if let Some(on) = args.set_explorer {
+        return explorer_default::run_flag(on);
     }
     let keep_tabs = args.restore;
     // The settings: read unless benchmarking (runs stay comparable), kept
@@ -174,6 +180,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
     let mut theme = None;
     let mut windows_icons = false;
     let mut split = false;
+    let mut set_explorer = None;
     let mut args = args;
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -190,6 +197,8 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
             Some("--wait-sizes") => wait_sizes = true,
             Some("--windows-icons") => windows_icons = true,
             Some("--split") => split = true,
+            Some("--set-explorer") => set_explorer = Some(true),
+            Some("--unset-explorer") => set_explorer = Some(false),
             Some("--version" | "-V") => {
                 println!("Crowbar Explorer {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
@@ -197,7 +206,9 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
             Some("--help" | "-h") => {
                 bail!(
                     "usage: crowbar [folder] [--no-vsync] [--scroll-bench] [--grid] \
-                     [--wait-sizes] [--split] [--theme light|dark] [--windows-icons]"
+                     [--wait-sizes] [--split] [--theme light|dark] [--windows-icons]\n       \
+                     crowbar --set-explorer | --unset-explorer   (open folders, drives \
+                     and Win+E in Crowbar, or in File Explorer again)"
                 )
             }
             Some(flag) if flag.starts_with("--") => bail!("unknown option {flag}"),
@@ -206,6 +217,15 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
     }
     // Windows starts us this way for Win+E and opened folders and drives
     // (explorer_default.rs); anything only Explorer can show goes back to it.
+    if let Some(on) = set_explorer {
+        if !given.is_empty() {
+            bail!("--set-explorer and --unset-explorer take no folder");
+        }
+        return Ok(Args {
+            set_explorer: Some(on),
+            ..Args::empty()
+        });
+    }
     if given.first().is_some_and(|a| for_explorer(a)) {
         return Ok(Args {
             explorer: given,
@@ -238,6 +258,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
         windows_icons,
         split,
         explorer: Vec::new(),
+        set_explorer: None,
     })
 }
 
@@ -255,6 +276,7 @@ impl Args {
             windows_icons: false,
             split: false,
             explorer: Vec::new(),
+            set_explorer: None,
         }
     }
 }
@@ -558,6 +580,19 @@ mod tests {
         }
         // Explorer's switch with its path as a second word.
         assert_eq!(parse(&["/e,", r"C:\x"]).unwrap().explorer.len(), 2);
+    }
+
+    #[test]
+    fn set_and_unset_explorer_take_no_folder() {
+        assert_eq!(parse(&["--set-explorer"]).unwrap().set_explorer, Some(true));
+        assert_eq!(
+            parse(&["--unset-explorer"]).unwrap().set_explorer,
+            Some(false)
+        );
+        assert_eq!(parse(&["some/dir"]).unwrap().set_explorer, None);
+        assert!(parse(&["--set-explorer", "C:\\"]).is_err());
+        let a = parse(&["--unset-explorer"]).unwrap();
+        assert!(!a.restore && a.explorer.is_empty(), "no window, no tabs");
     }
 
     #[test]

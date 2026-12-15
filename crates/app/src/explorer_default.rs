@@ -18,10 +18,6 @@
 //! itself is [`Registry`] (Windows only). Registry calls are short but are
 //! still I/O: callers run them on a thread of their own.
 
-// Nothing calls this yet: --set-explorer (step 3) and the palette toggle
-// (step 4) do. Remove this then.
-#![allow(dead_code)]
-
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::Path;
@@ -266,6 +262,51 @@ pub fn current() -> io::Result<Status> {
     status(&Registry::classes(), &std::env::current_exe()?)
 }
 
+/// `crowbar --set-explorer` / `--unset-explorer`: turns it on or off from a
+/// command line (and the uninstaller), says what was done, and what stands.
+/// Runs before any window, so the registry calls block nothing.
+#[cfg(windows)]
+pub fn run_flag(on: bool) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let classes = Registry::classes();
+    if on {
+        let replaced = taken_by(&classes).context("cannot read the registry")?;
+        turn_on().context("cannot write the registry")?;
+        println!("Folders, drives and Win+E now open in Crowbar Explorer.");
+        if let Some(other) = replaced {
+            println!(
+                "This replaces {}, which --unset-explorer does not bring back.",
+                other.display()
+            );
+        }
+        println!("Undo with: crowbar --unset-explorer");
+    } else {
+        turn_off().context("cannot write the registry")?;
+        println!("Folders, drives and Win+E open in File Explorer again.");
+    }
+    let now = current().context("cannot read the registry")?;
+    let expected = if on { Status::On } else { Status::Off };
+    if now != expected {
+        anyhow::bail!("the registry does not match afterwards: {}", describe(&now));
+    }
+    Ok(())
+}
+
+/// The status in words, for the command line.
+pub fn describe(status: &Status) -> String {
+    match status {
+        Status::Off => "off: folders open in File Explorer".into(),
+        Status::On => "on: folders open in this Crowbar".into(),
+        Status::Elsewhere(exe) => format!("on, but for another copy: {}", exe.display()),
+        Status::Partial => "half set up: some keys missing or changed".into(),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn run_flag(_on: bool) -> anyhow::Result<()> {
+    anyhow::bail!("--set-explorer and --unset-explorer are Windows only")
+}
+
 #[cfg(windows)]
 pub use win::Registry;
 
@@ -295,12 +336,13 @@ mod win {
             Self::under(r"Software\Classes")
         }
 
-        /// Another root under HKCU, for tests.
+        /// Another root under HKCU (tests use a scratch one).
         pub fn under(root: &str) -> Self {
             Self { root: root.into() }
         }
 
         /// Whether `key` is there.
+        #[cfg(test)]
         pub fn has_key(&self, key: &str) -> io::Result<bool> {
             Ok(open(&self.path(key), KEY_READ)?.is_some())
         }

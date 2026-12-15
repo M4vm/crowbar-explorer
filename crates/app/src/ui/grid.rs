@@ -174,12 +174,19 @@ pub fn show(
                 Color32::TRANSPARENT
             };
             let p = ui.painter();
-            p.rect_filled(rect, 2.0, fill);
-            if focus == Some(flat) {
+            p.rect_filled(rect, 8.0, fill);
+            if selected {
                 p.rect_stroke(
                     rect,
-                    2.0,
-                    Stroke::new(1.0, visuals.selection.stroke.color),
+                    8.0,
+                    Stroke::new(1.0, crate::theme::accent(&visuals)),
+                    StrokeKind::Inside,
+                );
+            } else if focus == Some(flat) {
+                p.rect_stroke(
+                    rect,
+                    8.0,
+                    Stroke::new(1.0, crate::theme::muted(&visuals)),
                     StrokeKind::Inside,
                 );
             }

@@ -267,8 +267,9 @@ fn draw_tabs(
     let left = rect.left() + TABS_LEFT;
     let width = tab_width(tabs.len(), left, right);
     let visuals = ui.visuals().clone();
-    let accent = visuals.selection.stroke.color;
-    let font = FontId::proportional(12.5);
+    let accent = crate::theme::accent(&visuals);
+    let muted = crate::theme::muted(&visuals);
+    let font = FontId::proportional(13.0);
     let (close_glyph, close_font) = if have_icons() {
         (
             '\u{E8BB}'.to_string(),
@@ -345,7 +346,19 @@ fn draw_tabs(
             egui::pos2(at.left() + 20.0, at.center().y),
             Vec2::new(16.0, 13.0),
         );
-        paint_folder(&painter, folder, crate::theme::FOLDER_YELLOW);
+        // The folder in the text's colour, like every other icon.
+        let ink = if is_active { text } else { muted };
+        if have_icons() {
+            painter.text(
+                folder.center(),
+                Align2::CENTER_CENTER,
+                crate::ui::command_bar::glyph::FOLDER,
+                FontId::new(16.0, FontFamily::Name(ICON_FAMILY.into())),
+                ink,
+            );
+        } else {
+            paint_folder(&painter, folder, ink);
+        }
         // The x, on every tab (wide enough).
         let close = Rect::from_center_size(
             egui::pos2(at.right() - 14.0, at.center().y),
@@ -382,7 +395,7 @@ fn draw_tabs(
             if is_active {
                 text
             } else {
-                text.gamma_multiply(0.75)
+                visuals.weak_text_color()
             },
             f32::INFINITY,
         );

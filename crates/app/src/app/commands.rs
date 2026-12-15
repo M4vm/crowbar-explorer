@@ -151,6 +151,14 @@ impl CrowbarApp {
         None
     }
 
+    /// Takes `path` off Windows' Quick access (the nav pane's menu).
+    pub(super) fn unpin(&mut self, path: &Path) {
+        match crate::places::unpin(path) {
+            Ok(()) => self.places.refresh(),
+            Err(e) => self.message = Some(format!("Unpin from Quick access: {e}")),
+        }
+    }
+
     /// Runs the shell menu's `verb` for the selection, or for the folder
     /// when nothing is selected, without showing the menu.
     fn shell_verb(&mut self, verb: &str, what: &str) {
@@ -496,7 +504,12 @@ impl CrowbarApp {
                     Choice::Refresh => self.pane.refresh.now(now),
                     // The shell did it (delete, new, send to...): a folder
                     // that is not watched shows the result too.
-                    Choice::Ran(_) => self.pane.refresh.changed(now),
+                    Choice::Ran(_) => {
+                        self.pane.refresh.changed(now);
+                        // "Pin to Quick access" and the like show in the
+                        // nav pane at once.
+                        self.places.refresh();
+                    }
                     Choice::WhoUses => self.who_uses(ctx, self.selected_paths()),
                     Choice::OpenInNewTab => self.open_in_new_tabs(ctx),
                     Choice::ToOtherPane { moving } => self.send_to_other_pane(moving),

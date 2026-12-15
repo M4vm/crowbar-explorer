@@ -10,7 +10,7 @@ use crate::ui::grid::{self, Look};
 use crate::ui::Art;
 use crowbar_fs_engine::Entry;
 use crowbar_thumbs::Request;
-use egui::{Rect, RichText, Sense, TextStyle, Ui, Vec2};
+use egui::{Rect, RichText, Sense, Stroke, StrokeKind, TextStyle, Ui, Vec2};
 
 /// The decode size for a picture area of `px` pixels: one of two, so
 /// resizing the pane does not decode again on every frame.
@@ -29,7 +29,7 @@ pub fn show(
     selection: &Selection,
     art: Art<'_>,
 ) -> Option<Request> {
-    ui.add_space(8.0);
+    ui.add_space(4.0);
     let count = selection.count();
     let focused = selection
         .focus()
@@ -37,7 +37,10 @@ pub fn show(
         .and_then(|flat| folder.get(flat));
     match (count, focused) {
         (0, _) | (1, None) => {
-            ui.centered_and_justified(|ui| ui.weak("Select a file to preview."));
+            let muted = crate::theme::muted(ui.visuals());
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new("Nothing selected").color(muted))
+            });
             None
         }
         (1, Some(entry)) => one(ui, folder, entry, art),
@@ -48,11 +51,31 @@ pub fn show(
     }
 }
 
-fn one(ui: &mut Ui, folder: &FolderModel, entry: &Entry, art: Art<'_>) -> Option<Request> {
+/// The picture's stage: a raised step with a hairline, the picture set in
+/// it with room around, as a part is laid on a lit bench.
+fn stage(ui: &mut Ui) -> (Rect, Rect) {
     let width = ui.available_width();
-    let side = width.min(ui.available_height() * 0.45).max(32.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, side), Sense::hover());
-    let square = Rect::from_center_size(rect.center(), Vec2::splat(side));
+    let height = width.min(ui.available_height() * 0.5).max(64.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let visuals = ui.visuals();
+    let painter = ui.painter();
+    painter.rect_filled(rect, 12.0, crate::theme::raised(visuals));
+    painter.rect_stroke(
+        rect,
+        12.0,
+        Stroke::new(1.0, crate::theme::hairline(visuals)),
+        StrokeKind::Inside,
+    );
+    let side = (rect.width().min(rect.height()) - 48.0).max(32.0);
+    (
+        rect,
+        Rect::from_center_size(rect.center(), Vec2::splat(side)),
+    )
+}
+
+fn one(ui: &mut Ui, folder: &FolderModel, entry: &Entry, art: Art<'_>) -> Option<Request> {
+    let (_, square) = stage(ui);
+    let side = square.width();
     let ppp = ui.ctx().pixels_per_point();
     let edge = preview_edge(side * ppp);
     let large = grid::request(folder, entry, edge);
@@ -81,31 +104,18 @@ fn one(ui: &mut Ui, folder: &FolderModel, entry: &Entry, art: Art<'_>) -> Option
     };
     let visuals = ui.visuals().clone();
     grid::paint_picture(ui, square, look, &visuals, false);
-    ui.add_space(14.0);
+    ui.add_space(16.0);
     // Display only: the OsString in `entry` is what commands use.
     let name = crate::search::leaf(&entry.name).to_string_lossy();
-    let size = TextStyle::Body.resolve(ui.style()).size + 2.0;
-    ui.add(egui::Label::new(RichText::new(name).font(crate::ui::semibold(size))).wrap());
-    ui.add_space(6.0);
-    ui.spacing_mut().item_spacing.y = 6.0;
-    let kind = format::type_name(entry);
-    let bytes = if !entry.is_dir {
-        Some(format::size(entry))
-    } else if folder.totals().is_some() && !entry.link {
-        Some(format::total(entry.size))
-    } else {
-        None
-    };
-    let first = match bytes {
-        Some(b) => format!("{kind} \u{B7} {b}"),
-        None => kind.to_string(),
-    };
-    let line = |ui: &mut Ui, text: String| {
-        let weak = ui.visuals().weak_text_color();
-        ui.add(egui::Label::new(RichText::new(text).color(weak)).wrap());
-    };
-    line(ui, first);
-    line(ui, format!("Modified {}", format::modified(entry)));
+    ui.add(egui::Label::new(RichText::new(name).font(crate::ui::semibold(15.0))).wrap());
+    ui.add_space(2.0);
+    ui.label(RichText::new(format::type_name(entry)).color(visuals.weak_text_color()));
+    ui.add_space(16.0);
+
+    // The spec sheet: what the file is, in figures, one fact a line.
+    // A folder's size only once the index has added it up.
+    let known = !entry.is_dir || (folder.totals().is_some() && !entry.link);
+    let bytes = known.then(|| format::total(entry.size));
     // Display only.
     let place = if folder.is_results() {
         crate::search::parent(&entry.name)
@@ -114,21 +124,62 @@ fn one(ui: &mut Ui, folder: &FolderModel, entry: &Entry, art: Art<'_>) -> Option
     } else {
         folder.path().display().to_string()
     };
-    line(ui, place);
     let mut notes = Vec::new();
     if entry.cloud {
-        notes.push("online only");
+        notes.push("Online only");
     }
     if entry.hidden {
-        notes.push("hidden");
+        notes.push("Hidden");
     }
     if entry.link {
-        notes.push("link");
+        notes.push("Link");
     }
+    let mut facts: Vec<(&str, String, bool)> = Vec::new();
+    if let Some(b) = bytes {
+        facts.push(("Size", b, true));
+    }
+    facts.push(("Modified", format::modified(entry), true));
+    facts.push(("Folder", place, false));
     if !notes.is_empty() {
-        line(ui, notes.join(", "));
+        facts.push(("Note", notes.join(", "), false));
     }
+    spec_sheet(ui, &facts);
     large
+}
+
+/// Facts as label and value: muted labels in one column, the values in
+/// another, figures in mono so they line up.
+fn spec_sheet(ui: &mut Ui, facts: &[(&str, String, bool)]) {
+    let visuals = ui.visuals().clone();
+    let muted = crate::theme::muted(&visuals);
+    let hairline = crate::theme::hairline(&visuals);
+    let label_width = 72.0;
+    for (i, (label, value, figure)) in facts.iter().enumerate() {
+        if i > 0 {
+            let y = ui.cursor().top();
+            ui.painter()
+                .hline(ui.max_rect().x_range(), y, Stroke::new(1.0, hairline));
+        }
+        ui.add_space(8.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(label_width, 18.0), Sense::hover());
+            ui.painter().text(
+                egui::pos2(rect.left(), rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                *label,
+                TextStyle::Small.resolve(ui.style()),
+                muted,
+            );
+            let text = if *figure {
+                RichText::new(value).font(egui::FontId::monospace(12.0))
+            } else {
+                RichText::new(value)
+            };
+            ui.add(egui::Label::new(text.color(visuals.text_color())).wrap());
+        });
+        ui.add_space(8.0);
+    }
 }
 
 fn many(ui: &mut Ui, folder: &FolderModel, selection: &Selection, n: usize) {
@@ -139,17 +190,19 @@ fn many(ui: &mut Ui, folder: &FolderModel, selection: &Selection, n: usize) {
             bytes += entry.size;
         }
     }
-    ui.vertical_centered(|ui| {
-        ui.add_space(24.0);
-        ui.heading(format!("{} items selected", format::thousands(n as u64)));
-        if files > 0 {
-            ui.weak(format!(
-                "{} files, {} bytes",
-                format::thousands(files as u64),
-                format::thousands(bytes)
-            ));
-        }
-    });
+    ui.add_space(16.0);
+    ui.label(
+        RichText::new(format!("{} items selected", format::thousands(n as u64)))
+            .font(crate::ui::semibold(15.0)),
+    );
+    ui.add_space(16.0);
+    if files > 0 {
+        let facts = [
+            ("Files", format::thousands(files as u64), true),
+            ("Size", format::total(bytes), true),
+        ];
+        spec_sheet(ui, &facts);
+    }
 }
 
 #[cfg(test)]

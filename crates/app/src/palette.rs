@@ -25,6 +25,8 @@ pub enum Action {
     EditAddress,
     /// Light, dark, or as Windows (`None`).
     Theme(Option<egui::Theme>),
+    /// Windows' accent colour (true) or Crowbar's signal orange.
+    WindowsAccent(bool),
     /// Frame times (F12).
     FrameTimes,
     /// Open a saved search.

@@ -4,16 +4,6 @@ use crowbar_fs_engine::Entry;
 use std::path::Path;
 use std::time::SystemTime;
 
-/// Size as Explorer's details view shows it: always KB, rounded up, with
-/// thousands separators ("1 KB" for 1 byte, "0 KB" for an empty file).
-/// Folders show nothing.
-pub fn size(entry: &Entry) -> String {
-    if entry.is_dir {
-        return String::new();
-    }
-    format!("{} KB", thousands(entry.size.div_ceil(1024)))
-}
-
 /// A folder's total, short: KB up to a megabyte (like files), then MB, GB
 /// and TB with three significant digits ("8.42 GB", "227 GB").
 pub fn total(bytes: u64) -> String {
@@ -191,20 +181,6 @@ mod tests {
             link: false,
             cloud: false,
         }
-    }
-
-    #[test]
-    fn sizes_round_up_to_kb() {
-        assert_eq!(size(&file("a", 0)), "0 KB");
-        assert_eq!(size(&file("a", 1)), "1 KB");
-        assert_eq!(size(&file("a", 1024)), "1 KB");
-        assert_eq!(size(&file("a", 1025)), "2 KB");
-        assert_eq!(size(&file("a", 5_000_000_000)), "4,882,813 KB");
-        let dir = Entry {
-            is_dir: true,
-            ..file("d", 4096)
-        };
-        assert_eq!(size(&dir), "");
     }
 
     #[test]

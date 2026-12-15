@@ -88,7 +88,7 @@ impl SearchBox {
         self.rect = Some(rect);
         let visuals = ui.visuals().clone();
         let stroke = if self.focused {
-            Stroke::new(1.5, visuals.selection.stroke.color)
+            Stroke::new(1.5, crate::theme::accent(&visuals))
         } else {
             Stroke::new(1.0, crate::theme::control_line(&visuals))
         };

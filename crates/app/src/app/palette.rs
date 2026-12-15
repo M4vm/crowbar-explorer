@@ -152,6 +152,13 @@ impl CrowbarApp {
                 Action::Theme(Some(egui::Theme::Dark)),
             ),
             Entry::command("Theme: As Windows", "", true, Action::Theme(None)),
+            Entry::command(
+                "Accent: Signal orange",
+                "",
+                true,
+                Action::WindowsAccent(false),
+            ),
+            Entry::command("Accent: As Windows", "", true, Action::WindowsAccent(true)),
             Entry::command("Frame times", "F12", true, Action::FrameTimes),
         ];
         let places = self.places.get();
@@ -240,6 +247,10 @@ impl CrowbarApp {
             }
             Action::EditAddress => {
                 self.pane.address.start_editing(self.pane.history.current());
+                None
+            }
+            Action::WindowsAccent(on) => {
+                self.set_windows_accent(ctx, on);
                 None
             }
             Action::Theme(theme) => {

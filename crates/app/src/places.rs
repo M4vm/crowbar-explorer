@@ -1,9 +1,10 @@
-//! What the nav pane lists: Quick access (Windows' known folders) and the
-//! drives with their free space.
+//! What the nav pane lists: Quick access (the home folder, then the folders
+//! pinned to Windows' Quick access) and the drives with their free space.
 //!
 //! All of it is read on a thread of its own ("crowbar-places"), never on the
 //! UI thread. The drive list is checked every few seconds (a bit mask, in
-//! memory) and read again when it changes; free space every 30 s. Network
+//! memory) and read again when it changes; free space and the pinned
+//! folders every 30 s, and the pins at once when asked (`refresh`). Network
 //! drives can take many seconds to answer, so each is asked on a short-lived
 //! thread and left behind after a timeout.
 
@@ -15,6 +16,8 @@ use crossbeam_channel::{Receiver, Sender};
 
 /// How often the drive letters are checked.
 const CHECK_EVERY: Duration = Duration::from_secs(3);
+/// Reads of Quick access after a `refresh`, one per check (3 and 6 s on).
+const RECHECKS: u32 = 2;
 /// How often free space is read again.
 const SPACE_EVERY: Duration = Duration::from_secs(30);
 /// How long a network drive gets to say its name and free space.
@@ -27,6 +30,8 @@ pub struct Place {
     /// As Windows shows it (translated: "Downloads", "Téléchargements").
     pub name: String,
     pub path: PathBuf,
+    /// Pinned to Quick access in Windows (it can be unpinned).
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,23 +104,29 @@ pub struct Places {
 pub struct PlacesWatch {
     current: Arc<Places>,
     updates: Receiver<Places>,
-    /// Dropped with the watch: the thread then stops.
-    _stop: Sender<()>,
+    /// A message reads the pins again; dropped with the watch, the thread
+    /// stops.
+    wake: Sender<()>,
 }
 
 impl PlacesWatch {
     /// Starts the thread; `notify` is called after each change.
     pub fn start(notify: impl Fn() + Send + 'static) -> PlacesWatch {
         let (send, updates) = crossbeam_channel::unbounded();
-        let (stop, stopped) = crossbeam_channel::bounded::<()>(0);
+        let (wake, woken) = crossbeam_channel::bounded::<()>(1);
         let _ = std::thread::Builder::new()
             .name("crowbar-places".into())
-            .spawn(move || run(&send, &stopped, &notify));
+            .spawn(move || run(&send, &woken, &notify));
         PlacesWatch {
             current: Arc::new(Places::default()),
             updates,
-            _stop: stop,
+            wake,
         }
+    }
+
+    /// Reads Quick access again soon (a pin may have changed). Never waits.
+    pub fn refresh(&self) {
+        let _ = self.wake.try_send(());
     }
 
     /// The latest places. Call once per frame.
@@ -127,7 +138,7 @@ impl PlacesWatch {
     }
 }
 
-fn run(send: &Sender<Places>, stopped: &Receiver<()>, notify: &dyn Fn()) {
+fn run(send: &Sender<Places>, woken: &Receiver<()>, notify: &dyn Fn()) {
     imp::quiet_errors();
     let _com = imp::Com::init();
     let mut places = Places {
@@ -137,10 +148,17 @@ fn run(send: &Sender<Places>, stopped: &Receiver<()>, notify: &dyn Fn()) {
     let mut mask = u32::MAX;
     let mut since_space = SPACE_EVERY;
     let mut last_sent = None;
+    // Reads of the pins still due after a `refresh`: Windows pins and
+    // unpins in the background, a second or more after the command.
+    let mut rechecks = 0;
     loop {
         let now = imp::drive_mask();
         if now != mask || since_space >= SPACE_EVERY {
             places.drives = imp::drives(now);
+            if since_space >= SPACE_EVERY {
+                // Pinned elsewhere (in Explorer) shows up too.
+                places.quick = imp::quick_access();
+            }
             mask = now;
             since_space = Duration::ZERO;
         }
@@ -151,12 +169,28 @@ fn run(send: &Sender<Places>, stopped: &Receiver<()>, notify: &dyn Fn()) {
             last_sent = Some(places.clone());
             notify();
         }
-        // Wait, or stop when the watch is dropped.
-        match stopped.recv_timeout(CHECK_EVERY) {
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => since_space += CHECK_EVERY,
-            _ => return,
+        // Wait; read the pins again when asked; stop when the watch is dropped.
+        match woken.recv_timeout(CHECK_EVERY) {
+            Ok(()) => {
+                places.quick = imp::quick_access();
+                rechecks = RECHECKS;
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                since_space += CHECK_EVERY;
+                if rechecks > 0 {
+                    rechecks -= 1;
+                    places.quick = imp::quick_access();
+                }
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
         }
     }
+}
+
+/// Takes `path` off Windows' Quick access. Windows finishes it in the
+/// background; `PlacesWatch::refresh` then shows the change.
+pub fn unpin(path: &std::path::Path) -> std::io::Result<()> {
+    imp::unpin(path)
 }
 
 /// Runs `ask` on a thread of its own and waits up to `timeout` for it: a
@@ -181,7 +215,9 @@ mod imp {
     use super::{with_timeout, Drive, DriveKind, Place, Space, REMOTE_TIMEOUT};
     use std::os::windows::ffi::OsStringExt;
     use std::path::PathBuf;
+    use windows::core::{w, Interface};
     use windows::core::{GUID, PCWSTR};
+    use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::Storage::FileSystem::{
         GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
     };
@@ -192,9 +228,20 @@ mod imp {
         SetThreadErrorMode, SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX,
     };
     use windows::Win32::UI::Shell::{
-        FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music,
-        FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_Videos, IShellItem, SHGetKnownFolderItem,
-        KF_FLAG_DEFAULT, SIGDN, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
+        BHID_EnumItems, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music,
+        FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_Videos, IEnumShellItems, IShellItem,
+        IShellItem2, SHCreateItemFromParsingName, SHGetKnownFolderItem, KF_FLAG_DEFAULT, SIGDN,
+        SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
+    };
+    use windows::Win32::UI::Shell::{
+        BHID_SFUIObject, IContextMenu, CMF_NORMAL, CMINVOKECOMMANDINFO,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, SW_SHOWNORMAL};
+
+    /// `System.Home.IsPinned`: the item is pinned, not just a frequent folder.
+    const PKEY_HOME_IS_PINNED: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x30c8eef4_a832_41e2_ab32_e3c3ca28fd29),
+        pid: 4,
     };
 
     pub struct Com(bool);
@@ -321,10 +368,101 @@ mod imp {
         Some(text)
     }
 
+    /// The home folder, then what is pinned to Windows' Quick access, in its
+    /// order (folders only: virtual places such as iCloud Photos are left
+    /// out). The user's known folders if Quick access cannot be read.
+    pub fn quick_access() -> Vec<Place> {
+        let home = known(&[FOLDERID_Profile]);
+        match pinned() {
+            Some(pins) if !pins.is_empty() => home.into_iter().chain(pins).collect(),
+            _ => known_folders(),
+        }
+    }
+
+    /// Quick access's items, in its order.
+    fn quick_items() -> windows::core::Result<Vec<IShellItem>> {
+        // SAFETY: a NUL-terminated literal; no bind context.
+        let quick: IShellItem = unsafe {
+            SHCreateItemFromParsingName(w!("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}"), None)
+        }?;
+        // SAFETY: a plain COM call on a live item; no bind context.
+        let items: IEnumShellItems = unsafe { quick.BindToHandler(None, &BHID_EnumItems) }?;
+        let mut out = Vec::new();
+        loop {
+            let mut next = [None];
+            // SAFETY: a one-slot array; the shell fills it or returns S_FALSE.
+            let got = unsafe { items.Next(&mut next, None) };
+            match next[0].take() {
+                Some(item) if got.is_ok() => out.push(item),
+                _ => break,
+            }
+        }
+        Ok(out)
+    }
+
+    /// See the portable `unpin`. Unpinning is a command of the item inside
+    /// Quick access: the folder's own menu only ever offers to pin it.
+    pub fn unpin(path: &std::path::Path) -> std::io::Result<()> {
+        let _com = Com::init();
+        let same = |item: &IShellItem| {
+            display_name(item, SIGDN_FILESYSPATH)
+                .is_some_and(|p| p.eq_ignore_ascii_case(path.as_os_str()))
+        };
+        let item = quick_items()?
+            .into_iter()
+            .find(same)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "not pinned"))?;
+        // SAFETY: a plain COM call on a live item; no bind context.
+        let menu: IContextMenu = unsafe { item.BindToHandler(None, &BHID_SFUIObject) }?;
+        // SAFETY: a menu we create, fill and destroy here; its ids are ours.
+        unsafe {
+            let popup = CreatePopupMenu()?;
+            let filled = menu.QueryContextMenu(popup, 0, 1, 0x7FFF, CMF_NORMAL).ok();
+            let info = CMINVOKECOMMANDINFO {
+                cbSize: std::mem::size_of::<CMINVOKECOMMANDINFO>() as u32,
+                lpVerb: windows::core::s!("unpinfromhome"),
+                nShow: SW_SHOWNORMAL.0,
+                ..Default::default()
+            };
+            let ran = filled.and_then(|()| menu.InvokeCommand(&info));
+            let _ = DestroyMenu(popup);
+            ran?;
+        }
+        Ok(())
+    }
+
+    /// The folders pinned to Quick access; None if it cannot be read.
+    fn pinned() -> Option<Vec<Place>> {
+        let mut out = Vec::new();
+        for item in quick_items().ok()? {
+            let pinned = item
+                .cast::<IShellItem2>()
+                .ok()
+                // SAFETY: a plain COM call with a property key that outlives it.
+                .and_then(|item| unsafe { item.GetBool(&PKEY_HOME_IS_PINNED) }.ok())
+                .is_some_and(|b| b.as_bool());
+            if !pinned {
+                continue; // a frequent folder (Windows 10 lists them too)
+            }
+            let Some(path) = display_name(&item, SIGDN_FILESYSPATH) else {
+                continue; // not a folder on disk
+            };
+            let Some(name) = display_name(&item, SIGDN_NORMALDISPLAY) else {
+                continue;
+            };
+            out.push(Place {
+                name: name.to_string_lossy().into_owned(),
+                path: PathBuf::from(path),
+                pinned: true,
+            });
+        }
+        Some(out)
+    }
+
     /// The user's folders, with the names Windows shows (translated, and
     /// following folders moved elsewhere). Folders that are missing are left out.
-    pub fn quick_access() -> Vec<Place> {
-        let ids: [GUID; 7] = [
+    fn known_folders() -> Vec<Place> {
+        known(&[
             FOLDERID_Profile,
             FOLDERID_Desktop,
             FOLDERID_Downloads,
@@ -332,7 +470,10 @@ mod imp {
             FOLDERID_Pictures,
             FOLDERID_Music,
             FOLDERID_Videos,
-        ];
+        ])
+    }
+
+    fn known(ids: &[GUID]) -> Vec<Place> {
         ids.iter()
             .filter_map(|id| {
                 // SAFETY: a valid known-folder id; no token (the current user).
@@ -342,7 +483,11 @@ mod imp {
                 let name = display_name(&item, SIGDN_NORMALDISPLAY)?
                     .to_string_lossy()
                     .into_owned();
-                Some(Place { name, path })
+                Some(Place {
+                    name,
+                    path,
+                    pinned: false,
+                })
             })
             .collect()
     }
@@ -377,11 +522,19 @@ mod imp {
         }]
     }
 
+    pub fn unpin(_path: &std::path::Path) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Quick access needs Windows",
+        ))
+    }
+
     pub fn quick_access() -> Vec<Place> {
         std::env::var_os("HOME")
             .map(|home| Place {
                 name: "Home".into(),
                 path: PathBuf::from(home),
+                pinned: false,
             })
             .into_iter()
             .collect()

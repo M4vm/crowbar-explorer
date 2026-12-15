@@ -127,7 +127,7 @@ fn row(ui: &egui::Ui, rect: Rect, entry: &Entry, hits: &[usize], chosen: bool) {
         (v.weak_text_color(), v.weak_text_color().gamma_multiply(0.7))
     };
     let ink = if entry.enabled {
-        v.selection.stroke.color
+        v.strong_text_color()
     } else {
         text
     };

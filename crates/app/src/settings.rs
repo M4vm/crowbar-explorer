@@ -76,6 +76,8 @@ impl Theme {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     pub theme: Theme,
+    /// Windows' accent colour, or Crowbar's signal orange.
+    pub windows_accent: bool,
     /// Material Icon Theme's icons, or Windows' own.
     pub material_icons: bool,
     /// Each copy is read back and compared.
@@ -96,6 +98,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             theme: Theme::System,
+            windows_accent: false,
             material_icons: true,
             verify_copies: false,
             nav_pane: true,
@@ -165,6 +168,7 @@ impl Kept for Settings {
         let mut text = format!(
             "{HEADER}\n\
              theme\t{}\n\
+             accent\t{}\n\
              material-icons\t{}\n\
              verify-copies\t{}\n\
              nav-pane\t{}\n\
@@ -172,6 +176,11 @@ impl Kept for Settings {
              nav-width\t{}\n\
              preview-width\t{}\n",
             self.theme.name(),
+            if self.windows_accent {
+                "windows"
+            } else {
+                "signal"
+            },
             on_off(self.material_icons),
             on_off(self.verify_copies),
             on_off(self.nav_pane),
@@ -210,6 +219,11 @@ impl Kept for Settings {
                         s.theme = t;
                     }
                 }
+                "accent" => match value {
+                    "windows" => s.windows_accent = true,
+                    "signal" => s.windows_accent = false,
+                    _ => {}
+                },
                 "material-icons" => s.material_icons = flag(value).unwrap_or(s.material_icons),
                 "verify-copies" => s.verify_copies = flag(value).unwrap_or(s.verify_copies),
                 "nav-pane" => s.nav_pane = flag(value).unwrap_or(s.nav_pane),
@@ -232,6 +246,7 @@ mod tests {
     fn changed() -> Settings {
         Settings {
             theme: Theme::Light,
+            windows_accent: true,
             material_icons: false,
             verify_copies: true,
             nav_pane: false,

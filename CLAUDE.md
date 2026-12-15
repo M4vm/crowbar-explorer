@@ -44,7 +44,7 @@ command palette, fuzzy search (CPU vs GPU measured first), saved searches ·
 v1.2 copy queue, "who's locking this file?" (Restart Manager), batch rename, archives as
 folders · v1.3 tabs + split panes (semantic search dropped).
 
-**Current phase: v1.4 steps 1–3 done (Windows' menus and dialogs dark in dark mode, selection box; the mockup's look: menus, search drop-down, folded copy line; settings and the window's place remembered between runs; network folders give up after 15 s); v1.3 done (tabs + split panes, then tabs remembered, dragged, middle-click and copy/move to the other pane; GPU semantic search dropped); next not decided; v1.2 done (copy queue, "who's locking this file?", batch rename, archives as folders); v1.1 done.** Update this line when a phase is done. (Phase 1–5 results: docs/BENCHMARKS.md.)
+**Current phase: v1.5 in progress (a new look: graphite and one signal-orange accent, gauges, mono figures, preview spec sheet; Quick access shows Windows' pins; narrow windows fold the command bar into ⋯ and hide list columns); v1.4 steps 1–3 done (Windows' menus and dialogs dark in dark mode, selection box; the mockup's look: menus, search drop-down, folded copy line; settings and the window's place remembered between runs; network folders give up after 15 s); v1.3 done (tabs + split panes, then tabs remembered, dragged, middle-click and copy/move to the other pane; GPU semantic search dropped); next not decided; v1.2 done (copy queue, "who's locking this file?", batch rename, archives as folders); v1.1 done.** Update this line when a phase is done. (Phase 1–5 results: docs/BENCHMARKS.md.)
 
 ## Commands
 
@@ -79,4 +79,5 @@ Windows 10 "Familiar+" layout: tabs in the title bar, slim Home/Share/View comma
 breadcrumb address bar, instant-search box, nav pane (Quick access, drives with usage
 bars, Saved searches, Recent changes), details view with folder-size bars, preview pane,
 copy queue docked at the bottom, status bar. Dual-pane mode toggled with F3.
-Segoe UI, follows Windows light/dark mode and accent colour.
+Segoe UI (Cascadia Mono for figures and keycaps), follows Windows light/dark mode;
+signal-orange accent, or Windows' accent colour (palette: "Accent: As Windows").

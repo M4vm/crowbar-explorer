@@ -38,8 +38,20 @@ pub mod glyph {
     pub const SEARCH: char = '\u{E721}';
     pub const PALETTE: char = '\u{E756}';
     pub const DUAL_PANE: char = '\u{E89A}';
-    pub const STAR: char = '\u{E735}';
+    pub const MORE: char = '\u{E712}';
     pub const HISTORY: char = '\u{E81C}';
+    pub const HOME: char = '\u{E80F}';
+    pub const DESKTOP: char = '\u{E7F4}';
+    pub const DOWNLOADS: char = '\u{E896}';
+    pub const DOCUMENTS: char = '\u{E8A5}';
+    pub const PICTURES: char = '\u{E8B9}';
+    pub const MUSIC: char = '\u{E8D6}';
+    pub const VIDEOS: char = '\u{E714}';
+    pub const FOLDER: char = '\u{E8B7}';
+    pub const DRIVE: char = '\u{EDA2}';
+    pub const USB: char = '\u{E88E}';
+    pub const NETWORK_DRIVE: char = '\u{E8CE}';
+    pub const DISC: char = '\u{E958}';
 }
 
 /// What a button asks for.
@@ -175,7 +187,7 @@ pub fn show(ui: &mut Ui, state: &State) -> Option<Ask> {
     let mut ask = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
-        ui.spacing_mut().button_padding = egui::vec2(10.0, 7.0);
+        ui.spacing_mut().button_padding = egui::vec2(12.0, 8.0);
         ui.add_space(4.0);
         let menu = |name: &str| format!("{name}  \u{25BE}");
         ui.menu_button(menu("Home"), |ui| {
@@ -205,7 +217,38 @@ pub fn show(ui: &mut Ui, state: &State) -> Option<Ask> {
         ui.add_space(4.0);
         ui.separator();
         ui.add_space(4.0);
-        let mut button = |ui: &mut Ui, name: &str, what: Ask, tip: &str| {
+        // The everyday commands, then what only makes sense now.
+        let mut actions: Vec<(&str, Ask, &str, &str)> = vec![
+            ("New folder", Ask::NewFolder, "Ctrl+Shift+N", "Ctrl+Shift+N"),
+            ("Cut", Ask::Cut, "Ctrl+X", "Ctrl+X"),
+            ("Copy", Ask::Copy, "Ctrl+C", "Ctrl+C"),
+            ("Paste", Ask::Paste, "Ctrl+V", "Ctrl+V"),
+            ("Rename", Ask::Rename, "F2", "F2"),
+            ("Delete", Ask::Delete, "Del", "Del"),
+        ];
+        if state.in_archive || state.archive_selected {
+            actions.push((
+                "Extract all",
+                Ask::ExtractAll,
+                "Unpack the archive into a new folder beside it",
+                "",
+            ));
+        }
+        if state.searching {
+            let tip = if state.search_saved {
+                "This search is in the navigation pane"
+            } else {
+                "Keep this search in the navigation pane (Ctrl+S)"
+            };
+            actions.push(("Save search", Ask::SaveSearch, tip, "Ctrl+S"));
+        }
+        let widths: Vec<f32> = actions
+            .iter()
+            .map(|(name, ..)| text_width(ui, name) + 24.0 + 2.0)
+            .collect();
+        let fit = fold(ui, ui.available_width(), &widths);
+        let (shown, folded) = actions.split_at(fit.buttons);
+        for &(name, what, tip, _) in shown {
             let on = enabled(&what, state);
             if ui
                 .add_enabled(on, egui::Button::new(name))
@@ -214,45 +257,44 @@ pub fn show(ui: &mut Ui, state: &State) -> Option<Ask> {
             {
                 ask = Some(what);
             }
-        };
-        button(ui, "New folder", Ask::NewFolder, "Ctrl+Shift+N");
-        button(ui, "Cut", Ask::Cut, "Ctrl+X");
-        button(ui, "Copy", Ask::Copy, "Ctrl+C");
-        button(ui, "Paste", Ask::Paste, "Ctrl+V");
-        button(ui, "Rename", Ask::Rename, "F2");
-        button(ui, "Delete", Ask::Delete, "Del");
-        // What only makes sense now, after the everyday commands.
-        if state.in_archive || state.archive_selected {
-            button(
-                ui,
-                "Extract all",
-                Ask::ExtractAll,
-                "Unpack the archive into a new folder beside it",
-            );
         }
-        if state.searching {
-            let tip = if state.search_saved {
-                "This search is in the navigation pane"
-            } else {
-                "Keep this search in the navigation pane (Ctrl+S)"
-            };
-            button(ui, "Save search", Ask::SaveSearch, tip);
+        if !folded.is_empty() {
+            let more = ui
+                .menu_button(more_label(ui), |ui| {
+                    roomy(ui);
+                    for &(name, what, _, keys) in folded {
+                        if menu_item(ui, state, what, name, keys) {
+                            ask = Some(what);
+                        }
+                    }
+                })
+                .response;
+            more.on_hover_text("More commands");
         }
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.add_space(4.0);
-            let framed = |ui: &mut Ui, g: char, name: &str, keys: &str, on: bool| {
-                let text = keyed_label(ui, g, name, keys);
-                let stroke = egui::Stroke::new(1.0, crate::theme::control_line(ui.visuals()));
-                ui.add(egui::Button::new(text).stroke(stroke).selected(on))
-            };
-            let split = framed(ui, glyph::DUAL_PANE, "Dual pane", "F3", state.split)
-                .on_hover_text("Two folders side by side");
+            let split = framed(
+                ui,
+                glyph::DUAL_PANE,
+                "Dual pane",
+                "F3",
+                state.split,
+                fit.look,
+            )
+            .on_hover_text("Two folders side by side (F3)");
             if split.clicked() {
                 ask = Some(Ask::DualPane);
             }
-            let palette = framed(ui, glyph::PALETTE, "Command palette", "Ctrl+P", false)
-                .on_hover_text("Every command, by name");
+            let palette = framed(
+                ui,
+                glyph::PALETTE,
+                "Command palette",
+                "Ctrl+P",
+                false,
+                fit.look,
+            )
+            .on_hover_text("Every command, by name (Ctrl+P)");
             if palette.clicked() {
                 ask = Some(Ask::Palette);
             }
@@ -261,23 +303,187 @@ pub fn show(ui: &mut Ui, state: &State) -> Option<Ask> {
     ask
 }
 
-/// `glyph`, `label`, then `keys` in the weak colour.
-fn keyed_label(ui: &Ui, glyph: char, label: &str, keys: &str) -> egui::WidgetText {
-    let mut job = match self::label(ui, glyph, label) {
-        egui::WidgetText::LayoutJob(job) => (*job).clone(),
-        _ => LayoutJob::default(),
-    };
-    job.append(
-        keys,
-        8.0,
-        TextFormat {
-            font_id: TextStyle::Body.resolve(ui.style()),
-            color: ui.visuals().weak_text_color(),
-            valign: Align::Center,
-            ..Default::default()
-        },
+/// How much the two framed buttons on the right show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Look {
+    /// Glyph, name and keycap.
+    Full,
+    /// Glyph and name.
+    Named,
+    /// The glyph alone (the name and keys are on its tip).
+    Glyph,
+}
+
+/// How the bar fits its width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Fit {
+    look: Look,
+    /// The commands shown as buttons; the rest go in the "More" menu.
+    buttons: usize,
+}
+
+/// The "More" menu's button, about this wide.
+const MORE_WIDTH: f32 = 40.0;
+
+/// Folds the bar into `room`: first the right buttons lose their keys,
+/// then their names; then the commands, from the last, go into "More".
+fn fit_bar(room: f32, buttons: &[f32], right: [f32; 3]) -> Fit {
+    let all: f32 = buttons.iter().sum();
+    for (look, width) in [Look::Full, Look::Named, Look::Glyph]
+        .into_iter()
+        .zip(right)
+    {
+        if all + width <= room {
+            return Fit {
+                look,
+                buttons: buttons.len(),
+            };
+        }
+    }
+    let mut used = MORE_WIDTH + right[2];
+    let mut shown = 0;
+    for w in buttons {
+        if used + w > room {
+            break;
+        }
+        used += w;
+        shown += 1;
+    }
+    Fit {
+        look: Look::Glyph,
+        buttons: shown,
+    }
+}
+
+/// `fit_bar` for this bar: the right buttons measured in each look.
+fn fold(ui: &Ui, room: f32, buttons: &[f32]) -> Fit {
+    // Each look's two buttons, their gap and the margins.
+    let right = [Look::Full, Look::Named, Look::Glyph].map(|look| {
+        framed_width(ui, "Dual pane", "F3", look)
+            + framed_width(ui, "Command palette", "Ctrl+P", look)
+            + 8.0
+            + 4.0
+            + 16.0
+    });
+    fit_bar(room, buttons, right)
+}
+
+/// The "More" menu's label: an ellipsis glyph.
+fn more_label(ui: &Ui) -> egui::WidgetText {
+    if have_icons() {
+        label(ui, glyph::MORE, "")
+    } else {
+        "\u{22EF}".into()
+    }
+}
+
+fn text_width(ui: &Ui, text: &str) -> f32 {
+    let font = TextStyle::Button.resolve(ui.style());
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
+        .size()
+        .x
+}
+
+/// The width `framed` takes for `name` and `keys` in `look`.
+fn framed_width(ui: &Ui, name: &str, keys: &str, look: Look) -> f32 {
+    // The same label the button lays out (the glyph is the same width for
+    // either button).
+    let named = label(ui, glyph::PALETTE, name)
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            TextStyle::Button,
+        )
+        .size()
+        .x;
+    match look {
+        Look::Full => 12.0 + named + 12.0 + crate::ui::keycap_width(ui, keys) + 8.0,
+        Look::Named => 12.0 + named + 12.0,
+        Look::Glyph if have_icons() => 32.0,
+        // No icon font: a short name instead.
+        Look::Glyph => 12.0 + text_width(ui, short_name(name)) + 12.0,
+    }
+}
+
+/// The name a button keeps when there is no room and no icon font.
+fn short_name(name: &str) -> &str {
+    match name {
+        "Command palette" => "Palette",
+        "Dual pane" => "Dual",
+        other => other,
+    }
+}
+
+/// A framed button in `look`.
+fn framed(
+    ui: &mut Ui,
+    glyph: char,
+    name: &str,
+    keys: &str,
+    on: bool,
+    look: Look,
+) -> egui::Response {
+    match look {
+        Look::Full => keyed_button(ui, glyph, name, Some(keys), on),
+        Look::Named => keyed_button(ui, glyph, name, None, on),
+        Look::Glyph if have_icons() => keyed_button(ui, glyph, "", None, on),
+        Look::Glyph => keyed_button(ui, glyph, short_name(name), None, on),
+    }
+}
+
+/// A framed button: `glyph` and `name`, then its `keys` as a keycap (if
+/// any). A glyph alone makes a square.
+fn keyed_button(
+    ui: &mut Ui,
+    glyph: char,
+    name: &str,
+    keys: Option<&str>,
+    on: bool,
+) -> egui::Response {
+    let galley = label(ui, glyph, name).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Button,
     );
-    job.into()
+    let key_width = keys.map_or(0.0, |k| crate::ui::keycap_width(ui, k) + 8.0);
+    let width = if name.is_empty() {
+        32.0
+    } else {
+        12.0 + galley.size().x + 12.0 + key_width
+    };
+    let size = egui::vec2(width, 32.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let visuals = ui.visuals();
+    let fill = if on {
+        visuals.selection.bg_fill
+    } else if response.hovered() {
+        visuals.widgets.hovered.weak_bg_fill
+    } else {
+        Color32::TRANSPARENT
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 6.0, fill);
+    painter.rect_stroke(
+        rect,
+        6.0,
+        egui::Stroke::new(1.0, crate::theme::control_line(visuals)),
+        egui::StrokeKind::Inside,
+    );
+    let left = if name.is_empty() {
+        rect.center().x - galley.size().x / 2.0
+    } else {
+        rect.left() + 12.0
+    };
+    let text_at = egui::pos2(left, rect.center().y - galley.size().y / 2.0);
+    painter.galley(text_at, galley, visuals.text_color());
+    if let Some(keys) = keys {
+        let width = crate::ui::keycap_width(ui, keys);
+        crate::ui::keycap(ui, rect.right() - 8.0 - width, rect.center().y, keys);
+    }
+    response
 }
 
 /// A menu's rows: tall enough to aim at, with a gap between them.
@@ -293,11 +499,16 @@ fn group_line(ui: &mut Ui) {
     ui.add(egui::Separator::default().spacing(14.0));
 }
 
+/// A menu's keys: small mono figures in the muted colour.
+fn shortcut(keys: &str) -> egui::RichText {
+    egui::RichText::new(keys).font(FontId::monospace(11.0))
+}
+
 /// One command in a menu, its keys on the right; true when picked.
 fn menu_item(ui: &mut Ui, state: &State, what: Ask, name: &str, keys: &str) -> bool {
     let on = enabled(&what, state);
     let picked = ui
-        .add_enabled(on, egui::Button::new(name).shortcut_text(keys))
+        .add_enabled(on, egui::Button::new(name).shortcut_text(shortcut(keys)))
         .clicked();
     if picked {
         ui.close();
@@ -364,7 +575,7 @@ fn view_menu(ui: &mut Ui, state: &State) -> Option<Ask> {
     ];
     for (view, name, keys) in views {
         let b = egui::Button::new(name)
-            .shortcut_text(keys)
+            .shortcut_text(shortcut(keys))
             .selected(state.view == view);
         if ui.add(b).clicked() {
             ask = Some(Ask::View(view));
@@ -389,7 +600,9 @@ fn view_menu(ui: &mut Ui, state: &State) -> Option<Ask> {
         ),
     ];
     for (on, name, what, keys) in panes {
-        let b = egui::Button::new(name).shortcut_text(keys).selected(on);
+        let b = egui::Button::new(name)
+            .shortcut_text(shortcut(keys))
+            .selected(on);
         let r = ui.add(b);
         let r = if what == Ask::MaterialIcons {
             r.on_hover_text(
@@ -404,4 +617,46 @@ fn view_menu(ui: &mut Ui, state: &State) -> Option<Ask> {
         }
     }
     ask
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BUTTONS: [f32; 4] = [100.0, 50.0, 50.0, 60.0]; // 260 in all
+    const RIGHT: [f32; 3] = [300.0, 200.0, 100.0];
+
+    #[test]
+    fn wide_bars_show_everything() {
+        let fit = fit_bar(1000.0, &BUTTONS, RIGHT);
+        assert_eq!(
+            fit,
+            Fit {
+                look: Look::Full,
+                buttons: 4
+            }
+        );
+    }
+
+    #[test]
+    fn the_right_buttons_shrink_first() {
+        assert_eq!(fit_bar(500.0, &BUTTONS, RIGHT).look, Look::Named);
+        assert_eq!(fit_bar(400.0, &BUTTONS, RIGHT).look, Look::Glyph);
+        assert_eq!(fit_bar(400.0, &BUTTONS, RIGHT).buttons, 4);
+    }
+
+    #[test]
+    fn then_commands_fold_from_the_last() {
+        // 40 for More and 100 on the right leave 210: the first three.
+        let fit = fit_bar(350.0, &BUTTONS, RIGHT);
+        assert_eq!(
+            fit,
+            Fit {
+                look: Look::Glyph,
+                buttons: 3
+            }
+        );
+        // No room at all: everything is in More.
+        assert_eq!(fit_bar(100.0, &BUTTONS, RIGHT).buttons, 0);
+    }
 }

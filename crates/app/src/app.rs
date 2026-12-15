@@ -143,10 +143,15 @@ pub struct CrowbarApp {
     bench_waits_for_sizes: bool,
     /// Windows' accent colour, followed while the app runs.
     accent: crate::theme::AccentWatch,
+    /// Windows' accent is followed; otherwise Crowbar's signal orange.
+    windows_accent: bool,
     /// Quick access and the drives, for the nav pane.
     places: crate::places::PlacesWatch,
     /// Whether Windows' menus and dialogs were last set dark (none: not yet).
     menus_dark: Option<bool>,
+    /// The window had the focus last frame: coming back to it reads Quick
+    /// access again (something may have been pinned in Explorer).
+    was_focused: bool,
     /// The tabs, kept for the next run as they change (only in a window
     /// started without a folder: see `keep_tabs`).
     session: crate::session::SessionSaver,
@@ -188,6 +193,7 @@ impl CrowbarApp {
     fn settings_state(&self, ctx: &egui::Context) -> crate::settings::Settings {
         crate::settings::Settings {
             theme: crate::settings::Theme::of(ctx.options(|o| o.theme_preference)),
+            windows_accent: self.windows_accent,
             material_icons: self.icons.material_on(),
             verify_copies: self.copy_queue.as_ref().is_some_and(|q| q.verify()),
             nav_pane: self.nav_pane,
@@ -201,6 +207,7 @@ impl CrowbarApp {
     /// The settings kept from the last run.
     pub fn apply_settings(&mut self, ctx: &egui::Context, s: &crate::settings::Settings) {
         ctx.set_theme(s.theme.preference());
+        self.set_windows_accent(ctx, s.windows_accent);
         self.icons.set_material(s.material_icons);
         if let Some(queue) = &self.copy_queue {
             queue.set_verify(s.verify_copies);
@@ -216,6 +223,17 @@ impl CrowbarApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
             }
         }
+    }
+
+    /// Follows Windows' accent colour, or uses Crowbar's signal orange.
+    pub fn set_windows_accent(&mut self, ctx: &egui::Context, on: bool) {
+        self.windows_accent = on;
+        let accent = if on {
+            self.accent.current()
+        } else {
+            crate::theme::Accent::signal()
+        };
+        crate::theme::apply(ctx, &accent);
     }
 
     /// From now on the settings are kept for the next run, as they change.
@@ -235,7 +253,8 @@ impl CrowbarApp {
         mut accent: crate::theme::AccentWatch,
     ) -> std::io::Result<Self> {
         install_fonts(&cc.egui_ctx, fonts);
-        crate::theme::apply(&cc.egui_ctx, &accent.first(&cc.egui_ctx));
+        accent.attach(&cc.egui_ctx);
+        crate::theme::apply(&cc.egui_ctx, &crate::theme::Accent::signal());
         // Archives list as folders.
         let lister: Arc<dyn Lister> =
             Arc::new(crowbar_fs_engine::archive::WithArchives(default_lister()));
@@ -327,6 +346,7 @@ impl CrowbarApp {
             thumbs_settled: true,
             bench_waits_for_sizes: wait_sizes,
             accent,
+            windows_accent: false,
             recent: crate::recent::RecentWatch::default(),
             palette: crate::palette::Palette::default(),
             nav_pane: true,
@@ -339,6 +359,7 @@ impl CrowbarApp {
             nav_width: crate::settings::NAV_WIDTH,
             preview_width: crate::settings::PREVIEW_WIDTH,
             menus_dark: None,
+            was_focused: true,
             places: crate::places::PlacesWatch::start({
                 let notify = cc.egui_ctx.clone();
                 move || notify.request_repaint()
@@ -917,8 +938,15 @@ impl eframe::App for CrowbarApp {
             self.settings.finish();
         }
         if let Some(accent) = self.accent.changed() {
-            crate::theme::apply(ctx, &accent);
+            if self.windows_accent {
+                crate::theme::apply(ctx, &accent);
+            }
         }
+        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        if focused && !self.was_focused {
+            self.places.refresh();
+        }
+        self.was_focused = focused;
         // Windows' menus and dialogs follow the app's light or dark look.
         let dark = ctx.global_style().visuals.dark_mode;
         if self.menus_dark != Some(dark) {
@@ -1008,24 +1036,33 @@ impl eframe::App for CrowbarApp {
         }
         let bar = egui::Frame::NONE
             .fill(ui.visuals().panel_fill)
-            .inner_margin(egui::Margin::symmetric(6, 6));
-        egui::Panel::top("commands").frame(bar).show(ui, |ui| {
-            let state = self.bar_state();
-            if let Some(ask) = ui::command_bar::show(ui, &state) {
-                if let Some(c) = self.command_bar(&ctx, ask) {
-                    command = Some(c);
+            .inner_margin(egui::Margin::symmetric(8, 6));
+        egui::Panel::top("commands")
+            .frame(bar)
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                let state = self.bar_state();
+                if let Some(ask) = ui::command_bar::show(ui, &state) {
+                    if let Some(c) = self.command_bar(&ctx, ask) {
+                        command = Some(c);
+                    }
                 }
-            }
-        });
+            });
         // One address row over everything; a split has one in each pane.
         if !self.tab().split() {
-            egui::Panel::top("address").show(ui, |ui| {
-                ui.add_space(7.0);
-                if let Some(c) = self.toolbar(ui, &ctx, SEARCH_WIDTH) {
-                    command = Some(c);
-                }
-                ui.add_space(7.0);
-            });
+            let row = egui::Frame::NONE
+                .fill(ui.visuals().panel_fill)
+                .inner_margin(egui::Margin::symmetric(8, 0));
+            egui::Panel::top("address")
+                .frame(row)
+                .show_separator_line(false)
+                .show(ui, |ui| {
+                    ui.add_space(4.0);
+                    if let Some(c) = self.toolbar(ui, &ctx, SEARCH_WIDTH) {
+                        command = Some(c);
+                    }
+                    ui.add_space(8.0);
+                });
         }
         let mut index_ask = None;
         let jobs = self
@@ -1035,34 +1072,37 @@ impl eframe::App for CrowbarApp {
             .unwrap_or_default();
         let status = egui::Frame::NONE
             .fill(ui.visuals().panel_fill)
-            .inner_margin(egui::Margin::symmetric(12, 4));
+            .inner_margin(egui::Margin::symmetric(16, 6));
         let selected_bytes = self.selected_bytes();
-        egui::Panel::bottom("status").frame(status).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let message = self.message.as_deref();
-                let busy = self.extractions.busy();
-                ui::status::show(
-                    ui,
-                    &self.pane.folder,
-                    self.pane.selection.count(),
-                    selected_bytes,
-                    &self.pane.watch,
-                    message,
-                    busy.as_deref(),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (source, volumes) = (self.searcher.source(), self.searcher.volumes());
-                    let busy = self.installing.is_some();
-                    index_ask = ui::status::index(ui, &source, &volumes, busy);
+        egui::Panel::bottom("status")
+            .frame(status)
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let message = self.message.as_deref();
+                    let busy = self.extractions.busy();
+                    ui::status::show(
+                        ui,
+                        &self.pane.folder,
+                        self.pane.selection.count(),
+                        selected_bytes,
+                        &self.pane.watch,
+                        message,
+                        busy.as_deref(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (source, volumes) = (self.searcher.source(), self.searcher.volumes());
+                        let busy = self.installing.is_some();
+                        index_ask = ui::status::index(ui, &source, &volumes, busy);
+                    });
                 });
             });
-        });
         if !jobs.is_empty() {
             let mut ask = None;
             let verify = self.copy_queue.as_ref().is_some_and(|q| q.verify());
             let docked = egui::Frame::NONE
-                .fill(crate::theme::side_fill(ui.visuals()))
-                .inner_margin(egui::Margin::symmetric(12, 8));
+                .fill(ui.visuals().panel_fill)
+                .inner_margin(egui::Margin::symmetric(16, 8));
             let open = self.queue_open;
             egui::Panel::bottom("copy queue")
                 .frame(docked)
@@ -1081,13 +1121,14 @@ impl eframe::App for CrowbarApp {
             self.index_ask(&ctx, ask);
         }
         let places = self.places.get();
-        let (mut open_saved, mut unsave, mut new_tab) = (None, None, None);
+        let (mut open_saved, mut unsave, mut new_tab, mut unpin) = (None, None, None, None);
         if self.nav_pane {
             let pane = egui::Frame::side_top_panel(ui.style())
-                .fill(crate::theme::content_fill(ui.visuals()))
+                .fill(ui.visuals().panel_fill)
                 .inner_margin(0.0);
             let shown_nav = egui::Panel::left("nav")
                 .frame(pane)
+                .show_separator_line(false)
                 .resizable(true)
                 .default_size(self.nav_width)
                 .min_size(140.0)
@@ -1108,6 +1149,7 @@ impl eframe::App for CrowbarApp {
                             command = Some(NavCommand::Go(path));
                         }
                         Some(ui::nav_pane::Pick::NewTab(path)) => new_tab = Some(path),
+                        Some(ui::nav_pane::Pick::Unpin(path)) => unpin = Some(path),
                         Some(ui::nav_pane::Pick::File(path)) => {
                             if let Some(c) = self.reveal(&path) {
                                 command = Some(c);
@@ -1117,6 +1159,9 @@ impl eframe::App for CrowbarApp {
                     }
                 });
             self.nav_width = shown_nav.response.rect.width();
+        }
+        if let Some(path) = unpin {
+            self.unpin(&path);
         }
         self.preview_want = None;
         if self.preview {
@@ -1139,8 +1184,21 @@ impl eframe::App for CrowbarApp {
                 });
             self.preview_width = shown_preview.response.rect.width();
         }
-        let content =
-            egui::Frame::central_panel(ui.style()).fill(crate::theme::content_fill(ui.visuals()));
+        // The sheet the work sits on, set into the frame: its corners round
+        // where it meets the nav pane.
+        let corner = if self.nav_pane { 12 } else { 0 };
+        // The frame's colour behind the sheet, so its corners show it.
+        let behind = ui.available_rect_before_wrap();
+        ui.painter()
+            .rect_filled(behind, 0.0, crate::theme::chrome_fill(ui.visuals()));
+        let content = egui::Frame::central_panel(ui.style())
+            .fill(crate::theme::content_fill(ui.visuals()))
+            .corner_radius(egui::CornerRadius {
+                nw: corner,
+                sw: corner,
+                ne: 0,
+                se: 0,
+            });
         self.wanted.clear();
         self.thumbs_settled = true;
         egui::CentralPanel::default().frame(content).show(ui, |ui| {
@@ -1583,12 +1641,12 @@ impl CrowbarApp {
         painter.rect_filled(
             on_screen,
             0.0,
-            visuals.selection.bg_fill.gamma_multiply(0.35),
+            crate::theme::accent(visuals).gamma_multiply(0.08),
         );
         painter.rect_stroke(
             on_screen,
             0.0,
-            egui::Stroke::new(1.0, visuals.selection.stroke.color),
+            egui::Stroke::new(1.0, crate::theme::accent(visuals)),
             egui::StrokeKind::Inside,
         );
         // As far per second at any frame rate (the step is per 60th).
@@ -1613,7 +1671,7 @@ impl CrowbarApp {
         let half = ((rect.width() - gap) / 2.0).max(0.0);
         let (active, focus) = (self.active, self.tab().focus);
         let mut new_focus = focus;
-        let accent = ui.visuals().selection.stroke.color;
+        let accent = crate::theme::accent(ui.visuals());
         let line = ui.visuals().widgets.noninteractive.bg_stroke;
         for slot in 0..self.tab().panes.len().min(2) {
             self.focus_on(active, slot);
@@ -1925,6 +1983,16 @@ fn install_fonts(ctx: &egui::Context, loaded: crate::Fonts) {
         fonts.families.insert(FontFamily::Name(name.into()), family);
         ui::semibold_installed();
     }
+    if let Some(bytes) = loaded.mono {
+        fonts
+            .font_data
+            .insert("Mono".into(), Arc::new(FontData::from_owned(bytes)));
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .insert(0, "Mono".into());
+    }
     if let Some(bytes) = loaded.icons {
         let name = ui::command_bar::ICON_FAMILY;
         fonts
@@ -1945,7 +2013,10 @@ fn install_fonts(ctx: &egui::Context, loaded: crate::Fonts) {
             .insert(TextStyle::Button, FontId::proportional(13.0));
         style
             .text_styles
-            .insert(TextStyle::Small, FontId::proportional(11.0));
+            .insert(TextStyle::Small, FontId::proportional(12.0));
+        style
+            .text_styles
+            .insert(TextStyle::Monospace, FontId::monospace(12.0));
         style
             .text_styles
             .insert(TextStyle::Heading, FontId::proportional(18.0));

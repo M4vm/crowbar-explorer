@@ -2,7 +2,7 @@
 
 Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
-## Unreleased
+## 1.7.1: a new icon, fixes from a code review
 
 - **A new app icon**: a flat orange folder with a thick red crowbar in front, in the window, the taskbar, the installer, the Linux menus and the README
 - **Fixes from a code review**: Linux thumbnails of very large photos (over 20 MP) are made two at a time, so a folder of them no longer takes a picture's worth of memory per core; a network drive that stops answering keeps one waiting thread, not a new one every 30 s; on Linux, Del moves files with very long names (over 245 bytes) to the trash instead of failing; two Linux thumbnail writes of the same picture no longer share a temporary file

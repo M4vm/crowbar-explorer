@@ -23,13 +23,29 @@ pub trait Kept: Clone + PartialEq + Send + 'static {
     fn parse(text: &str) -> Option<Self>;
 }
 
-/// Where `name` is kept; none without %LOCALAPPDATA%.
+/// Where `name` is kept; none without a folder for it.
 pub fn file_of(name: &str) -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|d| {
-        PathBuf::from(d)
-            .join("Crowbar Explorer")
-            .join(format!("{name}.txt"))
-    })
+    data_dir().map(|d| d.join(format!("{name}.txt")))
+}
+
+/// The user's own folder for Crowbar: `%LOCALAPPDATA%\Crowbar Explorer` on
+/// Windows; elsewhere `$XDG_DATA_HOME/crowbar-explorer`, or
+/// `~/.local/share/crowbar-explorer`.
+pub fn data_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Crowbar Explorer"))
+    }
+    #[cfg(not(windows))]
+    {
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share"))
+            })?;
+        Some(base.join("crowbar-explorer"))
+    }
 }
 
 /// A file being read.

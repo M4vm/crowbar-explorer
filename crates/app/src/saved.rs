@@ -55,12 +55,7 @@ pub struct SavedSearches {
 impl SavedSearches {
     /// Reads the user's file on a thread; `notify` wakes the UI when it is in.
     pub fn start(notify: impl Fn() + Send + 'static) -> Self {
-        let file = std::env::var_os("LOCALAPPDATA").map(|d| {
-            PathBuf::from(d)
-                .join("Crowbar Explorer")
-                .join("saved-searches.txt")
-        });
-        Self::with_file(file, notify)
+        Self::with_file(crate::keep::file_of("saved-searches"), notify)
     }
 
     /// As [`Self::start`], with this file (none: nothing is kept).

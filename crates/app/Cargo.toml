@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+homepage = "https://github.com/M4vm/crowbar-explorer"
+
 [[bin]]
 name = "crowbar"
 path = "src/main.rs"
@@ -25,6 +27,23 @@ resvg = { version = "0.51.0", default-features = false }
 [build-dependencies]
 winresource = "0.1.34"
 
+# Linux .deb: cargo deb -p crowbar-app --no-build (after cargo build --release).
+[package.metadata.deb]
+name = "crowbar-explorer"
+maintainer = "Crowbar Explorer"
+copyright = "Crowbar Explorer developers"
+section = "utils"
+priority = "optional"
+depends = "$auto"
+extended-description = """A fast, GPU-rendered file explorer: tabs and split panes, a copy queue, batch rename, archives as folders, thumbnails and undo. Written in Rust."""
+assets = [
+    ["target/release/crowbar", "usr/bin/crowbar-explorer", "755"],
+    ["../../packaging/linux/crowbar-explorer.desktop", "usr/share/applications/", "644"],
+    ["../../assets/icon-256.png", "usr/share/icons/hicolor/256x256/apps/crowbar-explorer.png", "644"],
+    ["../../assets/icon.svg", "usr/share/icons/hicolor/scalable/apps/crowbar-explorer.svg", "644"],
+    ["../../assets/material-icons/LICENSE", "usr/share/doc/crowbar-explorer/LICENSE-material-icons", "644"],
+]
+
 [target."cfg(windows)".dependencies]
 raw-window-handle = "0.6.2"
 windows-core = "0.101.0"
@@ -40,6 +59,7 @@ windows = { version = "0.101.0", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_LibraryLoader",

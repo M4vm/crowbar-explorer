@@ -22,6 +22,25 @@ service) and Phase 5 (thumbnails: a grid view, a preview pane, Windows' type ico
 a folder seen before shows its thumbnails in about 0.1 s).
 Numbers: docs/BENCHMARKS.md. Roadmap: docs/PLAN.md.
 
+## Install
+
+From [Releases](https://github.com/M4vm/crowbar-explorer/releases):
+
+- **Windows**: `CrowbarExplorer-<version>-setup-x64.exe`. "For everyone" installs into
+  Program Files and can add the index service (instant search on every drive); "Just
+  for me" needs no administrator. Uninstall from Settings → Apps; it asks whether to
+  remove your settings too. Silent: `/VERYSILENT /ALLUSERS /TASKS=indexservice`.
+- **Ubuntu / Debian**: `sudo apt install ./crowbar-explorer_<version>-1_amd64.deb`;
+  `sudo apt remove crowbar-explorer` to uninstall.
+- **Other Linux**: unpack `crowbar-explorer-<version>-linux-x86_64.tar.gz`, run
+  `./install.sh` (into `~/.local`) or `sudo ./install.sh --system` (into `/usr/local`);
+  `crowbar-explorer-uninstall` removes it (`--purge` also your settings, kept in
+  `~/.local/share/crowbar-explorer`). Linux lacks the Windows-only parts: the shell's
+  right-click menu, the index service, Windows' thumbnails and fonts.
+
+The packages are built, installed and uninstalled by `.github/workflows/release.yml`;
+pushing a `v*` tag publishes them (`packaging/` holds the scripts).
+
 ## One-time setup (Windows)
 
 1. **Visual Studio Build Tools** with the "Desktop development with C++" workload

@@ -1,0 +1,64 @@
+# Installs and uninstalls the setup silently, both ways, and checks what
+# each leaves. Run as administrator (CI is): the machine install adds the
+# index service.
+#   pwsh packaging\windows\test-install.ps1 target\installer\CrowbarExplorer-1.5.0-setup-x64.exe
+param([Parameter(Mandatory)][string]$Setup)
+$ErrorActionPreference = 'Stop'
+$Setup = (Resolve-Path $Setup).Path
+
+function Check($ok, $what) {
+    if (-not $ok) { throw "FAILED: $what" }
+    Write-Host "ok: $what"
+}
+
+# The uninstaller hands over to a copy of itself and returns: wait for the
+# folder to go.
+function Uninstall($dir) {
+    Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait
+    $until = (Get-Date).AddSeconds(90)
+    while ((Test-Path "$dir\crowbar.exe") -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 500 }
+    Start-Sleep 2
+}
+
+function Service { Get-Service CrowbarIndex -ErrorAction SilentlyContinue }
+
+# 1. Just for me: no administrator, no service.
+$user = "$env:LOCALAPPDATA\Programs\Crowbar Explorer"
+Start-Process $Setup -ArgumentList '/CURRENTUSER', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$env:RUNNER_TEMP\user-install.log" -Wait
+Check (Test-Path "$user\crowbar.exe") "per-user: crowbar.exe in $user"
+Check (Test-Path "$user\crowbar-helper.exe") "per-user: crowbar-helper.exe"
+Check (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Crowbar Explorer.lnk") "per-user: Start menu shortcut"
+$version = (Get-Item "$user\crowbar.exe").VersionInfo.ProductVersion
+Check ($version -eq $env:APP_VERSION) "per-user: version $version"
+Check (-not (Service)) "per-user: no service"
+Uninstall $user
+Check (-not (Test-Path $user)) "per-user: folder removed"
+Check (-not (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Crowbar Explorer.lnk")) "per-user: shortcut removed"
+
+# 2. For everyone, with the index service.
+$machine = "$env:ProgramFiles\Crowbar Explorer"
+Start-Process $Setup -ArgumentList '/ALLUSERS', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS=indexservice', "/LOG=$env:RUNNER_TEMP\machine-install.log" -Wait
+Check (Test-Path "$machine\crowbar.exe") "machine: crowbar.exe in $machine"
+Check (Test-Path "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Crowbar Explorer.lnk") "machine: Start menu shortcut"
+Check ((Service).Status -eq 'Running') "machine: service CrowbarIndex running"
+$path = (Get-CimInstance Win32_Service -Filter "Name='CrowbarIndex'").PathName
+Check ($path -like "*$machine\crowbar-helper.exe*") "machine: service runs $path"
+& "$machine\crowbar-helper.exe" status
+# The app starts, stays up and is closed.
+$app = Start-Process "$machine\crowbar.exe" -ArgumentList '--theme', 'dark' -PassThru
+Start-Sleep 10
+Check (-not $app.HasExited) "machine: the app is running after 10 s"
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+$screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+$shot = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
+[System.Drawing.Graphics]::FromImage($shot).CopyFromScreen(0, 0, 0, 0, $shot.Size)
+$shot.Save("$env:RUNNER_TEMP\windows-app.png")
+Stop-Process -Id $app.Id
+# Installing again over it (an update) keeps the service.
+Start-Process $Setup -ArgumentList '/ALLUSERS', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS=', "/LOG=$env:RUNNER_TEMP\machine-update.log" -Wait
+Check ((Service).Status -eq 'Running') "machine: the service runs again after an update"
+Uninstall $machine
+Check (-not (Service)) "machine: service removed"
+Check (-not (Test-Path $machine)) "machine: folder removed"
+Check (-not (Test-Path "$env:ProgramData\Crowbar Explorer")) "machine: index data removed"
+Write-Host "All install checks passed"

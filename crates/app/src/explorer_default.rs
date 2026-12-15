@@ -240,6 +240,55 @@ fn quoted(exe: &OsStr) -> OsString {
     out
 }
 
+/// Explorer's command line to show `folder`, or `item` selected in its
+/// folder. A path is quoted only with spaces in it: Explorer reads a quoted
+/// drive root (`"C:\"`) wrongly, and roots hold no spaces.
+pub fn explorer_args(folder: &Path, item: Option<&Path>) -> OsString {
+    let path = |p: &Path| {
+        let p = plain(p);
+        if p.to_str().is_some_and(|t| t.contains(' ')) {
+            quoted(&p)
+        } else {
+            p
+        }
+    };
+    match item {
+        Some(item) => {
+            let mut a = OsString::from("/select,");
+            a.push(path(item));
+            a
+        }
+        None => path(folder),
+    }
+}
+
+/// `%SystemRoot%\explorer.exe`: File Explorer itself, which never comes
+/// back to Crowbar (only folders opened through the shell do).
+#[cfg(windows)]
+pub fn explorer_exe() -> std::path::PathBuf {
+    std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("windir"))
+        .map_or_else(
+            || "explorer.exe".into(),
+            |w| std::path::PathBuf::from(w).join("explorer.exe"),
+        )
+}
+
+/// Opens `folder` in File Explorer, `item` selected if given. Starts it
+/// from a thread of its own; a failure has nowhere to go but is rare.
+#[cfg(windows)]
+pub fn show_in_file_explorer(folder: &Path, item: Option<&Path>) {
+    use std::os::windows::process::CommandExt;
+    let args = explorer_args(folder, item);
+    let _ = std::thread::Builder::new()
+        .name("open-explorer".into())
+        .spawn(move || {
+            let _ = std::process::Command::new(explorer_exe())
+                .raw_arg(args)
+                .spawn();
+        });
+}
+
 /// Turns it on for the running exe, in the registry, and tells the shell.
 #[cfg(windows)]
 pub fn turn_on() -> io::Result<()> {
@@ -787,6 +836,26 @@ mod tests {
         assert_eq!(taken_by(&f).unwrap(), None);
         enable(&mut f, Path::new(EXE)).unwrap();
         assert_eq!(taken_by(&f).unwrap(), None, "ours is not another's");
+    }
+
+    #[test]
+    fn explorer_gets_paths_quoted_only_with_spaces() {
+        let args = |f: &str, i: Option<&str>| {
+            explorer_args(Path::new(f), i.map(Path::new))
+                .to_string_lossy()
+                .into_owned()
+        };
+        assert_eq!(args(r"C:\", None), r"C:\");
+        assert_eq!(args(r"C:\Program Files", None), r#""C:\Program Files""#);
+        assert_eq!(args(r"\\?\D:\x", None), r"D:\x");
+        assert_eq!(
+            args(r"C:\a b", Some(r"C:\a b\c.txt")),
+            r#"/select,"C:\a b\c.txt""#
+        );
+        assert_eq!(
+            args(r"C:\Windows", Some(r"C:\Windows\win.ini")),
+            r"/select,C:\Windows\win.ini"
+        );
     }
 
     #[test]

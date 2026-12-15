@@ -151,8 +151,35 @@ impl CrowbarApp {
                 let on = !self.icons.material_on();
                 self.icons.set_material(on);
             }
+            // Off at once (it is the way back); on after the question.
+            Ask::ExplorerDefault => match self.explorer_switch.on() {
+                Some(true) => self.explorer_switch.turn(ctx, false),
+                Some(false) => self.explorer_switch.asking = true,
+                None => {}
+            },
+            Ask::OpenInExplorer => self.open_in_explorer(),
         }
         None
+    }
+
+    /// The folder shown in File Explorer, the one selected item selected;
+    /// for an archive's insides, the archive file itself.
+    fn open_in_explorer(&mut self) {
+        if self.pane.folder.is_results() {
+            return;
+        }
+        let folder = self.pane.folder.path().to_path_buf();
+        let item = match archive::split(&folder).map(|(file, _)| file) {
+            Some(file) => Some(file),
+            None => {
+                let mut selected = self.selected_paths();
+                (selected.len() == 1).then(|| selected.remove(0))
+            }
+        };
+        #[cfg(windows)]
+        crate::explorer_default::show_in_file_explorer(&folder, item.as_deref());
+        #[cfg(not(windows))]
+        let _ = item;
     }
 
     /// Takes `path` off Windows' Quick access (the nav pane's menu).

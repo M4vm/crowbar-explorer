@@ -27,6 +27,7 @@ mod archives;
 mod atlas;
 mod batch_rename;
 mod explorer_default;
+mod explorer_switch;
 mod folder;
 mod format;
 mod icons;
@@ -164,6 +165,7 @@ fn main() -> anyhow::Result<()> {
             // After the settings: they say whether, and when it last ran.
             if !bench {
                 app.check_updates(&cc.egui_ctx);
+                app.read_explorer_switch(&cc.egui_ctx);
             }
             Ok(Box::new(app))
         }),
@@ -344,13 +346,7 @@ fn explorer_command_line(args: &[OsString]) -> Vec<OsString> {
 #[cfg(windows)]
 fn hand_to_explorer(args: &[OsString]) -> anyhow::Result<()> {
     use std::os::windows::process::CommandExt;
-    let exe = std::env::var_os("SystemRoot")
-        .or_else(|| std::env::var_os("windir"))
-        .map_or_else(
-            || PathBuf::from("explorer.exe"),
-            |w| PathBuf::from(w).join("explorer.exe"),
-        );
-    let mut command = std::process::Command::new(exe);
+    let mut command = std::process::Command::new(explorer_default::explorer_exe());
     for arg in explorer_command_line(args) {
         command.raw_arg(arg);
     }

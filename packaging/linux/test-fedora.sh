@@ -37,14 +37,16 @@ DISPLAY=:99 import -window root "$out/fedora-app.png" || true
 kill $app
 wait $app 2>/dev/null || true
 
-# Thumbnails: pictures made here, shown in the grid; the 256 px ones go
-# to the desktop's shared cache, and Crowbar's own cache is kept.
+# Thumbnails: pictures made here, shown in the grid; they go to the
+# desktop's shared cache too (128 px for the grid's medium icons), and
+# Crowbar's own cache is kept. (EXIF rotation is a unit test: ImageMagick
+# writes no EXIF into the pictures it makes.)
 pics=/tmp/pictures
 mkdir -p "$pics"
 im=magick; command -v magick >/dev/null || im=convert
 $im -size 1200x800 plasma:fractal "$pics/plasma.jpg"
 $im -size 800x800 radial-gradient:orange-none "$pics/glow.png"
-$im -size 900x450 gradient:navy-gold -orient RightTop "$pics/turned.jpg"
+$im -size 450x900 gradient:navy-gold "$pics/tall.jpg"
 $im -size 640x480 pattern:checkerboard "$pics/checks.gif"
 $im -size 640x480 gradient:teal-white "$pics/fade.webp" || echo "no WebP writer: skipped"
 $im logo: "$pics/logo.bmp"
@@ -55,7 +57,7 @@ check 'kill -0 $app 2>/dev/null' "rpm: the grid is running after 10 s"
 DISPLAY=:99 import -window root "$out/fedora-grid.png" || true
 kill $app
 wait $app 2>/dev/null || true
-shared=$(find "$HOME/.cache/thumbnails/large" -name '*.png' 2>/dev/null | wc -l)
+shared=$(find "$HOME/.cache/thumbnails" -name '*.png' 2>/dev/null | wc -l)
 check '[ "$shared" -ge 4 ]' "thumbnails: $shared written to the shared cache"
 check '[ -d "$HOME/.cache/crowbar-explorer/thumbs" ]' "thumbnails: Crowbar's own cache in ~/.cache"
 kill $xvfb

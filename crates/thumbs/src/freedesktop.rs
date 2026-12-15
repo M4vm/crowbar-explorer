@@ -85,9 +85,9 @@ impl Freedesktop {
         None
     }
 
-    /// Writes `straight` (RGBA, not premultiplied, at most 256 px) to the
-    /// shared cache's `large` folder. Failures are ignored: it is a courtesy.
-    fn share(&self, path: &Path, straight: &image::RgbaImage) {
+    /// Writes `straight` (RGBA, not premultiplied) to the shared cache's
+    /// `folder`. Failures are ignored: it is a courtesy.
+    fn share(&self, path: &Path, folder: &str, straight: &image::RgbaImage) {
         let Some(shared) = self.shared.as_ref().filter(|_| self.write) else {
             return;
         };
@@ -98,7 +98,7 @@ impl Freedesktop {
         let (Some(stat), Some(uri)) = (Stat::of(path), file_uri(path)) else {
             return;
         };
-        let folder = shared.join("large");
+        let folder = shared.join(folder);
         let name = format!("{:x}.png", md5::compute(uri.as_bytes()));
         let _ = write_shared(&folder, &name, &uri, &stat, straight);
     }
@@ -120,13 +120,18 @@ impl Decoder for Freedesktop {
         if let Some(image) = self.shared_thumb(path, edge, false) {
             return Ok(image);
         }
-        let (image, straight) = decode_picture(path, edge)?;
-        if edge == 256 {
-            if let Some(straight) = straight {
-                self.share(path, &straight);
-            }
+        // Decoded at the shared cache's size (normal 128 px, large 256 px),
+        // shared, then shrunk for `edge`: the details rows (32) and medium
+        // icons (96) feed the desktop's 128 px thumbnails too.
+        let share = FOLDERS
+            .iter()
+            .find(|(_, side)| *side >= edge && *side <= 256);
+        let (decode_at, folder) = share.map_or((edge, None), |(f, side)| (*side, Some(*f)));
+        let (image, straight) = decode_picture(path, decode_at)?;
+        if let (Some(folder), Some(straight)) = (folder, straight) {
+            self.share(path, folder, &straight);
         }
-        Ok(image)
+        Ok(shrink(image, edge))
     }
 
     fn cached_only(&self, path: &Path, edge: u32) -> Result<Image, Error> {
@@ -412,6 +417,30 @@ fn decode_picture(path: &Path, edge: u32) -> Result<(Image, Option<image::RgbaIm
     Ok((image, straight))
 }
 
+/// `image` (premultiplied) with its longest side at most `edge`.
+fn shrink(image: Image, edge: u32) -> Image {
+    let (w, h) = thumb_size(image.width, image.height, edge);
+    if (w, h) == (image.width, image.height) {
+        return image;
+    }
+    match image::RgbaImage::from_raw(image.width, image.height, image.rgba) {
+        Some(full) => {
+            let small = image::imageops::thumbnail(&full, w, h);
+            Image {
+                width: w,
+                height: h,
+                rgba: small.into_raw(),
+            }
+        }
+        // Not reachable: an Image's buffer is width * height * 4.
+        None => Image {
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
+        },
+    }
+}
+
 /// A shared-cache picture (straight alpha) as a thumbnail `w` x `h`.
 fn premultiply_scale(mut straight: image::RgbaImage, w: u32, h: u32) -> Image {
     premultiply(&mut straight);
@@ -579,6 +608,51 @@ mod tests {
     }
 
     #[test]
+    fn small_icons_share_the_desktops_128_px_size() {
+        let dir = scratch("normal");
+        let shared = dir.join("thumbnails");
+        let picture = dir.join("photo.png");
+        save_png(&picture, 1000, 500, 255);
+        let fdo = Freedesktop::at(Some(shared.clone()), true);
+        let image = fdo.decode(&picture, 96).unwrap();
+        assert_eq!((image.width, image.height), (96, 48));
+        let name = format!(
+            "{:x}.png",
+            md5::compute(file_uri(&picture).unwrap().as_bytes())
+        );
+        let written = image::open(shared.join("normal").join(&name)).unwrap();
+        assert_eq!((written.width(), written.height()), (128, 64));
+        assert!(!shared.join("large").exists());
+        // Details rows read it back.
+        let row = fdo.shared_thumb(&picture, 32, false).unwrap();
+        assert_eq!((row.width, row.height), (32, 16));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn exif_orientation_turns_pictures_upright() {
+        use image::ImageEncoder;
+        let dir = scratch("exif");
+        let picture = dir.join("turned.jpg");
+        // EXIF (big-endian TIFF): one entry, Orientation (0x0112) = 6, a
+        // quarter turn clockwise.
+        let exif = [
+            b'M', b'M', 0, 42, 0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0,
+            0,
+        ];
+        let pixels = image::RgbImage::from_pixel(400, 200, image::Rgb([20, 40, 200]));
+        let mut file = File::create(&picture).unwrap();
+        let mut jpeg = image::codecs::jpeg::JpegEncoder::new(&mut file);
+        jpeg.set_exif_metadata(exif.to_vec()).unwrap();
+        jpeg.write_image(pixels.as_raw(), 400, 200, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        drop(file);
+        let image = Freedesktop::at(None, false).decode(&picture, 96).unwrap();
+        assert_eq!((image.width, image.height), (48, 96), "stood upright");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn small_and_opaque_pictures_keep_their_size_and_are_not_shared() {
         let dir = scratch("small");
         let shared = dir.join("thumbnails");
@@ -589,6 +663,7 @@ mod tests {
         assert_eq!((image.width, image.height), (40, 20));
         assert_eq!(&image.rgba[..4], &[255, 0, 255, 255]);
         assert!(!shared.exists(), "nothing worth sharing");
+        assert_eq!(fdo.decode(&picture, 32).map(|i| i.width), Ok(32));
         let _ = fs::remove_dir_all(dir);
     }
 

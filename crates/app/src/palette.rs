@@ -33,6 +33,10 @@ pub enum Action {
     Saved(crate::saved::SavedSearch),
     /// Tabs and panes.
     Tab(TabAction),
+    /// Ask GitHub for new versions once a day (true), or never.
+    Updates(bool),
+    /// Ask GitHub now, and say the answer.
+    CheckUpdates,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

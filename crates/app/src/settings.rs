@@ -14,6 +14,10 @@
 //! nav-width<tab>240
 //! preview-width<tab>270
 //! window<tab>120<tab>80<tab>1220<tab>800<tab>normal
+//! updates<tab>on
+//! updates-checked<tab>1765800000
+//! updates-latest<tab>1.7.0
+//! updates-dismissed<tab>1.7.0
 //! ```
 //!
 //! The window line is Windows' placement (`shell::placement`): the restored
@@ -24,6 +28,7 @@
 
 use crate::keep::Kept;
 use crate::shell::placement::Placement;
+use crate::updates::Version;
 use std::path::PathBuf;
 
 const HEADER: &str = "crowbar-settings 1";
@@ -89,6 +94,13 @@ pub struct Settings {
     pub preview_width: f32,
     /// Where the window was; none: Windows' default place.
     pub window: Option<Placement>,
+    /// GitHub is asked once a day for a newer version (`updates`).
+    pub updates: bool,
+    /// When it last answered, seconds since 1970; 0: never.
+    pub updates_checked: u64,
+    /// The newest version it named, and the one waved away.
+    pub updates_latest: Option<Version>,
+    pub updates_dismissed: Option<Version>,
 }
 
 pub const NAV_WIDTH: f32 = 240.0;
@@ -106,6 +118,10 @@ impl Default for Settings {
             nav_width: NAV_WIDTH,
             preview_width: PREVIEW_WIDTH,
             window: None,
+            updates: true,
+            updates_checked: 0,
+            updates_latest: None,
+            updates_dismissed: None,
         }
     }
 }
@@ -198,6 +214,16 @@ impl Kept for Settings {
                 if w.maximized { "maximized" } else { "normal" }
             ));
         }
+        text.push_str(&format!("updates\t{}\n", on_off(self.updates)));
+        if self.updates_checked > 0 {
+            text.push_str(&format!("updates-checked\t{}\n", self.updates_checked));
+        }
+        if let Some(v) = self.updates_latest {
+            text.push_str(&format!("updates-latest\t{v}\n"));
+        }
+        if let Some(v) = self.updates_dismissed {
+            text.push_str(&format!("updates-dismissed\t{v}\n"));
+        }
         text
     }
 
@@ -231,6 +257,10 @@ impl Kept for Settings {
                 "nav-width" => s.nav_width = width(value).unwrap_or(s.nav_width),
                 "preview-width" => s.preview_width = width(value).unwrap_or(s.preview_width),
                 "window" => s.window = window_of(value).or(s.window),
+                "updates" => s.updates = flag(value).unwrap_or(s.updates),
+                "updates-checked" => s.updates_checked = value.parse().unwrap_or(0),
+                "updates-latest" => s.updates_latest = Version::parse(value),
+                "updates-dismissed" => s.updates_dismissed = Version::parse(value),
                 _ => {}
             }
         }
@@ -260,6 +290,10 @@ mod tests {
                 bottom: 1000,
                 maximized: true,
             }),
+            updates: false,
+            updates_checked: 1_765_800_000,
+            updates_latest: Some(Version(1, 7, 0)),
+            updates_dismissed: Some(Version(1, 6, 9)),
         }
     }
 

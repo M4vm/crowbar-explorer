@@ -166,6 +166,10 @@ The count and selection, then the last error in red (until the next command), or
 
 Remembered between runs, whatever folder the app opens on: the theme (palette → Theme), Material icons, Verify copies, whether the navigation and preview panes are shown and how wide they are, and where the window was (size, place, maximized; a window left on a monitor that is gone comes back on screen). Kept in `%LOCALAPPDATA%\Crowbar Explorer\settings.txt`; `--theme` and `--windows-icons` apply to that run only
 
+### New versions
+
+Once a day the app asks GitHub for the newest release: one HTTPS request to `api.github.com` that says only which version is asking, on a thread of its own (Windows' WinHTTP, with your proxy settings; on Linux `curl` or `wget`). When a newer version is out, the status bar says "Crowbar Explorer 1.7.0 is out": click it for the release page, or ✕ to hide that version. Without a network, nothing shows and nothing waits. In the command palette: "Updates: Check for a new version now", and "Updates: Turn off the daily check". Nothing is downloaded or installed by itself
+
 ### Network folders
 
 Listed on a thread like any other; after 2 s with nothing to show the list says what it waits for ("Waiting for \\\\server\\share · 5 s"), and a share that sends nothing for 15 s is given up on with a message and a Try again button (F5). The window never waits on the network

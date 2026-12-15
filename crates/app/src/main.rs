@@ -50,6 +50,7 @@ mod theme;
 mod thumbs;
 mod ui;
 mod undo;
+mod updates;
 mod window_icon;
 
 use anyhow::{bail, Context as _};
@@ -145,6 +146,10 @@ fn main() -> anyhow::Result<()> {
             }
             if split {
                 app.start_split(&cc.egui_ctx);
+            }
+            // After the settings: they say whether, and when it last ran.
+            if !bench {
+                app.check_updates(&cc.egui_ctx);
             }
             Ok(Box::new(app))
         }),

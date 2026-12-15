@@ -127,7 +127,7 @@ impl Extractions {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub fn is_busy(&self) -> bool {
         !self.jobs.is_empty()
     }
@@ -163,7 +163,8 @@ fn run(
     made.map_err(|e| e.to_string())
 }
 
-#[cfg(test)]
+// The archive paths here are Windows paths (`a\readme.txt`).
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
@@ -195,7 +196,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)] // Paths inside the archive as `a\readme.txt`.
     #[allow(clippy::disallowed_methods)] // Test setup and checks.
     fn extracts_to_open_and_all_into_a_new_folder() {
         let dir = std::env::temp_dir().join(format!("crowbar-extract-{}", std::process::id()));

@@ -1,16 +1,23 @@
 //! The preview pane (Alt+P): the focused item's picture, large, and its
 //! details. The picture is decoded at the pane's size and not kept in the
-//! disk cache; until it arrives, the 256 or 96 px thumbnail stands in.
+//! disk cache; until it arrives, the 256 or 96 px thumbnail stands in. A
+//! text file shows its first 64 KB instead (`text_preview`).
 
 use crate::folder::FolderModel;
 use crate::format;
 use crate::icons;
 use crate::selection::Selection;
+use crate::text_preview::{self, Kind, Peek, TextPreview};
 use crate::ui::grid::{self, Look};
 use crate::ui::Art;
 use crowbar_fs_engine::Entry;
 use crowbar_thumbs::Request;
-use egui::{Rect, RichText, Sense, Stroke, StrokeKind, TextStyle, Ui, Vec2};
+use egui::{Rect, RichText, Sense, Stroke, StrokeKind, TextStyle, Ui, UiBuilder, Vec2};
+use std::path::Path;
+use std::time::Duration;
+
+/// How long a read may take before the text frame says it is reading.
+const QUIET: Duration = Duration::from_millis(300);
 
 /// The decode size for a picture area of `px` pixels: one of two, so
 /// resizing the pane does not decode again on every frame.
@@ -28,6 +35,7 @@ pub fn show(
     folder: &FolderModel,
     selection: &Selection,
     art: Art<'_>,
+    text: &mut TextPreview,
 ) -> Option<Request> {
     ui.add_space(4.0);
     let count = selection.count();
@@ -43,7 +51,7 @@ pub fn show(
             });
             None
         }
-        (1, Some(entry)) => one(ui, folder, entry, art),
+        (1, Some(entry)) => one(ui, folder, entry, art, text),
         (n, _) => {
             many(ui, folder, selection, n);
             None
@@ -73,7 +81,93 @@ fn stage(ui: &mut Ui) -> (Rect, Rect) {
     )
 }
 
-fn one(ui: &mut Ui, folder: &FolderModel, entry: &Entry, art: Art<'_>) -> Option<Request> {
+fn one(
+    ui: &mut Ui,
+    folder: &FolderModel,
+    entry: &Entry,
+    art: Art<'_>,
+    text: &mut TextPreview,
+) -> Option<Request> {
+    let large = match text.look(folder.path(), entry) {
+        Some(text_preview::Look::Ready(Peek::Text { lines, cut })) => {
+            let id = folder.path().join(&entry.name);
+            text_sheet(ui, &id, lines, *cut);
+            None
+        }
+        // Known text: its frame, empty, while it is read (a local file
+        // arrives in a frame or two), so the icon does not flash first.
+        Some(text_preview::Look::Reading(waited))
+            if text_preview::kind(Path::new(&entry.name)) == Kind::Text =>
+        {
+            let rect = sheet(ui);
+            if waited >= QUIET {
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Reading\u{2026}",
+                    TextStyle::Small.resolve(ui.style()),
+                    crate::theme::muted(ui.visuals()),
+                );
+            } else {
+                ui.ctx().request_repaint_after(QUIET - waited);
+            }
+            None
+        }
+        _ => picture(ui, folder, entry, art),
+    };
+    details(ui, folder, entry, large.is_none());
+    large
+}
+
+/// The text's sheet: the stage's raised step, taller, as a page laid on
+/// the bench. Returns its rect.
+fn sheet(ui: &mut Ui) -> Rect {
+    let width = ui.available_width();
+    let height = (ui.available_height() * 0.6).max(120.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let visuals = ui.visuals();
+    let painter = ui.painter();
+    painter.rect_filled(rect, 12.0, crate::theme::raised(visuals));
+    painter.rect_stroke(
+        rect,
+        12.0,
+        Stroke::new(1.0, crate::theme::hairline(visuals)),
+        StrokeKind::Inside,
+    );
+    rect
+}
+
+/// A file's first lines in mono on the sheet, scrolling both ways. Only the
+/// lines in view are laid out, so 64 KB costs no more than a screenful.
+fn text_sheet(ui: &mut Ui, id: &Path, lines: &[String], cut: bool) {
+    let rect = sheet(ui);
+    let font = egui::FontId::monospace(11.5);
+    let color = ui.visuals().text_color();
+    let mut inside = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(Vec2::new(12.0, 10.0))));
+    let row = inside.fonts_mut(|f| f.row_height(&font));
+    inside.spacing_mut().item_spacing.y = 0.0;
+    egui::ScrollArea::both()
+        .id_salt(id)
+        .auto_shrink([false, false])
+        .show_rows(&mut inside, row, lines.len(), |ui, range| {
+            for line in &lines[range] {
+                ui.add(
+                    egui::Label::new(RichText::new(line).font(font.clone()).color(color)).extend(),
+                );
+            }
+        });
+    if cut {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(format!("First {} KB", text_preview::LIMIT / 1024))
+                .small()
+                .color(crate::theme::muted(ui.visuals())),
+        );
+    }
+}
+
+/// The picture on its stage. Returns the large picture it wants decoded.
+fn picture(ui: &mut Ui, folder: &FolderModel, entry: &Entry, art: Art<'_>) -> Option<Request> {
     let (_, square) = stage(ui);
     let side = square.width();
     let ppp = ui.ctx().pixels_per_point();
@@ -104,7 +198,14 @@ fn one(ui: &mut Ui, folder: &FolderModel, entry: &Entry, art: Art<'_>) -> Option
     };
     let visuals = ui.visuals().clone();
     grid::paint_picture(ui, square, look, &visuals, false);
-    ui.add_space(16.0);
+    large
+}
+
+/// The name, the type and the spec sheet. `tight` after text, which needs
+/// the room more than the gap.
+fn details(ui: &mut Ui, folder: &FolderModel, entry: &Entry, tight: bool) {
+    let visuals = ui.visuals().clone();
+    ui.add_space(if tight { 10.0 } else { 16.0 });
     // Display only: the OsString in `entry` is what commands use.
     let name = crate::search::leaf(&entry.name).to_string_lossy();
     ui.add(egui::Label::new(RichText::new(name).font(crate::ui::semibold(15.0))).wrap());
@@ -144,7 +245,6 @@ fn one(ui: &mut Ui, folder: &FolderModel, entry: &Entry, art: Art<'_>) -> Option
         facts.push(("Note", notes.join(", "), false));
     }
     spec_sheet(ui, &facts);
-    large
 }
 
 /// Facts as label and value: muted labels in one column, the values in
@@ -208,6 +308,60 @@ fn many(ui: &mut Ui, folder: &FolderModel, selection: &Selection, n: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The lines a frame painted.
+    fn painted(output: &egui::FullOutput) -> Vec<String> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_text_scrolls_under_the_wheel_and_lays_out_only_what_shows() {
+        let ctx = egui::Context::default();
+        let lines: Vec<String> = (0..2000).map(|i| format!("line {i}")).collect();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(400.0, 600.0));
+        let frame = |i: usize, wheel: bool| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(i as f64 * 0.1),
+                ..Default::default()
+            };
+            input
+                .events
+                .push(egui::Event::PointerMoved(egui::pos2(200.0, 100.0)));
+            if wheel {
+                input.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: Vec2::new(0.0, -20.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut output = ctx.run_ui(input, |ui| {
+                text_sheet(ui, Path::new("a.txt"), &lines, true);
+            });
+            output.textures_delta.clear();
+            output
+        };
+        let first = painted(&frame(0, false));
+        assert!(first.contains(&"line 0".to_owned()));
+        assert!(first.len() < 100, "only the lines in view: {}", first.len());
+        frame(1, true);
+        let mut last = Vec::new();
+        for i in 2..40 {
+            last = painted(&frame(i, false));
+        }
+        assert!(!last.contains(&"line 0".to_owned()), "scrolled: {last:?}");
+        assert!(last.len() < 100);
+        assert!(last.contains(&"First 64 KB".to_owned()));
+    }
 
     #[test]
     fn preview_sizes_come_in_two_steps() {

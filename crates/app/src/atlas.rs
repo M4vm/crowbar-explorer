@@ -1,5 +1,6 @@
 //! Where thumbnails go in atlas textures: square slots of a few fixed sizes
-//! (one per thumbnail cache size), on pages of slots, the GPU side kept apart
+//! (one per thumbnail cache size, and the preview pane's two), on pages of
+//! slots, the GPU side kept apart
 //! (`thumbs::Gpu`).
 //!
 //! One texture per thumbnail cost 64 KB of video memory and a 64 KB staging
@@ -37,7 +38,9 @@ impl Class {
 
 /// The thumbnail cache sizes (`crowbar_thumbs::cache::SIZES`), pages of
 /// 1,000–2,100 px: 784 row thumbnails, 100 tiles of 96 px, 64 of 256 px.
-pub const CLASSES: [Class; 3] = [
+/// Then the preview pane's large pictures (`ui::preview::preview_edge`):
+/// four of 512 px, one of 1024 px, pages of about 1,030 px.
+pub const CLASSES: [Class; 5] = [
     Class {
         edge: 32,
         per_row: 28,
@@ -49,6 +52,14 @@ pub const CLASSES: [Class; 3] = [
     Class {
         edge: 256,
         per_row: 8,
+    },
+    Class {
+        edge: 512,
+        per_row: 2,
+    },
+    Class {
+        edge: 1024,
+        per_row: 1,
     },
 ];
 
@@ -82,7 +93,7 @@ pub enum Page {
 /// the page lives; a released page's index is reused for the next new one.
 #[derive(Debug, Default)]
 pub struct Atlas {
-    pages: [Vec<Option<Slots>>; 3],
+    pages: [Vec<Option<Slots>>; CLASSES.len()],
 }
 
 #[derive(Debug)]
@@ -182,7 +193,12 @@ mod tests {
         assert_eq!(Atlas::class_for(33, 4), Some(1));
         assert_eq!(Atlas::class_for(96, 54), Some(1));
         assert_eq!(Atlas::class_for(192, 256), Some(2));
-        assert_eq!(Atlas::class_for(260, 4), None);
+        assert_eq!(Atlas::class_for(260, 4), Some(3));
+        // The preview pane's sizes have slots (they used to fail to upload,
+        // so the preview showed the icon).
+        assert_eq!(Atlas::class_for(512, 384), Some(3));
+        assert_eq!(Atlas::class_for(1024, 683), Some(4));
+        assert_eq!(Atlas::class_for(1028, 4), None);
     }
 
     #[test]

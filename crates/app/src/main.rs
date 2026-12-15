@@ -46,6 +46,7 @@ mod settings;
 mod shell;
 mod sizes;
 mod sort;
+mod text_preview;
 mod theme;
 mod thumbs;
 mod ui;

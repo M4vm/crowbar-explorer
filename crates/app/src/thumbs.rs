@@ -342,7 +342,7 @@ pub struct Gpu {
     /// Slots in use: BC7 pages, then RGBA pages.
     atlases: [Atlas; 2],
     /// The texture of each page, the same way round as `atlases`.
-    pages: [[Vec<Option<AtlasPage>>; 3]; 2],
+    pages: [[Vec<Option<AtlasPage>>; CLASSES.len()]; 2],
     /// This frame's pixels, each copy at a 512-byte offset with 256-byte rows.
     staging: Vec<u8>,
     copies: Vec<PendingCopy>,

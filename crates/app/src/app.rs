@@ -145,6 +145,8 @@ pub struct CrowbarApp {
     /// The preview pane is open (Alt+P), and the large picture it wants.
     preview: bool,
     preview_want: Option<crowbar_thumbs::Request>,
+    /// The preview pane's text, read off the UI thread.
+    text_preview: crate::text_preview::TextPreview,
     /// Every thumbnail on screen is drawn (or has none): for the benchmark.
     thumbs_settled: bool,
     /// The scroll benchmark waits for folder sizes (`--wait-sizes`).
@@ -367,6 +369,10 @@ impl CrowbarApp {
             icons: Icons::new(&cc.egui_ctx),
             preview: true,
             preview_want: None,
+            text_preview: {
+                let notify = cc.egui_ctx.clone();
+                crate::text_preview::TextPreview::new(move || notify.request_repaint())
+            },
             thumbs_settled: true,
             bench_waits_for_sizes: wait_sizes,
             accent,
@@ -1228,8 +1234,13 @@ impl eframe::App for CrowbarApp {
                         thumbs: &mut self.thumbs,
                         icons: &mut self.icons,
                     };
-                    self.preview_want =
-                        ui::preview::show(ui, &self.pane.folder, &self.pane.selection, art);
+                    self.preview_want = ui::preview::show(
+                        ui,
+                        &self.pane.folder,
+                        &self.pane.selection,
+                        art,
+                        &mut self.text_preview,
+                    );
                 });
             self.preview_width = shown_preview.response.rect.width();
         }

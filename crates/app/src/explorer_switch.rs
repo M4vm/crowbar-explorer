@@ -3,14 +3,46 @@
 //! thread of its own (explorer_default.rs). The registry is the only record:
 //! nothing of this is kept in settings.txt, so `--unset-explorer`, the
 //! uninstaller and another copy of Crowbar always agree with what shows.
+//!
+//! Keys left behind are offered to be fixed: pointing at a Crowbar that is
+//! gone (moved or deleted: a double-click then shows "Application not
+//! found" and the folder does not open), or half there.
 
 use crate::explorer_default::Status;
 use std::ffi::OsString;
 use std::io;
+use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 
-/// What the registry said: the status and another program's default.
-pub type Read = (Status, Option<OsString>);
+/// What the registry said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Read {
+    pub status: Status,
+    /// Another program's default for folders or Win+E.
+    pub taken_by: Option<OsString>,
+    /// Keys left behind, to offer to fix.
+    pub stale: Option<Stale>,
+}
+
+/// Keys that break opening folders, or may.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stale {
+    /// They start a Crowbar that is not there any more.
+    Gone(OsString),
+    /// Some keys there, some not, or changed since.
+    Partial,
+}
+
+/// Whether `status` leaves keys behind; `exists` checks a file (disk I/O:
+/// on the registry thread). Another Crowbar that is there is no fault:
+/// two copies can take turns (the switch shows off in this one).
+pub fn stale(status: &Status, exists: impl Fn(&Path) -> bool) -> Option<Stale> {
+    match status {
+        Status::Elsewhere(exe) if !exists(Path::new(exe)) => Some(Stale::Gone(exe.clone())),
+        Status::Partial => Some(Stale::Partial),
+        _ => None,
+    }
+}
 
 /// What landed from the registry thread, to tell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +58,10 @@ pub struct ExplorerSwitch {
     status: Option<Status>,
     /// Another program's default for folders or Win+E, read with it.
     taken_by: Option<OsString>,
+    /// Keys left behind, from the last read.
+    stale: Option<Stale>,
+    /// The offer to fix them was closed, for this run.
+    dismissed: bool,
     /// The question before turning it on shows.
     pub asking: bool,
     /// A read or change running: what it was (`Some(on)` for a change).
@@ -43,6 +79,8 @@ impl ExplorerSwitch {
         Self {
             status: None,
             taken_by: None,
+            stale: None,
+            dismissed: false,
             asking: false,
             running: None,
         }
@@ -61,6 +99,20 @@ impl ExplorerSwitch {
 
     pub fn taken_by(&self) -> Option<&OsString> {
         self.taken_by.as_ref()
+    }
+
+    /// Keys left behind to offer to fix (status bar), unless closed or a
+    /// change is running.
+    pub fn offer(&self) -> Option<&Stale> {
+        if self.dismissed || self.busy() {
+            return None;
+        }
+        self.stale.as_ref()
+    }
+
+    /// Not now: the offer comes back at the next start.
+    pub fn dismiss(&mut self) {
+        self.dismissed = true;
     }
 
     /// Reads where things stand, on a thread.
@@ -125,10 +177,11 @@ impl ExplorerSwitch {
 
     fn land(&mut self, change: Option<bool>, result: io::Result<Read>) -> Option<Note> {
         match (change, result) {
-            (change, Ok((status, taken_by))) => {
-                let reached = Some(status.clone()) == change.map(want);
-                self.status = Some(status);
-                self.taken_by = taken_by;
+            (change, Ok(read)) => {
+                let reached = Some(read.status.clone()) == change.map(want);
+                self.status = Some(read.status);
+                self.taken_by = read.taken_by;
+                self.stale = read.stale;
                 match change {
                     None => None,
                     Some(_) if !reached => Some(Note::Failed(
@@ -159,18 +212,35 @@ fn want(on: bool) -> Status {
     }
 }
 
+/// On the registry thread.
 #[cfg(windows)]
 fn read_registry() -> io::Result<Read> {
     let status = crate::explorer_default::current()?;
     let taken_by =
         crate::explorer_default::taken_by(&crate::explorer_default::Registry::classes())?;
-    Ok((status, taken_by))
+    // On the "crowbar-registry" thread: one look at a local exe path.
+    #[allow(clippy::disallowed_methods)]
+    let exists = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.is_file());
+    let stale = stale(&status, exists);
+    Ok(Read {
+        status,
+        taken_by,
+        stale,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    fn read(status: Status, taken_by: Option<OsString>, stale: Option<Stale>) -> Read {
+        Read {
+            status,
+            taken_by,
+            stale,
+        }
+    }
 
     /// Waits for the job's answer, as frames would.
     fn wait(s: &mut ExplorerSwitch) -> Option<Note> {
@@ -189,7 +259,9 @@ mod tests {
         let ctx = egui::Context::default();
         let mut s = ExplorerSwitch::new();
         assert_eq!(s.on(), None, "hidden until read");
-        s.start(&ctx, None, || Ok((Status::Off, Some("openinfiles".into()))));
+        s.start(&ctx, None, || {
+            Ok(read(Status::Off, Some("openinfiles".into()), None))
+        });
         assert!(s.busy());
         assert_eq!(wait(&mut s), None);
         assert!(!s.busy());
@@ -202,13 +274,13 @@ mod tests {
         let ctx = egui::Context::default();
         let mut s = ExplorerSwitch::new();
         s.asking = true;
-        s.start(&ctx, Some(true), || Ok((Status::On, None)));
+        s.start(&ctx, Some(true), || Ok(read(Status::On, None, None)));
         let Some(Note::Done(text)) = wait(&mut s) else {
             panic!("no note");
         };
         assert!(text.contains("now open in Crowbar"), "{text}");
         assert_eq!(s.on(), Some(true));
-        s.start(&ctx, Some(false), || Ok((Status::Off, None)));
+        s.start(&ctx, Some(false), || Ok(read(Status::Off, None, None)));
         assert!(matches!(wait(&mut s), Some(Note::Done(t)) if t.contains("File Explorer again")));
         assert_eq!(s.on(), Some(false));
     }
@@ -223,17 +295,58 @@ mod tests {
             Err(io::Error::from(io::ErrorKind::PermissionDenied))
         });
         // A second press while the first runs does nothing.
-        s.start(&ctx, Some(false), || Ok((Status::Off, None)));
+        s.start(&ctx, Some(false), || Ok(read(Status::Off, None, None)));
         go.send(()).unwrap();
         assert!(matches!(wait(&mut s), Some(Note::Failed(_))));
         assert_eq!(s.on(), None, "nothing known: still hidden");
         // Written but not what was asked: said too.
-        s.start(&ctx, Some(true), || Ok((Status::Partial, None)));
+        s.start(&ctx, Some(true), || Ok(read(Status::Partial, None, None)));
         assert!(matches!(wait(&mut s), Some(Note::Failed(t)) if t.contains("does not match")));
         assert_eq!(s.on(), Some(false));
         // A failed first read says nothing.
         let mut quiet = ExplorerSwitch::new();
         quiet.start(&ctx, None, || Err(io::Error::other("no")));
         assert_eq!(wait(&mut quiet), None);
+    }
+
+    #[test]
+    fn a_gone_crowbar_or_a_half_setup_is_stale() {
+        let here = |_: &Path| true;
+        let gone = |_: &Path| false;
+        let other = Status::Elsewhere(r"D:\old\crowbar.exe".into());
+        assert_eq!(stale(&other, here), None, "another copy that is there");
+        assert_eq!(
+            stale(&other, gone),
+            Some(Stale::Gone(r"D:\old\crowbar.exe".into()))
+        );
+        assert_eq!(stale(&Status::Partial, here), Some(Stale::Partial));
+        assert_eq!(stale(&Status::On, gone), None);
+        assert_eq!(stale(&Status::Off, gone), None);
+    }
+
+    #[test]
+    fn the_offer_shows_until_closed_or_fixed() {
+        let ctx = egui::Context::default();
+        let mut s = ExplorerSwitch::new();
+        s.start(&ctx, None, || {
+            Ok(read(Status::Partial, None, Some(Stale::Partial)))
+        });
+        assert_eq!(s.offer(), None, "not while reading");
+        wait(&mut s);
+        assert_eq!(s.offer(), Some(&Stale::Partial));
+        // Fix: turned on, the next read is clean.
+        s.start(&ctx, Some(true), || Ok(read(Status::On, None, None)));
+        assert_eq!(s.offer(), None, "not while fixing");
+        assert!(matches!(wait(&mut s), Some(Note::Done(_))));
+        assert_eq!(s.offer(), None);
+        // Closed: gone for this run.
+        let mut t = ExplorerSwitch::new();
+        t.start(&ctx, None, || {
+            Ok(read(Status::Off, None, Some(Stale::Gone("x".into()))))
+        });
+        wait(&mut t);
+        assert!(t.offer().is_some());
+        t.dismiss();
+        assert_eq!(t.offer(), None);
     }
 }

@@ -1151,6 +1151,20 @@ impl eframe::App for CrowbarApp {
                         let (source, volumes) = (self.searcher.source(), self.searcher.volumes());
                         let busy = self.installing.is_some();
                         index_ask = ui::status::index(ui, &source, &volumes, busy);
+                        if let Some(stale) = self.explorer_switch.offer() {
+                            match ui::status::stale_offer(ui, stale) {
+                                Some(ui::status::StaleAsk::Fix) => {
+                                    self.explorer_switch.turn(&ctx, true)
+                                }
+                                Some(ui::status::StaleAsk::TurnOff) => {
+                                    self.explorer_switch.turn(&ctx, false)
+                                }
+                                Some(ui::status::StaleAsk::Dismiss) => {
+                                    self.explorer_switch.dismiss()
+                                }
+                                None => {}
+                            }
+                        }
                         if let Some(version) = self.updates.offer() {
                             match ui::status::update_offer(ui, version) {
                                 Some(ui::status::UpdateAsk::Open) => {

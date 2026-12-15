@@ -624,6 +624,23 @@ cached.
 - Still under the 7 ms goal with room to spare. Screenshots (461 PNG) in
   details: ready 89 ms, app p99 2.4 ms.
 
+### Linux pictures (v1.7)
+
+Off Windows, pictures are decoded by the `image` crate (`freedesktop.rs`): no
+WIC, and no decoding a JPEG at 1/8 size. One thread, warm file cache, 256 px,
+the decoder as the app uses it (premultiply, EXIF orientation), measured on
+Windows (the code is the same):
+`CROWBAR_PICTURES=<folder> cargo test -p crowbar-thumbs --release -- --ignored decode_speed --nocapture`.
+
+| | Per picture (median) |
+|---|---|
+| Windows wallpapers, 3840×2400 JPEG (19) | 51–64 ms (median 56.3 ms) |
+| WIC to 256 px, 12 MP fixture JPEGs (5a, above) | 39.7 ms |
+
+About 1.8× WIC's time per megapixel, on worker threads only. A thumbnail the
+desktop already made (`~/.cache/thumbnails`) is read instead whenever it is
+current, and the app's own cache answers the second time either way.
+
 ## Folder sizes from the index (v1.1)
 
 **Every folder's size, kept current, for 2.2 s of reading once.** The

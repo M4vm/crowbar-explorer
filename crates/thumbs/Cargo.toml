@@ -13,6 +13,18 @@ crossbeam-channel = "0.5.17"
 crowbar-fs-engine.workspace = true
 thiserror = "2.0.21"
 
+# Off Windows: pictures decoded in Rust, the desktop's shared thumbnail
+# cache read and written (freedesktop.rs; also built for its tests).
+[target."cfg(not(windows))".dependencies]
+image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
+md5 = "0.8.1"
+png = "0.18.1"
+
+[dev-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
+md5 = "0.8.1"
+png = "0.18.1"
+
 [target."cfg(windows)".dependencies]
 # BC7 encode: Intel's ISPC kernels, prebuilt (docs/BENCHMARKS.md, 5a).
 intel_tex_2 = "0.5.0"

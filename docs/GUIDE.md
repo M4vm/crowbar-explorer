@@ -28,7 +28,7 @@ From [Releases](https://github.com/M4vm/crowbar-explorer/releases):
   `./install.sh` (into `~/.local`) or `sudo ./install.sh --system` (into `/usr/local`);
   `crowbar-explorer-uninstall` removes it (`--purge` also your settings, kept in
   `~/.local/share/crowbar-explorer`). Linux lacks the Windows-only parts: the shell's
-  right-click menu, the index service, Windows' thumbnails and fonts.
+  right-click menu, the index service, Windows' fonts.
 
 ## Starting it
 
@@ -211,5 +211,6 @@ The Linux build lists, sorts, tabs, splits, copies, moves, renames and opens arc
 - **The trash** (Del): the desktop's own, by the freedesktop.org spec, so GNOME Files, Dolphin and the rest list and restore what Crowbar trashed, and Ctrl+Z brings it back. Files on another drive go to that drive's `.Trash-<uid>`.
 - **Opening files** in their default program, through `xdg-open`.
 - **Icons**: Windows' icon font is not there, so the app carries its own (Fluent UI System Icons).
+- **Thumbnails**: pictures (JPEG, PNG, GIF, WebP, BMP, TIFF, ICO) are made by the app, turned upright. Everything else (videos, PDFs, documents) shows the thumbnail your desktop's file manager already made, from the shared `~/.cache/thumbnails`, and the app adds its own 256 px picture thumbnails there for the others to use. Its own cache is `~/.cache/crowbar-explorer`.
 
-Missing there: the shell's right-click menu, the index service (search walks the open folder), Windows' thumbnails, type icons and fonts. Settings, tabs and saved searches are kept in `~/.local/share/crowbar-explorer`.
+Missing there: the shell's right-click menu, the index service (search walks the open folder), thumbnails for videos and documents no other program has shown yet, Windows' type icons and fonts. Settings, tabs and saved searches are kept in `~/.local/share/crowbar-explorer`.

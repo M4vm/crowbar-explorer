@@ -34,8 +34,31 @@ app=$!
 sleep 12
 check 'kill -0 $app 2>/dev/null' "rpm: the app is running after 12 s"
 DISPLAY=:99 import -window root "$out/fedora-app.png" || true
-kill $app; kill $xvfb
+kill $app
 wait $app 2>/dev/null || true
+
+# Thumbnails: pictures made here, shown in the grid; the 256 px ones go
+# to the desktop's shared cache, and Crowbar's own cache is kept.
+pics=/tmp/pictures
+mkdir -p "$pics"
+im=magick; command -v magick >/dev/null || im=convert
+$im -size 1200x800 plasma:fractal "$pics/plasma.jpg"
+$im -size 800x800 radial-gradient:orange-none "$pics/glow.png"
+$im -size 900x450 gradient:navy-gold -orient RightTop "$pics/turned.jpg"
+$im -size 640x480 pattern:checkerboard "$pics/checks.gif"
+$im -size 640x480 gradient:teal-white "$pics/fade.webp" || echo "no WebP writer: skipped"
+$im logo: "$pics/logo.bmp"
+DISPLAY=:99 crowbar-explorer "$pics" --grid --theme dark >"$out/fedora-grid.log" 2>&1 &
+app=$!
+sleep 10
+check 'kill -0 $app 2>/dev/null' "rpm: the grid is running after 10 s"
+DISPLAY=:99 import -window root "$out/fedora-grid.png" || true
+kill $app
+wait $app 2>/dev/null || true
+shared=$(find "$HOME/.cache/thumbnails/large" -name '*.png' 2>/dev/null | wc -l)
+check '[ "$shared" -ge 4 ]' "thumbnails: $shared written to the shared cache"
+check '[ -d "$HOME/.cache/crowbar-explorer/thumbs" ]' "thumbnails: Crowbar's own cache in ~/.cache"
+kill $xvfb
 
 dnf remove -yq crowbar-explorer
 check '[ ! -e /usr/bin/crowbar-explorer ]' "rpm: removed"

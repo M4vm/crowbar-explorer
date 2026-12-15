@@ -207,6 +207,64 @@ pub fn update_offer(ui: &mut Ui, version: crate::updates::Version) -> Option<Upd
     ask
 }
 
+/// What the user asked for from the offer to fix keys left behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaleAsk {
+    /// Point the keys at this Crowbar.
+    Fix,
+    /// Remove them: folders open in File Explorer again.
+    TurnOff,
+    /// Not now (asked again at the next start).
+    Dismiss,
+}
+
+/// "Folders open in a Crowbar that is gone  Fix · Turn off  ✕", in the
+/// warning colour; drawn right to left, like the new-version offer.
+pub fn stale_offer(ui: &mut Ui, stale: &crate::explorer_switch::Stale) -> Option<StaleAsk> {
+    use crate::explorer_switch::Stale;
+    let mut ask = None;
+    ui.add_space(12.0);
+    let close = egui::Button::new(crate::ui::command_bar::icon(ui, '\u{E711}', "\u{2715}"))
+        .small()
+        .frame(false);
+    if ui.add(close).on_hover_text("Not now").clicked() {
+        ask = Some(StaleAsk::Dismiss);
+    }
+    if ui
+        .link("Turn off")
+        .on_hover_text("Folders, drives and Win+E open in File Explorer again")
+        .clicked()
+    {
+        ask = Some(StaleAsk::TurnOff);
+    }
+    let accent = crate::theme::accent(ui.visuals());
+    if ui
+        .link(egui::RichText::new("Fix").color(accent))
+        .on_hover_text("Open folders, drives and Win+E in this Crowbar")
+        .clicked()
+    {
+        ask = Some(StaleAsk::Fix);
+    }
+    let (text, tip) = match stale {
+        Stale::Gone(exe) => (
+            "Folders are set to open in a Crowbar that is gone".to_owned(),
+            format!(
+                "{} is not there any more: opening a folder or drive shows \
+                 \"Application not found\".",
+                exe.display()
+            ),
+        ),
+        Stale::Partial => (
+            "Open folders in Crowbar is half set up".to_owned(),
+            "Some of its registry keys are missing or were changed since.".to_owned(),
+        ),
+    };
+    let warn = ui.visuals().warn_fg_color;
+    ui.label(egui::RichText::new(text).color(warn))
+        .on_hover_text(tip);
+    ask
+}
+
 /// What the user asked for from the index line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexAsk {
@@ -382,5 +440,81 @@ mod tests {
             v("E:\\", VolumeState::Loading, 0),
         ];
         assert_eq!(volumes_line(&loading).0, "Indexing E:");
+    }
+
+    /// One frame of the offer, right to left as in the status bar.
+    fn offer_frame(
+        ctx: &egui::Context,
+        stale: &crate::explorer_switch::Stale,
+        events: Vec<egui::Event>,
+    ) -> (Option<StaleAsk>, Vec<(String, egui::Rect)>) {
+        let mut ask = None;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 40.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ask = stale_offer(ui, stale);
+            });
+        });
+        out.textures_delta.clear();
+        let texts = out
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => {
+                    Some((t.galley.text().to_owned(), t.visual_bounding_rect()))
+                }
+                _ => None,
+            })
+            .collect();
+        (ask, texts)
+    }
+
+    fn click(at: egui::Pos2) -> Vec<egui::Event> {
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![egui::Event::PointerMoved(at), button(true), button(false)]
+    }
+
+    #[test]
+    fn the_stale_offer_says_what_and_fixes_or_turns_off() {
+        use crate::explorer_switch::Stale;
+        let gone = Stale::Gone(r"D:\old\crowbar.exe".into());
+        for (word, want) in [("Fix", StaleAsk::Fix), ("Turn off", StaleAsk::TurnOff)] {
+            let ctx = egui::Context::default();
+            let (ask, texts) = offer_frame(&ctx, &gone, vec![]);
+            assert_eq!(ask, None);
+            assert!(
+                texts
+                    .iter()
+                    .any(|(t, _)| t.contains("a Crowbar that is gone")),
+                "{texts:?}"
+            );
+            let rect = texts
+                .iter()
+                .find(|(t, _)| t == word)
+                .map(|(_, r)| *r)
+                .unwrap();
+            // Hover first, as a real pointer does, then click.
+            offer_frame(&ctx, &gone, vec![egui::Event::PointerMoved(rect.center())]);
+            let (ask, _) = offer_frame(&ctx, &gone, click(rect.center()));
+            assert_eq!(ask, Some(want), "{word}");
+        }
+        let ctx = egui::Context::default();
+        let (_, texts) = offer_frame(&ctx, &Stale::Partial, vec![]);
+        assert!(
+            texts.iter().any(|(t, _)| t.contains("half set up")),
+            "{texts:?}"
+        );
     }
 }

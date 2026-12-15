@@ -3,6 +3,7 @@
 pub mod address;
 pub mod batch_rename;
 pub mod command_bar;
+pub mod explorer_switch;
 pub mod grid;
 pub mod locks;
 pub mod marquee;

@@ -12,6 +12,10 @@
 ;
 ; Silent: setup.exe /VERYSILENT /ALLUSERS /TASKS="indexservice"
 ;         unins000.exe /VERYSILENT        (keeps the user's settings)
+;
+; "Open folders in Crowbar" (View menu, crowbar --set-explorer) writes keys
+; in the user's HKCU only; the uninstaller takes them back, so folders do
+; not try to open in a Crowbar that is gone.
 
 #define AppName "Crowbar Explorer"
 #ifndef AppVersion
@@ -70,6 +74,11 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\crowbar.exe"; Tasks: desktopi
 Filename: "{app}\crowbar.exe"; Description: "Open {#AppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
+; Folders, drives and Win+E open in File Explorer again. Runs as the account
+; uninstalling (runasoriginaluser is [Run] only): the user's own, also when
+; Windows' elevation prompt was for the same account. Another account's
+; keys stay; their Crowbar offers to fix them, if any is left.
+Filename: "{app}\crowbar.exe"; Parameters: "--unset-explorer"; Flags: runhidden waituntilterminated; RunOnceId: "UnsetExplorer"
 ; Stops and removes the service and its index in ProgramData (nothing if
 ; there is none). Only an administrator install can have one.
 Filename: "{app}\crowbar-helper.exe"; Parameters: "uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveIndexService"; Check: IsAdminInstallMode

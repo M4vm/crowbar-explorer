@@ -91,6 +91,11 @@ pub enum Ask {
     Palette,
     /// Split the view in two panes, or back to one (F3).
     DualPane,
+    /// Open folders, drives and Win+E in Crowbar, or in File Explorer
+    /// again (explorer_switch.rs).
+    ExplorerDefault,
+    /// The folder shown, or the one item selected, in File Explorer.
+    OpenInExplorer,
 }
 
 /// What can be used right now.
@@ -118,6 +123,11 @@ pub struct State {
     /// What Ctrl+Z and Ctrl+Y would take back or do again: "rename"...
     pub undo: Option<&'static str>,
     pub redo: Option<&'static str>,
+    /// Whether folders open in Crowbar: `None` until known, and where
+    /// there is no File Explorer (then neither entry shows).
+    pub explorer_default: Option<bool>,
+    /// The registry is being changed.
+    pub explorer_busy: bool,
 }
 
 /// Whether `ask` can be used now: the buttons and the command palette
@@ -139,6 +149,9 @@ pub fn enabled(ask: &Ask, state: &State) -> bool {
         // Out of an archive only by copying the selection (Ctrl+C).
         Ask::ToOtherPane { .. } => any && state.split && writable,
         Ask::SaveSearch => state.searching && !state.search_saved,
+        Ask::ExplorerDefault => state.explorer_default.is_some() && !state.explorer_busy,
+        // An archive's insides are Crowbar's own: Explorer shows its file.
+        Ask::OpenInExplorer => state.explorer_default.is_some() && state.in_folder,
         Ask::SelectAll
         | Ask::View(_)
         | Ask::NavPane
@@ -632,6 +645,23 @@ fn view_menu(ui: &mut Ui, state: &State) -> Option<Ask> {
         if r.clicked() {
             ask = Some(what);
             ui.close();
+        }
+    }
+    if let Some(on) = state.explorer_default {
+        group_line(ui);
+        let b = egui::Button::new("Open folders in Crowbar").selected(on);
+        let r = ui
+            .add_enabled(enabled(&Ask::ExplorerDefault, state), b)
+            .on_hover_text(
+                "Win+E, and folders and drives opened from the desktop or other programs, \
+                 open in Crowbar instead of File Explorer",
+            );
+        if r.clicked() {
+            ask = Some(Ask::ExplorerDefault);
+            ui.close();
+        }
+        if menu_item(ui, state, Ask::OpenInExplorer, "Open in File Explorer", "") {
+            ask = Some(Ask::OpenInExplorer);
         }
     }
     ask

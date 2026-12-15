@@ -165,6 +165,15 @@ impl CrowbarApp {
             ),
             Entry::command("Accent: As Windows", "", true, Action::WindowsAccent(true)),
             Entry::command("Frame times", "F12", true, Action::FrameTimes),
+            ask(
+                match state.explorer_default {
+                    Some(true) => "Open folders in Crowbar: Turn off",
+                    _ => "Open folders in Crowbar: Turn on",
+                },
+                "",
+                Ask::ExplorerDefault,
+            ),
+            ask("Open in File Explorer", "", Ask::OpenInExplorer),
             Entry::command(
                 "Updates: Check for a new version now",
                 "",
@@ -243,6 +252,8 @@ impl CrowbarApp {
             split: self.tab().split(),
             undo: self.history_verbs().0,
             redo: self.history_verbs().1,
+            explorer_default: self.explorer_switch.on(),
+            explorer_busy: self.explorer_switch.busy(),
         }
     }
 

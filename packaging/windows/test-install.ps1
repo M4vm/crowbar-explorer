@@ -22,6 +22,26 @@ function Uninstall($dir) {
 
 function Service { Get-Service CrowbarIndex -ErrorAction SilentlyContinue }
 
+# "Open folders in Crowbar": the keys crowbar --set-explorer writes (HKCU).
+$classes = 'HKCU:\Software\Classes'
+$winE = "$classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow"
+function Default($key) { (Get-ItemProperty "$classes\$key" -ErrorAction SilentlyContinue).'(default)' }
+function SetExplorer($dir, $what) {
+    $p = Start-Process "$dir\crowbar.exe" -ArgumentList '--set-explorer' -Wait -PassThru
+    Check ($p.ExitCode -eq 0) "${what}: crowbar --set-explorer exits 0"
+    Check ((Default 'Directory\shell') -eq 'crowbar') "${what}: folders open in Crowbar"
+    Check ((Default 'Directory\shell\crowbar\command') -like "*$dir\crowbar.exe*") "${what}: the command starts $dir\crowbar.exe"
+    Check (Test-Path $winE) "${what}: Win+E opens Crowbar"
+}
+function ExplorerKeysGone($what) {
+    Check ((Default 'Directory\shell') -ne 'crowbar') "${what}: folders open in File Explorer again"
+    Check ((Default 'Drive\shell') -ne 'crowbar') "${what}: drives open in File Explorer again"
+    Check (-not (Test-Path "$classes\Directory\shell\crowbar")) "${what}: the folder verb removed"
+    Check (-not (Test-Path "$classes\Drive\shell\crowbar")) "${what}: the drive verb removed"
+    Check (-not (Test-Path $winE)) "${what}: Win+E opens File Explorer again"
+}
+ExplorerKeysGone 'before'
+
 # 1. Just for me: no administrator, no service.
 $user = "$env:LOCALAPPDATA\Programs\Crowbar Explorer"
 Start-Process $Setup -ArgumentList '/CURRENTUSER', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$env:RUNNER_TEMP\user-install.log" -Wait
@@ -31,7 +51,9 @@ Check (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Crowbar Exp
 $version = (Get-Item "$user\crowbar.exe").VersionInfo.ProductVersion
 Check ($version -eq $env:APP_VERSION) "per-user: version $version"
 Check (-not (Service)) "per-user: no service"
+SetExplorer $user 'per-user'
 Uninstall $user
+ExplorerKeysGone 'per-user uninstall'
 Check (-not (Test-Path $user)) "per-user: folder removed"
 Check (-not (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Crowbar Explorer.lnk")) "per-user: shortcut removed"
 
@@ -54,6 +76,7 @@ $shot = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
 [System.Drawing.Graphics]::FromImage($shot).CopyFromScreen(0, 0, 0, 0, $shot.Size)
 $shot.Save("$env:RUNNER_TEMP\windows-app.png")
 Stop-Process -Id $app.Id
+SetExplorer $machine 'machine'
 # Installing again over it (an update) keeps the service.
 Start-Process $Setup -ArgumentList '/ALLUSERS', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS=', "/LOG=$env:RUNNER_TEMP\machine-update.log" -Wait
 Check ((Service).Status -eq 'Running') "machine: the service runs again after an update"
@@ -61,4 +84,5 @@ Uninstall $machine
 Check (-not (Service)) "machine: service removed"
 Check (-not (Test-Path $machine)) "machine: folder removed"
 Check (-not (Test-Path "$env:ProgramData\Crowbar Explorer")) "machine: index data removed"
+ExplorerKeysGone 'machine uninstall'
 Write-Host "All install checks passed"

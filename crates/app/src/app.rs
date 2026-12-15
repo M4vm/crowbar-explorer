@@ -120,6 +120,8 @@ pub struct CrowbarApp {
     notice: Option<ui::status::Notice>,
     /// New versions: what GitHub said, and the check under way.
     updates: crate::updates::Updates,
+    /// "Open folders in Crowbar": read from and written to the registry.
+    pub(crate) explorer_switch: crate::explorer_switch::ExplorerSwitch,
     /// A right-click menu to show next frame.
     menu: Option<MenuAsk>,
     /// How long the last menu took to build (F12 overlay).
@@ -259,6 +261,12 @@ impl CrowbarApp {
         self.updates.start_if_due(ctx);
     }
 
+    /// Whether folders open in Crowbar: read on a thread, for the View
+    /// menu's switch.
+    pub fn read_explorer_switch(&mut self, ctx: &egui::Context) {
+        self.explorer_switch.read(ctx);
+    }
+
     /// From now on the settings are kept for the next run, as they change.
     pub fn keep_settings(&mut self, ctx: &egui::Context) {
         self.settings = crate::settings::SettingsSaver::start(crate::settings::default_file());
@@ -354,6 +362,7 @@ impl CrowbarApp {
             message,
             notice: None,
             updates: crate::updates::Updates::new(),
+            explorer_switch: crate::explorer_switch::ExplorerSwitch::new(),
             menu: None,
             menu_build: None,
             menu_warmed: false,
@@ -795,7 +804,11 @@ impl CrowbarApp {
                 return None;
             }
         }
-        if self.palette.is_open() || self.locks.is_some() || self.batch_rename.is_some() {
+        if self.palette.is_open()
+            || self.locks.is_some()
+            || self.batch_rename.is_some()
+            || self.explorer_switch.asking
+        {
             return None;
         }
         // Search: Ctrl+F or Ctrl+E, also from inside the search box.
@@ -1031,6 +1044,7 @@ impl eframe::App for CrowbarApp {
         let busy = self.palette.is_open()
             || self.locks.is_some()
             || self.batch_rename.is_some()
+            || self.explorer_switch.asking
             || self.pane.rename.is_some();
         if !busy {
             if let Some(key) = pane::tab_key(ui) {
@@ -1137,6 +1151,20 @@ impl eframe::App for CrowbarApp {
                         let (source, volumes) = (self.searcher.source(), self.searcher.volumes());
                         let busy = self.installing.is_some();
                         index_ask = ui::status::index(ui, &source, &volumes, busy);
+                        if let Some(stale) = self.explorer_switch.offer() {
+                            match ui::status::stale_offer(ui, stale) {
+                                Some(ui::status::StaleAsk::Fix) => {
+                                    self.explorer_switch.turn(&ctx, true)
+                                }
+                                Some(ui::status::StaleAsk::TurnOff) => {
+                                    self.explorer_switch.turn(&ctx, false)
+                                }
+                                Some(ui::status::StaleAsk::Dismiss) => {
+                                    self.explorer_switch.dismiss()
+                                }
+                                None => {}
+                            }
+                        }
                         if let Some(version) = self.updates.offer() {
                             match ui::status::update_offer(ui, version) {
                                 Some(ui::status::UpdateAsk::Open) => {
@@ -1296,6 +1324,21 @@ impl eframe::App for CrowbarApp {
                 if !locks.ask(ask, now) {
                     self.locks = None;
                 }
+            }
+        }
+        match self.explorer_switch.poll() {
+            Some(crate::explorer_switch::Note::Done(text)) => {
+                self.notice = Some(ui::status::Notice::new(text, Instant::now()));
+            }
+            Some(crate::explorer_switch::Note::Failed(text)) => self.message = Some(text),
+            None => {}
+        }
+        if self.explorer_switch.asking {
+            let taken = self.explorer_switch.taken_by().cloned();
+            match ui::explorer_switch::show(&ctx, taken.as_deref()) {
+                Some(ui::explorer_switch::Answer::TurnOn) => self.explorer_switch.turn(&ctx, true),
+                Some(ui::explorer_switch::Answer::Cancel) => self.explorer_switch.asking = false,
+                None => {}
             }
         }
         for finished in self.extractions.poll() {

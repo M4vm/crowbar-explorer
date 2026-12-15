@@ -19,7 +19,9 @@ From [Releases](https://github.com/M4vm/crowbar-explorer/releases):
 - **Windows**: `CrowbarExplorer-<version>-setup-x64.exe`. "For everyone" installs into
   Program Files and can add the index service (instant search on every drive); "Just
   for me" needs no administrator. Uninstall from Settings → Apps; it asks whether to
-  remove your settings too. Silent: `/VERYSILENT /ALLUSERS /TASKS=indexservice`.
+  remove your settings too, and folders open in File Explorer again if
+  [Open folders in Crowbar](#open-folders-in-crowbar) was on. Silent:
+  `/VERYSILENT /ALLUSERS /TASKS=indexservice`.
 - **Ubuntu / Debian**: `sudo apt install ./crowbar-explorer_<version>-1_amd64.deb`;
   `sudo apt remove crowbar-explorer` to uninstall.
 - **Fedora** (and other RPM systems): `sudo dnf install ./crowbar-explorer-<version>-1.x86_64.rpm`;
@@ -40,15 +42,33 @@ From [Releases](https://github.com/M4vm/crowbar-explorer/releases):
 | `--grid` | start in the thumbnail grid |
 | `--theme light` / `--theme dark` | override the system's mode for this run |
 | `--windows-icons` | Windows' icons instead of the Material ones, for this run |
+| `--set-explorer` / `--unset-explorer` | turn [Open folders in Crowbar](#open-folders-in-crowbar) on or off, no window |
 | `--version` | print the version |
 
 It follows Windows' light/dark mode and accent colour, also when you change them.
+
+### Open folders in Crowbar
+
+Off until you turn it on (Windows only). On, these open in Crowbar instead of File Explorer:
+
+- Win+E (the last tabs come back)
+- a folder or drive opened through Windows: double-clicked on the desktop, or opened by another program
+
+These stay with File Explorer: This PC, the Recycle Bin, Control Panel and other places that are not folders, `shell:` paths and Explorer's own `/select` (the app hands them over and closes), and `explorer.exe` started by name.
+
+- **Turn on**: View → Open folders in Crowbar, or the command palette (Ctrl+P): "Open folders in Crowbar: Turn on". It asks first, and says so when it would replace another program that opens folders (that program's setting does not come back when you turn this off). Or `crowbar --set-explorer`
+- **Turn off**: the same menu item again (no question), "Open folders in Crowbar: Turn off", `crowbar --unset-explorer`, or uninstalling Crowbar
+- **Open in File Explorer** (View menu, palette): the folder shown, in File Explorer, with the one selected item selected
+
+It is per Windows account and needs no administrator: a few keys under `HKEY_CURRENT_USER\Software\Classes`, and only those are removed when turned off (other programs' right-click entries, such as VS Code's, stay). Nothing is kept in settings.txt: the registry is the only record, so the app, the command line and the uninstaller always agree. The folder's right-click menu gets "Open in Crowbar Explorer" in bold, as the default.
+
+If Crowbar is moved or deleted while it is on, opening a folder shows "Application not found". The next Crowbar to start says so in the status bar ("Folders are set to open in a Crowbar that is gone"), with Fix (point them at this Crowbar) and Turn off. Another copy that is still there (an installed one and one you built) is no fault: the switch just shows off in the one that is not set
 
 ## Getting around
 
 ### Open
 
-Double-click or Enter (folders open in place, files in their program)
+Double-click or Enter (folders open in place, files in their program). To open folders from the desktop and Win+E here too: [Open folders in Crowbar](#open-folders-in-crowbar)
 
 ### Navigate
 

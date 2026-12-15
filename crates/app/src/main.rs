@@ -26,6 +26,8 @@ mod app;
 mod archives;
 mod atlas;
 mod batch_rename;
+mod explorer_default;
+mod explorer_switch;
 mod folder;
 mod format;
 mod icons;
@@ -80,6 +82,12 @@ struct Args {
     windows_icons: bool,
     /// Two panes from the start (`--split`).
     split: bool,
+    /// What only File Explorer can show (`::{CLSID}`, `shell:Downloads`,
+    /// `/select,...`): handed to it, and Crowbar exits. Empty normally.
+    explorer: Vec<OsString>,
+    /// `--set-explorer` (true) or `--unset-explorer` (false): change the
+    /// registry (explorer_default.rs) and exit, no window.
+    set_explorer: Option<bool>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -88,6 +96,12 @@ fn main() -> anyhow::Result<()> {
     // First: it reads while the window opens.
     let accent = theme::AccentWatch::spawn();
     let args = parse_args(std::env::args_os().skip(1))?;
+    if !args.explorer.is_empty() {
+        return hand_to_explorer(&args.explorer);
+    }
+    if let Some(on) = args.set_explorer {
+        return explorer_default::run_flag(on);
+    }
     let keep_tabs = args.restore;
     // The settings: read unless benchmarking (runs stay comparable), kept
     // unless a flag set one for this run only.
@@ -151,6 +165,7 @@ fn main() -> anyhow::Result<()> {
             // After the settings: they say whether, and when it last ran.
             if !bench {
                 app.check_updates(&cc.egui_ctx);
+                app.read_explorer_switch(&cc.egui_ctx);
             }
             Ok(Box::new(app))
         }),
@@ -159,7 +174,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
-    let mut start = None;
+    let mut given: Vec<OsString> = Vec::new();
     let mut no_vsync = false;
     let mut scroll_bench = false;
     let mut grid = false;
@@ -167,6 +182,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
     let mut theme = None;
     let mut windows_icons = false;
     let mut split = false;
+    let mut set_explorer = None;
     let mut args = args;
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -183,6 +199,8 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
             Some("--wait-sizes") => wait_sizes = true,
             Some("--windows-icons") => windows_icons = true,
             Some("--split") => split = true,
+            Some("--set-explorer") => set_explorer = Some(true),
+            Some("--unset-explorer") => set_explorer = Some(false),
             Some("--version" | "-V") => {
                 println!("Crowbar Explorer {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
@@ -190,14 +208,36 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
             Some("--help" | "-h") => {
                 bail!(
                     "usage: crowbar [folder] [--no-vsync] [--scroll-bench] [--grid] \
-                     [--wait-sizes] [--split] [--theme light|dark] [--windows-icons]"
+                     [--wait-sizes] [--split] [--theme light|dark] [--windows-icons]\n       \
+                     crowbar --set-explorer | --unset-explorer   (open folders, drives \
+                     and Win+E in Crowbar, or in File Explorer again)"
                 )
             }
             Some(flag) if flag.starts_with("--") => bail!("unknown option {flag}"),
-            _ if start.is_none() => start = Some(PathBuf::from(arg)),
-            _ => bail!("only one folder can be given"),
+            _ => given.push(arg),
         }
     }
+    // Windows starts us this way for Win+E and opened folders and drives
+    // (explorer_default.rs); anything only Explorer can show goes back to it.
+    if let Some(on) = set_explorer {
+        if !given.is_empty() {
+            bail!("--set-explorer and --unset-explorer take no folder");
+        }
+        return Ok(Args {
+            set_explorer: Some(on),
+            ..Args::empty()
+        });
+    }
+    if given.first().is_some_and(|a| for_explorer(a)) {
+        return Ok(Args {
+            explorer: given,
+            ..Args::empty()
+        });
+    }
+    if given.len() > 1 {
+        bail!("only one folder can be given");
+    }
+    let start = given.pop().map(|a| PathBuf::from(repair_quote(a)));
     let restore = start.is_none() && !scroll_bench;
     let start = match start {
         Some(path) => path,
@@ -219,7 +259,104 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
         theme,
         windows_icons,
         split,
+        explorer: Vec::new(),
+        set_explorer: None,
     })
+}
+
+impl Args {
+    /// Nothing set: the base for a run that hands over to Explorer.
+    fn empty() -> Self {
+        Self {
+            start: PathBuf::new(),
+            restore: false,
+            no_vsync: false,
+            scroll_bench: false,
+            grid: false,
+            wait_sizes: false,
+            theme: None,
+            windows_icons: false,
+            split: false,
+            explorer: Vec::new(),
+            set_explorer: None,
+        }
+    }
+}
+
+/// A path as Windows hands it over. A quoted path ending in a backslash
+/// loses it: `"C:\"` arrives as `C:"` (the backslash escapes the quote).
+/// No Windows path holds a quote, so a trailing one was that backslash.
+fn repair_quote(arg: OsString) -> OsString {
+    #[cfg(windows)]
+    if let Some(text) = arg.to_str() {
+        if let Some(path) = text.strip_suffix('"') {
+            if !path.is_empty() && !path.contains('"') {
+                return format!(r"{path}\").into();
+            }
+        }
+    }
+    arg
+}
+
+/// Whether only File Explorer can show `arg`: a shell namespace path
+/// (`::{20D04FE0-...}`, `shell:Downloads`) or one of Explorer's own
+/// switches (`/select,C:\x`, `/e,C:\`, `/root,...`, `/n`).
+fn for_explorer(arg: &std::ffi::OsStr) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let Some(text) = arg.to_str() else {
+        return false;
+    };
+    let lower = text.to_ascii_lowercase();
+    lower.starts_with("::")
+        || lower.starts_with("shell:")
+        || ["/select,", "/e,", "/n,", "/root,"]
+            .iter()
+            .any(|s| lower.starts_with(s))
+        || lower == "/e"
+        || lower == "/n"
+}
+
+/// `args` as Explorer reads them: a switch's path after the comma is
+/// quoted on its own (`/select,"C:\a b\x"`), other words whole.
+fn explorer_command_line(args: &[OsString]) -> Vec<OsString> {
+    let quote = |s: &str| {
+        if s.contains(' ') && !s.starts_with('"') {
+            format!("\"{s}\"")
+        } else {
+            s.to_owned()
+        }
+    };
+    args.iter()
+        .map(|a| match a.to_str() {
+            Some(text) if text.starts_with('/') => match text.split_once(',') {
+                Some((switch, path)) => format!("{switch},{}", quote(path)).into(),
+                None => a.clone(),
+            },
+            Some(text) => quote(text).into(),
+            // Not Unicode: passed as it is.
+            None => a.clone(),
+        })
+        .collect()
+}
+
+/// Starts File Explorer (the real one: `explorer.exe` itself never comes
+/// back to us) with `args`.
+#[cfg(windows)]
+fn hand_to_explorer(args: &[OsString]) -> anyhow::Result<()> {
+    use std::os::windows::process::CommandExt;
+    let mut command = std::process::Command::new(explorer_default::explorer_exe());
+    for arg in explorer_command_line(args) {
+        command.raw_arg(arg);
+    }
+    command.spawn().context("cannot start File Explorer")?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn hand_to_explorer(_args: &[OsString]) -> anyhow::Result<()> {
+    bail!("File Explorer is Windows only")
 }
 
 fn native_options(args: &Args) -> eframe::NativeOptions {
@@ -403,6 +540,74 @@ mod tests {
         assert!(a.start.ends_with("some/dir") || a.start.ends_with(r"some\dir"));
         assert!(parse(&["--bogus"]).is_err());
         assert!(parse(&["a", "b"]).is_err());
+    }
+
+    /// What Windows passes for opened folders and drives, and what goes
+    /// back to Explorer (docs/PLAN.md, v1.8 step 2).
+    #[cfg(windows)]
+    #[test]
+    fn what_windows_hands_over() {
+        // A quoted drive root loses its backslash: `"C:\"` arrives as `C:"`.
+        assert_eq!(parse(&["C:\""]).unwrap().start, PathBuf::from(r"C:\"));
+        assert_eq!(
+            parse(&[r#"E:\a b""#]).unwrap().start,
+            PathBuf::from(r"E:\a b")
+        );
+        assert_eq!(parse(&[r"C:\"]).unwrap().start, PathBuf::from(r"C:\"));
+        let spaced = parse(&[r"C:\Program Files"]).unwrap();
+        assert_eq!(spaced.start, PathBuf::from(r"C:\Program Files"));
+        assert!(spaced.explorer.is_empty());
+        assert!(!spaced.restore, "a folder given: the last tabs stay kept");
+        // Win+E gives nothing: the last tabs, as before.
+        assert!(parse(&[]).unwrap().restore);
+        for a in [
+            "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+            "shell:Downloads",
+            "SHELL:RecycleBinFolder",
+            r"/select,C:\Windows\notepad.exe",
+            r"/e,C:\",
+            "/n",
+        ] {
+            assert_eq!(
+                parse(&[a]).unwrap().explorer,
+                vec![OsString::from(a)],
+                "{a}"
+            );
+        }
+        // Explorer's switch with its path as a second word.
+        assert_eq!(parse(&["/e,", r"C:\x"]).unwrap().explorer.len(), 2);
+    }
+
+    #[test]
+    fn set_and_unset_explorer_take_no_folder() {
+        assert_eq!(parse(&["--set-explorer"]).unwrap().set_explorer, Some(true));
+        assert_eq!(
+            parse(&["--unset-explorer"]).unwrap().set_explorer,
+            Some(false)
+        );
+        assert_eq!(parse(&["some/dir"]).unwrap().set_explorer, None);
+        assert!(parse(&["--set-explorer", "C:\\"]).is_err());
+        let a = parse(&["--unset-explorer"]).unwrap();
+        assert!(!a.restore && a.explorer.is_empty(), "no window, no tabs");
+    }
+
+    #[test]
+    fn explorer_switch_paths_are_quoted_on_their_own() {
+        let line = |a: &str| explorer_command_line(&[a.into()]);
+        assert_eq!(
+            line(r"/select,C:\a b\x.txt"),
+            [OsString::from(r#"/select,"C:\a b\x.txt""#)]
+        );
+        assert_eq!(
+            line(r"/select,C:\x.txt"),
+            [OsString::from(r"/select,C:\x.txt")]
+        );
+        assert_eq!(
+            line("shell:My Music"),
+            [OsString::from(r#""shell:My Music""#)]
+        );
+        assert_eq!(line("::{x}"), [OsString::from("::{x}")]);
+        assert_eq!(line("/n"), [OsString::from("/n")]);
     }
 
     #[test]

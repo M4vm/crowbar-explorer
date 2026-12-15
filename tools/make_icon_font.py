@@ -16,7 +16,11 @@ from fontTools import subset
 from fontTools.ttLib import TTFont
 
 # Segoe Fluent Icons code point -> Fluent UI System Icons name (20 px, regular).
+# Two are ordinary text (the menus' small triangles): the font is also the
+# last fallback for text, for systems whose fonts lack them.
 GLYPHS = {
+    0x25B4: "caret_up",
+    0x25BE: "caret_down",
     0xE710: "add",
     0xE711: "dismiss",
     0xE712: "more_horizontal",
@@ -76,7 +80,7 @@ def main(ttf: str, names: str) -> None:
     out = Path(__file__).resolve().parent.parent / "assets" / "fonts" / "crowbar-icons.ttf"
     out.parent.mkdir(parents=True, exist_ok=True)
     font.save(out)
-    print(f"{out}: {len(mapping)} icons, {out.stat().st_size} bytes")
+    print(f"{out}: {len(mapping)} glyphs, {out.stat().st_size} bytes")
 
 
 if __name__ == "__main__":

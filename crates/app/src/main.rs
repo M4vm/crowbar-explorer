@@ -313,9 +313,10 @@ fn load_fonts() -> Fonts {
 }
 
 /// The icons the app draws, from Fluent UI System Icons (MIT), at Segoe's
-/// code points: for where Windows' icon font is missing.
-/// Built by `tools/make_icon_font.py` (about 5 KB).
-const BUNDLED_ICONS: &[u8] = include_bytes!("../../../assets/fonts/crowbar-icons.ttf");
+/// code points: for where Windows' icon font is missing. Also the last
+/// fallback for text (▾ ▴ in the menus). Built by `tools/make_icon_font.py`
+/// (about 5 KB).
+pub(crate) const BUNDLED_ICONS: &[u8] = include_bytes!("../../../assets/fonts/crowbar-icons.ttf");
 
 #[cfg(not(windows))]
 fn load_fonts() -> Fonts {
@@ -361,8 +362,9 @@ mod tests {
         let font = egui::FontId::new(16.0, egui::FontFamily::Name(name.into()));
         let used = "\u{E710}\u{E711}\u{E712}\u{E714}\u{E721}\u{E72A}\u{E72B}\u{E74A}\u{E756}\u{E768}\
                     \u{E769}\u{E7F4}\u{E80F}\u{E81C}\u{E88E}\u{E896}\u{E89A}\u{E8A5}\u{E8B7}\u{E8B9}\
-                    \u{E8BB}\u{E8C6}\u{E8C8}\u{E8CE}\u{E8D6}\u{E921}\u{E922}\u{E923}\u{E958}\u{EDA2}";
-        assert_eq!(used.chars().count(), 30);
+                    \u{E8BB}\u{E8C6}\u{E8C8}\u{E8CE}\u{E8D6}\u{E921}\u{E922}\u{E923}\u{E958}\u{EDA2}\
+                    \u{25B4}\u{25BE}";
+        assert_eq!(used.chars().count(), 32);
         for c in used.chars() {
             assert!(
                 ctx.fonts_mut(|f| f.has_glyph(&font, c)),

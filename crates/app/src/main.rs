@@ -304,10 +304,18 @@ fn load_fonts() -> Fonts {
         semibold: read("seguisb.ttf"),
         // Cascadia Mono (Windows 11), else Consolas: figures and keys.
         mono: read("CascadiaMono.ttf").or_else(|| read("consola.ttf")),
-        // Segoe Fluent Icons (Windows 11), else Segoe MDL2 Assets (Windows 10).
-        icons: read("SegoeIcons.ttf").or_else(|| read("segmdl2.ttf")),
+        // Segoe Fluent Icons (Windows 11), else Segoe MDL2 Assets (Windows 10),
+        // else ours.
+        icons: read("SegoeIcons.ttf")
+            .or_else(|| read("segmdl2.ttf"))
+            .or_else(|| Some(BUNDLED_ICONS.to_vec())),
     }
 }
+
+/// The icons the app draws, from Fluent UI System Icons (MIT), at Segoe's
+/// code points: for where Windows' icon font is missing.
+/// Built by `tools/make_icon_font.py` (about 5 KB).
+const BUNDLED_ICONS: &[u8] = include_bytes!("../../../assets/fonts/crowbar-icons.ttf");
 
 #[cfg(not(windows))]
 fn load_fonts() -> Fonts {
@@ -315,7 +323,7 @@ fn load_fonts() -> Fonts {
         ui: None,
         semibold: None,
         mono: None,
-        icons: None,
+        icons: Some(BUNDLED_ICONS.to_vec()),
     }
 }
 
@@ -332,6 +340,37 @@ pub struct Fonts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every glyph the UI draws is in the bundled icon font (Linux has no
+    /// other). Keep in step with `tools/make_icon_font.py`.
+    #[test]
+    fn the_bundled_icons_cover_every_glyph() {
+        let name = crate::ui::command_bar::ICON_FAMILY;
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert(
+            name.into(),
+            std::sync::Arc::new(egui::FontData::from_static(BUNDLED_ICONS)),
+        );
+        fonts
+            .families
+            .insert(egui::FontFamily::Name(name.into()), vec![name.into()]);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts);
+        let mut out = ctx.run_ui(Default::default(), |_| {});
+        out.textures_delta.clear();
+        let font = egui::FontId::new(16.0, egui::FontFamily::Name(name.into()));
+        let used = "\u{E710}\u{E711}\u{E712}\u{E714}\u{E721}\u{E72A}\u{E72B}\u{E74A}\u{E756}\u{E768}\
+                    \u{E769}\u{E7F4}\u{E80F}\u{E81C}\u{E88E}\u{E896}\u{E89A}\u{E8A5}\u{E8B7}\u{E8B9}\
+                    \u{E8BB}\u{E8C6}\u{E8C8}\u{E8CE}\u{E8D6}\u{E921}\u{E922}\u{E923}\u{E958}\u{EDA2}";
+        assert_eq!(used.chars().count(), 30);
+        for c in used.chars() {
+            assert!(
+                ctx.fonts_mut(|f| f.has_glyph(&font, c)),
+                "U+{:04X} is missing",
+                c as u32
+            );
+        }
+    }
 
     fn parse(args: &[&str]) -> anyhow::Result<Args> {
         parse_args(args.iter().map(OsString::from))

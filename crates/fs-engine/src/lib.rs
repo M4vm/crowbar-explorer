@@ -43,6 +43,8 @@ mod ops;
 mod queue;
 pub mod rename;
 mod stream;
+#[cfg(target_os = "linux")]
+mod trash;
 mod walk;
 mod watch;
 #[cfg(windows)]

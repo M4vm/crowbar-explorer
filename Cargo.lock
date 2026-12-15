@@ -858,6 +858,7 @@ dependencies = [
  "crc32fast",
  "crossbeam-channel",
  "flate2",
+ "libc",
  "rayon",
  "regex",
  "sevenz-rust2",

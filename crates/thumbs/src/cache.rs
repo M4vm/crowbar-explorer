@@ -715,10 +715,23 @@ impl Cache {
         Ok(Self { packs })
     }
 
-    /// `%LOCALAPPDATA%\Crowbar Explorer\thumbs`.
+    /// `%LOCALAPPDATA%\Crowbar Explorer\thumbs` on Windows; elsewhere the
+    /// user's cache folder.
     pub fn default_dir() -> Option<PathBuf> {
-        let base = std::env::var_os("LOCALAPPDATA")?;
-        Some(PathBuf::from(base).join("Crowbar Explorer").join("thumbs"))
+        #[cfg(windows)]
+        {
+            let base = std::env::var_os("LOCALAPPDATA")?;
+            Some(PathBuf::from(base).join("Crowbar Explorer").join("thumbs"))
+        }
+        // `$XDG_CACHE_HOME/crowbar-explorer/thumbs`, or under `~/.cache`.
+        #[cfg(not(windows))]
+        {
+            let cache = std::env::var_os("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+            Some(cache.join("crowbar-explorer").join("thumbs"))
+        }
     }
 
     fn pack(&self, edge: u32) -> Option<&Arc<Pack>> {

@@ -25,9 +25,13 @@
 //!
 //! On Windows the decoder tries WIC (pictures), then Media Foundation
 //! (video), then the shell's thumbnail providers (everything else).
+//! Elsewhere it takes the desktop's shared thumbnail cache, then decodes
+//! pictures itself ([`freedesktop`]).
 
 pub mod bc7;
 pub mod cache;
+#[cfg(any(not(windows), test))]
+mod freedesktop;
 mod orient;
 #[cfg(windows)]
 mod shell;
@@ -198,7 +202,8 @@ pub fn thumb_size(width: u32, height: u32, edge: u32) -> (u32, u32) {
 }
 
 /// The decoder for this platform: WIC, Media Foundation and the shell on
-/// Windows; elsewhere one that supports nothing (tests use their own).
+/// Windows; elsewhere the desktop's shared thumbnail cache and pictures
+/// decoded in Rust.
 pub fn default_decoder() -> Arc<dyn Decoder> {
     #[cfg(windows)]
     {
@@ -206,17 +211,7 @@ pub fn default_decoder() -> Arc<dyn Decoder> {
     }
     #[cfg(not(windows))]
     {
-        Arc::new(Nothing)
-    }
-}
-
-#[cfg(not(windows))]
-struct Nothing;
-
-#[cfg(not(windows))]
-impl Decoder for Nothing {
-    fn decode(&self, _path: &Path, _edge: u32) -> Result<Image, Error> {
-        Err(Error::Unsupported)
+        Arc::new(freedesktop::Freedesktop::new())
     }
 }
 
@@ -249,8 +244,11 @@ pub fn source_of(path: &Path) -> Source {
     }
     #[cfg(not(windows))]
     {
-        let _ = path;
-        Source::Shell
+        if freedesktop::is_picture(path) {
+            Source::Picture
+        } else {
+            Source::Shell
+        }
     }
 }
 

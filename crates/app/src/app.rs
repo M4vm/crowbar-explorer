@@ -118,6 +118,8 @@ pub struct CrowbarApp {
     message: Option<String>,
     /// A note that something worked, for a few seconds.
     notice: Option<ui::status::Notice>,
+    /// New versions: what GitHub said, and the check under way.
+    updates: crate::updates::Updates,
     /// A right-click menu to show next frame.
     menu: Option<MenuAsk>,
     /// How long the last menu took to build (F12 overlay).
@@ -207,6 +209,10 @@ impl CrowbarApp {
             nav_width: self.nav_width,
             preview_width: self.preview_width,
             window: crate::shell::placement::get(self.hwnd),
+            updates: self.updates.enabled,
+            updates_checked: self.updates.checked,
+            updates_latest: self.updates.latest,
+            updates_dismissed: self.updates.dismissed,
         }
     }
 
@@ -222,6 +228,10 @@ impl CrowbarApp {
         self.preview = s.preview_pane;
         self.nav_width = s.nav_width;
         self.preview_width = s.preview_width;
+        self.updates.enabled = s.updates;
+        self.updates.checked = s.updates_checked;
+        self.updates.latest = s.updates_latest;
+        self.updates.dismissed = s.updates_dismissed;
         // The window is still hidden: placed now, it opens where it was.
         if let Some(window) = &s.window {
             crate::shell::placement::set(self.hwnd, window);
@@ -240,6 +250,11 @@ impl CrowbarApp {
             crate::theme::Accent::signal()
         };
         crate::theme::apply(ctx, &accent);
+    }
+
+    /// Asks GitHub for a newer version, if checking is on and a day passed.
+    pub fn check_updates(&mut self, ctx: &egui::Context) {
+        self.updates.start_if_due(ctx);
     }
 
     /// From now on the settings are kept for the next run, as they change.
@@ -336,6 +351,7 @@ impl CrowbarApp {
             extractions: crate::archives::Extractions::new(&cc.egui_ctx),
             message,
             notice: None,
+            updates: crate::updates::Updates::new(),
             menu: None,
             menu_build: None,
             menu_warmed: false,
@@ -1088,6 +1104,11 @@ impl eframe::App for CrowbarApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let now = Instant::now();
+                    match self.updates.poll() {
+                        Some(Ok(note)) => self.notice = Some(ui::status::Notice::new(note, now)),
+                        Some(Err(error)) => self.message = Some(error),
+                        None => {}
+                    }
                     if self.notice.as_ref().is_some_and(|n| !n.alive(now)) {
                         self.notice = None;
                     }
@@ -1110,6 +1131,18 @@ impl eframe::App for CrowbarApp {
                         let (source, volumes) = (self.searcher.source(), self.searcher.volumes());
                         let busy = self.installing.is_some();
                         index_ask = ui::status::index(ui, &source, &volumes, busy);
+                        if let Some(version) = self.updates.offer() {
+                            match ui::status::update_offer(ui, version) {
+                                Some(ui::status::UpdateAsk::Open) => {
+                                    crate::updates::open_in_browser(crate::updates::page(version));
+                                    self.updates.dismissed = Some(version);
+                                }
+                                Some(ui::status::UpdateAsk::Dismiss) => {
+                                    self.updates.dismissed = Some(version);
+                                }
+                                None => {}
+                            }
+                        }
                     });
                 });
             });

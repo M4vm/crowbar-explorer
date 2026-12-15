@@ -165,6 +165,22 @@ impl CrowbarApp {
             ),
             Entry::command("Accent: As Windows", "", true, Action::WindowsAccent(true)),
             Entry::command("Frame times", "F12", true, Action::FrameTimes),
+            Entry::command(
+                "Updates: Check for a new version now",
+                "",
+                true,
+                Action::CheckUpdates,
+            ),
+            Entry::command(
+                if self.updates.enabled {
+                    "Updates: Turn off the daily check"
+                } else {
+                    "Updates: Turn on the daily check"
+                },
+                "",
+                true,
+                Action::Updates(!self.updates.enabled),
+            ),
         ];
         let places = self.places.get();
         let place = |title: String, path: &Path| Entry {
@@ -269,6 +285,25 @@ impl CrowbarApp {
             }
             Action::FrameTimes => {
                 self.overlay = !self.overlay;
+                None
+            }
+            Action::Updates(on) => {
+                self.updates.enabled = on;
+                self.notice = Some(crate::ui::status::Notice::new(
+                    if on {
+                        "Crowbar will ask GitHub for new versions once a day"
+                    } else {
+                        "Crowbar will not ask GitHub for new versions"
+                    },
+                    std::time::Instant::now(),
+                ));
+                if on {
+                    self.updates.start_if_due(ctx);
+                }
+                None
+            }
+            Action::CheckUpdates => {
+                self.updates.check_now(ctx);
                 None
             }
             Action::Saved(search) => {

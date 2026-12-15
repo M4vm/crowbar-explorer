@@ -28,7 +28,7 @@ From [Releases](https://github.com/M4vm/crowbar-explorer/releases):
   `./install.sh` (into `~/.local`) or `sudo ./install.sh --system` (into `/usr/local`);
   `crowbar-explorer-uninstall` removes it (`--purge` also your settings, kept in
   `~/.local/share/crowbar-explorer`). Linux lacks the Windows-only parts: the shell's
-  right-click menu, the index service, Windows' thumbnails and fonts.
+  right-click menu, the index service, Windows' fonts.
 
 ## Starting it
 
@@ -166,6 +166,10 @@ The count and selection, then the last error in red (until the next command), or
 
 Remembered between runs, whatever folder the app opens on: the theme (palette → Theme), Material icons, Verify copies, whether the navigation and preview panes are shown and how wide they are, and where the window was (size, place, maximized; a window left on a monitor that is gone comes back on screen). Kept in `%LOCALAPPDATA%\Crowbar Explorer\settings.txt`; `--theme` and `--windows-icons` apply to that run only
 
+### New versions
+
+Once a day the app asks GitHub for the newest release: one HTTPS request to `api.github.com` that says only which version is asking, on a thread of its own (Windows' WinHTTP, with your proxy settings; on Linux `curl` or `wget`). When a newer version is out, the status bar says "Crowbar Explorer 1.7.0 is out": click it for the release page, or ✕ to hide that version. Without a network, nothing shows and nothing waits. In the command palette: "Updates: Check for a new version now", and "Updates: Turn off the daily check". Nothing is downloaded or installed by itself
+
 ### Network folders
 
 Listed on a thread like any other; after 2 s with nothing to show the list says what it waits for ("Waiting for \\\\server\\share · 5 s"), and a share that sends nothing for 15 s is given up on with a message and a Try again button (F5). The window never waits on the network
@@ -211,5 +215,6 @@ The Linux build lists, sorts, tabs, splits, copies, moves, renames and opens arc
 - **The trash** (Del): the desktop's own, by the freedesktop.org spec, so GNOME Files, Dolphin and the rest list and restore what Crowbar trashed, and Ctrl+Z brings it back. Files on another drive go to that drive's `.Trash-<uid>`.
 - **Opening files** in their default program, through `xdg-open`.
 - **Icons**: Windows' icon font is not there, so the app carries its own (Fluent UI System Icons).
+- **Thumbnails**: pictures (JPEG, PNG, GIF, WebP, BMP, TIFF, ICO) are made by the app, turned upright. Everything else (videos, PDFs, documents) shows the thumbnail your desktop's file manager already made, from the shared `~/.cache/thumbnails`, and the app adds its own picture thumbnails there (128 and 256 px) for the others to use. Its own cache is `~/.cache/crowbar-explorer`.
 
-Missing there: the shell's right-click menu, the index service (search walks the open folder), Windows' thumbnails, type icons and fonts. Settings, tabs and saved searches are kept in `~/.local/share/crowbar-explorer`.
+Missing there: the shell's right-click menu, the index service (search walks the open folder), thumbnails for videos and documents no other program has shown yet, Windows' type icons and fonts. Settings, tabs and saved searches are kept in `~/.local/share/crowbar-explorer`.

@@ -172,6 +172,41 @@ fn results_count(shown: u64, total: u64) -> String {
     }
 }
 
+/// What the user asked for from the new-version offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateAsk {
+    /// Open the release page.
+    Open,
+    /// Not this version.
+    Dismiss,
+}
+
+/// "Crowbar Explorer 1.7.0 is out", in the accent colour, and a ✕; drawn
+/// right to left, to the left of the index line.
+pub fn update_offer(ui: &mut Ui, version: crate::updates::Version) -> Option<UpdateAsk> {
+    let mut ask = None;
+    ui.add_space(12.0);
+    let close = egui::Button::new(crate::ui::command_bar::icon(ui, '\u{E711}', "\u{2715}"))
+        .small()
+        .frame(false);
+    if ui.add(close).on_hover_text("Not this version").clicked() {
+        ask = Some(UpdateAsk::Dismiss);
+    }
+    let text = egui::RichText::new(format!("Crowbar Explorer {version} is out"))
+        .color(crate::theme::accent(ui.visuals()));
+    if ui
+        .link(text)
+        .on_hover_text(
+            "Opens the release page on GitHub. Crowbar asks GitHub for new versions once a \
+             day; turn that off in the command palette (Ctrl+P): \"Updates\".",
+        )
+        .clicked()
+    {
+        ask = Some(UpdateAsk::Open);
+    }
+    ask
+}
+
 /// What the user asked for from the index line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexAsk {

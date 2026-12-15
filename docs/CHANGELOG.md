@@ -2,6 +2,11 @@
 
 Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
+## Unreleased
+
+- **New versions**: once a day the app asks GitHub for the newest release, and the status bar says when one is out (click for the release page, ✕ to hide it); "Updates" in the command palette checks now or turns it off
+- **Linux thumbnails**: pictures (JPEG, PNG, GIF, WebP, BMP, TIFF, ICO) decoded by the app; videos, PDFs and documents from the desktop's shared thumbnail cache (`~/.cache/thumbnails`), which the app also adds its picture thumbnails to; its own thumbnail cache now works on Linux (`~/.cache/crowbar-explorer`)
+
 ## 1.6.0: Linux catches up
 
 Packages for Windows, Ubuntu/Debian (`.deb`), Fedora (`.rpm`) and other Linux (tarball).

@@ -127,7 +127,7 @@ impl Extractions {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub fn is_busy(&self) -> bool {
         !self.jobs.is_empty()
     }
@@ -163,7 +163,8 @@ fn run(
     made.map_err(|e| e.to_string())
 }
 
-#[cfg(test)]
+// The archive paths here are Windows paths (`a\readme.txt`).
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};

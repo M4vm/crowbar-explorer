@@ -146,7 +146,26 @@ pub fn parse_typed_path(input: &str, current: &Path) -> Option<PathBuf> {
         path
     };
     // String-only on Windows (GetFullPathNameW); no disk access.
-    std::path::absolute(drive_root_if_bare(&joined)).ok()
+    let absolute = std::path::absolute(drive_root_if_bare(&joined)).ok()?;
+    Some(fold_dot_dot(absolute))
+}
+
+/// `a/b/../c` → `a/c`, by the text, as Windows' GetFullPathNameW does
+/// (elsewhere `absolute` keeps `..`). `..` at the root stays at the root.
+fn fold_dot_dot(path: PathBuf) -> PathBuf {
+    if !path.components().any(|c| c == Component::ParentDir) {
+        return path;
+    }
+    let mut folded = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                folded.pop();
+            }
+            other => folded.push(other),
+        }
+    }
+    folded
 }
 
 /// `C:` alone means the root of C: here, as in Explorer. Left alone, Windows

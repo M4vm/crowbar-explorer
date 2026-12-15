@@ -634,6 +634,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)] // Windows paths.
     fn only_some_local_types_use_the_file() {
         let folder = Path::new(r"C:\Apps");
         assert_eq!(

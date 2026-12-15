@@ -1121,6 +1121,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)] // Windows paths.
     fn paths_split_at_the_archive() {
         let (a, inner) = split(Path::new(r"C:\x\Photos.ZIP\2024\beach.jpg")).unwrap();
         assert_eq!(a, Path::new(r"C:\x\Photos.ZIP"));
@@ -1187,6 +1188,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)] // Windows paths.
     fn extracting_never_overwrites_or_escapes() {
         let dir = scratch("extract");
         let zip = dir.join("test.zip");

@@ -16,6 +16,11 @@
 //!
 //! The UI thread only reads snapshots and channels; every filesystem call runs on
 //! an engine thread (`crates/app/clippy.toml` enforces this).
+//!
+//! A Windows GUI program: no console window opens with it. Started from a
+//! terminal, it writes there (`--help`, `--version`, `--scroll-bench`).
+
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod app;
 mod archives;
@@ -76,6 +81,8 @@ struct Args {
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    use_parent_console();
     // First: it reads while the window opens.
     let accent = theme::AccentWatch::spawn();
     let args = parse_args(std::env::args_os().skip(1))?;
@@ -170,6 +177,10 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
             Some("--wait-sizes") => wait_sizes = true,
             Some("--windows-icons") => windows_icons = true,
             Some("--split") => split = true,
+            Some("--version" | "-V") => {
+                println!("Crowbar Explorer {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
             Some("--help" | "-h") => {
                 bail!(
                     "usage: crowbar [folder] [--no-vsync] [--scroll-bench] [--grid] \
@@ -208,6 +219,8 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
 fn native_options(args: &Args) -> eframe::NativeOptions {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Crowbar Explorer")
+        // Linux: matches crowbar-explorer.desktop, for the dock's icon.
+        .with_app_id("crowbar-explorer")
         // The benchmark uses a fixed size so runs are comparable.
         .with_inner_size(if args.scroll_bench {
             [1280.0, 800.0]
@@ -259,6 +272,22 @@ fn native_options(args: &Args) -> eframe::NativeOptions {
         });
     }
     options
+}
+
+/// Writes to the terminal this was started from, if any: a GUI program gets
+/// no console of its own. Output already sent somewhere (a pipe, a file)
+/// stays there.
+#[cfg(windows)]
+fn use_parent_console() {
+    use windows::Win32::System::Console::{
+        AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+    };
+    // SAFETY: GetStdHandle only reads this process's standard handle.
+    let given = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }.is_ok_and(|h| !h.is_invalid());
+    if !given {
+        // SAFETY: no pointers; fails harmlessly without a parent console.
+        let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    }
 }
 
 /// Reads Segoe UI from the Windows fonts folder (not bundled: it is a system font).

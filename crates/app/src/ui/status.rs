@@ -7,7 +7,48 @@ use crate::format::thousands;
 use crate::search::{NoIndex, Source};
 use crowbar_index::proto::{VolumeState, VolumeStatus};
 use egui::Ui;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// How long a notice shows before it fades, and how long the fade takes.
+const NOTICE_SHOWN: Duration = Duration::from_secs(3);
+const NOTICE_FADE: Duration = Duration::from_millis(600);
+
+/// What the bar says after the rest: the last command's error, or else a
+/// notice.
+#[derive(Debug, Clone, Copy)]
+pub enum Said<'a> {
+    Error(&'a str),
+    Notice(&'a Notice),
+}
+
+/// A short note that something worked ("Copied the path"): muted, gone
+/// after a few seconds. Errors stay, in red, until the next command.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Notice {
+    text: String,
+    at: Instant,
+}
+
+impl Notice {
+    pub fn new(text: impl Into<String>, now: Instant) -> Self {
+        Self {
+            text: text.into(),
+            at: now,
+        }
+    }
+
+    /// Whether it still shows at `now`.
+    pub fn alive(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.at) < NOTICE_SHOWN + NOTICE_FADE
+    }
+
+    /// 1 while shown, then down to 0 over the fade.
+    fn opacity(&self, now: Instant) -> f32 {
+        let age = now.saturating_duration_since(self.at);
+        let into_fade = age.saturating_sub(NOTICE_SHOWN);
+        1.0 - (into_fade.as_secs_f32() / NOTICE_FADE.as_secs_f32()).min(1.0)
+    }
+}
 
 /// The left of the bar: how many items, what is selected, then anything
 /// going on. How long listing and sorting took shows on the count's tip.
@@ -17,7 +58,7 @@ pub fn show(
     selected: usize,
     selected_bytes: Option<u64>,
     watch: &WatchStatus,
-    message: Option<&str>,
+    said: Option<Said<'_>>,
     busy: Option<&str>,
 ) {
     ui.spacing_mut().item_spacing.x = 8.0;
@@ -77,10 +118,33 @@ pub fn show(
         ui.spinner();
         ui.label(busy);
     }
-    if let Some(message) = message {
-        ui.add_space(gap);
-        ui.colored_label(ui.visuals().error_fg_color, message);
+    match said {
+        Some(Said::Error(message)) => {
+            ui.add_space(gap);
+            ui.colored_label(ui.visuals().error_fg_color, message);
+        }
+        Some(Said::Notice(notice)) => notice_label(ui, notice, gap),
+        None => {}
     }
+}
+
+/// A notice in the muted colour, fading out at the end.
+fn notice_label(ui: &mut Ui, notice: &Notice, gap: f32) {
+    let now = Instant::now();
+    let opacity = notice.opacity(now);
+    if opacity <= 0.0 {
+        return;
+    }
+    ui.add_space(gap);
+    let color = ui.visuals().weak_text_color().gamma_multiply(opacity);
+    ui.label(egui::RichText::new(&notice.text).color(color));
+    // Wake for the fade, then smoothly through it.
+    let age = now.saturating_duration_since(notice.at);
+    ui.ctx().request_repaint_after(if age < NOTICE_SHOWN {
+        NOTICE_SHOWN - age
+    } else {
+        Duration::from_millis(16)
+    });
 }
 
 /// "Listed in 0.6 ms (first rows 0.5 ms), sorted in 0.1 ms".
@@ -239,6 +303,19 @@ fn ms(d: Duration) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn notices_show_then_fade_out() {
+        let at = Instant::now();
+        let n = Notice::new("Copied the path", at);
+        assert_eq!(n.opacity(at), 1.0);
+        assert_eq!(n.opacity(at + Duration::from_millis(2900)), 1.0);
+        let half = n.opacity(at + NOTICE_SHOWN + NOTICE_FADE / 2);
+        assert!((half - 0.5).abs() < 0.01, "{half}");
+        assert!(n.alive(at + NOTICE_SHOWN));
+        assert!(!n.alive(at + NOTICE_SHOWN + NOTICE_FADE));
+        assert_eq!(n.opacity(at + Duration::from_secs(10)), 0.0);
+    }
     use super::*;
 
     #[test]

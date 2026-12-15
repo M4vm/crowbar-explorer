@@ -17,6 +17,7 @@ use crate::ui::address::NavCommand;
 use crate::ui::command_bar::Ask;
 use crate::ui::queue::QueueAsk;
 use crate::ui::rename::{validate, Rename, RenameEnd};
+use crate::ui::status::Notice;
 use crate::ui::table::Scroll;
 use crate::undo::{Action, Origin, Plan, Track};
 use crowbar_fs_engine::{archive, CopyKind, CopyPhase, FileOps, JobId, JobView, Op, OpEvent, OpId};
@@ -220,11 +221,13 @@ impl CrowbarApp {
             .collect();
         ctx.copy_text(text.join("\r\n"));
         let n = paths.len();
-        self.message = Some(if n == 1 {
+        let note = if n == 1 {
             "Copied the path".to_owned()
         } else {
             format!("Copied {n} paths")
-        });
+        };
+        self.message = None;
+        self.notice = Some(Notice::new(note, Instant::now()));
     }
 
     /// Commands that need a folder say so in search results.
@@ -997,7 +1000,10 @@ impl CrowbarApp {
             match jobs.iter().find(|j| j.id == w.id) {
                 Some(job) if !job.phase.ended() => self.queue_watch.push(w),
                 Some(job) => self.queue_ended(job, w, now),
-                None => self.history.finished(Track::Job(w.id), false), // dismissed
+                // Dismissed.
+                None => {
+                    self.history.finished(Track::Job(w.id), false);
+                }
             }
         }
         if jobs.iter().any(|j| !j.phase.ended()) {
@@ -1012,7 +1018,9 @@ impl CrowbarApp {
         for (from, to) in job.created_from.iter().zip(&job.created) {
             self.history.made(track, Some(from.clone()), to.clone());
         }
-        self.history.finished(track, clean);
+        if let Some(note) = self.history.finished(track, clean) {
+            self.notice = Some(Notice::new(note, now));
+        }
         if let Some(sequence) = watch.clipboard {
             if clean {
                 clipboard::clear_if_unchanged(self.hwnd, sequence);
@@ -1102,6 +1110,7 @@ impl CrowbarApp {
     /// Ctrl+Z: takes the last file operation back (from any tab).
     pub(super) fn undo(&mut self) {
         let Some(action) = self.history.take_undo() else {
+            self.notice = Some(Notice::new("Nothing to undo", Instant::now()));
             return;
         };
         let op = action.undo_op();
@@ -1112,6 +1121,7 @@ impl CrowbarApp {
     /// Ctrl+Y: does the last undone operation again.
     pub(super) fn redo(&mut self) {
         let Some(action) = self.history.take_redo() else {
+            self.notice = Some(Notice::new("Nothing to redo", Instant::now()));
             return;
         };
         let op = action.redo_op();
@@ -1177,8 +1187,11 @@ impl CrowbarApp {
                     self.history.recycled(Track::Op(id), from, bin);
                 }
                 OpEvent::Finished { id, result } => {
-                    self.history.finished(Track::Op(id), result.is_ok());
+                    let note = self.history.finished(Track::Op(id), result.is_ok());
                     self.finished(id, result, now);
+                    if let Some(note) = note {
+                        self.notice = Some(Notice::new(note, now));
+                    }
                 }
             }
         }

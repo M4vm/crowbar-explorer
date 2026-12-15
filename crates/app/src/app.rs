@@ -116,6 +116,8 @@ pub struct CrowbarApp {
     extractions: crate::archives::Extractions,
     /// The last command's error, until the next command.
     message: Option<String>,
+    /// A note that something worked, for a few seconds.
+    notice: Option<ui::status::Notice>,
     /// A right-click menu to show next frame.
     menu: Option<MenuAsk>,
     /// How long the last menu took to build (F12 overlay).
@@ -333,6 +335,7 @@ impl CrowbarApp {
             batch_rename: None,
             extractions: crate::archives::Extractions::new(&cc.egui_ctx),
             message,
+            notice: None,
             menu: None,
             menu_build: None,
             menu_warmed: false,
@@ -1084,7 +1087,15 @@ impl eframe::App for CrowbarApp {
             .show_separator_line(false)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let message = self.message.as_deref();
+                    let now = Instant::now();
+                    if self.notice.as_ref().is_some_and(|n| !n.alive(now)) {
+                        self.notice = None;
+                    }
+                    let said = match (&self.message, &self.notice) {
+                        (Some(error), _) => Some(ui::status::Said::Error(error)),
+                        (None, Some(notice)) => Some(ui::status::Said::Notice(notice)),
+                        (None, None) => None,
+                    };
                     let busy = self.extractions.busy();
                     ui::status::show(
                         ui,
@@ -1092,7 +1103,7 @@ impl eframe::App for CrowbarApp {
                         self.pane.selection.count(),
                         selected_bytes,
                         &self.pane.watch,
-                        message,
+                        said,
                         busy.as_deref(),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

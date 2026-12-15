@@ -195,6 +195,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)] // Paths inside the archive as `a\readme.txt`.
     #[allow(clippy::disallowed_methods)] // Test setup and checks.
     fn extracts_to_open_and_all_into_a_new_folder() {
         let dir = std::env::temp_dir().join(format!("crowbar-extract-{}", std::process::id()));

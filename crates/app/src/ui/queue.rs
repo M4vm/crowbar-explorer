@@ -452,6 +452,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)] // Windows paths.
     fn titles_say_what_goes_where() {
         let one = job(CopyKind::Copy, CopyPhase::Copying, &[r"C:\photos"]);
         assert_eq!(title(&one), "Copying \u{201C}photos\u{201D} to Backup");

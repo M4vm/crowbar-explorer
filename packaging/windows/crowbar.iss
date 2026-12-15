@@ -119,8 +119,7 @@ begin
     SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
     SuppressibleMsgBox('The index service could not be installed (code ' +
       IntToStr(Code) + '). Crowbar Explorer works without it; search then ' +
-      'walks folders. To try again, run as administrator:' + #13#10 +
-      ExpandConstant('"{app}\crowbar-helper.exe" install'),
+      'walks folders. To try again, run as administrator:' + #13#10 + ExpandConstant('"{app}\crowbar-helper.exe" install'),
       mbError, MB_OK, IDOK);
 end;
 
@@ -135,7 +134,8 @@ begin
   Data := ExpandConstant('{localappdata}\Crowbar Explorer');
   if UninstallSilent() or not DirExists(Data) then
     Exit;
-  if MsgBox('Also remove your settings, tabs, saved searches and thumbnail cache?' +
-    #13#10#13#10 + Data, mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+  { No line may start with #: the preprocessor reads those. }
+  if MsgBox('Also remove your settings, tabs, saved searches and thumbnail cache?' + #13#10#13#10 +
+    Data, mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
     DelTree(Data, True, True, True);
 end;

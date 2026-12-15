@@ -149,6 +149,9 @@ pub struct CrowbarApp {
     places: crate::places::PlacesWatch,
     /// Whether Windows' menus and dialogs were last set dark (none: not yet).
     menus_dark: Option<bool>,
+    /// The window had the focus last frame: coming back to it reads Quick
+    /// access again (something may have been pinned in Explorer).
+    was_focused: bool,
     /// The tabs, kept for the next run as they change (only in a window
     /// started without a folder: see `keep_tabs`).
     session: crate::session::SessionSaver,
@@ -356,6 +359,7 @@ impl CrowbarApp {
             nav_width: crate::settings::NAV_WIDTH,
             preview_width: crate::settings::PREVIEW_WIDTH,
             menus_dark: None,
+            was_focused: true,
             places: crate::places::PlacesWatch::start({
                 let notify = cc.egui_ctx.clone();
                 move || notify.request_repaint()
@@ -938,6 +942,11 @@ impl eframe::App for CrowbarApp {
                 crate::theme::apply(ctx, &accent);
             }
         }
+        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        if focused && !self.was_focused {
+            self.places.refresh();
+        }
+        self.was_focused = focused;
         // Windows' menus and dialogs follow the app's light or dark look.
         let dark = ctx.global_style().visuals.dark_mode;
         if self.menus_dark != Some(dark) {
@@ -1112,7 +1121,7 @@ impl eframe::App for CrowbarApp {
             self.index_ask(&ctx, ask);
         }
         let places = self.places.get();
-        let (mut open_saved, mut unsave, mut new_tab) = (None, None, None);
+        let (mut open_saved, mut unsave, mut new_tab, mut unpin) = (None, None, None, None);
         if self.nav_pane {
             let pane = egui::Frame::side_top_panel(ui.style())
                 .fill(ui.visuals().panel_fill)
@@ -1140,6 +1149,7 @@ impl eframe::App for CrowbarApp {
                             command = Some(NavCommand::Go(path));
                         }
                         Some(ui::nav_pane::Pick::NewTab(path)) => new_tab = Some(path),
+                        Some(ui::nav_pane::Pick::Unpin(path)) => unpin = Some(path),
                         Some(ui::nav_pane::Pick::File(path)) => {
                             if let Some(c) = self.reveal(&path) {
                                 command = Some(c);
@@ -1149,6 +1159,9 @@ impl eframe::App for CrowbarApp {
                     }
                 });
             self.nav_width = shown_nav.response.rect.width();
+        }
+        if let Some(path) = unpin {
+            self.unpin(&path);
         }
         self.preview_want = None;
         if self.preview {

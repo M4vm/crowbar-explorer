@@ -33,6 +33,8 @@ pub enum Pick {
     Saved(usize),
     /// Forget a saved search (its context menu).
     Unsave(usize),
+    /// Take a folder off Windows' Quick access (its context menu).
+    Unpin(PathBuf),
 }
 
 /// What the window shows, to highlight it.
@@ -76,8 +78,17 @@ pub fn show(
                     glyph: Some(place_glyph(&place.path)),
                     side: None,
                 };
-                if let Some(p) = folder_click(ui, row, &place.path) {
+                let response = row_response(ui, row);
+                if let Some(p) = folder_pick(&response, &place.path) {
                     pick = Some(p);
+                }
+                if place.pinned {
+                    response.context_menu(|ui| {
+                        if ui.button("Unpin from Quick access").clicked() {
+                            pick = Some(Pick::Unpin(place.path.clone()));
+                            ui.close();
+                        }
+                    });
                 }
             }
             heading(ui, "This PC", false);
@@ -254,7 +265,10 @@ fn item(ui: &mut Ui, row: Row<'_>) -> bool {
 /// Draws a folder's `row`: a click opens it, a middle click opens it in a
 /// new tab.
 fn folder_click(ui: &mut Ui, row: Row<'_>, path: &std::path::Path) -> Option<Pick> {
-    let response = row_response(ui, row);
+    folder_pick(&row_response(ui, row), path)
+}
+
+fn folder_pick(response: &egui::Response, path: &std::path::Path) -> Option<Pick> {
     if response.middle_clicked() {
         Some(Pick::NewTab(path.to_path_buf()))
     } else if response.clicked() {

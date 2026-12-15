@@ -26,6 +26,7 @@ mod app;
 mod archives;
 mod atlas;
 mod batch_rename;
+mod explorer_default;
 mod folder;
 mod format;
 mod icons;

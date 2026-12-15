@@ -181,6 +181,34 @@ After v1, in order:
      (UTF-8, UTF-16, Windows-1252), read on a thread per file, at most one at a
      time per network share, never a cloud-only file; only the lines in view
      are laid out
+  2. Open folders in Crowbar (Win+E, folder and drive double-clicks), opt-in,
+     with a clean way back. Step 0, keys tested by hand on Windows 11 (HKCU
+     only, `target\release\crowbar.exe`, removed after):
+     - `Directory\shell` and `Drive\shell` (Default) = `crowbar`, with
+       `shell\crowbar\command`: a folder or drive opened by ShellExecute or
+       by its default verb (as a double-click runs it, `InvokeVerb`) starts
+       Crowbar with its path. `CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\
+       shell\opennewwindow\command` with an empty `DelegateExecute`: Win+E
+       starts Crowbar with no argument. No sign-out needed
+     - Stay with Explorer: `explorer.exe <path>`, `explorer /select,...`, and
+       virtual folders (Recycle Bin, This PC), since `Folder` is left alone
+     - A drive root comes as `"C:\"`, which Rust reads as `C:"` (the
+       backslash escapes the quote): register `Drive` with an unquoted `%1`
+       and repair `X:"` when parsing arguments
+     - `Directory\shell` and `Drive\shell` already hold other programs' verbs
+       (VS Code, WizTree, Take Ownership): the way back deletes only our
+       subkey and the default value if it is still ours, never the `shell`
+       key. The default value needs `RegDeleteValueW` with no name
+       (PowerShell's `Remove-ItemProperty '(default)'` cannot)
+     - A default still naming `crowbar` with its subkey gone is harmless:
+       folders open in Explorer
+     - The exe gone (moved, uninstalled): a double-click shows "Application
+       not found" and the folder does not open, hence the uninstaller hook
+       and the stale-key check
+     - After the way back, both `shell` keys matched their backups and Win+E
+       opened Explorer's Home again
+     - Not tried with a real mouse: double-clicks in an Explorer window and
+       on the desktop (the same default verb was run through the shell)
 - **Next**: not decided. Open ideas: undo for operations chosen in Windows'
   right-click menu; search from the last keystroke's matches in the service
   (below 16 ms); compare the two panes

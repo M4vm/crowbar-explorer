@@ -17,7 +17,7 @@ use egui::{Align2, Color32, FontId, Id, Rect, Sense, TextStyle, Ui, Vec2};
 
 use crate::folder::FolderModel;
 use crate::saved::SavedSearch;
-use crate::search::{Scope, SearchEvent, SearchRun, Searcher, Source};
+use crate::search::{SearchEvent, SearchRun, Searcher, Source};
 
 /// Matches shown per section.
 const EACH: usize = 3;
@@ -106,8 +106,11 @@ impl Suggest {
             .take(EACH)
             .map(|(i, s)| (i, s.text.clone()))
             .collect();
-        if matches!(searcher.source(), Source::Helper | Source::InProcess) {
-            let run = searcher.search(text, &Scope::AllDrives, notify);
+        // One letter matches millions of names on every drive: the folder's
+        // own matches are enough until the second.
+        let enough = text.chars().count() >= 2;
+        if enough && matches!(searcher.source(), Source::Helper | Source::InProcess) {
+            let run = searcher.suggest(text, notify);
             self.run = Some((run, Instant::now()));
         }
     }

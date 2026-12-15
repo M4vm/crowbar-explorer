@@ -31,7 +31,8 @@ kill $app; kill $xvfb
 wait $app 2>/dev/null || true
 
 sudo apt-get remove -yq crowbar-explorer
-check '! command -v crowbar-explorer >/dev/null' "deb: removed"
+# Not command -v: the shell remembers where it found it.
+check '[ ! -e /usr/bin/crowbar-explorer ]' "deb: removed"
 check '[ ! -e /usr/share/applications/crowbar-explorer.desktop ]' "deb: desktop entry removed"
 
 # 2. The tarball, for this user.

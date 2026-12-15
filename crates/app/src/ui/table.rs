@@ -259,8 +259,13 @@ pub fn show(
     for &(column, _) in &columns {
         table = table.column(match column {
             // Name takes the room the others leave, so Size stays in view
-            // however narrow the window gets.
-            sort::Column::Name => Column::remainder().at_least(100.0).clip(true),
+            // however narrow the window gets. Not resizable itself: egui
+            // keeps a resizable column's old width, so opening the preview
+            // or narrowing the window pushed Size out of sight.
+            sort::Column::Name => Column::remainder()
+                .at_least(100.0)
+                .clip(true)
+                .resizable(false),
             sort::Column::Size => Column::initial(base_width(column)).at_least(90.0),
             other => Column::initial(base_width(other)).at_least(60.0).clip(true),
         });

@@ -23,7 +23,7 @@ use crate::search::{Scope, SearchEvent, SearchRun, Searcher, Source};
 const EACH: usize = 3;
 /// The drop-down's width at least, in points.
 const WIDTH: f32 = 400.0;
-const ROW: f32 = 30.0;
+const ROW: f32 = 32.0;
 
 /// Something the drop-down offers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -270,10 +270,8 @@ pub fn show(ui: &Ui, under: Rect, suggest: &mut Suggest) -> (Option<Item>, Optio
         .fixed_pos(at)
         .show(&ctx, |ui| {
             let visuals = ui.visuals().clone();
-            egui::Frame::popup(ui.style())
-                .fill(visuals.panel_fill)
-                .stroke(egui::Stroke::new(1.0, crate::theme::control_line(&visuals)))
-                .corner_radius(8.0)
+            crate::ui::dialog_frame(ui.style())
+                .corner_radius(10)
                 .inner_margin(egui::Margin::same(6))
                 .show(ui, |ui| {
                     ui.set_width(width - 14.0);
@@ -287,17 +285,14 @@ pub fn show(ui: &Ui, under: Rect, suggest: &mut Suggest) -> (Option<Item>, Optio
                     };
                     let text = suggest.text.clone();
                     if !suggest.here.is_empty() {
-                        heading(ui, "This folder".into());
+                        heading(ui, "This folder".into(), None);
                         for (flat, name) in &suggest.here {
                             row(ui, Item::Here(*flat), matched(ui, name, &text, None));
                         }
                     }
                     if !suggest.everywhere.is_empty() || suggest.run.is_some() {
-                        let title = match suggest.took {
-                            Some(t) => format!("Everywhere \u{B7} {} ms", t.as_millis().max(1)),
-                            None => "Everywhere".to_owned(),
-                        };
-                        heading(ui, title);
+                        let took = suggest.took.map(|t| format!("{} ms", t.as_millis().max(1)));
+                        heading(ui, "Everywhere".into(), took);
                         if suggest.everywhere.is_empty() {
                             let (r, _) = ui.allocate_exact_size(
                                 Vec2::new(ui.available_width(), ROW),
@@ -321,7 +316,7 @@ pub fn show(ui: &Ui, under: Rect, suggest: &mut Suggest) -> (Option<Item>, Optio
                         }
                     }
                     if !suggest.saved.is_empty() {
-                        heading(ui, "Saved searches".into());
+                        heading(ui, "Saved searches".into(), None);
                         for (i, name) in &suggest.saved {
                             let mut job = LayoutJob::default();
                             let font = TextStyle::Body.resolve(ui.style());
@@ -360,15 +355,28 @@ pub fn show(ui: &Ui, under: Rect, suggest: &mut Suggest) -> (Option<Item>, Optio
     (clicked, Some(area.response.rect))
 }
 
-fn heading(ui: &mut Ui, text: String) {
-    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::hover());
+/// A group's name, small and muted; `side` (how long it took) in mono on
+/// the right.
+fn heading(ui: &mut Ui, text: String, side: Option<String>) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::hover());
+    let muted = crate::theme::muted(ui.visuals());
+    let y = r.center().y + 3.0;
     ui.painter().text(
-        egui::pos2(r.left() + 12.0, r.center().y + 2.0),
+        egui::pos2(r.left() + 12.0, y),
         Align2::LEFT_CENTER,
         text,
-        TextStyle::Body.resolve(ui.style()),
-        ui.visuals().weak_text_color(),
+        TextStyle::Small.resolve(ui.style()),
+        muted,
     );
+    if let Some(side) = side {
+        ui.painter().text(
+            egui::pos2(r.right() - 12.0, y),
+            Align2::RIGHT_CENTER,
+            side,
+            FontId::monospace(11.0),
+            muted,
+        );
+    }
 }
 
 /// `name` with the part matching `text` in semibold, then `folder` weak.
@@ -398,10 +406,10 @@ fn matched(ui: &Ui, name: &str, text: &str, folder: Option<&str>) -> LayoutJob {
     if let Some(folder) = folder {
         job.append(
             folder,
-            8.0,
+            10.0,
             TextFormat {
-                font_id: body,
-                color: visuals.weak_text_color(),
+                font_id: TextStyle::Small.resolve(ui.style()),
+                color: crate::theme::muted(visuals),
                 valign: egui::Align::Center,
                 ..Default::default()
             },
@@ -422,7 +430,10 @@ fn item_row(ui: &mut Ui, mut job: LayoutJob, picked: bool) -> bool {
     } else {
         Color32::TRANSPARENT
     };
-    ui.painter().rect_filled(rect, 4.0, fill);
+    ui.painter().rect_filled(rect, 6.0, fill);
+    if picked {
+        crate::ui::row_mark(ui.painter(), rect, visuals);
+    }
     job.wrap = TextWrapping::truncate_at_width(rect.width() - 24.0);
     let galley = ui.painter().layout_job(job);
     let pos = egui::pos2(rect.left() + 12.0, rect.center().y - galley.size().y / 2.0);

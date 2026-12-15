@@ -56,6 +56,9 @@ impl Rename {
 
     /// Draws the field in the current cell. Returns how editing ended, once it has.
     pub fn show(&mut self, ui: &mut Ui) -> Option<RenameEnd> {
+        // The field's focus edge in the accent, like the other fields.
+        let accent = crate::theme::accent(ui.visuals());
+        ui.visuals_mut().selection.stroke = egui::Stroke::new(1.0, accent);
         // A fixed id keeps the focus when a refresh moves the row.
         let mut output = TextEdit::singleline(&mut self.text)
             .id(egui::Id::unique("crowbar-rename"))

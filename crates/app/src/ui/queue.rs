@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use crowbar_fs_engine::{CopyKind, CopyPhase, JobId, JobView};
-use egui::{Color32, ProgressBar, RichText, Ui};
+use egui::{Color32, RichText, Ui};
 
 use crate::format;
 use crate::ui::command_bar::{self, glyph};
@@ -35,10 +35,11 @@ pub fn show(ui: &mut Ui, jobs: &[JobView], verify: bool) -> Option<QueueAsk> {
     let mut ask = None;
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        ui.strong("Copy queue");
+        ui.label(RichText::new("Copy queue").font(crate::ui::semibold(14.0)));
         let running = jobs.iter().filter(|j| !j.phase.ended()).count();
         if running > 1 {
-            ui.weak(format!("{running} jobs, one at a time"));
+            let muted = crate::theme::muted(ui.visuals());
+            ui.label(RichText::new(format!("{running} jobs, one at a time")).color(muted));
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
@@ -74,7 +75,13 @@ pub fn show(ui: &mut Ui, jobs: &[JobView], verify: bool) -> Option<QueueAsk> {
         .auto_shrink([false, true])
         .show(ui, |ui| {
             for job in jobs {
-                ui.separator();
+                let y = ui.cursor().top() + 4.0;
+                ui.painter().hline(
+                    ui.max_rect().x_range(),
+                    y,
+                    egui::Stroke::new(1.0, crate::theme::hairline(ui.visuals())),
+                );
+                ui.add_space(12.0);
                 if let Some(a) = job_row(ui, job) {
                     ask = Some(a);
                 }
@@ -93,8 +100,7 @@ fn job_row(ui: &mut Ui, job: &JobView) -> Option<QueueAsk> {
             CopyKind::Move => glyph::CUT,
         };
         ui.label(command_bar::icon(ui, g, ""));
-        let title = RichText::new(title(job));
-        ui.label(if job.paused { title.italics() } else { title });
+        ui.label(RichText::new(title(job)));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let id = job.id;
             if ended {
@@ -152,14 +158,37 @@ fn job_row(ui: &mut Ui, job: &JobView) -> Option<QueueAsk> {
     });
     match job.phase {
         CopyPhase::Copying | CopyPhase::Removing => {
-            let mut bar = ProgressBar::new(job.fraction() as f32).text(progress_text(job));
-            if job.paused {
-                bar = bar.fill(ui.visuals().widgets.inactive.bg_fill);
-            }
-            ui.add(bar.desired_height(ui.text_style_height(&egui::TextStyle::Body) + 4.0));
+            // The gauge in the accent (muted while paused), its figures
+            // in mono under it.
+            let (bar, _) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), egui::Sense::hover());
+            let visuals = ui.visuals();
+            let ink = if job.paused {
+                visuals.weak_text_color()
+            } else {
+                crate::theme::accent(visuals)
+            };
+            crate::ui::gauge(
+                ui.painter(),
+                bar,
+                job.fraction() as f32,
+                ink,
+                crate::theme::control_line(visuals),
+                visuals.panel_fill,
+            );
+            let muted = crate::theme::muted(ui.visuals());
+            ui.label(
+                RichText::new(progress_text(job))
+                    .font(egui::FontId::monospace(11.0))
+                    .color(ui.visuals().weak_text_color()),
+            );
             if let Some(current) = job.current.as_ref().and_then(|c| c.file_name()) {
                 // Display only.
-                ui.weak(RichText::new(current.to_string_lossy()).small());
+                ui.label(
+                    RichText::new(current.to_string_lossy())
+                        .small()
+                        .color(muted),
+                );
             }
         }
         CopyPhase::Counting => {

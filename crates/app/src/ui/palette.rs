@@ -52,14 +52,44 @@ pub fn show(ctx: &egui::Context, palette: &mut Palette, entries: &[Entry]) -> Op
         .order(egui::Order::Foreground)
         .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 56.0))
         .show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
+            let frame = crate::ui::dialog_frame(ui.style()).inner_margin(8);
+            frame.show(ui, |ui| {
                 ui.set_width(width);
                 let before = palette.query.clone();
-                let field = egui::TextEdit::singleline(&mut palette.query)
-                    .hint_text("Type a command, a place or a path")
-                    .desired_width(f32::INFINITY)
-                    .margin(Vec2::new(8.0, 6.0));
-                let response = ui.add(field);
+                // The query: a search glyph and a bare field over a hairline.
+                let response = ui
+                    .horizontal(|ui| {
+                        ui.add_space(10.0);
+                        let muted = crate::theme::muted(ui.visuals());
+                        if crate::ui::command_bar::have_icons() {
+                            ui.label(
+                                egui::RichText::new(
+                                    crate::ui::command_bar::glyph::SEARCH.to_string(),
+                                )
+                                .font(egui::FontId::new(
+                                    15.0,
+                                    egui::FontFamily::Name(
+                                        crate::ui::command_bar::ICON_FAMILY.into(),
+                                    ),
+                                ))
+                                .color(muted),
+                            );
+                        }
+                        let field = egui::TextEdit::singleline(&mut palette.query)
+                            .hint_text("Type a command, a place or a path")
+                            .desired_width(f32::INFINITY)
+                            .frame(egui::Frame::NONE)
+                            .font(egui::FontId::proportional(15.0))
+                            .margin(Vec2::new(4.0, 10.0));
+                        ui.add(field)
+                    })
+                    .inner;
+                let line = ui.cursor().top();
+                ui.painter().hline(
+                    ui.max_rect().x_range(),
+                    line,
+                    egui::Stroke::new(1.0, crate::theme::hairline(ui.visuals())),
+                );
                 if palette.focus {
                     response.request_focus();
                     palette.focus = false;
@@ -68,12 +98,17 @@ pub fn show(ctx: &egui::Context, palette: &mut Palette, entries: &[Entry]) -> Op
                     palette.chosen = 0;
                     moved = true;
                 }
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 if found.is_empty() {
-                    ui.weak("  No matches");
+                    let muted = crate::theme::muted(ui.visuals());
+                    ui.horizontal(|ui| {
+                        ui.add_space(14.0);
+                        ui.label(egui::RichText::new("No matches").color(muted));
+                    });
+                    ui.add_space(6.0);
                     return;
                 }
-                let row_height = ui.text_style_height(&TextStyle::Body) + 10.0;
+                let row_height = 36.0;
                 egui::ScrollArea::vertical()
                     .max_height(row_height * ROWS as f32)
                     .auto_shrink([false, true])
@@ -114,12 +149,13 @@ pub fn show(ctx: &egui::Context, palette: &mut Palette, entries: &[Entry]) -> Op
 }
 
 /// One entry: the title with its matched letters in the accent's ink, the
-/// detail weak after it, the shortcut on the right.
+/// detail muted after it, the shortcut as a keycap on the right.
 fn row(ui: &egui::Ui, rect: Rect, entry: &Entry, hits: &[usize], chosen: bool) {
     let v = ui.visuals();
-    let inner = rect.shrink2(Vec2::new(2.0, 1.0));
+    let inner = rect.shrink2(Vec2::new(0.0, 1.0));
     if chosen {
-        ui.painter().rect_filled(inner, 4.0, v.selection.bg_fill);
+        ui.painter().rect_filled(inner, 6.0, v.selection.bg_fill);
+        crate::ui::row_mark(ui.painter(), inner, v);
     }
     let (text, weak) = if entry.enabled {
         (v.text_color(), v.weak_text_color())
@@ -127,7 +163,7 @@ fn row(ui: &egui::Ui, rect: Rect, entry: &Entry, hits: &[usize], chosen: bool) {
         (v.weak_text_color(), v.weak_text_color().gamma_multiply(0.7))
     };
     let ink = if entry.enabled {
-        v.strong_text_color()
+        crate::theme::accent(v)
     } else {
         text
     };
@@ -135,15 +171,9 @@ fn row(ui: &egui::Ui, rect: Rect, entry: &Entry, hits: &[usize], chosen: bool) {
     let small = TextStyle::Small.resolve(ui.style());
     let mut right = inner.right() - 10.0;
     if !entry.keys.is_empty() {
-        let keys = ui
-            .painter()
-            .layout_no_wrap(entry.keys.to_owned(), small.clone(), weak);
-        let at = Pos2::new(
-            right - keys.size().x,
-            inner.center().y - keys.size().y / 2.0,
-        );
-        right = at.x - 12.0;
-        ui.painter().galley(at, keys, weak);
+        let width = crate::ui::keycap_width(ui, entry.keys);
+        crate::ui::keycap(ui, right - width, inner.center().y, entry.keys);
+        right -= width + 12.0;
     }
     let mut job = LayoutJob::default();
     for (i, c) in entry.title.chars().enumerate() {
@@ -151,11 +181,6 @@ fn row(ui: &egui::Ui, rect: Rect, entry: &Entry, hits: &[usize], chosen: bool) {
         let format = TextFormat {
             font_id: font.clone(),
             color: if hit { ink } else { text },
-            underline: if hit {
-                egui::Stroke::new(1.0, ink)
-            } else {
-                egui::Stroke::NONE
-            },
             ..Default::default()
         };
         job.append(&c.to_string(), 0.0, format);
@@ -166,13 +191,17 @@ fn row(ui: &egui::Ui, rect: Rect, entry: &Entry, hits: &[usize], chosen: bool) {
             10.0,
             TextFormat {
                 font_id: small,
-                color: weak,
+                color: if entry.enabled {
+                    crate::theme::muted(v)
+                } else {
+                    weak
+                },
                 valign: egui::Align::Center,
                 ..Default::default()
             },
         );
     }
-    let left = inner.left() + 10.0;
+    let left = inner.left() + 14.0;
     job.wrap = TextWrapping::truncate_at_width((right - left).max(20.0));
     let galley = ui.painter().layout_job(job);
     let at = Pos2::new(left, inner.center().y - galley.size().y / 2.0);

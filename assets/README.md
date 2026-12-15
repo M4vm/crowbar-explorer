@@ -1,17 +1,20 @@
 # App icon
 
-A red crowbar in front of a folder.
+A flat orange folder with a thick red crowbar in front of it, set apart by a
+cut-out gap.
 
 | File | What it is |
 |---|---|
 | `icon.svg` | Source for 32 px and up. |
 | `icon-small.svg` | Source for 16-24 px: the same picture, thicker lines, no fine detail. |
 | `icon-256.png` | 256 px render; the window icon on every platform (`crates/app/src/window_icon.rs`). |
-| `crowbar.ico` | 16, 20, 24 px from `icon-small.svg`; 32, 40, 48, 64, 96, 128, 256 px from `icon.svg`. Built into `crowbar.exe` by `crates/app/build.rs`. |
+| `crowbar.ico` | 16, 20, 24, 32, 40, 48, 64, 96, 128, 256 px. Built into `crowbar.exe` by `crates/app/build.rs`; also the installer's icon. |
+
+The title bar draws `icon-small.svg` up to 24 px and `icon.svg` above; the
+README's logo is `icon-256.png`.
 
 To regenerate after editing an SVG: render each size to PNG with any SVG
-renderer (they were made with `resvg` 0.45), then pack them, for example with
-Pillow:
+renderer, then pack them, for example with Pillow:
 
 ```python
 from PIL import Image

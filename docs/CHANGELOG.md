@@ -2,6 +2,10 @@
 
 Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
+## Unreleased
+
+- **A new app icon**: a flat orange folder with a thick red crowbar in front, in the window, the taskbar, the installer, the Linux menus and the README
+
 ## 1.7.0: thumbnails on Linux, new versions
 
 - **New versions**: once a day the app asks GitHub for the newest release, and the status bar says when one is out (click for the release page, ✕ to hide it); "Updates" in the command palette checks now or turns it off

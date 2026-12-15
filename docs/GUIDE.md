@@ -142,7 +142,7 @@ View ▾ on the command bar; Ctrl+Shift+1 / 2 / 3 for extra large, large and med
 
 ### Preview
 
-On at the start; Alt+P or View ▾ → Preview pane: a large picture, the name, its type and size, when it was modified and its folder
+On at the start; Alt+P or View ▾ → Preview pane: a large picture, the name, its type and size, when it was modified and its folder. A text file (code, Markdown, logs, settings, or any file whose first bytes are text) shows its first 64 KB instead of the picture, in mono, scrolling both ways: UTF-8, UTF-16 and Windows-1252 are read; a longer file says "First 64 KB". Online-only files are never read (that would download them), and a network share that does not answer shows "Reading…" without holding up anything else
 
 ### Folder sizes
 

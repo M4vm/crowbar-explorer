@@ -176,6 +176,11 @@ After v1, in order:
      10,000 with dates: `rep` 58.5 → 29.6 ms; one letter no longer searches all
      drives (docs/BENCHMARKS.md, "A faster search drop-down"). A quiet status
      line says what worked ("Copied the path", "Undone: …") and fades
+- **v1.8** (steps as asked)
+  1. Text preview: the preview pane shows a text file's first 64 KB in mono
+     (UTF-8, UTF-16, Windows-1252), read on a thread per file, at most one at a
+     time per network share, never a cloud-only file; only the lines in view
+     are laid out
 - **Next**: not decided. Open ideas: undo for operations chosen in Windows'
   right-click menu; search from the last keystroke's matches in the service
   (below 16 ms); compare the two panes

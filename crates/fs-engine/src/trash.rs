@@ -100,10 +100,7 @@ pub(crate) fn trash_in(item: &Path, root: &Path) -> io::Result<PathBuf> {
     );
     // The .trashinfo is made first, new only: it claims the name.
     for n in 1u32.. {
-        let mut taken = name.clone();
-        if n > 1 {
-            taken.push(format!(".{n}"));
-        }
+        let taken = trash_name(&name, n);
         let mut info_name = taken.clone();
         info_name.push(".trashinfo");
         let info_path = info.join(&info_name);
@@ -130,6 +127,44 @@ pub(crate) fn trash_in(item: &Path, root: &Path) -> io::Result<PathBuf> {
         return Ok(target);
     }
     Err(io::Error::other("no free name in the trash"))
+}
+
+/// The longest name a Linux filesystem takes, in bytes.
+const NAME_MAX: usize = 255;
+
+/// The name `name` gets in `files/`: the `n`th try adds ".n". Shortened
+/// (the extension kept) so that its `.trashinfo` still fits in `NAME_MAX`;
+/// where it came from is in the `.trashinfo`, so nothing is lost.
+fn trash_name(name: &std::ffi::OsStr, n: u32) -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStringExt;
+    let room = NAME_MAX - ".trashinfo".len();
+    let bytes = name.as_bytes();
+    let suffix = if n > 1 {
+        format!(".{n}")
+    } else {
+        String::new()
+    };
+    let mut out = if bytes.len() + suffix.len() <= room {
+        bytes.to_vec()
+    } else {
+        // A short extension stays ("…report.pdf"); a dot first is a hidden
+        // file, not an extension.
+        let ext = match bytes.iter().rposition(|&b| b == b'.') {
+            Some(dot) if dot > 0 && bytes.len() - dot <= 16 => &bytes[dot..],
+            _ => &[][..],
+        };
+        let stem = &bytes[..bytes.len() - ext.len()];
+        let mut keep = room - ext.len() - suffix.len();
+        // Cut between characters, not inside one.
+        while keep > 0 && keep < stem.len() && stem[keep] & 0xC0 == 0x80 {
+            keep -= 1;
+        }
+        let mut out = stem[..keep.min(stem.len())].to_vec();
+        out.extend_from_slice(ext);
+        out
+    };
+    out.extend_from_slice(suffix.as_bytes());
+    std::ffi::OsString::from_vec(out)
 }
 
 /// Percent-encodes a path for `Path=`, keeping `/` and unreserved bytes.
@@ -198,6 +233,33 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn long_names_are_shortened_to_fit() {
+        use std::ffi::OsStr;
+        assert_eq!(trash_name(OsStr::new("a.txt"), 1), "a.txt");
+        assert_eq!(trash_name(OsStr::new("a.txt"), 2), "a.txt.2");
+        let long = format!("{}.pdf", "x".repeat(250));
+        let short = trash_name(OsStr::new(&long), 1);
+        assert_eq!(short.len(), 245);
+        assert!(short.as_bytes().ends_with(b"x.pdf"));
+        assert_eq!(trash_name(OsStr::new(&long), 12).len(), 245);
+        // Cut between characters: "é" is 2 bytes.
+        let accents = "é".repeat(127);
+        let cut = trash_name(OsStr::new(&accents), 1);
+        assert!(cut.to_str().is_some());
+        assert!(cut.len() <= 245);
+
+        // A 250-byte name goes to the trash and comes back.
+        let dir = scratch("long");
+        let item = dir.join(&long);
+        fs::write(&item, "long").unwrap();
+        let bin = trash_in(&item, &dir.join("Trash")).unwrap();
+        assert!(fs::symlink_metadata(&item).is_err());
+        restore(&bin, &item).unwrap();
+        assert_eq!(fs::read_to_string(&item).unwrap(), "long");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -2,7 +2,9 @@
 
 Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
-## Unreleased
+## 1.6.0: Linux catches up
+
+Packages for Windows, Ubuntu/Debian (`.deb`), Fedora (`.rpm`) and other Linux (tarball).
 
 - **Linux**: folders update by themselves (inotify); Del moves to the desktop's trash, and undo brings it back; files open in their default program; the interface icons are drawn from a bundled font
 - **Fedora**: an `.rpm` package (`sudo dnf install`), tested in a Fedora container; the Linux packages now name the desktop libraries the app loads

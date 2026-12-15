@@ -228,6 +228,12 @@ impl SearchBox {
             }
         } else if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             ask = Some(SearchAsk::Enter);
+        } else if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+            // The field itself lets go of the focus on Esc, before the check
+            // above can see the key: clear the search and close the
+            // drop-down here.
+            self.text.clear();
+            ask = Some(SearchAsk::Clear);
         }
         ask
     }

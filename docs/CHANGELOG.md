@@ -2,6 +2,13 @@
 
 Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
+## 1.8.0: open folders in Crowbar, text preview
+
+- **Open folders in Crowbar** (Windows, opt-in): Win+E and folders and drives opened through Windows start Crowbar; View → Open folders in Crowbar asks first and turns it off again, as do `crowbar --unset-explorer` and uninstalling; only Crowbar's own keys in HKCU are written and removed; a Crowbar that was moved or deleted is offered to be fixed; `--set-explorer` / `--unset-explorer` on the command line; Explorer-only places (`shell:` paths, This PC, `/select`) are handed back to File Explorer
+- **Open in File Explorer**: the folder shown, the selected item selected
+- **Text preview**: a text file's first 64 KB in mono (UTF-8, UTF-16, Windows-1252), read on a thread per file, at most one at a time per network share, never a cloud-only file; only the lines in view are laid out
+- **Pictures in the preview pane again**: the thumbnail atlas had no slot over 256 px, so large previews fell back to the icon; 512 and 1024 px slots added
+
 ## 1.7.1: a new icon, fixes from a code review
 
 - **A new app icon**: a flat orange folder with a thick red crowbar in front, in the window, the taskbar, the installer, the Linux menus and the README

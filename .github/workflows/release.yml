@@ -21,7 +21,7 @@ jobs:
   windows:
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       - name: Version
         shell: pwsh
@@ -41,12 +41,12 @@ jobs:
       - name: Install and uninstall
         shell: pwsh
         run: packaging\windows\test-install.ps1 "target\installer\CrowbarExplorer-$env:APP_VERSION-setup-x64.exe"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows
           path: target/installer/*.exe
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: windows-checks
@@ -57,7 +57,7 @@ jobs:
   linux:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       - name: System packages
         run: |
@@ -90,7 +90,7 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/src:ro" -v "$RUNNER_TEMP:/out" fedora:latest \
             sh /src/packaging/linux/test-fedora.sh "$APP_VERSION"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux
           path: |
@@ -98,7 +98,7 @@ jobs:
             target/installer/*.rpm
             target/installer/*.tar.gz
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: linux-checks
@@ -106,23 +106,33 @@ jobs:
             ${{ runner.temp }}/*.png
             ${{ runner.temp }}/*.log
 
+  # Collects the packages on every run, so the download is tested too;
+  # only a v* tag makes the release.
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
     needs: [windows, linux]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: windows
           path: dist
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: linux
           path: dist
+      - name: All four packages are there
+        run: |
+          ls -l dist
+          for ext in exe deb rpm tar.gz; do
+            [ "$(find dist -type f -size +1M -name "*.$ext" | wc -l)" -eq 1 ] ||
+              { echo "expected one .$ext in dist"; exit 1; }
+          done
+          [ "$(find dist -type f | wc -l)" -eq 4 ]
       - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}

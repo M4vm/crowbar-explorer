@@ -54,6 +54,11 @@ pub fn type_name(entry: &Entry) -> String {
     }
 }
 
+/// A time as the details view shows it.
+pub fn date_time(t: SystemTime) -> String {
+    local_date_time(t)
+}
+
 /// Date modified in local time, in the user's short date and time format.
 pub fn modified(entry: &Entry) -> String {
     entry.modified.map(local_date_time).unwrap_or_default()

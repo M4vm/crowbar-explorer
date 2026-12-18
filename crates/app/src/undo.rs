@@ -151,9 +151,11 @@ impl Plan {
             Op::Rename { .. } | Op::Renames { .. } => (Kind::Rename, PathBuf::new()),
             Op::NewFolder { .. } => (Kind::NewFolder, PathBuf::new()),
             Op::Delete { recycle: true, .. } => (Kind::Recycle, PathBuf::new()),
-            Op::Delete { recycle: false, .. } | Op::Open { .. } | Op::Restore { .. } => {
-                return None
-            }
+            Op::Delete { recycle: false, .. }
+            | Op::Open { .. }
+            | Op::Restore { .. }
+            | Op::OpenWith { .. }
+            | Op::Terminal { .. } => return None,
         };
         Some(Plan { kind, dest })
     }

@@ -19,6 +19,10 @@ pub enum Purpose {
     Copy,
     /// The whole archive into a new folder beside it.
     All,
+    /// The whole archive into the folder it is in ("Extract here").
+    Here,
+    /// The items into a new ZIP: `archive` is the folder it goes in.
+    Compress,
 }
 
 /// A finished job.
@@ -31,6 +35,8 @@ pub struct Finished {
 
 struct Job {
     what: String,
+    /// Packing, not unpacking (for the status line).
+    compress: bool,
     done: Arc<AtomicU64>,
     total: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
@@ -61,6 +67,7 @@ impl Extractions {
     pub fn start(&mut self, purpose: Purpose, archive: PathBuf, items: Vec<PathBuf>, what: String) {
         let job = Job {
             what,
+            compress: purpose == Purpose::Compress,
             done: Arc::default(),
             total: Arc::default(),
             stop: Arc::default(),
@@ -113,6 +120,11 @@ impl Extractions {
     /// "Extracting photos.zip… 45%" while a job runs.
     pub fn busy(&self) -> Option<String> {
         let (_, job) = self.jobs.first()?;
+        let verb = if job.compress {
+            "Compressing"
+        } else {
+            "Extracting"
+        };
         let (done, total) = (
             job.done.load(Ordering::Relaxed),
             job.total.load(Ordering::Relaxed),
@@ -122,8 +134,8 @@ impl Extractions {
             n => format!(" (+{} more)", n - 1),
         };
         Some(match done.saturating_mul(100).checked_div(total) {
-            Some(pct) if total > 0 => format!("Extracting {}\u{2026} {pct}%{more}", job.what),
-            _ => format!("Extracting {}\u{2026}{more}", job.what),
+            Some(pct) if total > 0 => format!("{verb} {}\u{2026} {pct}%{more}", job.what),
+            _ => format!("{verb} {}\u{2026}{more}", job.what),
         })
     }
 
@@ -156,6 +168,14 @@ fn run(
         Purpose::All => {
             let parent = archive.parent().unwrap_or(Path::new(""));
             archive::extract_all(archive, parent, progress).map(|folder| vec![folder])
+        }
+        Purpose::Here => {
+            let parent = archive.parent().unwrap_or(Path::new(""));
+            archive::extract_here(archive, parent, progress)
+        }
+        Purpose::Compress => {
+            let zip = archive::zip_name(items, archive);
+            archive::compress_zip(items, &zip, progress).map(|()| vec![zip])
         }
         Purpose::Open | Purpose::Copy => archive::temp_folder()
             .and_then(|dest| archive::extract(archive, items, &dest, progress)),

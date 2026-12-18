@@ -38,6 +38,7 @@ mod nav;
 mod palette;
 mod perf;
 mod places;
+mod properties;
 mod recent;
 mod refresh;
 mod saved;

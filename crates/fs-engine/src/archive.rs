@@ -1074,6 +1074,247 @@ pub fn temp_folder() -> io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// Everything in `archive` unpacked straight into `dest` ("Extract here"),
+/// each top-level item under its own name (" (2)" when taken). Returns the
+/// top-level paths made.
+pub fn extract_here(
+    archive: &Path,
+    dest: &Path,
+    progress: &mut dyn FnMut(u64, u64) -> ControlFlow<()>,
+) -> io::Result<Vec<PathBuf>> {
+    let index = index(archive)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not an archive"))?;
+    let top: Vec<PathBuf> = index
+        .folders
+        .get("")
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|n| PathBuf::from(&n.name))
+        .collect();
+    extract(archive, &top, dest, progress)
+}
+
+/// The name for a new ZIP of `sources` in `dest`: "name.zip" for one item,
+/// "Archive.zip" for more, " (2)" when taken.
+pub fn zip_name(sources: &[PathBuf], dest: &Path) -> PathBuf {
+    let name = match sources {
+        [one] => one
+            .file_name()
+            .map(|n| format!("{}.zip", n.to_string_lossy()))
+            .unwrap_or_else(|| "Archive.zip".to_owned()),
+        _ => "Archive.zip".to_owned(),
+    };
+    free_name(dest, &name, &HashSet::new())
+}
+
+/// `sources` (files and folders, with everything in them) packed into a new
+/// ZIP file `zip`, deflated. Links are stored as links, not followed.
+/// `progress` hears bytes read of the total; `Break` stops (`Interrupted`)
+/// and, like any failure, removes the unfinished file.
+#[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
+pub fn compress_zip(
+    sources: &[PathBuf],
+    zip: &Path,
+    progress: &mut dyn FnMut(u64, u64) -> ControlFlow<()>,
+) -> io::Result<()> {
+    let mut items = Vec::new();
+    for source in sources {
+        let name = source
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
+        gather(source, &name.to_string_lossy(), &mut items, zip)?;
+    }
+    let total: u64 = items.iter().map(|i| i.size).sum();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(zip)?;
+    let result = write_zip(file, &items, total, progress);
+    if result.is_err() {
+        let _ = std::fs::remove_file(zip);
+    }
+    result
+}
+
+/// One item to put in a ZIP.
+struct ZipItem {
+    path: PathBuf,
+    /// Its name in the ZIP, `/`-separated.
+    name: String,
+    kind: ZipKind,
+    size: u64,
+    modified: Option<SystemTime>,
+    mode: Option<u32>,
+}
+
+enum ZipKind {
+    File,
+    Dir,
+    Link(String),
+}
+
+/// `path` and everything under it, as `name`. The ZIP being written
+/// (`skip`) is left out, in case it is inside a folder being packed.
+#[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
+fn gather(path: &Path, name: &str, out: &mut Vec<ZipItem>, skip: &Path) -> io::Result<()> {
+    if path == skip {
+        return Ok(());
+    }
+    let meta = std::fs::symlink_metadata(path)?;
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        Some(meta.permissions().mode() & 0o7777)
+    };
+    #[cfg(not(unix))]
+    let mode = None;
+    let modified = meta.modified().ok();
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(path)?;
+        out.push(ZipItem {
+            path: path.to_path_buf(),
+            name: name.to_owned(),
+            kind: ZipKind::Link(target.to_string_lossy().into_owned()),
+            size: 0,
+            modified,
+            mode,
+        });
+    } else if meta.is_dir() {
+        out.push(ZipItem {
+            path: path.to_path_buf(),
+            name: format!("{name}/"),
+            kind: ZipKind::Dir,
+            size: 0,
+            modified,
+            mode,
+        });
+        let mut children: Vec<_> = std::fs::read_dir(path)?.filter_map(Result::ok).collect();
+        children.sort_by_key(|e| e.file_name());
+        for child in children {
+            let child_name = format!("{name}/{}", child.file_name().to_string_lossy());
+            gather(&child.path(), &child_name, out, skip)?;
+        }
+    } else {
+        out.push(ZipItem {
+            path: path.to_path_buf(),
+            name: name.to_owned(),
+            kind: ZipKind::File,
+            size: meta.len(),
+            modified,
+            mode,
+        });
+    }
+    Ok(())
+}
+
+#[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
+fn write_zip(
+    file: File,
+    items: &[ZipItem],
+    total: u64,
+    progress: &mut dyn FnMut(u64, u64) -> ControlFlow<()>,
+) -> io::Result<()> {
+    use zip::write::SimpleFileOptions;
+    let to_io = |e: zip::result::ZipError| io::Error::other(e.to_string());
+    let mut writer = zip::ZipWriter::new(std::io::BufWriter::new(file));
+    let mut done = 0u64;
+    let mut buf = vec![0u8; 256 * 1024];
+    if progress(0, total).is_break() {
+        return Err(stopped());
+    }
+    for item in items {
+        let mut options = SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .large_file(item.size >= 0xFFFF_FFFF);
+        if let Some(time) = item.modified.and_then(zip_time) {
+            options = options.last_modified_time(time);
+        }
+        if let Some(mode) = item.mode {
+            options = options.unix_permissions(mode);
+        }
+        match &item.kind {
+            ZipKind::Dir => writer.add_directory(&item.name, options).map_err(to_io)?,
+            ZipKind::Link(target) => writer
+                .add_symlink(&item.name, target, options)
+                .map_err(to_io)?,
+            ZipKind::File => {
+                writer.start_file(&item.name, options).map_err(to_io)?;
+                let mut source = File::open(&item.path)?;
+                loop {
+                    let n = source.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    writer.write_all(&buf[..n])?;
+                    done += n as u64;
+                    if progress(done, total).is_break() {
+                        return Err(stopped());
+                    }
+                }
+            }
+        }
+    }
+    writer.finish().map_err(to_io)?.flush()?;
+    Ok(())
+}
+
+/// A time as a ZIP stores it: local time, to two seconds; None before 1980.
+fn zip_time(time: SystemTime) -> Option<zip::DateTime> {
+    let secs = i64::try_from(time.duration_since(UNIX_EPOCH).ok()?.as_secs()).ok()?;
+    let (y, mo, d, h, mi, s) = local_parts(secs)?;
+    zip::DateTime::from_date_and_time(y, mo, d, h, mi, s).ok()
+}
+
+/// Year, month, day, hour, minute, second in the local time zone.
+#[cfg(target_os = "linux")]
+fn local_parts(secs: i64) -> Option<(u16, u8, u8, u8, u8, u8)> {
+    // time_t is 32 bits on some targets.
+    #[allow(clippy::useless_conversion)]
+    let t: libc::time_t = secs.try_into().ok()?;
+    // SAFETY: `tm` is plain data that localtime_r fills; both pointers are
+    // valid for the call.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    let filled = unsafe { libc::localtime_r(&t, &mut tm) };
+    if filled.is_null() {
+        return None;
+    }
+    Some((
+        u16::try_from(tm.tm_year + 1900).ok()?,
+        u8::try_from(tm.tm_mon + 1).ok()?,
+        u8::try_from(tm.tm_mday).ok()?,
+        u8::try_from(tm.tm_hour).ok()?,
+        u8::try_from(tm.tm_min).ok()?,
+        u8::try_from(tm.tm_sec.min(59)).ok()?,
+    ))
+}
+
+/// Elsewhere: UTC.
+#[cfg(not(target_os = "linux"))]
+fn local_parts(secs: i64) -> Option<(u16, u8, u8, u8, u8, u8)> {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    // Civil from days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    Some((
+        u16::try_from(y).ok()?,
+        u8::try_from(m).ok()?,
+        u8::try_from(d).ok()?,
+        u8::try_from(rem / 3600).ok()?,
+        u8::try_from(rem % 3600 / 60).ok()?,
+        u8::try_from(rem % 60).ok()?,
+    ))
+}
+
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // Test setup and checks.
 mod tests {
@@ -1118,6 +1359,43 @@ mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    #[test]
+    fn folders_compress_to_a_zip_that_lists_and_extracts_back() {
+        let dir = std::env::temp_dir().join(format!("crowbar-zip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let src = dir.join("photos");
+        fs::create_dir_all(src.join("2024")).unwrap();
+        fs::write(src.join("2024").join("beach.txt"), b"sand and sea").unwrap();
+        fs::write(src.join("notes.txt"), b"x".repeat(100_000)).unwrap();
+        let zip = zip_name(std::slice::from_ref(&src), &dir);
+        assert_eq!(zip, dir.join("photos.zip"));
+        let mut last = (0, 0);
+        compress_zip(std::slice::from_ref(&src), &zip, &mut |d, t| {
+            last = (d, t);
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!(last, (100_012, 100_012));
+        assert_eq!(
+            zip_name(std::slice::from_ref(&src), &dir),
+            dir.join("photos (2).zip")
+        );
+        let out = dir.join("out");
+        fs::create_dir(&out).unwrap();
+        let made = extract_here(&zip, &out, &mut |_, _| ControlFlow::Continue(())).unwrap();
+        assert_eq!(made, [out.join("photos")]);
+        assert_eq!(
+            fs::read(out.join("photos").join("2024").join("beach.txt")).unwrap(),
+            b"sand and sea"
+        );
+        // Stopped: no half-written ZIP is left.
+        let stopped_zip = dir.join("stopped.zip");
+        let r = compress_zip(&[src], &stopped_zip, &mut |_, _| ControlFlow::Break(()));
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(!stopped_zip.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

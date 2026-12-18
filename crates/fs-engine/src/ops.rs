@@ -50,6 +50,13 @@ pub enum Op {
     Renames { pairs: Vec<(PathBuf, PathBuf)> },
     /// Put items back from the Recycle Bin, each at the path it had.
     Restore { items: Vec<(BinItem, PathBuf)> },
+    /// Open `items` with `app` ("Open with"; Linux).
+    OpenWith {
+        app: crate::apps::App,
+        items: Vec<PathBuf>,
+    },
+    /// Open the user's terminal in `folder` (Linux).
+    Terminal { folder: PathBuf },
 }
 
 /// An item in the Recycle Bin: the file that holds it there (`$R…` in
@@ -269,6 +276,13 @@ mod shell {
         if let Op::Restore { items } = op {
             return restore(id, items, options, events, notify);
         }
+        if matches!(op, Op::OpenWith { .. } | Op::Terminal { .. }) {
+            // The shell's own menu does these on Windows.
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "use the shell menu",
+            ));
+        }
         // SAFETY: COM is initialized on this thread (see `Com`).
         let fo: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) }?;
         let mut flags = FOF_NOCONFIRMMKDIR | FOF_ALLOWUNDO;
@@ -414,7 +428,11 @@ mod shell {
                     added += 1;
                 }
                 // Run elsewhere: `open`, `restore` and `renames`.
-                Op::Open { .. } | Op::Restore { .. } | Op::Renames { .. } => {}
+                Op::Open { .. }
+                | Op::Restore { .. }
+                | Op::Renames { .. }
+                | Op::OpenWith { .. }
+                | Op::Terminal { .. } => {}
             }
         }
         Ok(added)
@@ -889,6 +907,17 @@ mod portable {
             Op::Renames { .. } => {}
             #[cfg(target_os = "linux")]
             Op::Open { item } => open(item)?,
+            #[cfg(target_os = "linux")]
+            Op::OpenWith { app, items } => crate::apps::launch(app, items)?,
+            #[cfg(target_os = "linux")]
+            Op::Terminal { folder } => crate::apps::open_terminal(folder)?,
+            #[cfg(not(target_os = "linux"))]
+            Op::OpenWith { .. } | Op::Terminal { .. } => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "needs the Linux desktop",
+                ));
+            }
             #[cfg(not(target_os = "linux"))]
             Op::Open { .. } => {
                 return Err(io::Error::new(

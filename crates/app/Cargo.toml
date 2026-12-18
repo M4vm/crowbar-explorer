@@ -80,6 +80,13 @@ xdg-utils = "*"
 vulkan-loader = "*"
 mesa-vulkan-drivers = "*"
 
+# The desktop clipboard for files (copy and paste with other programs):
+# Wayland's data-control protocol, with arboard (X11) to fall back on. Both
+# already come with eframe.
+[target."cfg(target_os = \"linux\")".dependencies]
+arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
+wl-clipboard-rs = "0.9.5"
+
 [target."cfg(windows)".dependencies]
 raw-window-handle = "0.6.2"
 windows-core = "0.101.0"

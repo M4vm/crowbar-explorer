@@ -1,0 +1,497 @@
+//! The right-click menu the app draws itself, where the system has none to
+//! show (everywhere but Windows, whose shell menu is in
+//! [`crate::shell::context_menu`]).
+//!
+//! It lists the app's own file commands, with an "Open with" submenu that
+//! opens when the pointer rests on it. It stays open across frames until an
+//! item is picked, Escape is pressed or the mouse is pressed outside it.
+
+use egui::{Area, Context, Frame, Id, Order, Pos2, Rect, RichText, Ui};
+
+/// The "Open with" submenu's programs.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum OpenWith {
+    /// Not offered (the background menu).
+    #[default]
+    None,
+    /// Being looked up.
+    Loading,
+    /// Each program's name, and whether it is the default.
+    Ready(Vec<(String, bool)>),
+}
+
+/// A menu to show, and what it is for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Menu {
+    /// Where it opens, in points.
+    pub at: Pos2,
+    /// For the selection; otherwise for the folder background.
+    pub items: bool,
+    /// Shift was held: include "Delete permanently".
+    pub extended: bool,
+    /// The clipboard holds files (enables Paste).
+    pub can_paste: bool,
+    /// Folders are among the items: "Open in new tab".
+    pub new_tab: bool,
+    /// The view is split: "Copy to other pane" and "Move to other pane".
+    pub other_pane: bool,
+    /// The folders it is for: none (no pin item), not all pinned (false:
+    /// "Pin to Quick access") or all pinned (true: "Unpin").
+    pub pinned: Option<bool>,
+    /// "Open terminal here" (background) or "Open in terminal" (a folder).
+    pub terminal: bool,
+    /// "Compress to ZIP".
+    pub compress: bool,
+    /// Archives are selected: "Extract here" and "Extract to folder".
+    pub archives: bool,
+    pub open_with: OpenWith,
+    /// The "Open with" submenu is showing.
+    pub submenu: bool,
+}
+
+impl Menu {
+    /// A menu at `at` with nothing optional in it.
+    pub fn new(at: Pos2, items: bool) -> Menu {
+        Menu {
+            at,
+            items,
+            extended: false,
+            can_paste: false,
+            new_tab: false,
+            other_pane: false,
+            pinned: None,
+            terminal: false,
+            compress: false,
+            archives: false,
+            open_with: OpenWith::None,
+            submenu: false,
+        }
+    }
+}
+
+/// What the user picked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pick {
+    Open,
+    /// The program at this place in the "Open with" list.
+    OpenWith(usize),
+    OpenInNewTab,
+    Terminal,
+    Cut,
+    Copy,
+    Paste,
+    /// The selected items' paths, or the folder's on the background menu.
+    CopyPath,
+    Rename,
+    /// To the trash.
+    Delete,
+    DeleteForever,
+    ToOtherPane {
+        moving: bool,
+    },
+    NewFolder,
+    Refresh,
+    Pin,
+    Unpin,
+    Compress,
+    ExtractHere,
+    ExtractToFolder,
+    Properties,
+}
+
+/// One row of the menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Row {
+    Item {
+        pick: Pick,
+        name: String,
+        keys: &'static str,
+        enabled: bool,
+    },
+    /// "Open with", which opens the submenu.
+    OpenWith,
+    Line,
+}
+
+/// What the menu did this frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shown {
+    /// Still open.
+    Open,
+    /// Closed without a choice.
+    Closed,
+    Picked(Pick),
+}
+
+fn item(pick: Pick, name: &str, keys: &'static str) -> Row {
+    Row::Item {
+        pick,
+        name: name.to_owned(),
+        keys,
+        enabled: true,
+    }
+}
+
+/// The menu's rows, top to bottom.
+pub fn rows(menu: &Menu) -> Vec<Row> {
+    let mut rows = Vec::new();
+    if menu.items {
+        rows.push(item(Pick::Open, "Open", "Enter"));
+        if menu.open_with != OpenWith::None {
+            rows.push(Row::OpenWith);
+        }
+        if menu.new_tab {
+            rows.push(item(Pick::OpenInNewTab, "Open in new tab", "Ctrl+Enter"));
+        }
+        if menu.terminal {
+            rows.push(item(Pick::Terminal, "Open in terminal", ""));
+        }
+        push_pin(&mut rows, menu.pinned);
+        rows.push(Row::Line);
+        rows.push(item(Pick::Cut, "Cut", "Ctrl+X"));
+        rows.push(item(Pick::Copy, "Copy", "Ctrl+C"));
+        rows.push(item(Pick::CopyPath, "Copy path", "Ctrl+Shift+C"));
+        if menu.other_pane {
+            rows.push(Row::Line);
+            rows.push(item(
+                Pick::ToOtherPane { moving: false },
+                "Copy to other pane",
+                "Shift+F5",
+            ));
+            rows.push(item(
+                Pick::ToOtherPane { moving: true },
+                "Move to other pane",
+                "Shift+F6",
+            ));
+        }
+        if menu.compress || menu.archives {
+            rows.push(Row::Line);
+        }
+        if menu.compress {
+            rows.push(item(Pick::Compress, "Compress to ZIP", ""));
+        }
+        if menu.archives {
+            rows.push(item(Pick::ExtractHere, "Extract here", ""));
+            rows.push(item(Pick::ExtractToFolder, "Extract to folder", ""));
+        }
+        rows.push(Row::Line);
+        rows.push(item(Pick::Rename, "Rename", "F2"));
+        rows.push(item(Pick::Delete, "Move to Trash", "Del"));
+        if menu.extended {
+            rows.push(item(Pick::DeleteForever, "Delete permanently", "Shift+Del"));
+        }
+    } else {
+        rows.push(Row::Item {
+            pick: Pick::Paste,
+            name: "Paste".to_owned(),
+            keys: "Ctrl+V",
+            enabled: menu.can_paste,
+        });
+        rows.push(Row::Line);
+        rows.push(item(Pick::NewFolder, "New folder", "Ctrl+Shift+N"));
+        rows.push(item(Pick::Refresh, "Refresh", "F5"));
+        rows.push(Row::Line);
+        if menu.terminal {
+            rows.push(item(Pick::Terminal, "Open terminal here", ""));
+        }
+        rows.push(item(Pick::CopyPath, "Copy folder path", ""));
+        push_pin(&mut rows, menu.pinned);
+    }
+    rows.push(Row::Line);
+    rows.push(item(Pick::Properties, "Properties", "Alt+Enter"));
+    rows
+}
+
+/// "Pin to Quick access", or "Unpin" when all of them are pinned.
+fn push_pin(rows: &mut Vec<Row>, pinned: Option<bool>) {
+    match pinned {
+        Some(false) => rows.push(item(Pick::Pin, "Pin to Quick access", "")),
+        Some(true) => rows.push(item(Pick::Unpin, "Unpin from Quick access", "")),
+        None => {}
+    }
+}
+
+/// Draws `menu` for this frame.
+pub fn show(ctx: &Context, menu: &mut Menu) -> Shown {
+    let rows = rows(menu);
+    let mut drawn = Drawn::default();
+    let area = Area::new(Id::unique("crowbar context menu"))
+        .order(Order::Foreground)
+        .fixed_pos(menu.at)
+        .constrain(true)
+        .show(ctx, |ui| {
+            Frame::menu(ui.style()).show(ui, |ui| draw_rows(ui, &rows, &mut drawn));
+        });
+    if let Some(hovered) = drawn.submenu_hovered {
+        menu.submenu = hovered || (menu.submenu && !drawn.other_hovered);
+    }
+    let mut rects = vec![area.response.rect];
+    let mut picked = drawn.picked;
+    if let (true, Some(row)) = (menu.submenu, drawn.submenu_row) {
+        let sub = Area::new(Id::unique("crowbar open with menu"))
+            .order(Order::Foreground)
+            .fixed_pos(row.right_top() + egui::vec2(4.0, -6.0))
+            .constrain(true)
+            .show(ctx, |ui| {
+                Frame::menu(ui.style())
+                    .show(ui, |ui| draw_apps(ui, &menu.open_with))
+                    .inner
+            });
+        rects.push(sub.response.rect);
+        picked = picked.or(sub.inner);
+    }
+    if let Some(pick) = picked {
+        return Shown::Picked(pick);
+    }
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        return Shown::Closed;
+    }
+    let outside = ctx.input(|i| {
+        i.pointer.any_pressed()
+            && i.pointer
+                .interact_pos()
+                .is_some_and(|p| !rects.iter().any(|r| r.contains(p)))
+    });
+    if outside {
+        Shown::Closed
+    } else {
+        Shown::Open
+    }
+}
+
+/// What drawing the main rows found.
+#[derive(Default)]
+struct Drawn {
+    picked: Option<Pick>,
+    /// Where "Open with" is.
+    submenu_row: Option<Rect>,
+    /// Whether the pointer is on "Open with" (None: no such row).
+    submenu_hovered: Option<bool>,
+    /// The pointer is on another row.
+    other_hovered: bool,
+}
+
+fn menu_spacing(ui: &mut Ui) {
+    let spacing = ui.spacing_mut();
+    spacing.button_padding = egui::vec2(12.0, 6.0);
+    spacing.item_spacing.y = 2.0;
+}
+
+fn keys_text(keys: &str) -> RichText {
+    RichText::new(keys).font(egui::FontId::monospace(11.0))
+}
+
+fn draw_rows(ui: &mut Ui, rows: &[Row], drawn: &mut Drawn) {
+    menu_spacing(ui);
+    ui.set_min_width(220.0);
+    for row in rows {
+        match row {
+            Row::Line => {
+                ui.add(egui::Separator::default().spacing(10.0));
+            }
+            Row::OpenWith => {
+                let button = egui::Button::new("Open with").shortcut_text(keys_text("\u{25B8}"));
+                let response = ui.add(button);
+                drawn.submenu_row = Some(response.rect);
+                drawn.submenu_hovered = Some(response.hovered() || response.clicked());
+            }
+            Row::Item {
+                pick,
+                name,
+                keys,
+                enabled,
+            } => {
+                let button = egui::Button::new(name.as_str()).shortcut_text(keys_text(keys));
+                let response = ui.add_enabled(*enabled, button);
+                if response.hovered() {
+                    drawn.other_hovered = true;
+                }
+                if response.clicked() {
+                    drawn.picked = Some(*pick);
+                }
+            }
+        }
+    }
+}
+
+fn draw_apps(ui: &mut Ui, open_with: &OpenWith) -> Option<Pick> {
+    menu_spacing(ui);
+    ui.set_min_width(200.0);
+    let weak = ui.visuals().weak_text_color();
+    match open_with {
+        OpenWith::None => None,
+        OpenWith::Loading => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Looking for programs\u{2026}").color(weak));
+            });
+            None
+        }
+        OpenWith::Ready(apps) if apps.is_empty() => {
+            ui.label(RichText::new("No programs found").color(weak));
+            None
+        }
+        OpenWith::Ready(apps) => {
+            let mut picked = None;
+            egui::ScrollArea::vertical()
+                .max_height(420.0)
+                .show(ui, |ui| {
+                    for (i, (name, default)) in apps.iter().enumerate() {
+                        let keys = if *default { "default" } else { "" };
+                        let button =
+                            egui::Button::new(name.as_str()).shortcut_text(keys_text(keys));
+                        if ui.add(button).clicked() {
+                            picked = Some(Pick::OpenWith(i));
+                        }
+                    }
+                });
+            picked
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn menu(items: bool) -> Menu {
+        Menu::new(Pos2::ZERO, items)
+    }
+
+    fn picks(menu: &Menu) -> Vec<Pick> {
+        rows(menu)
+            .into_iter()
+            .filter_map(|row| match row {
+                Row::Item { pick, .. } => Some(pick),
+                Row::OpenWith | Row::Line => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn items_menu_has_the_file_commands() {
+        let picks = picks(&menu(true));
+        assert_eq!(
+            picks,
+            [
+                Pick::Open,
+                Pick::Cut,
+                Pick::Copy,
+                Pick::CopyPath,
+                Pick::Rename,
+                Pick::Delete,
+                Pick::Properties
+            ]
+        );
+    }
+
+    #[test]
+    fn folders_split_view_and_shift_add_items() {
+        let m = Menu {
+            extended: true,
+            new_tab: true,
+            other_pane: true,
+            ..menu(true)
+        };
+        let picks = picks(&m);
+        assert!(picks.contains(&Pick::OpenInNewTab));
+        assert!(picks.contains(&Pick::ToOtherPane { moving: false }));
+        assert!(picks.contains(&Pick::ToOtherPane { moving: true }));
+        assert!(picks.contains(&Pick::DeleteForever));
+    }
+
+    #[test]
+    fn background_menu_paste_follows_the_clipboard() {
+        let paste_enabled = |m: &Menu| {
+            rows(m).into_iter().any(|row| {
+                matches!(
+                    row,
+                    Row::Item {
+                        pick: Pick::Paste,
+                        enabled: true,
+                        ..
+                    }
+                )
+            })
+        };
+        assert!(!paste_enabled(&menu(false)));
+        assert!(paste_enabled(&Menu {
+            can_paste: true,
+            ..menu(false)
+        }));
+        let picks = picks(&menu(false));
+        assert!(picks.contains(&Pick::NewFolder));
+        assert!(picks.contains(&Pick::Refresh));
+        assert!(!picks.contains(&Pick::Delete));
+    }
+
+    #[test]
+    fn folders_offer_pin_or_unpin() {
+        for items in [true, false] {
+            assert!(!picks(&menu(items)).contains(&Pick::Pin));
+            let unpinned = picks(&Menu {
+                pinned: Some(false),
+                ..menu(items)
+            });
+            assert!(unpinned.contains(&Pick::Pin) && !unpinned.contains(&Pick::Unpin));
+            let pinned = picks(&Menu {
+                pinned: Some(true),
+                ..menu(items)
+            });
+            assert!(pinned.contains(&Pick::Unpin) && !pinned.contains(&Pick::Pin));
+        }
+    }
+
+    #[test]
+    fn terminal_archives_and_open_with_show_when_asked() {
+        let m = Menu {
+            terminal: true,
+            compress: true,
+            archives: true,
+            open_with: OpenWith::Loading,
+            ..menu(true)
+        };
+        let picks = picks(&m);
+        for p in [
+            Pick::Terminal,
+            Pick::Compress,
+            Pick::ExtractHere,
+            Pick::ExtractToFolder,
+        ] {
+            assert!(picks.contains(&p), "{p:?}");
+        }
+        assert!(rows(&m).contains(&Row::OpenWith));
+        assert!(!rows(&menu(true)).contains(&Row::OpenWith));
+        let background = Menu {
+            terminal: true,
+            ..menu(false)
+        };
+        let background = super::tests::picks(&background);
+        assert!(background.contains(&Pick::Terminal));
+        assert!(background.contains(&Pick::Properties));
+    }
+
+    #[test]
+    fn no_line_starts_ends_or_doubles() {
+        for items in [true, false] {
+            for extended in [true, false] {
+                for other_pane in [true, false] {
+                    let m = Menu {
+                        extended,
+                        other_pane,
+                        new_tab: true,
+                        pinned: Some(false),
+                        terminal: true,
+                        compress: items,
+                        archives: items,
+                        ..menu(items)
+                    };
+                    let rows = rows(&m);
+                    assert_ne!(rows.first(), Some(&Row::Line));
+                    assert_ne!(rows.last(), Some(&Row::Line));
+                    assert!(!rows.windows(2).any(|w| w == [Row::Line, Row::Line]));
+                }
+            }
+        }
+    }
+}

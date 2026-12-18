@@ -15,6 +15,7 @@ use crate::shell::context_menu::{self, Choice, Request, Target};
 use crate::shell::dragdrop::{self, same_path, Zone, ZoneRow};
 use crate::ui::address::NavCommand;
 use crate::ui::command_bar::Ask;
+use crate::ui::context_menu::{Menu as AppMenu, OpenWith, Pick, Shown};
 use crate::ui::queue::QueueAsk;
 use crate::ui::rename::{validate, Rename, RenameEnd};
 use crate::ui::status::Notice;
@@ -30,6 +31,9 @@ use std::time::{Duration, Instant};
 /// Opening more files than this at once needs a smaller selection (Explorer
 /// asks first; a stray Ctrl+A, Enter should not start 100k programs).
 const MAX_OPEN: usize = 15;
+
+/// Pinning more folders than this at once takes the first ones.
+const MAX_PINS: usize = 50;
 
 /// How long after an operation ends its items may take to show up and still
 /// be selected.
@@ -60,6 +64,8 @@ pub(super) struct QueueWatch {
 pub(super) struct MenuAsk {
     /// Screen pixels.
     at: (i32, i32),
+    /// The same place in points, for the app's own menu.
+    point: egui::Pos2,
     /// For the selection; otherwise for the folder background.
     items: bool,
     extended: bool,
@@ -91,6 +97,9 @@ impl CrowbarApp {
             // A window over the list has the keys.
             || self.locks.is_some()
             || self.batch_rename.is_some()
+            // The app's own right-click menu is open.
+            || self.app_menu.is_some()
+            || self.properties.is_some()
     }
 
     /// The selection as the shell takes it: a folder and names in it. Search
@@ -133,7 +142,7 @@ impl CrowbarApp {
             Ask::Paste => self.paste(),
             Ask::Rename => self.start_rename(ctx),
             Ask::Delete => self.delete(true),
-            Ask::Properties => self.shell_verb("properties", "Properties"),
+            Ask::Properties => self.properties(ctx),
             Ask::SelectAll => self.pane.selection.select_all(self.pane.folder.len()),
             Ask::Share => self.shell_verb("Windows.ModernShare", "Share"),
             Ask::CopyPath => self.copy_paths(ctx),
@@ -184,10 +193,14 @@ impl CrowbarApp {
 
     /// Takes `path` off Windows' Quick access (the nav pane's menu).
     pub(super) fn unpin(&mut self, path: &Path) {
+        #[cfg(windows)]
         match crate::places::unpin(path) {
             Ok(()) => self.places.refresh(),
             Err(e) => self.message = Some(format!("Unpin from Quick access: {e}")),
         }
+        // The bookmarks file is read and written on the places thread.
+        #[cfg(not(windows))]
+        self.places.pin(vec![path.to_path_buf()], false);
     }
 
     /// Runs the shell menu's `verb` for the selection, or for the folder
@@ -332,7 +345,12 @@ impl CrowbarApp {
             Ok(made) => made,
             Err(e) if e == "stopped" => return None,
             Err(e) => {
-                self.message = Some(format!("Cannot extract: {e}"));
+                let what = if finished.purpose == Purpose::Compress {
+                    "compress"
+                } else {
+                    "extract"
+                };
+                self.message = Some(format!("Cannot {what}: {e}"));
                 return None;
             }
         };
@@ -353,6 +371,12 @@ impl CrowbarApp {
             Purpose::All => {
                 let folder = made.into_iter().next()?;
                 Some(NavCommand::Go(folder))
+            }
+            // Selected once the folder shows them.
+            Purpose::Here | Purpose::Compress => {
+                self.pane.refresh.changed(Instant::now());
+                self.select_landed(&made);
+                None
             }
         }
     }
@@ -390,7 +414,7 @@ impl CrowbarApp {
         } else if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::C) {
             self.copy_paths(ui.ctx());
         } else if pressed(Modifiers::ALT, Key::Enter) {
-            self.shell_verb("properties", "Properties");
+            self.properties(&ui.ctx().clone());
         } else if pressed(Modifiers::COMMAND, Key::C) || pressed(Modifiers::COMMAND, Key::Insert) {
             self.put_on_clipboard(Effect::Copy);
         } else if pressed(Modifiers::COMMAND, Key::X) {
@@ -425,10 +449,12 @@ impl CrowbarApp {
         self.pane.selection.move_to(&self.pane.folder, row, mods);
         self.pane.type_ahead.reset();
         let at = context_menu::cursor_pos();
+        let point = pointer(ctx);
         self.ask_menu(
             ctx,
             MenuAsk {
                 at,
+                point,
                 items: true,
                 extended,
                 wait: 1,
@@ -444,10 +470,12 @@ impl CrowbarApp {
         self.pane.selection.clear();
         self.pane.type_ahead.reset();
         let at = context_menu::cursor_pos();
+        let point = pointer(ctx);
         self.ask_menu(
             ctx,
             MenuAsk {
                 at,
+                point,
                 items: false,
                 extended,
                 wait: 1,
@@ -477,6 +505,7 @@ impl CrowbarApp {
             ctx,
             MenuAsk {
                 at,
+                point,
                 items,
                 extended: false,
                 wait: 0,
@@ -554,8 +583,268 @@ impl CrowbarApp {
                     Choice::ToOtherPane { moving } => self.send_to_other_pane(moving),
                 }
             }
+            // No system menu here (Linux): the app draws its own.
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                let pinned = self.pin_state(&self.pin_targets(ask.items));
+                let real_folder = !self.in_archive() && !self.pane.folder.is_results();
+                let open_with = if ask.items && !self.in_archive() {
+                    self.look_up_apps(ctx);
+                    OpenWith::Loading
+                } else {
+                    OpenWith::None
+                };
+                self.app_menu = Some(AppMenu {
+                    extended: ask.extended,
+                    can_paste: request.can_paste,
+                    new_tab: request.new_tab,
+                    other_pane: request.other_pane,
+                    pinned,
+                    terminal: !self.in_archive()
+                        && (!ask.items || !self.selected_folders(1).is_empty()),
+                    compress: ask.items && real_folder,
+                    archives: ask.items && real_folder && !self.selected_archives(64).is_empty(),
+                    open_with,
+                    ..AppMenu::new(ask.point, ask.items)
+                });
+                ctx.request_repaint();
+            }
             Err(e) => self.message = Some(format!("Cannot show the menu: {e}")),
         }
+    }
+
+    /// Draws the app's own right-click menu, if open, and carries out what
+    /// was picked.
+    pub(super) fn show_app_menu(&mut self, ctx: &egui::Context) -> Option<NavCommand> {
+        let found = self.apps_found.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(apps) = found {
+            self.apps_found = None;
+            if let Some(menu) = &mut self.app_menu {
+                let names = apps.iter().map(|a| (a.name.clone(), a.default)).collect();
+                menu.open_with = OpenWith::Ready(names);
+            }
+            self.menu_apps = apps;
+        }
+        let menu = self.app_menu.as_mut()?;
+        let pick = match crate::ui::context_menu::show(ctx, menu) {
+            Shown::Open => return None,
+            Shown::Closed => {
+                self.app_menu = None;
+                return None;
+            }
+            Shown::Picked(pick) => pick,
+        };
+        let items = menu.items;
+        self.app_menu = None;
+        self.message = None;
+        match pick {
+            Pick::Open => return self.open_selection(),
+            Pick::OpenInNewTab => self.open_in_new_tabs(ctx),
+            Pick::Cut => self.put_on_clipboard(Effect::Move),
+            Pick::Copy => self.put_on_clipboard(Effect::Copy),
+            Pick::Paste => self.paste(),
+            Pick::CopyPath if items => self.copy_paths(ctx),
+            Pick::CopyPath => self.copy_folder_path(ctx),
+            Pick::Rename => self.start_rename(ctx),
+            Pick::Delete => self.delete(true),
+            Pick::DeleteForever => self.delete(false),
+            Pick::ToOtherPane { moving } => self.send_to_other_pane(moving),
+            Pick::NewFolder => self.new_folder(),
+            Pick::Refresh => self.pane.refresh.now(Instant::now()),
+            Pick::Pin => self.pin(items, true),
+            Pick::Unpin => self.pin(items, false),
+            Pick::OpenWith(i) => self.open_with(i),
+            Pick::Terminal => self.open_terminal(items),
+            Pick::Compress => self.compress(),
+            Pick::ExtractHere => self.extract_selected(Purpose::Here),
+            Pick::ExtractToFolder => self.extract_selected(Purpose::All),
+            Pick::Properties => self.open_properties(ctx, items),
+        }
+        None
+    }
+
+    /// Looks up, on a thread, the programs that open the selection, for the
+    /// menu's "Open with".
+    fn look_up_apps(&mut self, ctx: &egui::Context) {
+        let items = self.selected_paths();
+        let (send, found) = crossbeam_channel::bounded(1);
+        let repaint = ctx.clone();
+        let started = std::thread::Builder::new()
+            .name("crowbar-apps".into())
+            .spawn(move || {
+                let _ = send.send(crowbar_fs_engine::apps::apps_for(&items));
+                repaint.request_repaint();
+            });
+        self.menu_apps.clear();
+        self.apps_found = started.is_ok().then_some(found);
+    }
+
+    /// "Open with": the selection in the program at `index` in the list.
+    fn open_with(&mut self, index: usize) {
+        let Some(app) = self.menu_apps.get(index).cloned() else {
+            return;
+        };
+        let items = self.selected_paths();
+        if items.len() > MAX_OPEN {
+            self.message = Some(format!(
+                "{} items selected: select at most {MAX_OPEN} to open them at once",
+                items.len()
+            ));
+            return;
+        }
+        if !items.is_empty() {
+            self.submit(Op::OpenWith { app, items });
+        }
+    }
+
+    /// The terminal in the first selected folder, or in the folder shown.
+    fn open_terminal(&mut self, items: bool) {
+        let folder = if items {
+            self.selected_folders(1).into_iter().next()
+        } else {
+            (!self.pane.folder.is_results()).then(|| self.pane.folder.path().to_path_buf())
+        };
+        if let Some(folder) = folder {
+            self.submit(Op::Terminal { folder });
+        }
+    }
+
+    /// The selection packed into a new ZIP in this folder.
+    fn compress(&mut self) {
+        if self.read_only("Compress") || self.needs_folder("Compress") {
+            return;
+        }
+        let sources = self.selected_paths();
+        let what = match sources.as_slice() {
+            [] => return,
+            // Display only.
+            [one] => one
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            many => format!("{} items", crate::format::thousands(many.len() as u64)),
+        };
+        let folder = self.pane.folder.path().to_path_buf();
+        self.extractions
+            .start(Purpose::Compress, folder, sources, what);
+    }
+
+    /// Each selected archive unpacked here, or into a new folder beside it.
+    fn extract_selected(&mut self, purpose: Purpose) {
+        for archive in self.selected_archives(64) {
+            // Display only.
+            let what = archive
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.extractions.start(purpose, archive, Vec::new(), what);
+        }
+    }
+
+    /// Alt+Enter, the command bar's Properties: the shell's on Windows.
+    fn properties(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        {
+            let _ = ctx;
+            self.shell_verb("properties", "Properties");
+        }
+        #[cfg(not(windows))]
+        {
+            let items = self.pane.selection.count() > 0;
+            self.open_properties(ctx, items);
+        }
+    }
+
+    /// The app's Properties window for the selection, or for the folder.
+    fn open_properties(&mut self, ctx: &egui::Context, items: bool) {
+        let paths = if items {
+            self.selected_paths()
+        } else if self.pane.folder.is_results() || self.in_archive() {
+            Vec::new()
+        } else {
+            vec![self.pane.folder.path().to_path_buf()]
+        };
+        if self.in_archive() {
+            self.message = Some("Properties: not for items inside an archive".to_owned());
+            return;
+        }
+        if !paths.is_empty() {
+            self.properties = Some(crate::properties::Properties::open(paths, ctx));
+        }
+    }
+
+    /// The folders a menu's pin item is for: the selected folders, or the
+    /// shown folder on the background menu. Not inside an archive.
+    fn pin_targets(&self, items: bool) -> Vec<PathBuf> {
+        if self.in_archive() {
+            return Vec::new();
+        }
+        if !items {
+            if self.pane.folder.is_results() {
+                return Vec::new();
+            }
+            return vec![self.pane.folder.path().to_path_buf()];
+        }
+        let folder = self.pane.folder.path();
+        self.pane
+            .selection
+            .flats()
+            .filter_map(|flat| self.pane.folder.get(flat))
+            .filter(|entry| entry.is_dir)
+            .take(MAX_PINS)
+            .map(|entry| folder.join(&entry.name))
+            .collect()
+    }
+
+    /// None with no folders; true when all of them are pinned already.
+    fn pin_state(&mut self, folders: &[PathBuf]) -> Option<bool> {
+        if folders.is_empty() {
+            return None;
+        }
+        let places = self.places.get();
+        let is_pinned = |path: &PathBuf| {
+            places
+                .quick
+                .iter()
+                .any(|place| place.pinned && same_path(&place.path, path))
+        };
+        Some(folders.iter().all(is_pinned))
+    }
+
+    /// Pins (or unpins) the menu's folders to Quick access, on the places
+    /// thread; [`Self::pinned`] tells how it went.
+    fn pin(&mut self, items: bool, on: bool) {
+        let folders = self.pin_targets(items);
+        if !folders.is_empty() {
+            self.places.pin(folders, on);
+        }
+    }
+
+    /// A pin or unpin finished: says so in the status bar.
+    pub(super) fn pinned(&mut self) {
+        let Some(outcome) = self.places.take_pinned() else {
+            return;
+        };
+        if let Some(e) = outcome.error {
+            let what = if outcome.on { "Pin to" } else { "Unpin from" };
+            self.message = Some(format!("{what} Quick access: {e}"));
+        }
+        let note = match (outcome.on, outcome.done) {
+            (_, 0) => return,
+            (true, 1) => "Pinned to Quick access".to_owned(),
+            (true, n) => format!("Pinned {n} folders to Quick access"),
+            (false, 1) => "Unpinned from Quick access".to_owned(),
+            (false, n) => format!("Unpinned {n} folders from Quick access"),
+        };
+        self.notice = Some(Notice::new(note, Instant::now()));
+    }
+
+    /// The shown folder's path, unquoted, on the clipboard.
+    fn copy_folder_path(&mut self, ctx: &egui::Context) {
+        if self.pane.folder.is_results() {
+            return;
+        }
+        ctx.copy_text(plain_path(self.pane.folder.path()).display().to_string());
+        self.notice = Some(Notice::new("Copied the path".to_owned(), Instant::now()));
     }
 
     /// A drag started on a row: an unselected row becomes the selection,
@@ -1397,6 +1686,11 @@ impl CrowbarApp {
 }
 
 /// The operations thread, with its dialogs owned by `hwnd`.
+/// The mouse pointer, in points.
+fn pointer(ctx: &egui::Context) -> egui::Pos2 {
+    ctx.input(|i| i.pointer.latest_pos()).unwrap_or_default()
+}
+
 pub(super) fn spawn_ops(ctx: &egui::Context, hwnd: isize) -> io::Result<FileOps> {
     let ctx = ctx.clone();
     let options = crowbar_fs_engine::OpsOptions {
@@ -1417,6 +1711,8 @@ fn describe(op: &Op) -> &'static str {
         Op::MoveTo { .. } => "Move",
         Op::Renames { .. } => "Rename",
         Op::Restore { .. } => "Restore",
+        Op::OpenWith { .. } => "Open with",
+        Op::Terminal { .. } => "Open terminal",
     }
 }
 

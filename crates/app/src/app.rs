@@ -124,6 +124,14 @@ pub struct CrowbarApp {
     pub(crate) explorer_switch: crate::explorer_switch::ExplorerSwitch,
     /// A right-click menu to show next frame.
     menu: Option<MenuAsk>,
+    /// The app's own right-click menu, open where the system has none.
+    app_menu: Option<ui::context_menu::Menu>,
+    /// The programs in the app menu's "Open with", in its order.
+    menu_apps: Vec<crowbar_fs_engine::apps::App>,
+    /// Those programs, still being looked up.
+    apps_found: Option<crossbeam_channel::Receiver<Vec<crowbar_fs_engine::apps::App>>>,
+    /// The Properties window (where the system has none).
+    properties: Option<crate::properties::Properties>,
     /// How long the last menu took to build (F12 overlay).
     menu_build: Option<std::time::Duration>,
     /// The shell extensions were loaded in the background.
@@ -364,6 +372,10 @@ impl CrowbarApp {
             updates: crate::updates::Updates::new(),
             explorer_switch: crate::explorer_switch::ExplorerSwitch::new(),
             menu: None,
+            app_menu: None,
+            menu_apps: Vec::new(),
+            apps_found: None,
+            properties: None,
             menu_build: None,
             menu_warmed: false,
             drag: None,
@@ -1045,13 +1057,19 @@ impl eframe::App for CrowbarApp {
             || self.locks.is_some()
             || self.batch_rename.is_some()
             || self.explorer_switch.asking
+            || self.app_menu.is_some()
+            || self.properties.is_some()
             || self.pane.rename.is_some();
         if !busy {
             if let Some(key) = pane::tab_key(ui) {
                 self.tab_command(&ctx, key);
             }
         }
-        let mut command = self.shortcut(ui);
+        // First, so its Escape and clicks are taken before the list's.
+        let mut command = self.show_app_menu(&ctx);
+        if let Some(c) = self.shortcut(ui) {
+            command = Some(c);
+        }
         if let Some(c) = self.file_keys(ui) {
             command = Some(c);
         }
@@ -1203,6 +1221,7 @@ impl eframe::App for CrowbarApp {
         if let Some(ask) = index_ask {
             self.index_ask(&ctx, ask);
         }
+        self.pinned();
         let places = self.places.get();
         let (mut open_saved, mut unsave, mut new_tab, mut unpin) = (None, None, None, None);
         if self.nav_pane {
@@ -1324,6 +1343,12 @@ impl eframe::App for CrowbarApp {
                 if !locks.ask(ask, now) {
                     self.locks = None;
                 }
+            }
+        }
+        if let Some(props) = &mut self.properties {
+            props.poll();
+            if ui::properties::show(&ctx, props) {
+                self.properties = None;
             }
         }
         match self.explorer_switch.poll() {

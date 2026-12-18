@@ -53,7 +53,7 @@ Every number comes from `crowbar-bench` and is written down, with how it was mea
 | **Fedora** | `sudo dnf install ./crowbar-explorer-…x86_64.rpm` |
 | **Other Linux** | Unpack the `.tar.gz` and run `./install.sh` |
 
-To uninstall, use Settings → Apps on Windows. On Linux, run `sudo apt remove crowbar-explorer`, `sudo dnf remove crowbar-explorer` or `crowbar-explorer-uninstall`. The Linux build is younger and has no Windows shell parts; see [the guide](docs/GUIDE.md#linux).
+To uninstall, use Settings → Apps on Windows. On Linux, run `sudo apt remove crowbar-explorer`, `sudo dnf remove crowbar-explorer` or `crowbar-explorer-uninstall`. The Linux build is younger, with a right-click menu of its own and no index service; see [the guide](docs/GUIDE.md#linux).
 
 ## Keys to start with
 

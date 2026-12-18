@@ -237,6 +237,12 @@ After v1, in order:
      modes, keys set and then gone after each uninstall. Later: one window
      for many folders (a second start hands its folder to the running
      Crowbar over a pipe)
+- **v1.9** (steps as asked)
+  1. Details columns resize under the pointer: Name, Date modified and Type
+     keep widths of their own, Size takes what is left and stays in view
+  2. Linux right-click menu, drawn by the app, with Open with, terminal,
+     compress and extract; files on the desktop clipboard both ways; Quick
+     access pins as GTK bookmarks; a Properties window
 - **Next**: not decided. Open ideas: undo for operations chosen in Windows'
   right-click menu; search from the last keystroke's matches in the service
   (below 16 ms); compare the two panes

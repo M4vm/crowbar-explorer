@@ -30,7 +30,7 @@ From [Releases](https://github.com/M4vm/crowbar-explorer/releases):
   `./install.sh` (into `~/.local`) or `sudo ./install.sh --system` (into `/usr/local`);
   `crowbar-explorer-uninstall` removes it (`--purge` also your settings, kept in
   `~/.local/share/crowbar-explorer`). Linux lacks the Windows-only parts: the shell's
-  right-click menu, the index service, Windows' fonts.
+  right-click menu (the app has its own), the index service, Windows' fonts.
 
 ## Starting it
 
@@ -122,7 +122,7 @@ To and from Explorer, the desktop and other programs; onto a folder row to drop 
 
 ### Right-click
 
-Windows' own menu (Open with, Send to, Properties, your extensions); Shift for more; Shift+F10 or the menu key from the keyboard. The menu and the shell's dialogs (delete, progress) follow the app's light or dark look
+Windows' own menu (Open with, Send to, Properties, your extensions); Shift for more; Shift+F10 or the menu key from the keyboard. The menu and the shell's dialogs (delete, progress) follow the app's light or dark look. On Linux the app draws its own menu: see [Linux](#linux)
 
 ### Copy queue
 
@@ -234,7 +234,11 @@ The Linux build lists, sorts, tabs, splits, copies, moves, renames and opens arc
 - **Live updates** through inotify: a folder changed by another program updates by itself.
 - **The trash** (Del): the desktop's own, by the freedesktop.org spec, so GNOME Files, Dolphin and the rest list and restore what Crowbar trashed, and Ctrl+Z brings it back. Files on another drive go to that drive's `.Trash-<uid>`.
 - **Opening files** in their default program, through `xdg-open`.
+- **Right-click** (Shift adds Delete permanently): Open, Open with (the desktop's programs for the file, the default first), Open in new tab, Open in terminal, Pin to Quick access, Cut, Copy, Copy path, Copy and Move to other pane, Compress to ZIP, Extract here, Extract to folder, Rename, Move to Trash, Properties. On the background: Paste, New folder, Refresh, Open terminal here, Copy folder path, Pin, Properties.
+- **Clipboard**: files copied or cut here paste in Dolphin, GNOME Files and other programs, and theirs paste here, on Wayland and X11.
+- **Quick access** shows the GTK bookmarks, the ones GNOME Files shows; pinning and unpinning changes them there too.
+- **Properties** (Alt+Enter): type, location, size (a folder's is totalled in the background), dates, owner and permissions.
 - **Icons**: Windows' icon font is not there, so the app carries its own (Fluent UI System Icons).
 - **Thumbnails**: pictures (JPEG, PNG, GIF, WebP, BMP, TIFF, ICO) are made by the app, turned upright. Everything else (videos, PDFs, documents) shows the thumbnail your desktop's file manager already made, from the shared `~/.cache/thumbnails`, and the app adds its own picture thumbnails there (128 and 256 px) for the others to use. Its own cache is `~/.cache/crowbar-explorer`.
 
-Missing there: the shell's right-click menu, the index service (search walks the open folder), thumbnails for videos and documents no other program has shown yet, Windows' type icons and fonts. Settings, tabs and saved searches are kept in `~/.local/share/crowbar-explorer`.
+Missing there: the index service (search walks the open folder), thumbnails for videos and documents no other program has shown yet, Windows' type icons and fonts. Settings, tabs and saved searches are kept in `~/.local/share/crowbar-explorer`.

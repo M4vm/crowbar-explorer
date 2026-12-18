@@ -2,6 +2,14 @@
 
 Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
+## 1.9.0: a right-click menu on Linux
+
+- **Right-click on Linux**: a menu of the app's own (Windows keeps its shell menu): Open with (the desktop's programs for the file, from the `.desktop` files and `mimeapps.list`), open in a new tab or a terminal, pin, cut, copy, copy path, copy and move to the other pane, Compress to ZIP, Extract here, Extract to folder, rename, trash, Properties; on the background, Paste, New folder, Refresh, Open terminal here
+- **The desktop clipboard on Linux**: files copied or cut in Crowbar paste in Dolphin, GNOME Files and other programs, and the other way round (Wayland and X11); never asked on the UI thread
+- **Quick access on Linux** shows the GTK bookmarks; pin and unpin from the menus
+- **Properties on Linux** (Alt+Enter): type, location, size (folders totalled in the background), dates, owner, permissions
+- **Columns in the details view** (Windows and Linux) resize under the pointer, Name too; Size always stays in view
+
 ## 1.8.0: open folders in Crowbar, text preview
 
 - **Open folders in Crowbar** (Windows, opt-in): Win+E and folders and drives opened through Windows start Crowbar; View → Open folders in Crowbar asks first and turns it off again, as do `crowbar --unset-explorer` and uninstalling; only Crowbar's own keys in HKCU are written and removed; a Crowbar that was moved or deleted is offered to be fixed; `--set-explorer` / `--unset-explorer` on the command line; Explorer-only places (`shell:` paths, This PC, `/select`) are handed back to File Explorer

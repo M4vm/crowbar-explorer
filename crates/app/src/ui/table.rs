@@ -41,6 +41,55 @@ fn base_width(column: sort::Column) -> f32 {
     }
 }
 
+/// The narrowest a column may be dragged.
+fn min_width(column: sort::Column) -> f32 {
+    match column {
+        sort::Column::Name => 100.0,
+        sort::Column::Size => 90.0,
+        _ => 60.0,
+    }
+}
+
+/// Each column's first width and the widest it may be now, for columns
+/// sharing `budget` points. The last column takes what is left, so the
+/// others are capped to leave it its minimum, going by their widths last
+/// frame (`last`); with none yet, Name starts with the room the others'
+/// first widths leave.
+fn column_limits(columns: &[sort::Column], budget: f32, last: Option<&[f32]>) -> Vec<(f32, f32)> {
+    let Some((&tail, head)) = columns.split_last() else {
+        return Vec::new();
+    };
+    let others_first: f32 = columns
+        .iter()
+        .filter(|&&c| c != sort::Column::Name)
+        .map(|&c| base_width(c))
+        .sum();
+    head.iter()
+        .enumerate()
+        .map(|(i, &column)| {
+            let initial = if column == sort::Column::Name {
+                (budget - others_first).max(base_width(column))
+            } else {
+                base_width(column)
+            };
+            // What the other dragged columns take, at least their minimum.
+            let others: f32 = head
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != i)
+                .map(|(j, &c)| {
+                    let w = last
+                        .and_then(|w| w.get(j).copied())
+                        .unwrap_or(base_width(c));
+                    w.max(min_width(c))
+                })
+                .sum();
+            let max = (budget - others - min_width(tail)).max(min_width(column));
+            (initial.min(max), max)
+        })
+        .collect()
+}
+
 /// The columns shown in a list `width` wide: a narrow list drops Type, then
 /// Date modified, then Folder, so Name and Size always show.
 fn visible_columns(results: bool, width: f32) -> Vec<(sort::Column, &'static str)> {
@@ -220,6 +269,21 @@ pub fn show(
     let row_line = Stroke::new(1.0, crate::theme::row_line(&visuals));
     let header_line = Stroke::new(1.0, crate::theme::control_line(&visuals));
     let half_gap = ui.spacing().item_spacing.x / 2.0;
+    // Results and folders remember their column widths apart, and apart
+    // for each set of columns a width shows.
+    let salt = format!(
+        "{} {}",
+        if results { "results" } else { "details" },
+        columns.len()
+    );
+    let width_id = ui.scope_id().with(("crowbar column widths", &salt));
+    let last_widths: Option<Vec<f32>> = ui
+        .data(|d| d.get_temp::<Vec<f32>>(width_id))
+        .filter(|w| w.len() == columns.len());
+    let kinds: Vec<sort::Column> = columns.iter().map(|&(c, _)| c).collect();
+    let budget = ui.available_width() - ui.spacing().item_spacing.x * columns.len() as f32 - 8.0;
+    let limits = column_limits(&kinds, budget, last_widths.as_deref());
+    let ctx = ui.ctx().clone();
     let mut table = TableBuilder::new(ui);
     match scroll {
         Scroll::Keep => {}
@@ -237,13 +301,6 @@ pub fn show(
             None => table = table.scroll_to_row(row, None),
         },
     }
-    // Results and folders remember their column widths apart, and apart
-    // for each set of columns a width shows.
-    let salt = format!(
-        "{} {}",
-        if results { "results" } else { "details" },
-        columns.len()
-    );
     table = table
         .id_salt(salt)
         .striped(false)
@@ -256,18 +313,21 @@ pub fn show(
         // a drag and drop of the selection.
         .sense(Sense::CLICK | Sense::DRAG)
         .cell_layout(Layout::left_to_right(Align::Center));
-    for &(column, _) in &columns {
-        table = table.column(match column {
-            // Name takes the room the others leave, so Size stays in view
-            // however narrow the window gets. Not resizable itself: egui
-            // keeps a resizable column's old width, so opening the preview
-            // or narrowing the window pushed Size out of sight.
-            sort::Column::Name => Column::remainder()
-                .at_least(100.0)
+    // Every column but the last is dragged by its right edge, which then
+    // follows the pointer; the last one (Size) takes the room left. Each is
+    // capped every frame by the widths the others had last frame, so Size
+    // stays in view however wide a column is dragged or however narrow the
+    // window gets. (Name used to take the room left instead: dragging
+    // another column's edge then shrank Name by as much, the edge stayed
+    // put, and the column grew every frame while the button was held.)
+    // `limits` has one entry per dragged column: all but the last.
+    for (i, &(column, _)) in columns.iter().enumerate() {
+        table = table.column(match limits.get(i) {
+            Some(&(initial, max)) => Column::initial(initial)
+                .range(min_width(column)..=max)
                 .clip(true)
-                .resizable(false),
-            sort::Column::Size => Column::initial(base_width(column)).at_least(90.0),
-            other => Column::initial(base_width(other)).at_least(60.0).clip(true),
+                .resizable(true),
+            None => Column::remainder().at_least(min_width(column)).clip(true),
         });
     }
     table
@@ -284,6 +344,8 @@ pub fn show(
             }
         })
         .body(|body| {
+            let widths = body.widths().to_vec();
+            ctx.data_mut(|d| d.insert_temp(width_id, widths));
             body.rows(row_height, folder.len(), |mut row| {
                 let index = row.index();
                 let Some((flat, entry)) = folder.row(index) else {
@@ -607,6 +669,23 @@ pub(crate) fn paint_icon(ui: &Ui, rect: Rect, is_dir: bool, color: Color32) {
 #[cfg(test)]
 mod column_tests {
     use super::*;
+
+    #[test]
+    fn dragged_columns_always_leave_size_in_view() {
+        use sort::Column::{Modified, Name, Size, Type};
+        let cols = [Name, Modified, Type, Size];
+        // First show, 800 points: Name gets what the others leave.
+        let first = column_limits(&cols, 800.0, None);
+        assert_eq!(first[0].0, 800.0 - (150.0 + 130.0 + 170.0));
+        assert_eq!(first.len(), 3);
+        // Name dragged wide: capped so Size keeps its 90 points.
+        let limits = column_limits(&cols, 800.0, Some(&[600.0, 150.0, 130.0, 90.0]));
+        assert_eq!(limits[0].1, 800.0 - 150.0 - 130.0 - 90.0);
+        // The window narrowed below what the columns had: each cap stays at
+        // least the column's minimum.
+        let narrow = column_limits(&cols, 300.0, Some(&[400.0, 150.0, 130.0, 90.0]));
+        assert!(narrow.iter().zip(&cols).all(|(l, &c)| l.1 >= min_width(c)));
+    }
 
     fn names(results: bool, width: f32) -> Vec<&'static str> {
         visible_columns(results, width)

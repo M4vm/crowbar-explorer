@@ -130,6 +130,12 @@ pub struct CrowbarApp {
     menu_apps: Vec<crowbar_fs_engine::apps::App>,
     /// Those programs, still being looked up.
     apps_found: Option<crossbeam_channel::Receiver<Vec<crowbar_fs_engine::apps::App>>>,
+    /// A paste waiting for the clipboard to be read (Linux), and the
+    /// folder it goes into.
+    paste_wait: Option<(
+        crossbeam_channel::Receiver<Option<crate::shell::clipboard::Files>>,
+        PathBuf,
+    )>,
     /// The Properties window (where the system has none).
     properties: Option<crate::properties::Properties>,
     /// How long the last menu took to build (F12 overlay).
@@ -294,6 +300,9 @@ impl CrowbarApp {
         install_fonts(&cc.egui_ctx, fonts);
         accent.attach(&cc.egui_ctx);
         crate::theme::apply(&cc.egui_ctx, &crate::theme::Accent::signal());
+        // Clipboard checks run in the background and wake the window.
+        #[cfg(not(windows))]
+        crate::shell::clipboard::set_repaint(&cc.egui_ctx);
         // Archives list as folders.
         let lister: Arc<dyn Lister> =
             Arc::new(crowbar_fs_engine::archive::WithArchives(default_lister()));
@@ -375,6 +384,7 @@ impl CrowbarApp {
             app_menu: None,
             menu_apps: Vec::new(),
             apps_found: None,
+            paste_wait: None,
             properties: None,
             menu_build: None,
             menu_warmed: false,
@@ -1013,6 +1023,7 @@ impl eframe::App for CrowbarApp {
         // The focused pane's: menus, drags and drops act on it.
         self.pane.folder.poll();
         self.show_menu(ctx, now);
+        self.poll_paste();
         self.drag_out(ctx);
         self.poll_drops();
         self.warm_up_menu();

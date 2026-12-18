@@ -600,7 +600,7 @@ impl CrowbarApp {
                     other_pane: request.other_pane,
                     pinned,
                     terminal: !self.in_archive()
-                        && (!ask.items || !self.selected_folders(1).is_empty()),
+                        && (!ask.items || self.first_selected_dir().is_some()),
                     compress: ask.items && real_folder,
                     archives: ask.items && real_folder && !self.selected_archives(64).is_empty(),
                     open_with,
@@ -624,7 +624,10 @@ impl CrowbarApp {
             }
             self.menu_apps = apps;
         }
+        let can_paste = clipboard::has_files();
         let menu = self.app_menu.as_mut()?;
+        // The clipboard check may finish after the menu opened.
+        menu.can_paste = can_paste;
         let pick = match crate::ui::context_menu::show(ctx, menu) {
             Shown::Open => return None,
             Shown::Closed => {
@@ -696,10 +699,24 @@ impl CrowbarApp {
         }
     }
 
+    /// The first selected real folder: not an archive, which
+    /// `selected_folders` also counts because it opens like one.
+    fn first_selected_dir(&self) -> Option<PathBuf> {
+        if self.in_archive() {
+            return None;
+        }
+        self.pane
+            .selection
+            .flats()
+            .filter_map(|flat| self.pane.folder.get(flat))
+            .find(|entry| entry.is_dir)
+            .map(|entry| self.pane.folder.path().join(&entry.name))
+    }
+
     /// The terminal in the first selected folder, or in the folder shown.
     fn open_terminal(&mut self, items: bool) {
         let folder = if items {
-            self.selected_folders(1).into_iter().next()
+            self.first_selected_dir()
         } else {
             (!self.pane.folder.is_results()).then(|| self.pane.folder.path().to_path_buf())
         };
@@ -1235,20 +1252,48 @@ impl CrowbarApp {
         if self.needs_folder("Paste") {
             return;
         }
-        let files = match clipboard::files(self.hwnd) {
-            Ok(Some(files)) => files,
-            Ok(None) => return,
-            Err(e) => {
-                self.message = Some(format!("Cannot use the clipboard: {e}"));
-                return;
-            }
+        let dest = self.pane.folder.path().to_path_buf();
+        #[cfg(windows)]
+        match clipboard::files(self.hwnd) {
+            Ok(files) => self.paste_files(files, dest),
+            Err(e) => self.message = Some(format!("Cannot use the clipboard: {e}")),
+        }
+        // The desktop's clipboard is read off the UI thread: the paste
+        // goes on in `poll_paste` once it is.
+        #[cfg(not(windows))]
+        {
+            self.paste_wait = Some((clipboard::files_later(self.hwnd), dest));
+        }
+    }
+
+    /// A paste whose clipboard read has come back: carries it out.
+    pub(super) fn poll_paste(&mut self) {
+        let Some((answer, _)) = &self.paste_wait else {
+            return;
+        };
+        let files = match answer.try_recv() {
+            Ok(files) => files,
+            Err(crossbeam_channel::TryRecvError::Empty) => return,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => None,
+        };
+        if let Some((_, dest)) = self.paste_wait.take() {
+            self.paste_files(files, dest);
+        }
+    }
+
+    /// Copies or moves `files` (from the clipboard) into `dest`, selecting
+    /// them if `dest` is still the folder shown.
+    fn paste_files(&mut self, files: Option<Files>, dest: PathBuf) {
+        let Some(files) = files else {
+            return;
         };
         let sequence = clipboard::sequence();
-        let Some(op) = paste_op(files, self.pane.folder.path()) else {
+        let select = same_path(&dest, self.pane.folder.path());
+        let Some(op) = paste_op(files, &dest) else {
             return;
         };
         let moving = matches!(op, Op::Move { .. });
-        self.copy_or_submit(op, true, moving.then_some(sequence), false);
+        self.copy_or_submit(op, select, moving.then_some(sequence), false);
     }
 
     /// Copies and moves go to the copy queue; anything else (or everything,

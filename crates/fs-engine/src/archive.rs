@@ -1097,15 +1097,27 @@ pub fn extract_here(
 
 /// The name for a new ZIP of `sources` in `dest`: "name.zip" for one item,
 /// "Archive.zip" for more, " (2)" when taken.
+#[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
 pub fn zip_name(sources: &[PathBuf], dest: &Path) -> PathBuf {
-    let name = match sources {
+    // The item's own name, whatever its bytes.
+    let stem: OsString = match sources {
         [one] => one
             .file_name()
-            .map(|n| format!("{}.zip", n.to_string_lossy()))
-            .unwrap_or_else(|| "Archive.zip".to_owned()),
-        _ => "Archive.zip".to_owned(),
+            .map_or_else(|| "Archive".into(), OsStr::to_os_string),
+        _ => "Archive".into(),
     };
-    free_name(dest, &name, &HashSet::new())
+    for n in 1.. {
+        let mut name = stem.clone();
+        if n > 1 {
+            name.push(format!(" ({n})"));
+        }
+        name.push(".zip");
+        let candidate = dest.join(name);
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+    unreachable!("some name is free")
 }
 
 /// `sources` (files and folders, with everything in them) packed into a new
@@ -1119,11 +1131,13 @@ pub fn compress_zip(
     progress: &mut dyn FnMut(u64, u64) -> ControlFlow<()>,
 ) -> io::Result<()> {
     let mut items = Vec::new();
+    let mut top = HashSet::new();
     for source in sources {
         let name = source
             .file_name()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
-        gather(source, &name.to_string_lossy(), &mut items, zip)?;
+        let name = entry_name(name, &mut top);
+        gather(source, &name, &mut items, zip)?;
     }
     let total: u64 = items.iter().map(|i| i.size).sum();
     let file = std::fs::OpenOptions::new()
@@ -1154,8 +1168,24 @@ enum ZipKind {
     Link(String),
 }
 
+/// A name for a ZIP entry, which is text: a name that is not UTF-8 is
+/// shown with replacement characters, and " (2)" is added when that makes
+/// it the same as another name in the folder (`taken`).
+fn entry_name(name: &OsStr, taken: &mut HashSet<String>) -> String {
+    let text = name.to_string_lossy();
+    if taken.insert(text.to_string()) {
+        return text.into_owned();
+    }
+    (2..)
+        .map(|n| format!("{text} ({n})"))
+        .find(|candidate| taken.insert(candidate.clone()))
+        .unwrap_or_default()
+}
+
 /// `path` and everything under it, as `name`. The ZIP being written
-/// (`skip`) is left out, in case it is inside a folder being packed.
+/// (`skip`) is left out, in case it is inside a folder being packed, and so
+/// are named pipes, sockets and devices: opening a pipe would wait for a
+/// writer forever.
 #[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
 fn gather(path: &Path, name: &str, out: &mut Vec<ZipItem>, skip: &Path) -> io::Result<()> {
     if path == skip {
@@ -1191,11 +1221,12 @@ fn gather(path: &Path, name: &str, out: &mut Vec<ZipItem>, skip: &Path) -> io::R
         });
         let mut children: Vec<_> = std::fs::read_dir(path)?.filter_map(Result::ok).collect();
         children.sort_by_key(|e| e.file_name());
+        let mut taken = HashSet::new();
         for child in children {
-            let child_name = format!("{name}/{}", child.file_name().to_string_lossy());
+            let child_name = format!("{name}/{}", entry_name(&child.file_name(), &mut taken));
             gather(&child.path(), &child_name, out, skip)?;
         }
-    } else {
+    } else if meta.is_file() {
         out.push(ZipItem {
             path: path.to_path_buf(),
             name: name.to_owned(),
@@ -1205,6 +1236,7 @@ fn gather(path: &Path, name: &str, out: &mut Vec<ZipItem>, skip: &Path) -> io::R
             mode,
         });
     }
+    // Anything else (a pipe, a socket, a device) is left out.
     Ok(())
 }
 
@@ -1361,6 +1393,29 @@ mod tests {
         v
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn names_that_are_not_utf8_get_zips_and_entries_of_their_own() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!("crowbar-zipnames-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        fs::create_dir_all(&src).unwrap();
+        // Two names that read the same once made text.
+        for bytes in [&b"caf\xe9"[..], &b"caf\xe8"[..]] {
+            fs::write(src.join(OsStr::from_bytes(bytes)), b"x").unwrap();
+        }
+        let odd = src.join(OsStr::from_bytes(b"caf\xe9"));
+        let zip = zip_name(std::slice::from_ref(&odd), &dir);
+        assert_eq!(zip.file_name().unwrap().as_bytes(), b"caf\xe9.zip");
+        let all = dir.join("all.zip");
+        compress_zip(std::slice::from_ref(&src), &all, &mut |_, _| {
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn folders_compress_to_a_zip_that_lists_and_extracts_back() {
         let dir = std::env::temp_dir().join(format!("crowbar-zip-{}", std::process::id()));
@@ -1390,6 +1445,20 @@ mod tests {
             fs::read(out.join("photos").join("2024").join("beach.txt")).unwrap(),
             b"sand and sea"
         );
+        // A named pipe in the folder is left out, not waited on.
+        #[cfg(unix)]
+        {
+            let fifo = src.join("pipe");
+            let status = std::process::Command::new("mkfifo").arg(&fifo).status();
+            if status.is_ok_and(|s| s.success()) {
+                let with_pipe = dir.join("with pipe.zip");
+                compress_zip(std::slice::from_ref(&src), &with_pipe, &mut |_, _| {
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+                fs::remove_file(&fifo).unwrap();
+            }
+        }
         // Stopped: no half-written ZIP is left.
         let stopped_zip = dir.join("stopped.zip");
         let r = compress_zip(&[src], &stopped_zip, &mut |_, _| ControlFlow::Break(()));

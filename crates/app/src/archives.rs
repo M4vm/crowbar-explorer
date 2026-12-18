@@ -89,7 +89,16 @@ impl Extractions {
                         ControlFlow::Continue(())
                     }
                 };
-                let result = run(purpose, &archive, &items, &mut progress);
+                // Jobs that write beside the user's files run one at a
+                // time: each picks free names ("photos (2)") before
+                // writing, so two at once could pick the same one.
+                let _turn = writes_in_place(purpose)
+                    .then(|| IN_PLACE.lock().unwrap_or_else(|e| e.into_inner()));
+                let result = if stop.load(Ordering::Relaxed) {
+                    Err("stopped".to_owned())
+                } else {
+                    run(purpose, &archive, &items, &mut progress)
+                };
                 let _ = tx.send((id, Finished { purpose, result }));
                 repaint.request_repaint();
             });
@@ -156,6 +165,14 @@ impl Drop for Extractions {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Held by the job writing into a folder of the user's.
+static IN_PLACE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The job writes into a folder of the user's, not a temporary one.
+fn writes_in_place(purpose: Purpose) -> bool {
+    matches!(purpose, Purpose::All | Purpose::Here | Purpose::Compress)
 }
 
 fn run(

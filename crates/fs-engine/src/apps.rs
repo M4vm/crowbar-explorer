@@ -15,6 +15,7 @@
 #![allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -46,8 +47,16 @@ pub fn apps_for(items: &[PathBuf]) -> Vec<App> {
             types.push(t);
         }
     }
-    let entries = desktop_entries(&dirs.data);
-    let lists = MimeApps::load(&dirs);
+    // Programs and settings may name a type by an alias (audio/mp3 for
+    // audio/mpeg): compared by the canonical name, as files are.
+    let mut entries = desktop_entries(&dirs.data);
+    for entry in &mut entries {
+        for t in &mut entry.types {
+            *t = mime.canonical(t);
+        }
+    }
+    let mut lists = MimeApps::load(&dirs);
+    lists.canonicalize(&mime);
     choose(&types, &mime, &entries, &lists)
 }
 
@@ -60,11 +69,15 @@ pub fn launch(app: &App, items: &[PathBuf]) -> io::Result<()> {
         .first()
         .and_then(|p| p.parent())
         .map(Path::to_path_buf);
+    let term = if app.terminal {
+        Some(find_terminal().ok_or_else(no_terminal)?)
+    } else {
+        None
+    };
     for command in commands(&args, &app.name, items) {
-        let command = if app.terminal {
-            in_terminal(&command, dir.as_deref())?
-        } else {
-            command
+        let command = match &term {
+            Some(term) => term.command(dir.as_deref(), &command),
+            None => command,
         };
         spawn(&command, dir.as_deref())?;
     }
@@ -74,9 +87,7 @@ pub fn launch(app: &App, items: &[PathBuf]) -> io::Result<()> {
 /// Opens the user's terminal in `folder`. Not waited for.
 pub fn open_terminal(folder: &Path) -> io::Result<()> {
     let term = find_terminal().ok_or_else(no_terminal)?;
-    let mut command = vec![term.program.clone()];
-    command.extend(term.workdir_args(folder));
-    spawn(&command, Some(folder))
+    spawn(&term.command(Some(folder), &[]), Some(folder))
 }
 
 fn no_terminal() -> io::Error {
@@ -137,10 +148,20 @@ impl Dirs {
 }
 
 /// shared-mime-info's name patterns, parents and aliases.
+/// One `globs2` line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Glob {
+    weight: u32,
+    mime: String,
+    /// Lower case unless `case_sensitive`.
+    pattern: String,
+    /// The `cs` flag: `*.C` (C++) is not `*.c` (C).
+    case_sensitive: bool,
+}
+
 #[derive(Default)]
 struct MimeDb {
-    /// `(weight, type, pattern)`, patterns lower case.
-    globs: Vec<(u32, String, String)>,
+    globs: Vec<Glob>,
     parents: HashMap<String, Vec<String>>,
     aliases: HashMap<String, String>,
 }
@@ -178,8 +199,19 @@ impl MimeDb {
             let Ok(weight) = weight.parse() else {
                 continue;
             };
-            self.globs
-                .push((weight, mime.to_owned(), glob.to_lowercase()));
+            let case_sensitive = parts
+                .next()
+                .is_some_and(|flags| flags.split(',').any(|f| f.trim() == "cs"));
+            self.globs.push(Glob {
+                weight,
+                mime: mime.to_owned(),
+                pattern: if case_sensitive {
+                    glob.to_owned()
+                } else {
+                    glob.to_lowercase()
+                },
+                case_sensitive,
+            });
         }
     }
 
@@ -208,14 +240,17 @@ impl MimeDb {
     }
 
     /// The type of a file by its name: the heaviest matching pattern, the
-    /// longest among equals.
+    /// longest among equals, a case-sensitive one before one that is not.
     fn glob_type(&self, name: &str) -> Option<String> {
         let lower = name.to_lowercase();
         self.globs
             .iter()
-            .filter(|(_, _, glob)| glob_matches(glob, &lower))
-            .max_by_key(|(weight, _, glob)| (*weight, glob.len()))
-            .map(|(_, mime, _)| self.canonical(mime))
+            .filter(|g| {
+                let name = if g.case_sensitive { name } else { &lower };
+                glob_matches(&g.pattern, name)
+            })
+            .max_by_key(|g| (g.weight, g.pattern.len(), g.case_sensitive))
+            .map(|g| self.canonical(&g.mime))
     }
 
     fn type_of(&self, path: &Path) -> String {
@@ -258,7 +293,7 @@ impl MimeDb {
 }
 
 /// A shared-mime-info pattern (`*.txt`, `Makefile`, `*.[ch]` is rare and
-/// taken literally) against a lower-case name.
+/// taken literally) against a name (lower case for a pattern that is).
 fn glob_matches(glob: &str, name: &str) -> bool {
     match glob.strip_prefix('*') {
         Some(tail) if !tail.contains(['*', '?', '[']) => name.ends_with(tail) && name != tail,
@@ -415,7 +450,10 @@ fn unescape(value: &str) -> String {
 struct MimeApps {
     /// Per type, the default programs in order of preference.
     defaults: HashMap<String, Vec<String>>,
+    /// Added by a file and not removed by one that takes precedence.
     added: HashMap<String, Vec<String>>,
+    /// Removed by any file: applies to what the files of less precedence
+    /// add (already left out of `added`) and to the desktop files' lists.
     removed: HashMap<String, HashSet<String>>,
 }
 
@@ -458,11 +496,41 @@ impl MimeApps {
             let mime = mime.trim().to_owned();
             match group {
                 "[Default Applications]" => self.defaults.entry(mime).or_default().extend(ids),
-                "[Added Associations]" => self.added.entry(mime).or_default().extend(ids),
+                "[Added Associations]" => {
+                    // A file before this one removed it: it stays removed.
+                    let removed = self.removed.get(&mime);
+                    let ids: Vec<String> = ids
+                        .filter(|id| !removed.is_some_and(|r| r.contains(id)))
+                        .collect();
+                    self.added.entry(mime).or_default().extend(ids);
+                }
                 "[Removed Associations]" => self.removed.entry(mime).or_default().extend(ids),
                 _ => {}
             }
         }
+    }
+
+    /// Every type key by its canonical name, the lists of aliases merged
+    /// in after the canonical type's own.
+    fn canonicalize(&mut self, mime: &MimeDb) {
+        fn merge<V: Default + Extend<String> + IntoIterator<Item = String>>(
+            map: &mut HashMap<String, V>,
+            mime: &MimeDb,
+        ) {
+            let aliased: Vec<String> = map
+                .keys()
+                .filter(|k| mime.canonical(k) != **k)
+                .cloned()
+                .collect();
+            for key in aliased {
+                if let Some(values) = map.remove(&key) {
+                    map.entry(mime.canonical(&key)).or_default().extend(values);
+                }
+            }
+        }
+        merge(&mut self.defaults, mime);
+        merge(&mut self.added, mime);
+        merge(&mut self.removed, mime);
     }
 }
 
@@ -488,11 +556,14 @@ fn choose(types: &[String], mime: &MimeDb, entries: &[Entry], lists: &MimeApps) 
                 .iter()
                 .filter(|e| e.types.iter().any(|x| x == member))
                 .map(|e| e.id.as_str());
+            // Added ones were already checked against the removals that
+            // take precedence over them; the desktop files' own lists come
+            // last, under every removal.
+            let listed = listed.filter(|id| !removed.is_some_and(|r| r.contains(*id)));
             for id in added.map(String::as_str).chain(listed) {
-                if removed.is_some_and(|r| r.contains(id)) || !by_id.contains_key(id) {
-                    continue;
+                if by_id.contains_key(id) {
+                    here.entry(id).or_insert(distance);
                 }
-                here.entry(id).or_insert(distance);
             }
         }
         if first {
@@ -585,12 +656,15 @@ fn split_exec(exec: &str) -> Option<Vec<String>> {
 }
 
 /// The command lines to run: field codes filled in from `items`. `%f` and
-/// `%u` mean one command per item.
-fn commands(args: &[String], name: &str, items: &[PathBuf]) -> Vec<Vec<String>> {
+/// `%u` mean one command per item. Paths stay as they are on the disk
+/// (`OsString`), whatever their bytes.
+fn commands(args: &[String], name: &str, items: &[PathBuf]) -> Vec<Vec<OsString>> {
     let one_each = args.iter().any(|a| a.contains("%f") || a.contains("%u"));
-    let uri = |p: &PathBuf| crate::uri::file_uri(p).unwrap_or_else(|| p.display().to_string());
-    let path = |p: &PathBuf| p.to_string_lossy().into_owned();
-    let fill = |items: &[PathBuf]| -> Vec<String> {
+    let uri = |p: &PathBuf| -> OsString {
+        crate::uri::file_uri(p).map_or_else(|| p.clone().into_os_string(), OsString::from)
+    };
+    let path = |p: &PathBuf| -> OsString { p.clone().into_os_string() };
+    let fill = |items: &[PathBuf]| -> Vec<OsString> {
         let mut out = Vec::new();
         for arg in args {
             match arg.as_str() {
@@ -598,18 +672,26 @@ fn commands(args: &[String], name: &str, items: &[PathBuf]) -> Vec<Vec<String>> 
                 "%U" => out.extend(items.iter().map(uri)),
                 "%i" | "%k" | "%d" | "%D" | "%n" | "%N" | "%v" | "%m" => {}
                 _ => {
-                    let mut filled = String::new();
+                    let mut filled = OsString::new();
                     let mut chars = arg.chars();
                     while let Some(c) = chars.next() {
                         if c != '%' {
-                            filled.push(c);
+                            filled.push(c.encode_utf8(&mut [0; 4]));
                             continue;
                         }
                         match chars.next() {
-                            Some('%') => filled.push('%'),
-                            Some('f') => filled.extend(items.first().map(path)),
-                            Some('u') => filled.extend(items.first().map(uri)),
-                            Some('c') => filled.push_str(name),
+                            Some('%') => filled.push("%"),
+                            Some('f') => {
+                                if let Some(p) = items.first() {
+                                    filled.push(path(p));
+                                }
+                            }
+                            Some('u') => {
+                                if let Some(p) = items.first() {
+                                    filled.push(uri(p));
+                                }
+                            }
+                            Some('c') => filled.push(name),
                             _ => {}
                         }
                     }
@@ -669,31 +751,43 @@ const TERMINALS: &[(&str, TermKind)] = &[
 ];
 
 impl Terminal {
-    fn workdir_args(&self, folder: &Path) -> Vec<String> {
-        let f = folder.to_string_lossy().into_owned();
-        match self.kind {
-            TermKind::Konsole => vec!["--workdir".into(), f],
-            TermKind::Alacritty => vec!["--working-directory".into(), f],
-            TermKind::Gnome | TermKind::Xfce | TermKind::Tilix | TermKind::Foot => {
-                vec![format!("--working-directory={f}")]
+    /// The whole command line: the terminal in `folder` (if given), running
+    /// `run` (if not empty) instead of a shell.
+    fn command(&self, folder: Option<&Path>, run: &[OsString]) -> Vec<OsString> {
+        let mut out: Vec<OsString> = vec![self.program.clone().into()];
+        let flag_eq = |flag: &str, f: &Path| {
+            let mut arg = OsString::from(flag);
+            arg.push(f.as_os_str());
+            arg
+        };
+        if let Some(f) = folder {
+            match self.kind {
+                TermKind::Konsole => out.extend(["--workdir".into(), f.into()]),
+                TermKind::Alacritty => out.extend(["--working-directory".into(), f.into()]),
+                TermKind::Gnome | TermKind::Xfce | TermKind::Tilix | TermKind::Foot => {
+                    out.push(flag_eq("--working-directory=", f));
+                }
+                TermKind::Kitty => out.extend(["--directory".into(), f.into()]),
+                TermKind::Wezterm => out.extend(["start".into(), "--cwd".into(), f.into()]),
+                TermKind::Plain => {}
             }
-            TermKind::Kitty => vec!["--directory".into(), f],
-            TermKind::Wezterm => vec!["start".into(), "--cwd".into(), f],
-            TermKind::Plain => Vec::new(),
+        } else if self.kind == TermKind::Wezterm && !run.is_empty() {
+            out.push("start".into());
         }
-    }
-
-    /// The arguments before a command to run in it.
-    fn exec_args(&self) -> Vec<String> {
-        match self.kind {
-            TermKind::Konsole | TermKind::Alacritty | TermKind::Tilix | TermKind::Plain => {
-                vec!["-e".into()]
-            }
-            TermKind::Gnome => vec!["--".into()],
-            TermKind::Xfce => vec!["-x".into()],
-            TermKind::Wezterm => vec!["start".into(), "--".into()],
-            TermKind::Kitty | TermKind::Foot => Vec::new(),
+        if run.is_empty() {
+            return out;
         }
+        // What comes before the command: wezterm's `start` is in already.
+        let before: &[&str] = match self.kind {
+            TermKind::Konsole | TermKind::Alacritty | TermKind::Plain => &["-e"],
+            TermKind::Gnome | TermKind::Wezterm => &["--"],
+            // -x takes the rest of the line; -e would take one string.
+            TermKind::Xfce | TermKind::Tilix => &["-x"],
+            TermKind::Kitty | TermKind::Foot => &[],
+        };
+        out.extend(before.iter().map(OsString::from));
+        out.extend(run.iter().cloned());
+        out
     }
 }
 
@@ -749,21 +843,9 @@ fn on_path(program: &str) -> bool {
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
 }
 
-/// `command` wrapped to run in the user's terminal.
-fn in_terminal(command: &[String], dir: Option<&Path>) -> io::Result<Vec<String>> {
-    let term = find_terminal().ok_or_else(no_terminal)?;
-    let mut out = vec![term.program.clone()];
-    if let Some(dir) = dir {
-        out.extend(term.workdir_args(dir));
-    }
-    out.extend(term.exec_args());
-    out.extend(command.iter().cloned());
-    Ok(out)
-}
-
 /// Starts `command` in `dir`, in a process group of its own so it outlives
 /// the app; a thread reaps it.
-fn spawn(command: &[String], dir: Option<&Path>) -> io::Result<()> {
+fn spawn(command: &[OsString], dir: Option<&Path>) -> io::Result<()> {
     let (program, args) = command
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no command"))?;
@@ -780,9 +862,10 @@ fn spawn(command: &[String], dir: Option<&Path>) -> io::Result<()> {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| io::Error::new(e.kind(), format!("cannot run {program}: {e}")))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        let name = Path::new(program).display();
+        io::Error::new(e.kind(), format!("cannot run {name}: {e}"))
+    })?;
     std::thread::spawn(move || child.wait());
     Ok(())
 }
@@ -793,6 +876,10 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn o(v: &[&str]) -> Vec<OsString> {
+        v.iter().map(OsString::from).collect()
     }
 
     #[test]
@@ -815,21 +902,39 @@ mod tests {
         // %F: one command with every file.
         assert_eq!(
             commands(&s(&["kate", "%F", "%i"]), "Kate", &items),
-            [s(&["kate", "/a b.txt", "/c.txt"])]
+            [o(&["kate", "/a b.txt", "/c.txt"])]
         );
         // %u: one command per file, as URIs.
         assert_eq!(
             commands(&s(&["app", "--open=%u", "%c"]), "App", &items),
             [
-                s(&["app", "--open=file:///a%20b.txt", "App"]),
-                s(&["app", "--open=file:///c.txt", "App"])
+                o(&["app", "--open=file:///a%20b.txt", "App"]),
+                o(&["app", "--open=file:///c.txt", "App"])
             ]
         );
         // No files: the code leaves nothing.
-        assert_eq!(commands(&s(&["app", "%U"]), "App", &[]), [s(&["app"])]);
+        assert_eq!(commands(&s(&["app", "%U"]), "App", &[]), [o(&["app"])]);
         assert_eq!(
             commands(&s(&["app", "100%%"]), "App", &[]),
-            [s(&["app", "100%"])]
+            [o(&["app", "100%"])]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paths_that_are_not_utf8_reach_the_program_as_they_are() {
+        use std::os::unix::ffi::OsStringExt;
+        let name = OsString::from_vec(b"/caf\xe9.txt".to_vec());
+        let items = vec![PathBuf::from(name.clone())];
+        assert_eq!(
+            commands(&s(&["kate", "%F"]), "Kate", &items),
+            [vec![OsString::from("kate"), name.clone()]]
+        );
+        let mut joined = OsString::from("--file=");
+        joined.push(&name);
+        assert_eq!(
+            commands(&s(&["app", "--file=%f"]), "App", &items),
+            [vec![OsString::from("app"), joined]]
         );
     }
 
@@ -896,25 +1001,79 @@ mod tests {
     }
 
     #[test]
-    fn terminals_get_the_folder_their_way() {
+    fn terminals_get_the_folder_and_command_their_way() {
         let t = |kind| Terminal {
             program: "t".into(),
             kind,
         };
         let f = Path::new("/home/me");
+        let vim = o(&["vim", "a.txt"]);
         assert_eq!(
-            t(TermKind::Konsole).workdir_args(f),
-            s(&["--workdir", "/home/me"])
+            t(TermKind::Konsole).command(Some(f), &[]),
+            o(&["t", "--workdir", "/home/me"])
         );
         assert_eq!(
-            t(TermKind::Alacritty).workdir_args(f),
-            s(&["--working-directory", "/home/me"])
+            t(TermKind::Alacritty).command(Some(f), &vim),
+            o(&["t", "--working-directory", "/home/me", "-e", "vim", "a.txt"])
         );
         assert_eq!(
-            t(TermKind::Gnome).workdir_args(f),
-            s(&["--working-directory=/home/me"])
+            t(TermKind::Gnome).command(Some(f), &vim),
+            o(&["t", "--working-directory=/home/me", "--", "vim", "a.txt"])
         );
-        assert!(t(TermKind::Plain).workdir_args(f).is_empty());
-        assert_eq!(t(TermKind::Gnome).exec_args(), s(&["--"]));
+        // Tilix: -x takes the rest of the line.
+        assert_eq!(
+            t(TermKind::Tilix).command(Some(f), &vim),
+            o(&["t", "--working-directory=/home/me", "-x", "vim", "a.txt"])
+        );
+        // wezterm: one `start`, with or without a folder.
+        assert_eq!(
+            t(TermKind::Wezterm).command(Some(f), &vim),
+            o(&["t", "start", "--cwd", "/home/me", "--", "vim", "a.txt"])
+        );
+        assert_eq!(
+            t(TermKind::Wezterm).command(None, &vim),
+            o(&["t", "start", "--", "vim", "a.txt"])
+        );
+        assert_eq!(t(TermKind::Plain).command(Some(f), &[]), o(&["t"]));
+    }
+
+    #[test]
+    fn case_sensitive_patterns_tell_c_from_cpp() {
+        let mut db = MimeDb::default();
+        db.add_globs("50:text/x-csrc:*.c\n50:text/x-c++src:*.C:cs\n");
+        assert_eq!(db.glob_type("main.c").as_deref(), Some("text/x-csrc"));
+        assert_eq!(db.glob_type("main.C").as_deref(), Some("text/x-c++src"));
+        // The other order in the file gives the same answers.
+        let mut db = MimeDb::default();
+        db.add_globs("50:text/x-c++src:*.C:cs\n50:text/x-csrc:*.c\n");
+        assert_eq!(db.glob_type("main.c").as_deref(), Some("text/x-csrc"));
+        assert_eq!(db.glob_type("main.C").as_deref(), Some("text/x-c++src"));
+    }
+
+    #[test]
+    fn aliases_and_removals_follow_the_spec() {
+        let mut db = MimeDb::default();
+        db.add_pairs("audio/mp3 audio/mpeg\n", false);
+        // The user's file first: it adds foo; the system's removes foo and
+        // names vlc the default for the alias.
+        let mut lists = MimeApps::default();
+        lists.add("[Added Associations]\ntext/plain=foo.desktop\n");
+        lists.add("[Removed Associations]\ntext/plain=foo.desktop;bar.desktop\n[Default Applications]\naudio/mp3=vlc.desktop\n");
+        lists.canonicalize(&db);
+        let mut vlc = entry("vlc.desktop", "VLC", &["audio/mp3"]);
+        vlc.types = vlc.types.iter().map(|t| db.canonical(t)).collect();
+        let entries = vec![
+            entry("foo.desktop", "Foo", &[]),
+            entry("bar.desktop", "Bar", &["text/plain"]),
+            vlc,
+        ];
+        let ids = |apps: Vec<App>| apps.into_iter().map(|a| a.id).collect::<Vec<_>>();
+        // foo stays (added before the removal); bar goes (its own list).
+        assert_eq!(
+            ids(choose(&s(&["text/plain"]), &db, &entries, &lists)),
+            ["foo.desktop"]
+        );
+        let songs = choose(&s(&["audio/mpeg"]), &db, &entries, &lists);
+        assert!(songs[0].default && songs[0].id == "vlc.desktop");
     }
 }

@@ -59,24 +59,66 @@ pub use imp::{clear_if_unchanged, files, has_files, put_files, sequence, text};
 /// app also keeps what it put there itself, which is what a paste uses when
 /// the desktop clipboard cannot be read, and which remembers a cut where
 /// the desktop's clipboard has no way to say so (X11 through arboard).
+///
+/// The desktop is never asked on the UI thread: writing, reading for a
+/// paste ([`files_later`]) and checking for files all run on short threads.
+/// [`has_files`] answers at once from the last check and starts a new one
+/// when it is older than half a second; the check also notices when another
+/// program replaced the app's files, which moves the sequence on (cut marks
+/// go). After a paste of cut files, the clipboard is emptied only if it
+/// still holds the files pasted.
 #[cfg(not(windows))]
 mod portable {
     use super::{Effect, Files};
+    use crossbeam_channel::Receiver;
     use std::io;
     use std::path::PathBuf;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    /// A check of the clipboard newer than this is answered with.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    const FRESH: Duration = Duration::from_millis(500);
 
     struct State {
         /// What the app put on the clipboard last, while it is still there.
         ours: Option<Files>,
+        /// What the last paste read (to empty the clipboard after a move).
+        pasted: Option<Files>,
         /// A count of changes the app saw (the clipboard's sequence).
         sequence: u32,
+        /// The last check's answer, and when it was made.
+        has: Option<bool>,
+        checked: Option<Instant>,
+        checking: bool,
+        /// Counts the app's puts: a slower, older put is not written over a
+        /// newer one.
+        put: u64,
     }
 
     static STATE: Mutex<State> = Mutex::new(State {
         ours: None,
+        pasted: None,
         sequence: 0,
+        has: None,
+        checked: None,
+        checking: false,
+        put: 0,
     });
+
+    /// Woken when a background check or read finds something.
+    static REPAINT: OnceLock<egui::Context> = OnceLock::new();
+
+    /// Lets background checks wake the window. Call once at start.
+    pub fn set_repaint(ctx: &egui::Context) {
+        let _ = REPAINT.set(ctx.clone());
+    }
+
+    fn repaint() {
+        if let Some(ctx) = REPAINT.get() {
+            ctx.request_repaint();
+        }
+    }
 
     fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
         // A panic while holding it leaves plain data: still usable.
@@ -84,33 +126,73 @@ mod portable {
         f(&mut guard)
     }
 
+    /// Runs `f` on a short thread of its own.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn in_background(f: impl FnOnce() + Send + 'static) {
+        let _ = std::thread::Builder::new()
+            .name("crowbar-clipboard".into())
+            .spawn(f);
+    }
+
     pub fn put_files(_owner: isize, paths: &[PathBuf], effect: Effect) -> io::Result<u32> {
         let files = Files {
             paths: paths.to_vec(),
             effect,
         };
+        let (sequence, put) = with(|state| {
+            state.ours = Some(files.clone());
+            state.sequence = state.sequence.wrapping_add(1);
+            state.has = Some(true);
+            state.checked = Some(Instant::now());
+            state.put += 1;
+            (state.sequence, state.put)
+        });
         // The desktop's clipboard failing still leaves pasting in the app.
         #[cfg(target_os = "linux")]
-        let _ = super::desktop::put(&files);
-        Ok(with(|state| {
-            state.ours = Some(files);
-            state.sequence = state.sequence.wrapping_add(1);
-            state.sequence
-        }))
+        in_background(move || {
+            static WRITING: Mutex<()> = Mutex::new(());
+            let _one_at_a_time = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+            if with(|state| state.put) == put {
+                let _ = super::desktop::put(&files);
+            }
+        });
+        #[cfg(not(target_os = "linux"))]
+        let _ = put;
+        Ok(sequence)
     }
 
-    /// The files to paste: the desktop clipboard's, or the app's own when it
-    /// cannot be read.
-    pub fn files(_owner: isize) -> io::Result<Option<Files>> {
+    /// The files to paste, read off the UI thread: the desktop clipboard's,
+    /// or the app's own when it cannot be read.
+    pub fn files_later(_owner: isize) -> Receiver<Option<Files>> {
+        let (send, answer) = crossbeam_channel::bounded(1);
         #[cfg(target_os = "linux")]
-        if let Some(found) = super::desktop::read() {
-            return Ok(with(|state| settle(state, found)));
+        in_background(move || {
+            let found = super::desktop::read();
+            let files = with(|state| {
+                let files = match found {
+                    Some(found) => settle(state, found),
+                    None => state.ours.clone(),
+                };
+                state.pasted.clone_from(&files);
+                files
+            });
+            let _ = send.send(files);
+            repaint();
+        });
+        #[cfg(not(target_os = "linux"))]
+        {
+            let files = with(|state| {
+                state.pasted.clone_from(&state.ours);
+                state.ours.clone()
+            });
+            let _ = send.send(files);
         }
-        Ok(with(|state| state.ours.clone()))
+        answer
     }
 
     /// What was read from the desktop, squared with what the app put there:
     /// its own files keep their cut; anything else means the app's are gone.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn settle(state: &mut State, found: Option<Files>) -> Option<Files> {
         match (found, &state.ours) {
             (Some(found), Some(ours)) if found.paths == ours.paths => {
@@ -141,31 +223,88 @@ mod portable {
         with(|state| state.sequence)
     }
 
+    /// Whether the clipboard holds files, from the last check; never waits.
     pub fn has_files() -> bool {
         #[cfg(target_os = "linux")]
-        if let Some(has) = super::desktop::has_files() {
-            return has;
+        {
+            let start = with(|state| {
+                let stale = state.checked.is_none_or(|at| at.elapsed() >= FRESH);
+                let start = stale && !state.checking;
+                if start {
+                    state.checking = true;
+                }
+                start
+            });
+            if start {
+                in_background(check);
+            }
         }
-        with(|state| state.ours.is_some())
+        with(|state| state.has.unwrap_or(state.ours.is_some()))
     }
 
-    /// Empties it if nothing was put on it since `expected` (after a paste
-    /// of cut files).
-    pub fn clear_if_unchanged(_owner: isize, expected: u32) {
-        let cleared = with(|state| {
-            let unchanged = state.sequence == expected;
-            if unchanged {
-                state.ours = None;
-                state.sequence = state.sequence.wrapping_add(1);
+    /// The background check behind [`has_files`]: while the app's own files
+    /// are there, a full read (to see whether another program replaced
+    /// them), otherwise only whether there are files.
+    #[cfg(target_os = "linux")]
+    fn check() {
+        let ours = with(|state| state.ours.is_some());
+        let (has, replaced) = if ours {
+            match super::desktop::read() {
+                Some(found) => {
+                    let has = found.is_some();
+                    let replaced = with(|state| {
+                        let before = state.sequence;
+                        settle(state, found);
+                        state.sequence != before
+                    });
+                    (Some(has), replaced)
+                }
+                None => (None, false),
             }
-            unchanged
+        } else {
+            (super::desktop::has_files(), false)
+        };
+        let changed = with(|state| {
+            let changed = replaced || (has.is_some() && has != state.has);
+            if has.is_some() {
+                state.has = has;
+            }
+            state.checked = Some(Instant::now());
+            state.checking = false;
+            changed
+        });
+        if changed {
+            repaint();
+        }
+    }
+
+    /// After a paste of cut files: forgets them if nothing was put on the
+    /// clipboard since `expected`, and empties the desktop clipboard if it
+    /// still holds them (not something copied meanwhile in another program).
+    pub fn clear_if_unchanged(_owner: isize, expected: u32) {
+        let pasted = with(|state| {
+            if state.sequence != expected {
+                return None;
+            }
+            state.sequence = state.sequence.wrapping_add(1);
+            state.ours = None;
+            state.has = None;
+            state.checked = None;
+            state.pasted.take()
         });
         #[cfg(target_os = "linux")]
-        if cleared {
-            super::desktop::clear();
+        if let Some(pasted) = pasted {
+            in_background(move || {
+                if let Some(Some(now)) = super::desktop::read() {
+                    if now.paths == pasted.paths {
+                        super::desktop::clear();
+                    }
+                }
+                repaint();
+            });
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = cleared;
+        let _ = pasted;
     }
 
     #[cfg(test)]
@@ -179,12 +318,21 @@ mod portable {
             }
         }
 
+        fn state(ours: Option<Files>) -> State {
+            State {
+                ours,
+                pasted: None,
+                sequence: 7,
+                has: None,
+                checked: None,
+                checking: false,
+                put: 0,
+            }
+        }
+
         #[test]
         fn the_desktop_clipboard_is_squared_with_the_apps_own() {
-            let mut state = State {
-                ours: Some(files(&["/a"], Effect::Move)),
-                sequence: 7,
-            };
+            let mut state = state(Some(files(&["/a"], Effect::Move)));
             // Our own files, read back without the cut (X11): still a cut.
             let got = settle(&mut state, Some(files(&["/a"], Effect::Copy)));
             assert_eq!(got, Some(files(&["/a"], Effect::Move)));
@@ -198,6 +346,15 @@ mod portable {
             assert_eq!(settle(&mut state, None), None);
             assert_eq!(state.sequence, 8);
         }
+
+        #[test]
+        fn text_copied_elsewhere_replaces_the_apps_files() {
+            // Another program put text there: no files, ours are gone.
+            let mut state = state(Some(files(&["/a"], Effect::Move)));
+            assert_eq!(settle(&mut state, None), None);
+            assert!(state.ours.is_none());
+            assert_eq!(state.sequence, 8);
+        }
     }
 }
 
@@ -206,15 +363,16 @@ mod portable {
 /// Files, which says "cut" there), `application/x-kde-cutselection` (KDE's
 /// "cut") and the paths as text. Wayland through its data-control
 /// protocol; X11 (or a compositor without the protocol) through arboard,
-/// with file lists only. Every call gives up after a moment so a program
-/// that does not answer cannot hang the window.
+/// with file lists only. Every call gives up after a moment, and they are
+/// all made off the UI thread (see `portable`), so a program that does not
+/// answer cannot hang the window.
 #[cfg(target_os = "linux")]
 mod desktop {
     use super::{Effect, Files};
     use std::io::Read;
     use std::path::PathBuf;
     use std::sync::Mutex;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use wl_clipboard_rs::{copy, paste};
 
     const URI_LIST: &str = "text/uri-list";
@@ -242,12 +400,18 @@ mod desktop {
         answer.recv_timeout(WAIT).ok()
     }
 
-    fn with_arboard<T>(f: impl FnOnce(&mut arboard::Clipboard) -> T) -> Option<T> {
-        let mut guard = ARBOARD.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            *guard = arboard::Clipboard::new().ok();
-        }
-        guard.as_mut().map(f)
+    /// `f` on arboard's clipboard, waited for up to `WAIT` like the rest
+    /// (an X11 owner that does not answer); None if it took longer.
+    fn with_arboard<T: Send + 'static>(
+        f: impl FnOnce(&mut arboard::Clipboard) -> T + Send + 'static,
+    ) -> Option<Option<T>> {
+        in_time(move || {
+            let mut guard = ARBOARD.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = arboard::Clipboard::new().ok();
+            }
+            guard.as_mut().map(f)
+        })
     }
 
     pub fn uri_list(paths: &[PathBuf]) -> String {
@@ -280,7 +444,6 @@ mod desktop {
     }
 
     pub fn put(files: &Files) -> Result<(), String> {
-        note_put();
         let uris = uri_list(&files.paths);
         if wayland() {
             let cut = files.effect == Effect::Move;
@@ -311,10 +474,10 @@ mod desktop {
         }
         // X11, or no data-control: a file list, which cannot say "cut".
         let paths = files.paths.clone();
-        match with_arboard(|c| c.set().file_list(&paths)) {
-            Some(Ok(())) => Ok(()),
-            Some(Err(e)) => Err(e.to_string()),
-            None => Err("no clipboard".into()),
+        match with_arboard(move |c| c.set().file_list(&paths)) {
+            Some(Some(Ok(()))) => Ok(()),
+            Some(Some(Err(e))) => Err(e.to_string()),
+            _ => Err("no clipboard".into()),
         }
     }
 
@@ -376,7 +539,7 @@ mod desktop {
                 return Some(Some(Files { paths, effect }));
             }
         }
-        match with_arboard(|c| c.get().file_list())? {
+        match with_arboard(|c| c.get().file_list())?? {
             Ok(paths) if !paths.is_empty() => Some(Some(Files {
                 paths,
                 effect: Effect::Copy,
@@ -386,79 +549,15 @@ mod desktop {
         }
     }
 
-    /// What [`has_files`] last found, and when.
-    struct Seen {
-        has: Option<bool>,
-        at: Option<Instant>,
-        asking: bool,
-    }
-
-    static SEEN: Mutex<Seen> = Mutex::new(Seen {
-        has: None,
-        at: None,
-        asking: false,
-    });
-
-    /// Fresh enough to answer with.
-    const FRESH: Duration = Duration::from_millis(500);
-    /// Too old to answer with: ask and wait (a right-click after a while).
-    const STALE: Duration = Duration::from_secs(2);
-
-    fn seen<R>(f: impl FnOnce(&mut Seen) -> R) -> R {
-        f(&mut SEEN.lock().unwrap_or_else(|e| e.into_inner()))
-    }
-
-    /// The app put files there itself.
-    pub fn note_put() {
-        seen(|s| {
-            s.has = Some(true);
-            s.at = Some(Instant::now());
-        });
-    }
-
-    /// Whether the clipboard holds files; None when it cannot be told. The
-    /// command bar asks every frame: a recent answer is reused, an older one
-    /// is checked again in the background, and only a stale one is waited
-    /// for.
+    /// Whether the clipboard holds files; None when it cannot be told.
+    /// Waits for the desktop: call it off the UI thread.
     pub fn has_files() -> Option<bool> {
-        let now = Instant::now();
-        let (has, age, asking) = seen(|s| (s.has, s.at.map(|at| now - at), s.asking));
-        match age {
-            Some(age) if age < FRESH => has,
-            Some(age) if age < STALE => {
-                if !asking {
-                    seen(|s| s.asking = true);
-                    let _ = std::thread::Builder::new()
-                        .name("crowbar-clipboard".into())
-                        .spawn(|| {
-                            let has = ask_has_files();
-                            seen(|s| {
-                                s.has = has;
-                                s.at = Some(Instant::now());
-                                s.asking = false;
-                            });
-                        });
-                }
-                has
-            }
-            _ => {
-                let has = ask_has_files();
-                seen(|s| {
-                    s.has = has;
-                    s.at = Some(Instant::now());
-                });
-                has
-            }
-        }
-    }
-
-    fn ask_has_files() -> Option<bool> {
         if wayland() {
             if let Some(Ok(types)) = wayland_types() {
                 return Some(types.iter().any(|t| t == URI_LIST || t == GNOME));
             }
         }
-        match with_arboard(|c| c.get().file_list())? {
+        match with_arboard(|c| c.get().file_list())?? {
             Ok(paths) => Some(!paths.is_empty()),
             Err(arboard::Error::ContentNotAvailable) => Some(false),
             Err(_) => None,
@@ -467,7 +566,6 @@ mod desktop {
 
     /// Empties the clipboard (after a paste of cut files, as Explorer does).
     pub fn clear() {
-        seen(|s| s.at = None);
         if wayland() {
             let cleared =
                 in_time(|| copy::clear(copy::ClipboardType::Regular, copy::Seat::All).is_ok());
@@ -475,7 +573,7 @@ mod desktop {
                 return;
             }
         }
-        let _ = with_arboard(|c| c.clear());
+        let _ = with_arboard(|c| c.clear().is_ok());
     }
 
     #[cfg(test)]
@@ -501,7 +599,9 @@ mod desktop {
 }
 
 #[cfg(not(windows))]
-pub use portable::{clear_if_unchanged, files, has_files, put_files, sequence, text};
+pub use portable::{
+    clear_if_unchanged, files_later, has_files, put_files, sequence, set_repaint, text,
+};
 
 #[cfg(windows)]
 mod imp {

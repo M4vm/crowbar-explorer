@@ -825,6 +825,7 @@ name = "crowbar-app"
 version = "1.8.0"
 dependencies = [
  "anyhow",
+ "arboard",
  "crossbeam-channel",
  "crowbar-fs-engine",
  "crowbar-index",
@@ -838,6 +839,7 @@ dependencies = [
  "windows 0.101.0",
  "windows-core 0.101.0",
  "winresource",
+ "wl-clipboard-rs",
  "zip",
 ]
 

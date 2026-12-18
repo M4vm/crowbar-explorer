@@ -101,33 +101,65 @@ pub struct Places {
     pub drives: Vec<Drive>,
 }
 
+/// What the places thread is asked to do.
+enum Ask {
+    /// Read the pins again.
+    Refresh,
+    /// Pin (true) or unpin these folders, then read the pins again.
+    Pin(Vec<PathBuf>, bool),
+}
+
+/// How a [`PlacesWatch::pin`] went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinOutcome {
+    /// Pinned (true) or unpinned.
+    pub on: bool,
+    /// Folders changed.
+    pub done: usize,
+    /// Why the rest were not.
+    pub error: Option<String>,
+}
+
 /// The places, kept current by the places thread.
 pub struct PlacesWatch {
     current: Arc<Places>,
     updates: Receiver<Places>,
-    /// A message reads the pins again; dropped with the watch, the thread
-    /// stops.
-    wake: Sender<()>,
+    /// Work for the thread; dropped with the watch, the thread stops.
+    asks: Sender<Ask>,
+    pinned: Receiver<PinOutcome>,
 }
 
 impl PlacesWatch {
     /// Starts the thread; `notify` is called after each change.
     pub fn start(notify: impl Fn() + Send + 'static) -> PlacesWatch {
         let (send, updates) = crossbeam_channel::unbounded();
-        let (wake, woken) = crossbeam_channel::bounded::<()>(1);
+        let (asks, asked) = crossbeam_channel::unbounded::<Ask>();
+        let (send_pinned, pinned) = crossbeam_channel::unbounded();
         let _ = std::thread::Builder::new()
             .name("crowbar-places".into())
-            .spawn(move || run(&send, &woken, &notify));
+            .spawn(move || run(&send, &asked, &send_pinned, &notify));
         PlacesWatch {
             current: Arc::new(Places::default()),
             updates,
-            wake,
+            asks,
+            pinned,
         }
     }
 
     /// Reads Quick access again soon (a pin may have changed). Never waits.
     pub fn refresh(&self) {
-        let _ = self.wake.try_send(());
+        let _ = self.asks.try_send(Ask::Refresh);
+    }
+
+    /// Pins (`on`) or unpins `folders` on the places thread; the outcome
+    /// comes from [`PlacesWatch::take_pinned`]. Never waits.
+    pub fn pin(&self, folders: Vec<PathBuf>, on: bool) {
+        let _ = self.asks.try_send(Ask::Pin(folders, on));
+    }
+
+    /// A finished `pin`, if any. Call once per frame.
+    pub fn take_pinned(&self) -> Option<PinOutcome> {
+        self.pinned.try_recv().ok()
     }
 
     /// The latest places. Call once per frame.
@@ -139,7 +171,12 @@ impl PlacesWatch {
     }
 }
 
-fn run(send: &Sender<Places>, woken: &Receiver<()>, notify: &dyn Fn()) {
+fn run(
+    send: &Sender<Places>,
+    asked: &Receiver<Ask>,
+    pinned: &Sender<PinOutcome>,
+    notify: &dyn Fn(),
+) {
     imp::quiet_errors();
     let _com = imp::Com::init();
     let mut places = Places {
@@ -171,10 +208,17 @@ fn run(send: &Sender<Places>, woken: &Receiver<()>, notify: &dyn Fn()) {
             notify();
         }
         // Wait; read the pins again when asked; stop when the watch is dropped.
-        match woken.recv_timeout(CHECK_EVERY) {
-            Ok(()) => {
+        match asked.recv_timeout(CHECK_EVERY) {
+            Ok(Ask::Refresh) => {
                 places.quick = imp::quick_access();
                 rechecks = RECHECKS;
+            }
+            Ok(Ask::Pin(folders, on)) => {
+                let outcome = pin_all(&folders, on);
+                places.quick = imp::quick_access();
+                rechecks = RECHECKS;
+                let _ = pinned.send(outcome);
+                notify();
             }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                 since_space += CHECK_EVERY;
@@ -189,9 +233,34 @@ fn run(send: &Sender<Places>, woken: &Receiver<()>, notify: &dyn Fn()) {
 }
 
 /// Takes `path` off Windows' Quick access. Windows finishes it in the
-/// background; `PlacesWatch::refresh` then shows the change.
+/// background; `PlacesWatch::refresh` then shows the change. (Elsewhere the
+/// app unpins through `PlacesWatch::pin`.)
+#[cfg(windows)]
 pub fn unpin(path: &std::path::Path) -> std::io::Result<()> {
     imp::unpin(path)
+}
+
+/// Pins or unpins each of `folders`, stopping at the first failure. Folders
+/// that were not pinned are no failure when unpinning.
+fn pin_all(folders: &[PathBuf], on: bool) -> PinOutcome {
+    let mut done = 0;
+    let mut error = None;
+    for folder in folders {
+        let result = if on {
+            imp::pin(folder)
+        } else {
+            imp::unpin(folder)
+        };
+        match result {
+            Ok(()) => done += 1,
+            Err(e) if !on && e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                error = Some(e.to_string());
+                break;
+            }
+        }
+    }
+    PinOutcome { on, done, error }
 }
 
 /// Runs `ask` on a thread of its own and waits up to `timeout` for it: a
@@ -426,6 +495,13 @@ mod imp {
 
     /// See the portable `unpin`. Unpinning is a command of the item inside
     /// Quick access: the folder's own menu only ever offers to pin it.
+    pub fn pin(_path: &std::path::Path) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "pin from the shell menu",
+        ))
+    }
+
     pub fn unpin(path: &std::path::Path) -> std::io::Result<()> {
         let _com = Com::init();
         let same = |item: &IShellItem| {
@@ -546,22 +622,159 @@ mod imp {
         }]
     }
 
-    pub fn unpin(_path: &std::path::Path) -> std::io::Result<()> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Quick access needs Windows",
-        ))
+    /// Pins live in the GTK bookmarks file.
+    fn bookmarks_file() -> Option<PathBuf> {
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+        Some(config.join("gtk-3.0").join("bookmarks"))
     }
 
+    // On the "crowbar-places" thread, never the UI thread.
+    #[allow(clippy::disallowed_methods)]
+    fn read_bookmarks() -> String {
+        bookmarks_file()
+            .and_then(|file| std::fs::read_to_string(file).ok())
+            .unwrap_or_default()
+    }
+
+    /// Written whole to a temporary file, then renamed over the old one.
+    // On the "crowbar-places" thread, never the UI thread.
+    #[allow(clippy::disallowed_methods)]
+    fn write_bookmarks(text: &str) -> std::io::Result<()> {
+        let file = bookmarks_file()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no home folder"))?;
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let temp = file.with_extension(format!("crowbar-{}", std::process::id()));
+        std::fs::write(&temp, text)?;
+        std::fs::rename(&temp, &file)
+    }
+
+    pub fn pin(path: &std::path::Path) -> std::io::Result<()> {
+        let uri = super::bookmarks::file_uri(path).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a full path")
+        })?;
+        let text = read_bookmarks();
+        if let Some(text) = super::bookmarks::with(&text, path, &uri) {
+            write_bookmarks(&text)?;
+        }
+        Ok(())
+    }
+
+    pub fn unpin(path: &std::path::Path) -> std::io::Result<()> {
+        let text = read_bookmarks();
+        let rest = super::bookmarks::without(&text, path)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "not pinned"))?;
+        write_bookmarks(&rest)
+    }
+
+    /// The home folder, then the GTK bookmarks that are folders here.
     pub fn quick_access() -> Vec<Place> {
-        std::env::var_os("HOME")
-            .map(|home| Place {
-                name: "Home".into(),
-                path: PathBuf::from(home),
-                pinned: false,
-            })
+        let home = std::env::var_os("HOME").map(|home| Place {
+            name: "Home".into(),
+            path: PathBuf::from(home),
+            pinned: false,
+        });
+        let pins = super::bookmarks::parse(&read_bookmarks())
             .into_iter()
+            .map(|(path, label)| Place {
+                name: label.unwrap_or_else(|| super::bookmarks::name_of(&path)),
+                path,
+                pinned: true,
+            });
+        home.into_iter().chain(pins).collect()
+    }
+}
+
+/// The GTK bookmarks file's lines: `file:///escaped/path optional label`.
+#[cfg_attr(windows, allow(dead_code))]
+mod bookmarks {
+    use std::path::{Path, PathBuf};
+
+    pub use crowbar_fs_engine::uri::{file_uri, path_of};
+
+    /// Each local folder's path and label, in order.
+    pub fn parse(text: &str) -> Vec<(PathBuf, Option<String>)> {
+        text.lines()
+            .filter_map(|line| {
+                let (uri, label) = match line.split_once(' ') {
+                    Some((uri, label)) => (uri, Some(label.trim().to_owned())),
+                    None => (line.trim(), None),
+                };
+                Some((path_of(uri)?, label.filter(|l| !l.is_empty())))
+            })
             .collect()
+    }
+
+    /// The folder's own name; `/` for the root.
+    pub fn name_of(path: &Path) -> String {
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string())
+    }
+
+    /// `text` with a line for `path` added at the end; None if it is there.
+    pub fn with(text: &str, path: &Path, uri: &str) -> Option<String> {
+        if parse(text).iter().any(|(p, _)| p == path) {
+            return None;
+        }
+        let mut out = text.to_owned();
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(uri);
+        out.push('\n');
+        Some(out)
+    }
+
+    /// `text` without the lines for `path` (other lines kept as they are);
+    /// None if there are none.
+    pub fn without(text: &str, path: &Path) -> Option<String> {
+        let mut found = false;
+        let mut out = String::with_capacity(text.len());
+        for line in text.lines() {
+            let uri = line.split_once(' ').map_or(line.trim(), |(uri, _)| uri);
+            if path_of(uri).as_deref() == Some(path) {
+                found = true;
+            } else {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        found.then_some(out)
+    }
+
+    #[cfg(all(test, unix))]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn lines_are_read_with_their_labels_and_escapes() {
+            let text = "file:///home/me/My%20Stuff Stuff\nfile:///srv/data\nsftp://host/x\n";
+            assert_eq!(
+                parse(text),
+                [
+                    (PathBuf::from("/home/me/My Stuff"), Some("Stuff".to_owned())),
+                    (PathBuf::from("/srv/data"), None),
+                ]
+            );
+        }
+
+        #[test]
+        fn a_pin_is_added_once_and_removed_leaving_the_rest() {
+            let path = Path::new("/home/me/My Stuff");
+            let uri = file_uri(path).unwrap();
+            assert_eq!(uri, "file:///home/me/My%20Stuff");
+            let text = "sftp://host/x Server";
+            let pinned = with(text, path, &uri).unwrap();
+            assert_eq!(pinned, "sftp://host/x Server\nfile:///home/me/My%20Stuff\n");
+            assert_eq!(with(&pinned, path, &uri), None);
+            assert_eq!(without(&pinned, path).unwrap(), "sftp://host/x Server\n");
+            assert_eq!(without(text, path), None);
+        }
     }
 }
 

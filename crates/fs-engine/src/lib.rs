@@ -32,6 +32,7 @@ use std::time::SystemTime;
 
 pub use std::ops::ControlFlow;
 
+pub mod apps;
 pub mod archive;
 mod disk;
 #[cfg(windows)]
@@ -45,6 +46,7 @@ pub mod rename;
 mod stream;
 #[cfg(target_os = "linux")]
 mod trash;
+pub mod uri;
 mod walk;
 mod watch;
 #[cfg(windows)]

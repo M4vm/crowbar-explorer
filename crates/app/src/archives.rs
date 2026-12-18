@@ -19,6 +19,10 @@ pub enum Purpose {
     Copy,
     /// The whole archive into a new folder beside it.
     All,
+    /// The whole archive into the folder it is in ("Extract here").
+    Here,
+    /// The items into a new ZIP: `archive` is the folder it goes in.
+    Compress,
 }
 
 /// A finished job.
@@ -31,6 +35,8 @@ pub struct Finished {
 
 struct Job {
     what: String,
+    /// Packing, not unpacking (for the status line).
+    compress: bool,
     done: Arc<AtomicU64>,
     total: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
@@ -61,6 +67,7 @@ impl Extractions {
     pub fn start(&mut self, purpose: Purpose, archive: PathBuf, items: Vec<PathBuf>, what: String) {
         let job = Job {
             what,
+            compress: purpose == Purpose::Compress,
             done: Arc::default(),
             total: Arc::default(),
             stop: Arc::default(),
@@ -82,7 +89,16 @@ impl Extractions {
                         ControlFlow::Continue(())
                     }
                 };
-                let result = run(purpose, &archive, &items, &mut progress);
+                // Jobs that write beside the user's files run one at a
+                // time: each picks free names ("photos (2)") before
+                // writing, so two at once could pick the same one.
+                let _turn = writes_in_place(purpose)
+                    .then(|| IN_PLACE.lock().unwrap_or_else(|e| e.into_inner()));
+                let result = if stop.load(Ordering::Relaxed) {
+                    Err("stopped".to_owned())
+                } else {
+                    run(purpose, &archive, &items, &mut progress)
+                };
                 let _ = tx.send((id, Finished { purpose, result }));
                 repaint.request_repaint();
             });
@@ -113,6 +129,11 @@ impl Extractions {
     /// "Extracting photos.zip… 45%" while a job runs.
     pub fn busy(&self) -> Option<String> {
         let (_, job) = self.jobs.first()?;
+        let verb = if job.compress {
+            "Compressing"
+        } else {
+            "Extracting"
+        };
         let (done, total) = (
             job.done.load(Ordering::Relaxed),
             job.total.load(Ordering::Relaxed),
@@ -122,8 +143,8 @@ impl Extractions {
             n => format!(" (+{} more)", n - 1),
         };
         Some(match done.saturating_mul(100).checked_div(total) {
-            Some(pct) if total > 0 => format!("Extracting {}\u{2026} {pct}%{more}", job.what),
-            _ => format!("Extracting {}\u{2026}{more}", job.what),
+            Some(pct) if total > 0 => format!("{verb} {}\u{2026} {pct}%{more}", job.what),
+            _ => format!("{verb} {}\u{2026}{more}", job.what),
         })
     }
 
@@ -146,6 +167,14 @@ impl Drop for Extractions {
     }
 }
 
+/// Held by the job writing into a folder of the user's.
+static IN_PLACE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The job writes into a folder of the user's, not a temporary one.
+fn writes_in_place(purpose: Purpose) -> bool {
+    matches!(purpose, Purpose::All | Purpose::Here | Purpose::Compress)
+}
+
 fn run(
     purpose: Purpose,
     archive: &Path,
@@ -156,6 +185,14 @@ fn run(
         Purpose::All => {
             let parent = archive.parent().unwrap_or(Path::new(""));
             archive::extract_all(archive, parent, progress).map(|folder| vec![folder])
+        }
+        Purpose::Here => {
+            let parent = archive.parent().unwrap_or(Path::new(""));
+            archive::extract_here(archive, parent, progress)
+        }
+        Purpose::Compress => {
+            let zip = archive::zip_name(items, archive);
+            archive::compress_zip(items, &zip, progress).map(|()| vec![zip])
         }
         Purpose::Open | Purpose::Copy => archive::temp_folder()
             .and_then(|dest| archive::extract(archive, items, &dest, progress)),

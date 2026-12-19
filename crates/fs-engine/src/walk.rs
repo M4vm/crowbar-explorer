@@ -5,9 +5,11 @@
 //! task adds its folder's totals to shared atomics once, not once per file.
 
 use crate::{ControlFlow, Lister};
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 /// Totals for a folder tree. The root folder itself is not counted in `dirs`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -62,7 +64,7 @@ pub fn folder_size(
     cancel: &AtomicBool,
 ) -> io::Result<FolderSize> {
     let totals = Totals::default();
-    rayon::scope(|s| visit(s, lister, root.to_path_buf(), &totals, cancel))?;
+    rayon::scope(|s| visit(s, lister, root.to_path_buf(), &totals, &|_| false, cancel))?;
     if cancel.load(Ordering::Relaxed) {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
@@ -72,14 +74,127 @@ pub fn folder_size(
     Ok(totals.snapshot())
 }
 
+/// A folder's total and that of each folder in it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ChildSizes {
+    /// Everything under the folder, in bytes.
+    pub total: u64,
+    /// Each subfolder's total; none where it was not sized (not allowed to
+    /// list it, or not on a disk of this computer). Links are left out.
+    pub folders: Vec<(OsString, Option<u64>)>,
+}
+
+/// The size of each folder in `root`, by walking: what the details view
+/// shows where no index keeps the totals.
+///
+/// Stays on local disks: network shares, FUSE mounts and `/proc`-like
+/// filesystems are not entered, and `root` being on one is
+/// `ErrorKind::Unsupported`. Runs on a small thread pool of its own, so long
+/// walks do not hold up other parallel work. Blocks until done; otherwise
+/// as [`folder_size`].
+pub fn child_sizes(
+    lister: &dyn Lister,
+    root: &Path,
+    cancel: &AtomicBool,
+) -> io::Result<ChildSizes> {
+    #[cfg(target_os = "linux")]
+    {
+        let mounts = crate::mounts::Mounts::read();
+        // Links resolved, so that mount points are met by their own path.
+        let root = std::fs::canonicalize(root)?;
+        if !mounts.is_local(&root) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "not on a disk of this computer",
+            ));
+        }
+        child_sizes_skipping(lister, &root, &|dir| mounts.is_foreign_mount(dir), cancel)
+    }
+    #[cfg(not(target_os = "linux"))]
+    child_sizes_skipping(lister, root, &|_| false, cancel)
+}
+
+/// Threads for [`child_sizes`]: enough to keep an SSD busy, few enough to
+/// leave the rest of the computer alone.
+const SIZE_THREADS: usize = 4;
+
+fn size_pool() -> io::Result<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(cores.min(SIZE_THREADS))
+            .thread_name(|i| format!("crowbar-walk-{i}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+    .ok_or_else(|| io::Error::other("cannot start the threads that add up sizes"))
+}
+
+fn child_sizes_skipping(
+    lister: &dyn Lister,
+    root: &Path,
+    skip: Skip<'_>,
+    cancel: &AtomicBool,
+) -> io::Result<ChildSizes> {
+    let mut total = 0;
+    let mut names = Vec::new();
+    lister.list(root, &mut |batch| {
+        for entry in batch {
+            if !entry.is_dir {
+                total += entry.size;
+            } else if !entry.link {
+                names.push(entry.name);
+            }
+        }
+        ControlFlow::Continue(())
+    })?;
+    // None once a folder itself could not be listed.
+    let sums: Vec<(Totals, AtomicBool)> = names.iter().map(|_| Default::default()).collect();
+    size_pool()?.scope(|s| {
+        for (name, (totals, unknown)) in names.iter().zip(&sums) {
+            let dir = root.join(name);
+            s.spawn(move |s| {
+                if skip(&dir) || visit(s, lister, dir, totals, skip, cancel).is_err() {
+                    unknown.store(true, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "folder sizes cancelled",
+        ));
+    }
+    let folders: Vec<_> = names
+        .into_iter()
+        .zip(sums)
+        .map(|(name, (totals, unknown))| {
+            let known = !unknown.into_inner();
+            (name, known.then(|| totals.snapshot().bytes))
+        })
+        .collect();
+    total += folders.iter().filter_map(|(_, size)| *size).sum::<u64>();
+    Ok(ChildSizes { total, folders })
+}
+
+/// Says which folders not to enter.
+type Skip<'s> = &'s (dyn Fn(&Path) -> bool + Sync);
+
 /// Lists one folder, adds its files to `totals`, and spawns a task per subfolder.
 fn visit<'s>(
     scope: &rayon::Scope<'s>,
     lister: &'s dyn Lister,
     dir: PathBuf,
     totals: &'s Totals,
+    skip: Skip<'s>,
     cancel: &'s AtomicBool,
 ) -> io::Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     let (mut bytes, mut files, mut dirs) = (0u64, 0u64, 0u64);
     let result = lister.list(&dir, &mut |batch| {
         for entry in batch {
@@ -91,8 +206,11 @@ fn visit<'s>(
             dirs += 1;
             if !entry.link {
                 let sub = dir.join(&entry.name);
+                if skip(&sub) {
+                    continue;
+                }
                 scope.spawn(move |s| {
-                    if visit(s, lister, sub, totals, cancel).is_err() {
+                    if visit(s, lister, sub, totals, skip, cancel).is_err() {
                         totals.errors.fetch_add(1, Ordering::Relaxed);
                     }
                 });
@@ -145,6 +263,42 @@ mod tests {
             assert_eq!(got, EXPECTED, "{}", lister.name());
         }
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn each_subfolder_gets_its_own_total() {
+        let root = tree("children");
+        let lister = crate::default_lister();
+        let no = AtomicBool::new(false);
+        let mut got = child_sizes(lister.as_ref(), &root, &no).unwrap();
+        got.folders.sort();
+        assert_eq!(got.total, EXPECTED.bytes);
+        assert_eq!(
+            got.folders,
+            [("a".into(), Some(635)), ("empty".into(), Some(0))]
+        );
+        // A skipped folder has no size, at the top or deeper down.
+        let skip = |p: &Path| p.ends_with("empty") || p.ends_with("a/b");
+        let mut got = child_sizes_skipping(lister.as_ref(), &root, &skip, &no).unwrap();
+        got.folders.sort();
+        assert_eq!(got.total, 37);
+        assert_eq!(
+            got.folders,
+            [("a".into(), Some(30)), ("empty".into(), None)]
+        );
+        let stopped = child_sizes(lister.as_ref(), &root, &AtomicBool::new(true));
+        assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `/proc` is no disk: not sized itself, nor in the folder above it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_is_not_sized() {
+        let no = AtomicBool::new(false);
+        let lister = crate::default_lister();
+        let err = child_sizes(lister.as_ref(), Path::new("/proc/self"), &no).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     }
 
     #[test]

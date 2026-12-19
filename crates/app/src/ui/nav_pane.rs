@@ -35,6 +35,8 @@ pub enum Pick {
     Unsave(usize),
     /// Take a folder off Windows' Quick access (its context menu).
     Unpin(PathBuf),
+    /// Empty a trash, by its folder (its context menu).
+    EmptyTrash(PathBuf),
 }
 
 /// What the window shows, to highlight it.
@@ -90,6 +92,27 @@ pub fn show(
                         }
                     });
                 }
+            }
+            for bin in &places.trash {
+                let row = Row {
+                    name: &bin.name,
+                    tip: format!("{}\nRight-click to empty it", bin.path.display()),
+                    here: same_path(&bin.path, current),
+                    space: None,
+                    icon: None,
+                    glyph: Some(glyph::DELETE),
+                    side: None,
+                };
+                let response = row_response(ui, row);
+                if let Some(p) = folder_pick(&response, &bin.path) {
+                    pick = Some(p);
+                }
+                response.context_menu(|ui| {
+                    if ui.button("Empty Trash").clicked() {
+                        pick = Some(Pick::EmptyTrash(bin.path.clone()));
+                        ui.close();
+                    }
+                });
             }
             heading(ui, "This PC", false);
             for drive in &places.drives {

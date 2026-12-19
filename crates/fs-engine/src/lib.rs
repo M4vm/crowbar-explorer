@@ -38,6 +38,8 @@ mod disk;
 #[cfg(windows)]
 mod find_first;
 pub mod locks;
+#[cfg(target_os = "linux")]
+mod mounts;
 #[cfg(windows)]
 mod ntquery;
 mod ops;
@@ -45,7 +47,7 @@ mod queue;
 pub mod rename;
 mod stream;
 #[cfg(target_os = "linux")]
-mod trash;
+pub mod trash;
 pub mod uri;
 mod walk;
 mod watch;
@@ -64,7 +66,7 @@ pub use queue::{
     CopyQueue, JobId, JobView, Kind as CopyKind, Phase as CopyPhase, Problem as CopyProblem,
 };
 pub use stream::{list_in_background, ListEvent, Listing};
-pub use walk::{folder_size, FolderSize};
+pub use walk::{child_sizes, folder_size, ChildSizes, FolderSize};
 pub use watch::{watch_folder, WatchEvent, Watcher};
 
 /// One directory entry, with all the metadata the details view needs.

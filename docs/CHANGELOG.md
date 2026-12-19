@@ -2,6 +2,11 @@
 
 Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
+## Unreleased
+
+- **The trash on Linux**: a Trash row in the navigation pane, Restore, Delete permanently (asks first) and Empty Trash (asks first); other drives' trashes too
+- **Folder sizes on Linux**: shown in the Size column, by walking the folders in the background; local disks only
+
 ## 1.9.0: a right-click menu on Linux
 
 - **Right-click on Linux**: a menu of the app's own (Windows keeps its shell menu): Open with (the desktop's programs for the file, from the `.desktop` files and `mimeapps.list`), open in a new tab or a terminal, pin, cut, copy, copy path, copy and move to the other pane, Compress to ZIP, Extract here, Extract to folder, rename, trash, Properties; on the background, Paste, New folder, Refresh, Open terminal here

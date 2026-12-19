@@ -6,6 +6,8 @@
 //! never a copy): the home trash (`$XDG_DATA_HOME/Trash`, else
 //! `~/.local/share/Trash`) for the home filesystem, `<mount>/.Trash-<uid>`
 //! for others. `info/<name>.trashinfo` says where it came from and when.
+//!
+//! A trash is shown as its `files/` folder: what [`bin_of`] finds in a path.
 
 use std::fs;
 use std::io::{self, Write};
@@ -15,6 +17,12 @@ use std::path::{Path, PathBuf};
 
 /// Moves `item` to the trash; returns where it is there (in `files/`).
 pub fn trash(item: &Path) -> io::Result<PathBuf> {
+    if bin_of(&std::path::absolute(item)?).is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "it is in the trash already",
+        ));
+    }
     let home = home_trash()?;
     let device = fs::symlink_metadata(item)?.dev();
     // The home trash's filesystem: its folder, or the nearest one that exists.
@@ -26,9 +34,7 @@ pub fn trash(item: &Path) -> io::Result<PathBuf> {
         home
     } else {
         let mount = mount_point(item, device)?;
-        // SAFETY: getuid cannot fail and touches no memory.
-        let uid = unsafe { libc::getuid() };
-        mount.join(format!(".Trash-{uid}"))
+        mount.join(format!(".Trash-{}", uid()))
     };
     trash_in(item, &root)
 }
@@ -46,12 +52,190 @@ pub fn restore(bin: &Path, to: &Path) -> io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     fs::rename(bin, to)?;
-    if let (Some(name), Some(root)) = (bin.file_name(), bin.parent().and_then(Path::parent)) {
-        let mut info = name.to_owned();
-        info.push(".trashinfo");
-        let _ = fs::remove_file(root.join("info").join(info));
+    forget(bin);
+    Ok(())
+}
+
+/// The `files/` folder of the trash that `path` is in, or is. From the path
+/// alone: nothing is read, so the UI may ask.
+pub fn bin_of(path: &Path) -> Option<&Path> {
+    let home = home_trash().ok();
+    path.ancestors().find(|dir| {
+        let Some(root) = dir.parent().filter(|_| dir.ends_with("files")) else {
+            return false;
+        };
+        home.as_deref() == Some(root) || mount_of(root).is_some()
+    })
+}
+
+/// The mount a trash at `root` is for: `<mount>/.Trash-<uid>`, or
+/// `<mount>/.Trash/<uid>` (made by an administrator for everyone).
+fn mount_of(root: &Path) -> Option<&Path> {
+    let (parent, uid) = (root.parent()?, uid().to_string());
+    if root.file_name()? == format!(".Trash-{uid}").as_str() {
+        Some(parent)
+    } else if root.ends_with(Path::new(".Trash").join(uid)) {
+        parent.parent()
+    } else {
+        None
+    }
+}
+
+/// The home trash's `files/`, made if missing.
+pub fn home_bin() -> io::Result<PathBuf> {
+    let root = home_trash()?;
+    if let Some(data) = root.parent() {
+        fs::create_dir_all(data)?;
+    }
+    make(&root)?;
+    Ok(root.join("files"))
+}
+
+/// The `files/` of this user's trashes on other local disks, those with
+/// something in them, each with the disk's mount point.
+pub fn other_bins() -> Vec<(PathBuf, PathBuf)> {
+    let mounts = crate::mounts::Mounts::read();
+    let mut out = Vec::new();
+    for mount in mounts.local() {
+        for root in [
+            mount.join(format!(".Trash-{}", uid())),
+            mount.join(".Trash").join(uid().to_string()),
+        ] {
+            let files = root.join("files");
+            let filled = is_own(&files)
+                && fs::read_dir(&files).is_ok_and(|mut items| items.next().is_some());
+            if filled {
+                out.push((mount.to_path_buf(), files));
+            }
+        }
+    }
+    out
+}
+
+/// Puts `bin`, an item in a trash's `files/`, back where its `.trashinfo`
+/// says it was; returns that path.
+pub fn put_back(bin: &Path) -> io::Result<PathBuf> {
+    let to = origin(bin)?;
+    restore(bin, &to)?;
+    Ok(to)
+}
+
+/// Where `bin` was before it was trashed.
+fn origin(bin: &Path) -> io::Result<PathBuf> {
+    let unknown = |why: &str| {
+        let name = bin.file_name().unwrap_or_default().display();
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("the trash does not say where {name} was ({why})"),
+        )
+    };
+    let info = info_of(bin).ok_or_else(|| unknown("not in a trash"))?;
+    let text = fs::read_to_string(info).map_err(|e| unknown(&e.to_string()))?;
+    let path = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Path="))
+        .map(decode)
+        .ok_or_else(|| unknown("no path in its record"))?;
+    if path.is_absolute() {
+        return Ok(path);
+    }
+    // Relative to the mount, for a trash that is not the home one.
+    let mount = bin.parent().and_then(Path::parent).and_then(mount_of);
+    let inside = path
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)));
+    match mount {
+        Some(mount) if inside => Ok(mount.join(path)),
+        _ => Err(unknown("its record is not valid")),
+    }
+}
+
+/// The `.trashinfo` of `bin`, an item in a trash's `files/`.
+fn info_of(bin: &Path) -> Option<PathBuf> {
+    let mut info = bin.file_name()?.to_owned();
+    info.push(".trashinfo");
+    Some(bin.parent()?.parent()?.join("info").join(info))
+}
+
+/// Removes the record of `bin`, which has left the trash. Call it for
+/// items directly in a trash's `files/` only.
+fn forget(bin: &Path) {
+    if let Some(info) = info_of(bin) {
+        let _ = fs::remove_file(info);
+    }
+}
+
+/// Deletes `item` for good, with its record if it was in a trash. A link
+/// is deleted, not what it points to; an item already gone is no error.
+pub(crate) fn erase(item: &Path) -> io::Result<()> {
+    let gone = |r: io::Result<()>| match r {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    };
+    match fs::symlink_metadata(item) {
+        Ok(meta) if meta.is_dir() => gone(fs::remove_dir_all(item))?,
+        Ok(_) => gone(fs::remove_file(item))?,
+        Err(e) => gone(Err(e))?,
+    }
+    if item.parent().is_some_and(|dir| bin_of(item) == Some(dir)) {
+        forget(item);
     }
     Ok(())
+}
+
+/// Deletes everything in the trash whose `files/` folder is `files`, for
+/// good. Goes on past what it cannot delete, then says how much is left.
+pub fn empty(files: &Path) -> io::Result<()> {
+    if bin_of(files) != Some(files) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a trash", files.display()),
+        ));
+    }
+    if files.parent().and_then(mount_of).is_some() && !is_own(files) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is a link, or another user's", files.display()),
+        ));
+    }
+    let mut first = None;
+    let mut left = 0u64;
+    for item in fs::read_dir(files)? {
+        let item = item?.path();
+        match erase(&item) {
+            Ok(()) => {}
+            Err(e) => {
+                left += 1;
+                first.get_or_insert(e);
+            }
+        }
+    }
+    if let Some(e) = first {
+        let items = if left == 1 { "item" } else { "items" };
+        return Err(io::Error::new(
+            e.kind(),
+            format!("{left} {items} could not be deleted ({e})"),
+        ));
+    }
+    // The other programs' cache of folder sizes: made again when needed.
+    if let Some(root) = files.parent() {
+        let _ = fs::remove_file(root.join("directorysizes"));
+    }
+    Ok(())
+}
+
+/// Whether a trash on a disk is real folders of this user's: a link there
+/// (on a disk from elsewhere) could lead emptying to any other folder.
+fn is_own(files: &Path) -> bool {
+    files
+        .ancestors()
+        .take(2)
+        .all(|dir| fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir() && meta.uid() == uid()))
+}
+
+fn uid() -> u32 {
+    // SAFETY: getuid cannot fail and touches no memory.
+    unsafe { libc::getuid() }
 }
 
 /// `$XDG_DATA_HOME/Trash`, else `~/.local/share/Trash`.
@@ -77,10 +261,10 @@ fn mount_point(item: &Path, device: u64) -> io::Result<PathBuf> {
     Ok(top)
 }
 
-/// Moves `item` into the trash at `root` (made if missing, owner only).
-pub(crate) fn trash_in(item: &Path, root: &Path) -> io::Result<PathBuf> {
-    let files = root.join("files");
-    let info = root.join("info");
+/// Makes the trash at `root` if it is missing, for its owner only; its
+/// `files/` and `info/`.
+fn make(root: &Path) -> io::Result<(PathBuf, PathBuf)> {
+    let (files, info) = (root.join("files"), root.join("info"));
     for dir in [root, &files, &info] {
         match fs::DirBuilder::new().mode(0o700).create(dir) {
             Ok(()) => {}
@@ -88,6 +272,12 @@ pub(crate) fn trash_in(item: &Path, root: &Path) -> io::Result<PathBuf> {
             Err(e) => return Err(e),
         }
     }
+    Ok((files, info))
+}
+
+/// Moves `item` into the trash at `root` (made if missing, owner only).
+pub(crate) fn trash_in(item: &Path, root: &Path) -> io::Result<PathBuf> {
+    let (files, info) = make(root)?;
     let absolute = std::path::absolute(item)?;
     let name = absolute
         .file_name()
@@ -201,8 +391,7 @@ fn now_local() -> String {
     )
 }
 
-/// The original path a `.trashinfo` names (for tests and listing).
-#[cfg(test)]
+/// The path a `.trashinfo` names, its `%XX` escapes undone.
 fn decode(text: &str) -> PathBuf {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
@@ -211,7 +400,8 @@ fn decode(text: &str) -> PathBuf {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(b) = u8::from_str_radix(&text[i + 1..i + 3], 16) {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]);
+            if let Some(b) = hex.ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
                 out.push(b);
                 i += 3;
                 continue;
@@ -305,6 +495,93 @@ mod tests {
         assert!(trashed.join("2024/beach.jpg").exists());
         restore(&trashed, &folder).unwrap();
         assert!(folder.join("2024/beach.jpg").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A trash as on another disk: `<dir>/.Trash-<uid>`.
+    fn disk_trash(dir: &Path) -> PathBuf {
+        dir.join(format!(".Trash-{}", uid()))
+    }
+
+    #[test]
+    fn a_trash_is_known_by_its_path() {
+        let home = home_trash().unwrap().join("files");
+        assert_eq!(bin_of(&home), Some(home.as_path()));
+        assert_eq!(bin_of(&home.join("a/b")), Some(home.as_path()));
+        assert_eq!(bin_of(home.parent().unwrap()), None);
+        let disk = disk_trash(Path::new("/mnt/usb")).join("files");
+        assert_eq!(bin_of(&disk.join("x")), Some(disk.as_path()));
+        let shared = PathBuf::from(format!("/mnt/usb/.Trash/{}/files", uid()));
+        assert_eq!(bin_of(&shared), Some(shared.as_path()));
+        assert_eq!(
+            mount_of(shared.parent().unwrap()),
+            Some(Path::new("/mnt/usb"))
+        );
+        for no in ["/home/me/files", "/mnt/usb/.Trash-x/files/a", "/", "files"] {
+            assert_eq!(bin_of(Path::new(no)), None, "{no}");
+        }
+    }
+
+    #[test]
+    fn items_go_back_where_their_record_says() {
+        let dir = scratch("putback");
+        let root = disk_trash(&dir);
+        let item = dir.join("é 100%.txt");
+        fs::write(&item, b"x").unwrap();
+        let bin = trash_in(&item, &root).unwrap();
+        // It is in the trash: not trashed again.
+        assert!(trash(&bin).is_err());
+        assert_eq!(put_back(&bin).unwrap(), item);
+        assert!(item.exists());
+        assert!(!info_of(&bin).unwrap().exists());
+        // Other programs write paths relative to the disk.
+        let bin = trash_in(&item, &root).unwrap();
+        let info = info_of(&bin).unwrap();
+        fs::write(&info, "[Trash Info]\nPath=sub/b.txt\n").unwrap();
+        assert_eq!(put_back(&bin).unwrap(), dir.join("sub/b.txt"));
+        // Never out of the disk, and not without a record.
+        let bin = trash_in(&dir.join("sub/b.txt"), &root).unwrap();
+        let info = info_of(&bin).unwrap();
+        fs::write(&info, "[Trash Info]\nPath=../b.txt\n").unwrap();
+        assert!(put_back(&bin).is_err());
+        fs::remove_file(&info).unwrap();
+        assert!(put_back(&bin).is_err());
+        assert!(bin.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn emptying_takes_everything_but_what_links_point_to() {
+        let dir = scratch("empty");
+        let root = disk_trash(&dir);
+        let kept = dir.join("kept");
+        fs::create_dir_all(&kept).unwrap();
+        fs::write(kept.join("safe.txt"), b"x").unwrap();
+        let folder = dir.join("folder");
+        fs::create_dir_all(folder.join("deep")).unwrap();
+        std::os::unix::fs::symlink(&kept, folder.join("deep/link")).unwrap();
+        let (file, link) = (dir.join("a.txt"), dir.join("link"));
+        fs::write(&file, b"x").unwrap();
+        std::os::unix::fs::symlink(&kept, &link).unwrap();
+        for item in [&folder, &file, &link] {
+            trash_in(item, &root).unwrap();
+        }
+        // One item for good, with its record.
+        erase(&root.join("files/a.txt")).unwrap();
+        assert!(!root.join("info/a.txt.trashinfo").exists());
+        assert!(root.join("info/link.trashinfo").exists());
+        empty(&root.join("files")).unwrap();
+        for part in ["files", "info"] {
+            assert_eq!(fs::read_dir(root.join(part)).unwrap().count(), 0, "{part}");
+        }
+        assert!(kept.join("safe.txt").exists());
+        // A trash that is a link to somewhere else is left alone.
+        fs::remove_dir(root.join("files")).unwrap();
+        std::os::unix::fs::symlink(&kept, root.join("files")).unwrap();
+        assert!(empty(&root.join("files")).is_err());
+        // Only a trash can be emptied.
+        assert!(empty(&kept).is_err());
+        assert!(kept.join("safe.txt").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 

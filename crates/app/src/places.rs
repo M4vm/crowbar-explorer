@@ -99,6 +99,9 @@ impl Drive {
 pub struct Places {
     pub quick: Vec<Place>,
     pub drives: Vec<Drive>,
+    /// The trash, then those of other disks with something in them. Empty
+    /// on Windows, whose Recycle Bin File Explorer shows.
+    pub trash: Vec<Place>,
 }
 
 /// What the places thread is asked to do.
@@ -182,6 +185,7 @@ fn run(
     let mut places = Places {
         quick: imp::quick_access(),
         drives: Vec::new(),
+        trash: imp::trash(),
     };
     let mut mask = u32::MAX;
     let mut since_space = SPACE_EVERY;
@@ -196,6 +200,7 @@ fn run(
             if since_space >= SPACE_EVERY {
                 // Pinned elsewhere (in Explorer) shows up too.
                 places.quick = imp::quick_access();
+                places.trash = imp::trash();
             }
             mask = now;
             since_space = Duration::ZERO;
@@ -211,6 +216,7 @@ fn run(
         match asked.recv_timeout(CHECK_EVERY) {
             Ok(Ask::Refresh) => {
                 places.quick = imp::quick_access();
+                places.trash = imp::trash();
                 rechecks = RECHECKS;
             }
             Ok(Ask::Pin(folders, on)) => {
@@ -461,6 +467,11 @@ mod imp {
         Some(text)
     }
 
+    /// File Explorer shows the Recycle Bin.
+    pub fn trash() -> Vec<Place> {
+        Vec::new()
+    }
+
     /// The home folder, then what is pinned to Windows' Quick access, in its
     /// order (folders only: virtual places such as iCloud Photos are left
     /// out). The user's known folders if Quick access cannot be read.
@@ -669,6 +680,30 @@ mod imp {
         let rest = super::bookmarks::without(&text, path)
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "not pinned"))?;
         write_bookmarks(&rest)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn trash() -> Vec<Place> {
+        use crowbar_fs_engine::trash;
+        let place = |name: String, path| Place {
+            name,
+            path,
+            pinned: false,
+        };
+        let home = trash::home_bin().ok();
+        let others = trash::other_bins().into_iter().map(|(mount, files)| {
+            let disk = super::bookmarks::name_of(&mount);
+            place(format!("Trash on {disk}"), files)
+        });
+        home.map(|files| place("Trash".to_owned(), files))
+            .into_iter()
+            .chain(others)
+            .collect()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn trash() -> Vec<Place> {
+        Vec::new()
     }
 
     /// The home folder, then the GTK bookmarks that are folders here.

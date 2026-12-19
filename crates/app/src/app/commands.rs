@@ -20,6 +20,7 @@ use crate::ui::queue::QueueAsk;
 use crate::ui::rename::{validate, Rename, RenameEnd};
 use crate::ui::status::Notice;
 use crate::ui::table::Scroll;
+use crate::ui::trash::{Answer, Question};
 use crate::undo::{Action, Origin, Plan, Track};
 use crowbar_fs_engine::{archive, CopyKind, CopyPhase, FileOps, JobId, JobView, Op, OpEvent, OpId};
 use egui::{Event, Key, Modifiers};
@@ -100,6 +101,7 @@ impl CrowbarApp {
             // The app's own right-click menu is open.
             || self.app_menu.is_some()
             || self.properties.is_some()
+            || self.trash_question.is_some()
     }
 
     /// The selection as the shell takes it: a folder and names in it. Search
@@ -167,6 +169,8 @@ impl CrowbarApp {
                 None => {}
             },
             Ask::OpenInExplorer => self.open_in_explorer(),
+            Ask::PutBack => self.put_back(),
+            Ask::EmptyTrash => self.ask_empty_trash(None),
         }
         None
     }
@@ -285,6 +289,69 @@ impl CrowbarApp {
         false
     }
 
+    /// Whether the folder shown is a trash, or in one.
+    pub(super) fn in_trash(&self) -> bool {
+        bin_of(self.pane.folder.path()).is_some()
+    }
+
+    /// Whether the folder shown is a trash itself (not a folder in it).
+    pub(super) fn trash_shown(&self) -> bool {
+        let folder = self.pane.folder.path();
+        !self.pane.folder.is_results() && bin_of(folder) == Some(folder)
+    }
+
+    /// Says why `what` cannot be done if the folder shown is in the trash:
+    /// each item there has a record that must keep matching it.
+    fn refuse_in_trash(&mut self, what: &str) -> bool {
+        let refuse = self.in_trash();
+        if refuse {
+            self.message = Some(format!("{what}: not in the trash; restore items first"));
+        }
+        refuse
+    }
+
+    /// Puts the selected items of the trash shown back where they were.
+    fn put_back(&mut self) {
+        let items = self.selected_paths();
+        if self.trash_shown() && !items.is_empty() {
+            self.submit(Op::PutBack { items });
+        }
+    }
+
+    /// Asks before emptying the trash `folder`: else the one shown, else
+    /// the home one.
+    pub(super) fn ask_empty_trash(&mut self, folder: Option<PathBuf>) {
+        let shown = bin_of(self.pane.folder.path()).map(Path::to_path_buf);
+        let home = || self.places.get().trash.first().map(|t| t.path.clone());
+        match folder.or(shown).or_else(home) {
+            Some(folder) => self.trash_question = Some(Question::Empty(folder)),
+            None => self.message = Some("The trash cannot be opened".to_owned()),
+        }
+    }
+
+    /// Draws the question before deleting from the trash, if asked, and
+    /// does it once answered.
+    pub(super) fn show_trash_question(&mut self, ctx: &egui::Context) {
+        let Some(question) = &self.trash_question else {
+            return;
+        };
+        let Some(answer) = crate::ui::trash::show(ctx, question) else {
+            return;
+        };
+        match (answer, self.trash_question.take()) {
+            (Answer::Delete, Some(Question::Empty(folder))) => {
+                self.submit(Op::EmptyTrash { folder });
+            }
+            (Answer::Delete, Some(Question::Erase(items))) => {
+                self.submit(Op::Delete {
+                    items,
+                    recycle: false,
+                });
+            }
+            _ => {}
+        }
+    }
+
     /// The selected archive files, at most `limit` looked at.
     pub(super) fn selected_archives(&self, limit: usize) -> Vec<PathBuf> {
         self.pane
@@ -323,6 +390,9 @@ impl CrowbarApp {
     /// Extract all: the archive shown, or each archive selected, into a new
     /// folder beside it.
     fn extract_all(&mut self) {
+        if self.refuse_in_trash("Extract") {
+            return;
+        }
         let archives = match archive::split(self.pane.folder.path()) {
             Some((archive, _)) if self.in_archive() => vec![archive],
             _ => self.selected_archives(usize::MAX),
@@ -604,6 +674,8 @@ impl CrowbarApp {
                     compress: ask.items && real_folder,
                     archives: ask.items && real_folder && !self.selected_archives(64).is_empty(),
                     open_with,
+                    trash: self.in_trash(),
+                    put_back: self.trash_shown(),
                     ..AppMenu::new(ask.point, ask.items)
                 });
                 ctx.request_repaint();
@@ -650,6 +722,8 @@ impl CrowbarApp {
             Pick::Rename => self.start_rename(ctx),
             Pick::Delete => self.delete(true),
             Pick::DeleteForever => self.delete(false),
+            Pick::PutBack => self.put_back(),
+            Pick::EmptyTrash => self.ask_empty_trash(None),
             Pick::ToOtherPane { moving } => self.send_to_other_pane(moving),
             Pick::NewFolder => self.new_folder(),
             Pick::Refresh => self.pane.refresh.now(Instant::now()),
@@ -1020,7 +1094,7 @@ impl CrowbarApp {
 
     /// The batch rename window for the selection, in the order shown.
     pub(super) fn batch_rename(&mut self, ctx: &egui::Context) {
-        if self.read_only("Rename") {
+        if self.read_only("Rename") || self.refuse_in_trash("Rename") {
             return;
         }
         let mut flats: Vec<usize> = self.pane.selection.flats().collect();
@@ -1061,6 +1135,9 @@ impl CrowbarApp {
         } else {
             "Copy to other pane"
         };
+        if moving && self.refuse_in_trash(what) {
+            return;
+        }
         let Some(dest) = self.other_pane_folder() else {
             self.message = Some(format!("{what}: split the view first (F3)"));
             return;
@@ -1113,6 +1190,8 @@ impl CrowbarApp {
             Err("the other pane shows search results; open a folder there first")
         } else if crowbar_fs_engine::archive::is_inside(folder) {
             Err("the other pane is inside an archive, which is read-only")
+        } else if bin_of(folder).is_some() {
+            Err("the other pane shows the trash; press Del to put items there")
         } else if same_path(folder, self.pane.folder.path()) {
             Err("both panes show the same folder")
         } else {
@@ -1130,12 +1209,19 @@ impl CrowbarApp {
             .collect()
     }
 
-    /// Del: to the Recycle Bin. Shift+Del: permanently. The shell confirms.
+    /// Del: to the Recycle Bin. Shift+Del: permanently. The shell confirms
+    /// (on Linux nothing does, but for items in the trash the app asks).
     fn delete(&mut self, recycle: bool) {
         if self.read_only("Delete") {
             return;
         }
         let items = self.selected_paths();
+        // In the trash there is only deleting for good, and it asks first.
+        let trashed = items.iter().filter(|i| bin_of(i).is_some()).count();
+        if trashed > 0 && trashed == items.len() {
+            self.trash_question = Some(Question::Erase(items));
+            return;
+        }
         if !items.is_empty() {
             self.submit(Op::Delete { items, recycle });
         }
@@ -1145,7 +1231,7 @@ impl CrowbarApp {
     /// F2 with one item: its name in place; with more: the batch rename
     /// window.
     fn start_rename(&mut self, ctx: &egui::Context) {
-        if self.read_only("Rename") {
+        if self.read_only("Rename") || self.refuse_in_trash("Rename") {
             return;
         }
         if self.pane.selection.count() > 1 {
@@ -1203,7 +1289,7 @@ impl CrowbarApp {
 
     /// Ctrl+Shift+N: "New folder" (numbered if taken), then rename it.
     fn new_folder(&mut self) {
-        if self.read_only("New folder") {
+        if self.read_only("New folder") || self.refuse_in_trash("New folder") {
             return;
         }
         if self.needs_folder("New folder") {
@@ -1232,6 +1318,9 @@ impl CrowbarApp {
             }
             return;
         }
+        if effect == Effect::Move && self.refuse_in_trash("Cut") {
+            return;
+        }
         self.message = None;
         match clipboard::put_files(self.hwnd, &paths, effect) {
             Ok(sequence) => {
@@ -1246,7 +1335,7 @@ impl CrowbarApp {
 
     /// Ctrl+V: copies or moves the clipboard's files into this folder.
     fn paste(&mut self) {
-        if self.read_only("Paste") {
+        if self.read_only("Paste") || self.refuse_in_trash("Paste") {
             return;
         }
         if self.needs_folder("Paste") {
@@ -1580,6 +1669,9 @@ impl CrowbarApp {
                 self.message = Some(format!("{} failed: {e}", what.unwrap_or("The operation")))
             }
             Ok(()) => {
+                if what == Some(EMPTY_TRASH) {
+                    self.notice = Some(Notice::new("The Trash is empty", now));
+                }
                 // Explorer empties the clipboard once cut files are pasted.
                 if let Some((op, sequence)) = self.paste_move {
                     if op == id {
@@ -1745,6 +1837,21 @@ pub(super) fn spawn_ops(ctx: &egui::Context, hwnd: isize) -> io::Result<FileOps>
     FileOps::spawn(options, move || ctx.request_repaint())
 }
 
+const EMPTY_TRASH: &str = "Empty Trash";
+
+/// The trash `path` is in, or is: its `files/` folder. From the path alone.
+pub(super) fn bin_of(path: &Path) -> Option<&Path> {
+    #[cfg(target_os = "linux")]
+    {
+        crowbar_fs_engine::trash::bin_of(path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 fn describe(op: &Op) -> &'static str {
     match op {
         Op::Copy { .. } => "Copy",
@@ -1755,7 +1862,8 @@ fn describe(op: &Op) -> &'static str {
         Op::Open { .. } => "Open",
         Op::MoveTo { .. } => "Move",
         Op::Renames { .. } => "Rename",
-        Op::Restore { .. } => "Restore",
+        Op::Restore { .. } | Op::PutBack { .. } => "Restore",
+        Op::EmptyTrash { .. } => EMPTY_TRASH,
         Op::OpenWith { .. } => "Open with",
         Op::Terminal { .. } => "Open terminal",
     }

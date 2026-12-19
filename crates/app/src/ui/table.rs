@@ -429,7 +429,7 @@ pub fn show(
                             .font(figures.clone())
                             .color(visuals.weak_text_color())
                     };
-                    match totals.filter(|_| entry.is_dir && !entry.link) {
+                    match totals.filter(|_| entry.is_dir && folder.size_known(entry)) {
                         Some(t) => {
                             let surface = if selected {
                                 visuals.selection.bg_fill

@@ -8,7 +8,7 @@ use crate::ui::grid;
 use crate::ui::rename::{Rename, RenameEnd};
 use crate::ui::Art;
 use crowbar_fs_engine::Entry;
-use egui::{Align, Color32, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+use egui::{Align, Color32, Layout, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use egui_extras::{Column, TableBuilder};
 
 const COLUMNS: [(sort::Column, &str); 4] = [
@@ -649,20 +649,36 @@ fn ui_press_origin(response: &egui::Response) -> Option<Pos2> {
     response.ctx.input(|i| i.pointer.press_origin())
 }
 
-/// A small outline folder or page, while the shell's icon is being made
-/// (and on systems without one).
+/// An outline folder or page filling `rect` as an icon would, while the
+/// shell's icon is being made (and on systems without one).
 pub(crate) fn paint_icon(ui: &Ui, rect: Rect, is_dir: bool, color: Color32) {
-    let p = ui.painter();
-    let stroke = Stroke::new(1.2, color);
-    let r = rect.shrink(rect.width() * 0.12);
+    let side = rect.width();
+    let stroke = Stroke::new((side * 0.03).max(1.2), color);
+    let at = |x: f32, y: f32| rect.min + Vec2::new(x, y) * side;
+    let closed = |points: Vec<Pos2>| {
+        ui.painter().add(egui::Shape::closed_line(points, stroke));
+    };
     if is_dir {
-        let body = Rect::from_min_max(Pos2::new(r.left(), r.top() + r.height() * 0.22), r.max);
-        let tab = Rect::from_min_size(r.min, Vec2::new(r.width() * 0.42, r.height() * 0.3));
-        p.rect_stroke(tab, 1.0, stroke, StrokeKind::Inside);
-        p.rect_stroke(body, 1.5, stroke, StrokeKind::Inside);
+        // The tab, then the body.
+        closed(vec![
+            at(0.08, 0.17),
+            at(0.38, 0.17),
+            at(0.48, 0.29),
+            at(0.92, 0.29),
+            at(0.92, 0.83),
+            at(0.08, 0.83),
+        ]);
     } else {
-        let page = Rect::from_center_size(r.center(), Vec2::new(r.width() * 0.72, r.height()));
-        p.rect_stroke(page, 1.0, stroke, StrokeKind::Inside);
+        // A page, its top right corner folded.
+        closed(vec![
+            at(0.18, 0.08),
+            at(0.58, 0.08),
+            at(0.82, 0.32),
+            at(0.82, 0.92),
+            at(0.18, 0.92),
+        ]);
+        let fold = vec![at(0.58, 0.08), at(0.58, 0.32), at(0.82, 0.32)];
+        ui.painter().add(egui::Shape::line(fold, stroke));
     }
 }
 

@@ -6,6 +6,7 @@ Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and 
 
 - **The trash on Linux**: a Trash row in the navigation pane, Restore, Delete permanently (asks first) and Empty Trash (asks first); other drives' trashes too
 - **Folder sizes on Linux**: shown in the Size column, by walking the folders in the background; local disks only
+- **Plain icons on Linux** (Material icons off): the outline folders and pages fill the space an icon has, instead of half of it
 
 ## 1.9.0: a right-click menu on Linux
 

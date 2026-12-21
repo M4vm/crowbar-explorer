@@ -113,11 +113,17 @@ fn job_row(ui: &mut Ui, job: &JobView) -> Option<QueueAsk> {
                 }
                 if !job.failed_sources.is_empty()
                     && ui
-                        .button("Retry with Windows")
-                        .on_hover_text(
+                        .button(if cfg!(windows) {
+                            "Retry with Windows"
+                        } else {
+                            "Try again"
+                        })
+                        .on_hover_text(if cfg!(windows) {
                             "Copy what failed again with Windows' own copy, \
-                             which can ask for administrator rights",
-                        )
+                             which can ask for administrator rights"
+                        } else {
+                            "Copy what failed again"
+                        })
                         .clicked()
                 {
                     ask = Some(QueueAsk::Retry(id));

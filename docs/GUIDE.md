@@ -41,7 +41,7 @@ From [Releases](https://github.com/M4vm/crowbar-explorer/releases):
 | `--split` | start with two panes |
 | `--grid` | start in the thumbnail grid |
 | `--theme light` / `--theme dark` | override the system's mode for this run |
-| `--windows-icons` | Windows' icons instead of the Material ones, for this run |
+| `--windows-icons` | Windows' icons (on Linux, the desktop's) instead of the Material ones, for this run |
 | `--set-explorer` / `--unset-explorer` | turn [Open folders in Crowbar](#open-folders-in-crowbar) on or off, no window |
 | `--version` | print the version |
 
@@ -170,7 +170,7 @@ The Size column shows each folder's total and a bar, from the index (helper inst
 
 ### Icons
 
-Material Icon Theme's icons: one per file type (about 1,400 extensions and 2,000 file names) and per folder name (`src`, `docs`, `node_modules`...); programs, shortcuts and types it does not know keep Windows' icon. A folder holding a project shows it: Rust (`Cargo.toml`), Node (`package.json`), Python, Go, Java, Unity, Godot, Git as their own folder icons; .NET, C++, Visual Studio and Roblox (Rojo) as a mark in the corner. Found from the index's names, nothing read from disk. View → Material icons turns them off
+Material Icon Theme's icons: one per file type (about 1,400 extensions and 2,000 file names) and per folder name (`src`, `docs`, `node_modules`...); programs, shortcuts and types it does not know keep Windows' icon (on Linux, the desktop's). A folder holding a project shows it: Rust (`Cargo.toml`), Node (`package.json`), Python, Go, Java, Unity, Godot, Git as their own folder icons; .NET, C++, Visual Studio and Roblox (Rojo) as a mark in the corner. Found from the index's names, nothing read from disk. View → Material icons turns them off
 
 ### Command bar
 
@@ -240,7 +240,9 @@ The Linux build lists, sorts, tabs, splits, copies, moves, renames and opens arc
 - **Clipboard**: files copied or cut here paste in Dolphin, GNOME Files and other programs, and theirs paste here, on Wayland and X11.
 - **Quick access** shows the GTK bookmarks, the ones GNOME Files shows; pinning and unpinning changes them there too.
 - **Properties** (Alt+Enter): type, location, size (a folder's is totalled in the background), dates, owner and permissions.
-- **Icons**: Windows' icon font is not there, so the app carries its own (Fluent UI System Icons).
+- **Drives**: the navigation pane lists the mounted disks, USB sticks and discs by their label, with a usage bar and free space; one plugged in or taken out shows within a few seconds. System partitions (`/boot` and the like), drives not mounted yet and network shares are not listed: mount a drive with your desktop first.
+- **Open as root**: a folder you may not read offers it. Your desktop asks for the password (`pkexec`, part of polkit), and the folder opens in a second window marked with a red Root. That window can change or delete any file, the system's too. It has settings and a trash of its own (root's), and opens no files, programs or terminals, as they would run as root. Some desktops do not allow root windows.
+- **Icons**: with View → Material icons off, folders and file types show your desktop's icon theme (Breeze, Adwaita and others); after changing the theme, restart Crowbar. They go by the file's extension, so `README` has the plain page. The buttons' icons are the app's own (Fluent UI System Icons), as Windows' icon font is not there.
 - **Thumbnails**: pictures (JPEG, PNG, GIF, WebP, BMP, TIFF, ICO) are made by the app, turned upright. Everything else (videos, PDFs, documents) shows the thumbnail your desktop's file manager already made, from the shared `~/.cache/thumbnails`, and the app adds its own picture thumbnails there (128 and 256 px) for the others to use. Its own cache is `~/.cache/crowbar-explorer`.
 
-Missing there: the index service (search walks the open folder), thumbnails for videos and documents no other program has shown yet, Windows' type icons and fonts. Settings, tabs and saved searches are kept in `~/.local/share/crowbar-explorer`.
+Missing there: the index service (search walks the open folder), thumbnails for videos and documents no other program has shown yet, Windows' fonts. Settings, tabs and saved searches are kept in `~/.local/share/crowbar-explorer`.

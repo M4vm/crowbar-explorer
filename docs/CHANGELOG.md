@@ -2,7 +2,7 @@
 
 Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
-## Unreleased
+## 1.10.0: trash, folder sizes, drives and Open as root on Linux
 
 - **Drives on Linux**: the navigation pane lists every mounted disk and USB stick (it showed only `/`), with its usage bar and free space, as on Windows; one plugged in or taken out shows within a few seconds
 - **Open as root on Linux**: a folder you may not read offers a second window as root, after the desktop asks for your password (`pkexec`); that window is marked with a red "Root", keeps its own settings and starts no programs

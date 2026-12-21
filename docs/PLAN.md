@@ -243,6 +243,16 @@ After v1, in order:
   2. Linux right-click menu, drawn by the app, with Open with, terminal,
      compress and extract; files on the desktop clipboard both ways; Quick
      access pins as GTK bookmarks; a Properties window
+- **v1.10** (Linux, steps as asked)
+  1. The trash in the app: a row in the nav pane, Restore, Delete
+     permanently, Empty Trash; other disks' trashes too
+  2. Folder sizes by walking the folders shown, local disks only
+  3. The desktop's icon theme when Material icons are off, found by
+     shared-mime-info type: 0.04-1.2 ms an icon with Breeze
+  4. Open as root: a second window through `pkexec` for a folder the user
+     may not list; it starts no programs
+  5. Mounted disks and USB sticks in the nav pane, with their space. Later:
+     drives not mounted yet, network shares
 - **Next**: not decided. Open ideas: undo for operations chosen in Windows'
   right-click menu; search from the last keystroke's matches in the service
   (below 16 ms); compare the two panes

@@ -97,6 +97,11 @@ impl CrowbarApp {
         ctx.request_repaint();
     }
 
+    /// The panes are drawn: the zone is whole.
+    pub(super) fn end_zone(&self) {
+        lock(&self.zone).drawn();
+    }
+
     /// The label under the pointer: what a drop here would do.
     pub(super) fn show_drag_label(&self, ctx: &egui::Context) {
         let Some(says) = lock(&self.zone).says.clone() else {

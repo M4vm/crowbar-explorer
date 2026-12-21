@@ -1012,7 +1012,7 @@ impl CrowbarApp {
         let Ok(mut zone) = self.zone.lock() else {
             return;
         };
-        let zone: &mut Zone = &mut zone;
+        let zone: &mut Zone = zone.drawing();
         if zone.folder != self.pane.folder.path() {
             zone.folder = self.pane.folder.path().to_path_buf();
         }
@@ -1026,7 +1026,7 @@ impl CrowbarApp {
         let Ok(mut zone) = self.zone.lock() else {
             return;
         };
-        let zone: &mut Zone = &mut zone;
+        let zone: &mut Zone = zone.drawing();
         let id = self.pane.id;
         zone.panes
             .push((id, area, self.pane.folder.path().to_path_buf()));

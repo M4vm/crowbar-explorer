@@ -154,9 +154,32 @@ pub struct Zone {
     /// The drag over the window, for the label under the pointer.
     #[cfg(target_os = "linux")]
     pub says: Option<linux::Says>,
+    /// The frame being drawn. The desktop's thread reads the zone at any
+    /// moment, and must not find it half filled.
+    #[cfg(target_os = "linux")]
+    draft: Option<Box<Zone>>,
 }
 
 impl Zone {
+    /// Where the frame being drawn is written.
+    pub fn drawing(&mut self) -> &mut Zone {
+        #[cfg(target_os = "linux")]
+        return self.draft.get_or_insert_default();
+        #[cfg(not(target_os = "linux"))]
+        self
+    }
+
+    /// The frame is drawn: drops go by it from now on.
+    #[cfg(target_os = "linux")]
+    pub fn drawn(&mut self) {
+        if let Some(draft) = &mut self.draft {
+            std::mem::swap(&mut self.folder, &mut draft.folder);
+            std::mem::swap(&mut self.panes, &mut draft.panes);
+            std::mem::swap(&mut self.rows, &mut draft.rows);
+            self.scale = draft.scale;
+        }
+    }
+
     /// Where a drop at `at` (window points) goes, and the folder row it is on.
     pub fn target_at(&self, at: egui::Pos2) -> (PathBuf, Option<(u64, usize)>) {
         if let Some(row) = self.rows.iter().find(|row| row.rect.contains(at)) {
@@ -730,6 +753,24 @@ mod tests {
             zone.target_at(egui::pos2(10.0, 80.0)),
             (PathBuf::from(r"C:\top"), None)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_half_drawn_frame_is_not_seen() {
+        let mut zone = Zone::default();
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(10.0, 10.0));
+        let at = area.center();
+        zone.drawing().panes.push((1, area, "/a".into()));
+        zone.drawn();
+        assert_eq!(zone.target_at(at).0, PathBuf::from("/a"));
+        // The next frame has begun, with no pane drawn yet.
+        zone.drawing().panes.clear();
+        zone.drawing().folder = "/b".into();
+        assert_eq!(zone.target_at(at).0, PathBuf::from("/a"));
+        zone.drawing().panes.push((1, area, "/b".into()));
+        zone.drawn();
+        assert_eq!(zone.target_at(at).0, PathBuf::from("/b"));
     }
 
     #[test]

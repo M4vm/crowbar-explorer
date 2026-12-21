@@ -48,7 +48,7 @@ const READ_TIME: Duration = Duration::from_secs(2);
 /// How long another program may take to read which files we drag.
 const WRITE_TIME: Duration = Duration::from_secs(10);
 /// How often the compositor is told again what we take (see `State::decide`).
-const TELL_AGAIN: Duration = Duration::from_millis(100);
+const TELL_AGAIN: Duration = Duration::from_millis(50);
 /// The left button, from linux/input-event-codes.h.
 const BTN_LEFT: u32 = 0x110;
 
@@ -590,8 +590,9 @@ impl State {
         // The clipboard code egui brings has a `wl_data_device` too, which
         // gets the same drag and never answers. When Ctrl or Shift goes down
         // KWin asks every one, and if that one is asked last it takes
-        // "nothing" for the answer, not always saying so. So: told again
-        // when it picks something else, and every moment besides.
+        // "nothing" for the answer and later cancels the drop. So: told
+        // again when it picks something else, and every moment besides (not
+        // whenever it speaks: it does so each time it is told).
         let heard = of(offer, |o| o.action).flatten();
         let again = over.heard != heard || over.told_at.elapsed() >= TELL_AGAIN;
         if over.told != Some(told) || again {
@@ -600,6 +601,10 @@ impl State {
             over.heard = heard;
             offer.accept(over.serial, takes.is_some().then(|| over.mime.clone()));
             if offer.version() >= 3 {
+                if takes.is_some() {
+                    let (mask, first) = detour(told, heard);
+                    offer.set_actions(mask, first);
+                }
                 offer.set_actions(told.0, told.1);
             }
         }
@@ -650,6 +655,18 @@ impl Seat {
 fn release_pointer(pointer: &WlPointer) {
     if pointer.version() >= 3 {
         pointer.release();
+    }
+}
+
+/// What to tell the compositor just before `told`: KWin does nothing when it
+/// is told the same twice. Other than `told`, and with the action it picked
+/// (`heard`) for its answer, so that this changes nothing to be seen.
+fn detour(told: (DndAction, DndAction), heard: Option<DndAction>) -> (DndAction, DndAction) {
+    let pick = heard.filter(|h| !h.is_empty()).unwrap_or(told.1);
+    if told.0 == pick {
+        (DndAction::Copy | DndAction::Move, pick)
+    } else {
+        (pick, pick)
     }
 }
 
@@ -992,6 +1009,22 @@ mod tests {
         assert!(endless.bytes.len() <= MAX_LIST);
         drop(endless);
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn the_detour_differs_and_keeps_the_pick() {
+        let (copy, moving) = (DndAction::Copy, DndAction::Move);
+        let both = copy | moving;
+        for told in [(both, copy), (both, moving), (copy, copy), (moving, moving)] {
+            for heard in [None, Some(DndAction::empty()), Some(told.1)] {
+                let (mask, first) = detour(told, heard);
+                assert_ne!(mask, told.0);
+                assert_eq!(first, told.1);
+                assert!(mask.contains(first));
+            }
+        }
+        // Ctrl is held: a copy was picked, though we would rather move.
+        assert_eq!(detour((both, moving), Some(copy)), (copy, copy));
     }
 
     #[test]

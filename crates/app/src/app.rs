@@ -1397,6 +1397,8 @@ impl eframe::App for CrowbarApp {
                     command = Some(c);
                 }
             }
+            #[cfg(target_os = "linux")]
+            self.end_zone();
         });
         // Every pane drawn asked for its thumbnails: all asked at once (each
         // ask replaces the last), the preview's large picture first.

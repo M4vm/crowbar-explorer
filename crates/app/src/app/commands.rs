@@ -676,6 +676,7 @@ impl CrowbarApp {
                         && (!ask.items || self.first_selected_dir().is_some()),
                     compress: ask.items && real_folder,
                     archives: ask.items && real_folder && !self.selected_archives(64).is_empty(),
+                    who_uses: ask.items && !self.in_archive(),
                     open_with,
                     trash: self.in_trash(),
                     put_back: self.trash_shown(),
@@ -737,6 +738,7 @@ impl CrowbarApp {
             Pick::Compress => self.compress(),
             Pick::ExtractHere => self.extract_selected(Purpose::Here),
             Pick::ExtractToFolder => self.extract_selected(Purpose::All),
+            Pick::WhoUses => self.who_uses(ctx, self.selected_paths()),
             Pick::Properties => self.open_properties(ctx, items),
         }
         None

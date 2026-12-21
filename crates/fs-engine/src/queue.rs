@@ -443,7 +443,14 @@ impl Job {
 
     fn problem(&self, top: usize, path: &Path, e: &io::Error, notify: &Notify) {
         // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
+        #[cfg(windows)]
         let in_use = matches!(e.raw_os_error(), Some(32 | 33));
+        // A program that is running, a folder something is mounted on.
+        #[cfg(not(windows))]
+        let in_use = matches!(
+            e.kind(),
+            io::ErrorKind::ExecutableFileBusy | io::ErrorKind::ResourceBusy
+        );
         let looked = self.progress().problems.iter().filter(|p| p.in_use).count();
         let in_use_by = if in_use && looked < MAX_LOOKUPS {
             crate::locks::who_uses(&[path.to_path_buf()])

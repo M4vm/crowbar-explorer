@@ -29,7 +29,7 @@ pub fn show(ctx: &egui::Context, locks: &Locks) -> Option<LocksAsk> {
                 }
                 Some(Ok(found)) if found.lockers.is_empty() => {
                     let weak = ui.visuals().weak_text_color();
-                    ui.label(RichText::new("Nothing is using it now").color(weak));
+                    ui.label(RichText::new(nobody_text(found)).color(weak));
                     limits(ui, found);
                 }
                 Some(Ok(found)) => {
@@ -98,7 +98,18 @@ pub fn looking_text(progress: Option<(usize, usize)>) -> String {
     }
 }
 
-/// What was not checked: past the cap, or files Restart Manager failed on.
+/// Said when no program was found: not that there is none, if some could
+/// not be looked into.
+fn nobody_text(found: &Found) -> &'static str {
+    if found.unseen {
+        "No program found using it"
+    } else {
+        "Nothing is using it now"
+    }
+}
+
+/// What was not checked: past the cap, files Restart Manager failed on, or
+/// (Linux) programs only root may look into.
 fn limits(ui: &mut Ui, found: &Found) {
     if found.capped {
         ui.weak(format!(
@@ -112,17 +123,23 @@ fn limits(ui: &mut Ui, found: &Found) {
             crate::format::thousands(found.skipped as u64)
         ));
     }
+    if found.unseen {
+        ui.weak("System programs and other users' programs could not be checked.");
+    }
 }
 
 /// "window · PID 4312", "service Spooler · PID 2210".
 pub fn detail(l: &Locker) -> String {
     let what = match (l.kind, &l.service) {
         (_, Some(s)) => format!("service {s}"),
+        // Linux: a program of the desktop's, its windows unknown.
+        (LockerKind::Window, _) if !cfg!(windows) && !l.windowed => "app".to_owned(),
         (LockerKind::Window, _) => "window".to_owned(),
         (LockerKind::Console | LockerKind::Other, _) if l.windowed => "window".to_owned(),
         (LockerKind::Service, _) => "service".to_owned(),
         (LockerKind::Explorer, _) => "Windows Explorer".to_owned(),
         (LockerKind::Console, _) => "console".to_owned(),
+        (LockerKind::Critical, _) if !cfg!(windows) => "part of the system".to_owned(),
         (LockerKind::Critical, _) => "part of Windows".to_owned(),
         (LockerKind::Other, _) => "background".to_owned(),
     };
@@ -167,26 +184,36 @@ fn row(ui: &mut Ui, l: &Locker, confirm: bool) -> Option<LocksAsk> {
             if l.can_end()
                 && ui
                     .button("End task")
-                    .on_hover_text("End it at once, like Task Manager")
+                    .on_hover_text(if cfg!(windows) {
+                        "End it at once, like Task Manager"
+                    } else {
+                        "End it at once (SIGKILL)"
+                    })
                     .clicked()
             {
                 ask = Some(LocksAsk::ConfirmEnd(l.clone()));
             }
-            if l.windowed && !l.is_us() {
-                if ui
+            if l.can_close()
+                && ui
                     .button("Close")
-                    .on_hover_text("Close it as its X button does: it may ask to save")
+                    .on_hover_text(if cfg!(windows) {
+                        "Close it as its X button does: it may ask to save"
+                    } else {
+                        "Ask it to quit (SIGTERM). Save your work in it first: \
+                         most programs quit without asking"
+                    })
                     .clicked()
-                {
-                    ask = Some(LocksAsk::Close(l.clone()));
-                }
-                if ui
+            {
+                ask = Some(LocksAsk::Close(l.clone()));
+            }
+            if l.windowed
+                && !l.is_us()
+                && ui
                     .button("Show")
                     .on_hover_text("Bring its window to the front")
                     .clicked()
-                {
-                    ask = Some(LocksAsk::Show(l.clone()));
-                }
+            {
+                ask = Some(LocksAsk::Show(l.clone()));
             }
         });
     });
@@ -219,6 +246,31 @@ mod tests {
         assert_eq!(detail(&l), "service Spooler · PID 4312");
         l.pid = std::process::id();
         assert!(detail(&l).starts_with("this window"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn details_do_not_speak_of_windows_elsewhere() {
+        let mut l = Locker {
+            pid: 12,
+            started: 1,
+            name: "Kate".into(),
+            service: None,
+            kind: LockerKind::Window,
+            windowed: false,
+            exe: None,
+        };
+        assert_eq!(detail(&l), "app · PID 12");
+        l.kind = LockerKind::Critical;
+        assert_eq!(detail(&l), "part of the system · PID 12");
+    }
+
+    #[test]
+    fn nobody_is_not_claimed_when_some_were_not_checked() {
+        let mut found = Found::default();
+        assert_eq!(nobody_text(&found), "Nothing is using it now");
+        found.unseen = true;
+        assert_eq!(nobody_text(&found), "No program found using it");
     }
 
     #[test]

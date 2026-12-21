@@ -44,6 +44,8 @@ pub struct Menu {
     pub compress: bool,
     /// Archives are selected: "Extract here" and "Extract to folder".
     pub archives: bool,
+    /// "Who's using it": items on the disk, not in an archive.
+    pub who_uses: bool,
     pub open_with: OpenWith,
     /// The "Open with" submenu is showing.
     pub submenu: bool,
@@ -67,6 +69,7 @@ impl Menu {
             terminal: false,
             compress: false,
             archives: false,
+            who_uses: false,
             open_with: OpenWith::None,
             submenu: false,
             trash: false,
@@ -105,6 +108,7 @@ pub enum Pick {
     Compress,
     ExtractHere,
     ExtractToFolder,
+    WhoUses,
     Properties,
 }
 
@@ -210,6 +214,9 @@ pub fn rows(menu: &Menu) -> Vec<Row> {
         push_pin(&mut rows, menu.pinned);
     }
     rows.push(Row::Line);
+    if menu.items && menu.who_uses {
+        rows.push(item(Pick::WhoUses, "Who's using it", ""));
+    }
     rows.push(item(Pick::Properties, "Properties", "Alt+Enter"));
     rows
 }
@@ -505,6 +512,7 @@ mod tests {
             terminal: true,
             compress: true,
             archives: true,
+            who_uses: true,
             open_with: OpenWith::Loading,
             ..menu(true)
         };
@@ -514,10 +522,12 @@ mod tests {
             Pick::Compress,
             Pick::ExtractHere,
             Pick::ExtractToFolder,
+            Pick::WhoUses,
         ] {
             assert!(picks.contains(&p), "{p:?}");
         }
         assert!(rows(&m).contains(&Row::OpenWith));
+        assert!(!super::tests::picks(&menu(true)).contains(&Pick::WhoUses));
         assert!(!rows(&menu(true)).contains(&Row::OpenWith));
         let background = Menu {
             terminal: true,

@@ -17,8 +17,14 @@
 //! [`MAX_FOLDERS`] folders are asked, the ones asked about first. This
 //! app's own handles on folders (it watches the one shown) are left out:
 //! they do not stop a delete.
+//!
+//! On Linux `/proc` tells what each process holds, and closing one is a
+//! signal: see `locks/linux.rs`.
 
-use crate::{default_lister, ControlFlow, Entry};
+use crate::ControlFlow;
+#[cfg(not(target_os = "linux"))]
+use crate::{default_lister, Entry};
+#[cfg(not(target_os = "linux"))]
 use rayon::prelude::*;
 use std::io;
 use std::path::PathBuf;
@@ -28,13 +34,15 @@ pub const MAX_ITEMS: usize = 20_000;
 /// Folders asked which processes have them open, at most.
 pub const MAX_FOLDERS: usize = 256;
 /// Files per Restart Manager session.
+#[cfg(not(target_os = "linux"))]
 const BATCH: usize = 500;
 
 /// A program holding something open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Locker {
     pub pid: u32,
-    /// When the process started (a `FILETIME`): with the id, it names this
+    /// When the process started (a `FILETIME`; on Linux, clock ticks since
+    /// the computer started): with the id, it names this
     /// process and not a later one given the same id.
     pub started: u64,
     /// Its name as Windows shows it ("Microsoft Word", "Notepad").
@@ -75,6 +83,16 @@ impl Locker {
     pub fn can_end(&self) -> bool {
         self.kind != LockerKind::Critical && !self.is_us()
     }
+
+    /// It may be asked to close: on Windows it needs a window for that, on
+    /// Linux a signal asks.
+    pub fn can_close(&self) -> bool {
+        if cfg!(windows) {
+            self.windowed && !self.is_us()
+        } else {
+            self.can_end()
+        }
+    }
 }
 
 /// What a check found.
@@ -87,6 +105,9 @@ pub struct Found {
     pub capped: bool,
     /// Files Restart Manager could not check (it fails on some batches).
     pub skipped: usize,
+    /// Some programs could not be looked into (Linux: other users' and
+    /// protected ones, without root), so one of those may be using it.
+    pub unseen: bool,
 }
 
 /// The programs using `paths` (files, or folders and what is inside them).
@@ -96,7 +117,24 @@ pub fn who_uses(paths: &[PathBuf]) -> io::Result<Found> {
 
 /// [`who_uses`], telling `progress` how many of how many items are checked
 /// after each batch; `Break` stops it (`ErrorKind::Interrupted`).
+/// On Linux the items counted are the processes looked into.
 pub fn who_uses_with(
+    paths: &[PathBuf],
+    progress: &mut dyn FnMut(usize, usize) -> ControlFlow<()>,
+) -> io::Result<Found> {
+    #[cfg(target_os = "linux")]
+    {
+        imp::who_uses(paths, progress)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        check_items(paths, progress)
+    }
+}
+
+/// [`who_uses_with`], asking about each item.
+#[cfg(not(target_os = "linux"))]
+fn check_items(
     paths: &[PathBuf],
     progress: &mut dyn FnMut(usize, usize) -> ControlFlow<()>,
 ) -> io::Result<Found> {
@@ -150,13 +188,7 @@ pub fn who_uses_with(
     pids.dedup();
     pids.retain(|p| !lockers.iter().any(|l| l.pid == *p));
     lockers.extend(pids.into_iter().filter_map(imp::process));
-    lockers.sort_by(|a, b| {
-        (a.kind == LockerKind::Critical, a.name.to_lowercase(), a.pid).cmp(&(
-            b.kind == LockerKind::Critical,
-            b.name.to_lowercase(),
-            b.pid,
-        ))
-    });
+    sort(&mut lockers);
     lockers.dedup_by(|a, b| a.pid == b.pid && a.started == b.started);
     let _ = progress(total, total);
     Ok(Found {
@@ -164,10 +196,23 @@ pub fn who_uses_with(
         checked: total - skipped,
         capped,
         skipped,
+        unseen: false,
     })
 }
 
+/// By name, what must keep running last.
+fn sort(lockers: &mut [Locker]) {
+    lockers.sort_by(|a, b| {
+        (a.kind == LockerKind::Critical, a.name.to_lowercase(), a.pid).cmp(&(
+            b.kind == LockerKind::Critical,
+            b.name.to_lowercase(),
+            b.pid,
+        ))
+    });
+}
+
 /// A file or folder to check.
+#[cfg(not(target_os = "linux"))]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Item {
     path: PathBuf,
@@ -180,7 +225,8 @@ pub fn show(locker: &Locker) -> io::Result<()> {
 }
 
 /// Asks the program to close, as its X button does: it may ask to save
-/// first, or refuse. The number of windows asked.
+/// first, or refuse. The number of windows asked. On Linux it gets SIGTERM:
+/// most programs then quit without asking to save.
 pub fn close(locker: &Locker) -> io::Result<usize> {
     imp::close(locker)
 }
@@ -192,13 +238,18 @@ pub fn end(locker: &Locker) -> io::Result<()> {
         return Err(io::Error::other("that is this window"));
     }
     if locker.kind == LockerKind::Critical {
-        return Err(io::Error::other("Windows needs it to keep running"));
+        return Err(io::Error::other(if cfg!(windows) {
+            "Windows needs it to keep running"
+        } else {
+            "the system needs it to keep running"
+        }));
     }
     imp::end(locker)
 }
 
 /// `paths`, and for each folder what is inside it (links not followed),
 /// at most `max` in all; true when some were left out.
+#[cfg(not(target_os = "linux"))]
 fn items_to_check(paths: &[PathBuf], max: usize) -> (Vec<Item>, bool) {
     let lister = default_lister();
     let mut items = Vec::new();
@@ -243,14 +294,18 @@ fn items_to_check(paths: &[PathBuf], max: usize) -> (Vec<Item>, bool) {
     (items, false)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+#[path = "locks/linux.rs"]
+mod imp;
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod imp {
     use super::Locker;
     use std::io;
     use std::path::{Path, PathBuf};
 
     fn unsupported() -> io::Error {
-        io::Error::new(io::ErrorKind::Unsupported, "only on Windows")
+        io::Error::new(io::ErrorKind::Unsupported, "only on Windows and Linux")
     }
 
     pub fn supported() -> io::Result<()> {
@@ -667,8 +722,10 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_os = "linux"))]
     use std::path::Path;
 
+    #[cfg(not(target_os = "linux"))]
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("crowbar-locks-{name}-{}", std::process::id()));
         #[allow(clippy::disallowed_methods)] // Test setup.
@@ -681,11 +738,13 @@ mod tests {
         dir
     }
 
+    #[cfg(not(target_os = "linux"))]
     #[allow(clippy::disallowed_methods)] // Test cleanup.
     fn remove(dir: &Path) {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn folders_are_checked_with_what_is_inside() {
         let dir = scratch("walk");

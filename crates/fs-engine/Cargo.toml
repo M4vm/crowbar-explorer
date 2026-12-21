@@ -23,13 +23,15 @@ windows = { version = "0.101.0", features = [
     "Win32_UI_WindowsAndMessaging",
 ]}
 windows-core = "0.101.0"
-# RARLAB's UnRAR (C++, built with the MSVC compiler): RAR is read on
-# Windows only.
+# RARLAB's UnRAR (C++, built with the MSVC compiler).
 unrar-ng = "0.7.7"
 
 # inotify (folder watching), the trash's file moves.
 [target."cfg(target_os = \"linux\")".dependencies]
 libc = "0.2.191"
+# The same UnRAR, called directly (built with g++; the program then needs
+# libstdc++): it only unpacks into memory, and the app writes the files.
+unrar-ng-sys = "0.7.7"
 
 [dependencies]
 crossbeam-channel = "0.5.17"

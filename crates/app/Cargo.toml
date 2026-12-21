@@ -35,7 +35,8 @@ copyright = "2026 M4vm"
 license-file = ["../../LICENSE", "0"]
 section = "utils"
 priority = "optional"
-# Loaded at run time (winit, wgpu), so $auto cannot see them.
+# Loaded at run time (winit, wgpu), so $auto cannot see them. It does see
+# libstdc++6, which UnRAR is linked with.
 depends = "$auto, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libxcursor1, libxrandr2, libxi6, xdg-utils"
 recommends = "libvulkan1, mesa-vulkan-drivers"
 extended-description = """A fast, GPU-rendered file explorer: tabs and split panes, a copy queue, batch rename, archives as folders, thumbnails and undo. Written in Rust."""
@@ -46,6 +47,7 @@ assets = [
     ["../../assets/icon.svg", "usr/share/icons/hicolor/scalable/apps/crowbar-explorer.svg", "644"],
     ["../../assets/material-icons/LICENSE", "usr/share/doc/crowbar-explorer/LICENSE-material-icons", "644"],
     ["../../assets/fonts/LICENSE-fluent-system-icons.txt", "usr/share/doc/crowbar-explorer/LICENSE-fluent-system-icons", "644"],
+    ["../../packaging/linux/LICENSE-unrar.txt", "usr/share/doc/crowbar-explorer/LICENSE-unrar", "644"],
 ]
 
 # Fedora and other RPM systems: cargo generate-rpm -p crates/app (from the
@@ -63,10 +65,13 @@ assets = [
     { source = "LICENSE", dest = "/usr/share/licenses/crowbar-explorer/LICENSE", mode = "644" },
     { source = "assets/material-icons/LICENSE", dest = "/usr/share/licenses/crowbar-explorer/LICENSE-material-icons", mode = "644" },
     { source = "assets/fonts/LICENSE-fluent-system-icons.txt", dest = "/usr/share/licenses/crowbar-explorer/LICENSE-fluent-system-icons", mode = "644" },
+    { source = "packaging/linux/LICENSE-unrar.txt", dest = "/usr/share/licenses/crowbar-explorer/LICENSE-unrar", mode = "644" },
 ]
 
-# Loaded at run time (winit, wgpu), so the automatic search cannot see them.
+# Loaded at run time (winit, wgpu), so the automatic search cannot see them;
+# libstdc++ (for UnRAR) it can, but only where rpm's own tools are installed.
 [package.metadata.generate-rpm.requires]
+"libstdc++" = "*"
 libxkbcommon = "*"
 libxkbcommon-x11 = "*"
 libwayland-client = "*"

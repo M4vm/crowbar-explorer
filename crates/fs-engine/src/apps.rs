@@ -371,6 +371,63 @@ fn desktop_entries(data: &[PathBuf]) -> Vec<Entry> {
     out
 }
 
+/// What the desktop calls its programs, to name a running one.
+#[cfg(target_os = "linux")]
+pub(crate) struct Names {
+    /// By desktop file id, without ".desktop".
+    ids: HashMap<String, String>,
+    /// By the file name of the program run.
+    programs: HashMap<String, String>,
+}
+
+#[cfg(target_os = "linux")]
+impl Names {
+    /// Reads every desktop file: a few milliseconds.
+    pub(crate) fn load() -> Names {
+        Names::new(desktop_entries(&Dirs::from_env().data))
+    }
+
+    fn new(entries: Vec<Entry>) -> Names {
+        let mut names = Names {
+            ids: HashMap::new(),
+            programs: HashMap::new(),
+        };
+        // How many arguments the entry naming a program has: the plainest
+        // command names it (a browser, not a web page kept as a program).
+        let mut plain: HashMap<String, usize> = HashMap::new();
+        for e in entries {
+            let mut args = split_exec(&e.exec)
+                .unwrap_or_default()
+                .into_iter()
+                .skip_while(|a| a.contains('=') || a == "env" || a.ends_with("/env"));
+            if let Some(program) = args.next() {
+                let program = program.rsplit('/').next().unwrap_or_default().to_owned();
+                let more = args.filter(|a| !a.starts_with('%')).count();
+                if plain.get(&program).is_none_or(|&least| more < least) {
+                    plain.insert(program.clone(), more);
+                    names.programs.insert(program, e.name.clone());
+                }
+            }
+            let id = e.id.strip_suffix(".desktop").unwrap_or(&e.id).to_owned();
+            names.ids.entry(id).or_insert(e.name);
+        }
+        names
+    }
+
+    pub(crate) fn of_id(&self, id: &str) -> Option<&str> {
+        self.ids.get(id).map(String::as_str)
+    }
+
+    /// None for programs that only start others: their entries are named
+    /// after what they start.
+    pub(crate) fn of_program(&self, program: &str) -> Option<&str> {
+        if matches!(program, "flatpak" | "snap" | "sh" | "bash" | "python3") {
+            return None;
+        }
+        self.programs.get(program).map(String::as_str)
+    }
+}
+
 /// The `.desktop` files under `dir`, each with its id: the path below
 /// `root` with `/` turned into `-`.
 fn collect_desktop_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>, depth: u32) {
@@ -996,6 +1053,24 @@ mod tests {
             terminal: false,
             types: s(types),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn running_programs_get_the_desktops_names() {
+        let with = |id: &str, name: &str, exec: &str| Entry {
+            exec: exec.to_owned(),
+            ..entry(id, name, &[])
+        };
+        let names = Names::new(vec![
+            with("page.desktop", "A page", "/usr/bin/web --app=page %U"),
+            with("web.desktop", "Web", "env LANG=C /usr/bin/web"),
+            with("org.x.Draw.desktop", "Draw", "flatpak run org.x.Draw"),
+        ]);
+        assert_eq!(names.of_program("web"), Some("Web"));
+        assert_eq!(names.of_program("flatpak"), None);
+        assert_eq!(names.of_program("other"), None);
+        assert_eq!(names.of_id("org.x.Draw"), Some("Draw"));
     }
 
     #[test]

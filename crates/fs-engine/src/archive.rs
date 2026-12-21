@@ -11,9 +11,8 @@
 //! - An archive's index (its folders and files) is read once and kept for
 //!   the newest few archives, keyed by path, size and time: a ZIP's central
 //!   directory is read without touching the files' data, as are a 7z's
-//!   header and a RAR's file headers (through RARLAB's UnRAR, on Windows
-//!   only); a TAR is read through once (a `.tar.gz` decompressed on the
-//!   way).
+//!   header and a RAR's file headers (through RARLAB's UnRAR); a TAR is
+//!   read through once (a `.tar.gz` decompressed on the way).
 //! - A 7z or RAR packed "solid" is unpacked from the start of its block to
 //!   reach a file: extracting reads the archive in order, once, for all the
 //!   files asked for.
@@ -34,6 +33,9 @@ use std::io::{self, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[cfg(target_os = "linux")]
+mod unrar;
 
 /// How many archives' indexes are kept.
 const KEEP: usize = 8;
@@ -142,7 +144,8 @@ impl Index {
             return;
         }
         self.files += 1;
-        self.bytes += size;
+        // A damaged or made-up header can say any size.
+        self.bytes = self.bytes.saturating_add(size);
         if let Some(items) = self.folders.get_mut(&key) {
             items.push(Node {
                 name: last.clone(),
@@ -511,14 +514,56 @@ fn rar_index(archive: &Path, index: &mut Index) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+/// Reads a RAR's headers into `index`, through UnRAR. Links are left out,
+/// as in a TAR; an entry that shares an earlier one's data gets its number.
+#[cfg(target_os = "linux")]
+fn rar_index(archive: &Path, index: &mut Index) -> io::Result<()> {
+    use unrar::{Mode, Rar, What};
+    let mut rar = Rar::open(archive, Mode::List)?;
+    let mut files: HashMap<Vec<String>, (usize, u64)> = HashMap::new();
+    let mut number = 0;
+    while let Some(header) = rar.next()? {
+        rar.skip()?;
+        let i = number;
+        number += 1;
+        let mut name = header.name;
+        if name.is_empty() {
+            // Not UTF-8 from its first letter on, in an old RAR.
+            name = format!("file {number}");
+        }
+        let (file, size) = match header.what {
+            What::Folder => {
+                index.add(&name, true, 0, header.modified, i);
+                continue;
+            }
+            What::Link => continue,
+            What::File => (i, header.size),
+            What::SameAs(first) => match files.get(&clean_parts(&first)) {
+                Some(&first) => first,
+                None => continue,
+            },
+        };
+        files.insert(clean_parts(&name), (file, size));
+        index.add(&name, false, size, header.modified, file);
+    }
+    // As on Windows: nothing read is told, not shown as an empty folder.
+    if number == 0 {
+        return Err(bad("no files could be read from the archive"));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn rar_index(_: &Path, _: &mut Index) -> io::Result<()> {
     Err(no_rar())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn no_rar() -> io::Error {
-    io::Error::new(io::ErrorKind::Unsupported, "RAR is read on Windows only")
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "RAR is read on Windows and Linux only",
+    )
 }
 
 use sevenz_rust2::Password;
@@ -611,14 +656,34 @@ fn local_time(y: u16, mo: u8, d: u8, h: u8, mi: u8, s: u8) -> Option<SystemTime>
             utc.wSecond as u8,
         )
     };
-    let days = days_from_civil(i64::from(y), i64::from(mo), i64::from(d));
-    let secs = days * 86_400 + i64::from(h) * 3_600 + i64::from(mi) * 60 + i64::from(s);
+    #[cfg(target_os = "linux")]
+    let secs = {
+        // SAFETY: plain data, for which zeros are valid.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        tm.tm_year = i32::from(y) - 1900;
+        tm.tm_mon = i32::from(mo) - 1;
+        tm.tm_mday = d.into();
+        tm.tm_hour = h.into();
+        tm.tm_min = mi.into();
+        tm.tm_sec = s.into();
+        tm.tm_isdst = -1; // summer time as on that day
+                          // SAFETY: a live struct, which it may put in order; thread-safe.
+                          // Before 1970 (or on failure, -1) there is no time below.
+        #[allow(clippy::useless_conversion)] // 32 bits on some targets.
+        i64::from(unsafe { libc::mktime(&mut tm) })
+    };
+    #[cfg(not(target_os = "linux"))]
+    let secs = days_from_civil(i64::from(y), i64::from(mo), i64::from(d)) * 86_400
+        + i64::from(h) * 3_600
+        + i64::from(mi) * 60
+        + i64::from(s);
     u64::try_from(secs)
         .ok()
         .map(|s| UNIX_EPOCH + Duration::from_secs(s))
 }
 
 /// Days from 1970-01-01 to a date (Howard Hinnant's algorithm).
+#[cfg(any(not(target_os = "linux"), test))]
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
@@ -719,7 +784,7 @@ pub fn extract(
             if number == usize::MAX {
                 empty_dirs.push(path);
             } else {
-                total += size;
+                total = total.saturating_add(size);
                 jobs.push((number, path, modified, size));
             }
         }
@@ -764,9 +829,9 @@ pub fn extract(
             }
         }
         Some(Kind::SevenZ) => extract_7z(archive, &jobs, &mut tick)?,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         Some(Kind::Rar) => extract_rar(archive, &jobs, &mut tick)?,
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         Some(Kind::Rar) => return Err(no_rar()),
         None => {}
     }
@@ -900,6 +965,98 @@ fn exists(path: &Path) -> bool {
 #[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
 fn remove_file(path: &Path) {
     let _ = std::fs::remove_file(path);
+}
+
+/// RAR: read through in order, as a solid one has to be, until every file
+/// wanted is written. The files are made here, not by UnRAR (see
+/// [`unrar`]).
+#[cfg(target_os = "linux")]
+fn extract_rar(
+    archive: &Path,
+    jobs: &[Job],
+    tick: &mut dyn FnMut(u64) -> ControlFlow<()>,
+) -> io::Result<()> {
+    use unrar::{Mode, Rar};
+    let mut wanted: HashMap<usize, Vec<&Job>> = HashMap::new();
+    for job in jobs {
+        wanted.entry(job.0).or_default().push(job);
+    }
+    let mut rar = Rar::open(archive, Mode::Unpack)?;
+    let mut number = 0;
+    while !wanted.is_empty() {
+        let Some(header) = rar.next()? else {
+            return Err(bad("some of its files could not be found"));
+        };
+        // Counted as the listing does, which leaves these out.
+        if header.continued {
+            rar.skip()?;
+            continue;
+        }
+        match wanted.remove(&number) {
+            Some(jobs) => {
+                let mut first: Option<&Path> = None;
+                for (_, path, modified, size) in jobs {
+                    match first {
+                        None => {
+                            write_rar_file(&mut rar, path, *modified, tick)?;
+                            first = Some(path);
+                        }
+                        // The same data under another name.
+                        Some(first) => {
+                            copy_new(first, path, *modified)?;
+                            if tick(*size).is_break() {
+                                return Err(stopped());
+                            }
+                        }
+                    }
+                }
+            }
+            None => rar.skip()?,
+        }
+        number += 1;
+    }
+    Ok(())
+}
+
+/// The entry `rar` is at, as the new file `path`; removed again if it
+/// cannot be finished.
+#[cfg(target_os = "linux")]
+#[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
+fn write_rar_file(
+    rar: &mut unrar::Rar,
+    path: &Path,
+    modified: Option<SystemTime>,
+    tick: &mut dyn FnMut(u64) -> ControlFlow<()>,
+) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        create_dirs(parent)?;
+    }
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    let mut failed = None;
+    let unpacked = rar.unpack(&mut |data| {
+        if let Err(e) = out.write_all(data) {
+            failed = Some(e);
+        } else if tick(data.len() as u64).is_break() {
+            failed = Some(stopped());
+        }
+        if failed.is_some() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    // What stopped it says more than UnRAR's "stopped".
+    let result = failed.map_or(unpacked, Err);
+    if result.is_err() {
+        drop(out);
+        let _ = std::fs::remove_file(path);
+    } else if let Some(t) = modified {
+        let _ = out.set_modified(t);
+    }
+    result
 }
 
 /// Copies `from` to the new file `to`.
@@ -1706,10 +1863,19 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[cfg(windows)]
     /// A RAR5 archive put together by hand (files stored, not packed), from
     /// RARLAB's published format: no RAR writer is free to use.
+    #[cfg(any(windows, target_os = "linux"))]
     fn make_rar(path: &Path, entries: &[(&str, Option<&[u8]>)]) {
+        let entries: Vec<_> = entries.iter().map(|&(n, d)| (n, d, None)).collect();
+        make_rar_with_links(path, &entries);
+    }
+
+    /// [`make_rar`], where an entry can be a link: its kind (1 a symlink, 4
+    /// a hard link, 5 a copy) and what it names.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[allow(clippy::type_complexity)]
+    fn make_rar_with_links(path: &Path, entries: &[(&str, Option<&[u8]>, Option<(u8, &str)>)]) {
         fn vint(mut n: u64, out: &mut Vec<u8>) {
             loop {
                 let b = (n & 0x7f) as u8;
@@ -1731,11 +1897,24 @@ mod tests {
         let mut out = b"Rar!\x1a\x07\x01\x00".to_vec();
         // Main header: type 1, no flags, no archive flags.
         block(&[1, 0, 0], &mut out);
-        for (name, data) in entries {
+        for (name, data, link) in entries {
+            // A record of type 5 in the extra area.
+            let mut extra = Vec::new();
+            if let Some((kind, to)) = link {
+                let mut record = vec![5, *kind, 0];
+                vint(to.len() as u64, &mut record);
+                record.extend_from_slice(to.as_bytes());
+                vint(record.len() as u64, &mut extra);
+                extra.extend_from_slice(&record);
+            }
             let mut h = Vec::new();
             vint(2, &mut h); // file header
             let bytes = data.unwrap_or_default();
-            vint(if data.is_some() { 0x02 } else { 0 }, &mut h); // data area
+            let flags = if data.is_some() { 0x02 } else { 0 }; // data area
+            vint(flags | u64::from(link.is_some()), &mut h);
+            if link.is_some() {
+                vint(extra.len() as u64, &mut h);
+            }
             if data.is_some() {
                 vint(bytes.len() as u64, &mut h);
             }
@@ -1752,6 +1931,7 @@ mod tests {
             vint(0, &mut h); // host: Windows
             vint(name.len() as u64, &mut h);
             h.extend_from_slice(name.as_bytes());
+            h.extend_from_slice(&extra);
             block(&h, &mut out);
             out.extend_from_slice(bytes);
         }
@@ -1760,7 +1940,7 @@ mod tests {
         fs::write(path, out).unwrap();
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn rars_list_and_extract() {
         let dir = scratch("rar");
@@ -1810,6 +1990,138 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Names that try to escape, a link to follow out of the folder, a
+    /// program: only plain files, all inside.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rars_cannot_write_outside_or_make_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("rar-evil");
+        let path = dir.join("evil.rar");
+        let outside = dir.join("outside");
+        fs::create_dir(&outside).unwrap();
+        let to = outside.to_str().unwrap();
+        make_rar_with_links(
+            &path,
+            &[
+                ("../up.txt", Some(b"up"), None),
+                ("/abs.txt", Some(b"abs"), None),
+                (r"..\..\back.txt", Some(b"back"), None),
+                ("door", Some(b""), Some((1, to))),
+                ("door/in.txt", Some(b"in"), None),
+                ("win", Some(b""), Some((2, to))),
+                ("hard", Some(b""), Some((4, "/etc/passwd"))),
+                ("copy", Some(b""), Some((5, "../../../etc/passwd"))),
+            ],
+        );
+        let out = extract_all(&path, &dir, &mut |_, _| ControlFlow::Continue(())).unwrap();
+        assert_eq!(out, dir.join("evil"));
+        let mut got: Vec<_> = fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        got.sort();
+        assert_eq!(got, [".._.._back.txt", "abs.txt", "door", "up.txt"]);
+        assert!(fs::symlink_metadata(out.join("door")).unwrap().is_dir());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        let mode = fs::metadata(out.join("up.txt")).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o111, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rars_with_shared_data_and_odd_names_extract() {
+        let dir = scratch("rar-same");
+        // The archive's own path is not UTF-8.
+        let odd = dir.join(<OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(
+            b"b\xff",
+        ));
+        fs::create_dir(&odd).unwrap();
+        let path = odd.join("pack.rar");
+        make_rar_with_links(
+            &path,
+            &[
+                ("a/\u{17e}ivot \u{1F600}.txt", Some(b"life"), None),
+                (
+                    "a/copy.txt",
+                    Some(b""),
+                    Some((5, "a/\u{17e}ivot \u{1F600}.txt")),
+                ),
+                ("hard.txt", Some(b""), Some((4, "a/copy.txt"))),
+            ],
+        );
+        let top = list(&path).unwrap().unwrap();
+        assert_eq!(top.iter().find(|e| e.name == "hard.txt").unwrap().size, 4);
+        let when = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        assert_eq!(top[1].modified.or(top[0].modified), Some(when));
+        let mut last = (0, 0);
+        let out = extract_all(&path, &dir, &mut |done, total| {
+            last = (done, total);
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!(last, (12, 12));
+        for name in ["a/\u{17e}ivot \u{1F600}.txt", "a/copy.txt", "hard.txt"] {
+            assert_eq!(fs::read(out.join(name)).unwrap(), b"life", "{name}");
+            let made = fs::metadata(out.join(name)).unwrap();
+            assert_eq!(made.modified().unwrap(), when, "{name}");
+        }
+        // Only the copy: its data comes from the entry it names.
+        let one = dir.join("one");
+        fs::create_dir(&one).unwrap();
+        let items = [PathBuf::from("hard.txt")];
+        extract(&path, &items, &one, &mut |_, _| ControlFlow::Continue(())).unwrap();
+        assert_eq!(fs::read(one.join("hard.txt")).unwrap(), b"life");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_rar_stopped_or_damaged_leaves_no_file() {
+        let dir = scratch("rar-stop");
+        let path = dir.join("pack.rar");
+        let big = vec![b'x'; 10_000_000];
+        make_rar(&path, &[("big.bin", Some(&big))]);
+        let items = [PathBuf::from("big.bin")];
+        let out = dir.join("out");
+        fs::create_dir(&out).unwrap();
+        // Stopped inside the file, not only after it.
+        let mut heard = 0;
+        let stopped = extract(&path, &items, &out, &mut |done, total| {
+            heard = done;
+            assert_eq!(total, 10_000_000);
+            if done > 0 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(heard > 0 && heard < 10_000_000, "{heard}");
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
+        // One byte of the data changed: the checksum tells.
+        let mut bytes = fs::read(&path).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 1;
+        let bad = dir.join("bad.rar");
+        fs::write(&bad, &bytes).unwrap();
+        let damaged = extract(&bad, &items, &out, &mut |_, _| ControlFlow::Continue(()));
+        assert_eq!(damaged.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
+        // Cut short anywhere: an answer or an error, never a crash.
+        make_rar(&path, &[("docs", None), ("docs/a.txt", Some(b"abc"))]);
+        let whole = fs::read(&path).unwrap();
+        for len in 0..whole.len() {
+            let cut = dir.join(format!("cut{len}.rar"));
+            fs::write(&cut, &whole[..len]).unwrap();
+            if list(&cut).unwrap().is_ok() {
+                let _ = extract_all(&cut, &out, &mut |_, _| ControlFlow::Continue(()));
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn damaged_archives_are_errors_not_panics() {
         let dir = scratch("bad");
@@ -1826,6 +2138,19 @@ mod tests {
             assert!(got.is_err(), "{name}: {got:?}");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Summer and winter: a time put in a ZIP comes back the same.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn zip_times_are_local_both_ways() {
+        for secs in [1_705_320_000, 1_721_044_800] {
+            let (y, mo, d, h, mi, s) = local_parts(secs).unwrap();
+            let back = local_time(y, mo, d, h, mi, s);
+            let want = UNIX_EPOCH + Duration::from_secs(secs as u64);
+            assert_eq!(back, Some(want));
+        }
+        assert_eq!(local_time(2024, 0, 1, 0, 0, 0), None);
     }
 
     #[test]

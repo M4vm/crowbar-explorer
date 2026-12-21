@@ -15,6 +15,13 @@
    Needs a Pro, Max, Team, Enterprise or Console account.
 5. Optional: VS Code with the rust-analyzer extension.
 
+## One-time setup (Linux)
+
+1. **A C and a C++ compiler**: `sudo dnf install gcc gcc-c++` on Fedora, `sudo apt install build-essential` on Ubuntu and Debian. The C++ one builds UnRAR, which reads RAR archives; without it the build stops at `unrar-ng-sys`. The release workflow lists what else it installs on Ubuntu.
+2. **Rust**: from [rustup.rs](https://rustup.rs) or the distribution.
+
+The built program needs `libstdc++` at run time (`libstdc++6` on Ubuntu and Debian), which desktops have; the packages ask for it.
+
 ## Everyday commands
 
 ```powershell

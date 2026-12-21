@@ -906,6 +906,7 @@ dependencies = [
  "crowbar-fs-engine",
  "image",
  "intel_tex_2",
+ "libc",
  "md5",
  "png",
  "thiserror 2.0.21",

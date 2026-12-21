@@ -147,7 +147,12 @@ impl Dirs {
     }
 }
 
-/// shared-mime-info's name patterns, parents and aliases.
+/// The desktop's data folders, the user's first (`$XDG_DATA_HOME`, then
+/// `$XDG_DATA_DIRS`).
+pub fn data_dirs() -> Vec<PathBuf> {
+    Dirs::from_env().data
+}
+
 /// One `globs2` line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Glob {
@@ -159,15 +164,17 @@ struct Glob {
     case_sensitive: bool,
 }
 
+/// shared-mime-info's name patterns, parents and aliases.
 #[derive(Default)]
-pub(crate) struct MimeDb {
+pub struct MimeDb {
     globs: Vec<Glob>,
     parents: HashMap<String, Vec<String>>,
     aliases: HashMap<String, String>,
 }
 
 impl MimeDb {
-    pub(crate) fn load(data: &[PathBuf]) -> MimeDb {
+    /// Reads the `mime` folders in `data`.
+    pub fn load(data: &[PathBuf]) -> MimeDb {
         let mut db = MimeDb::default();
         // Later folders first, so earlier ones (the user's) come last and win
         // ties in `glob_type` and override in the maps.
@@ -232,7 +239,8 @@ impl MimeDb {
         }
     }
 
-    fn canonical(&self, mime: &str) -> String {
+    /// `mime` by its main name, when it is an alias.
+    pub fn canonical(&self, mime: &str) -> String {
         self.aliases
             .get(mime)
             .cloned()
@@ -241,7 +249,7 @@ impl MimeDb {
 
     /// The type of a file by its name: the heaviest matching pattern, the
     /// longest among equals, a case-sensitive one before one that is not.
-    pub(crate) fn glob_type(&self, name: &str) -> Option<String> {
+    pub fn glob_type(&self, name: &str) -> Option<String> {
         let lower = name.to_lowercase();
         self.globs
             .iter()
@@ -425,7 +433,7 @@ fn parse_desktop(id: &str, text: &str, lang: &str) -> Option<Entry> {
 }
 
 /// A desktop file's string escapes: `\s`, `\n`, `\t`, `\r`, `\\`.
-fn unescape(value: &str) -> String {
+pub fn unescape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut chars = value.chars();
     while let Some(c) = chars.next() {
@@ -621,7 +629,7 @@ fn choose(types: &[String], mime: &MimeDb, entries: &[Entry], lists: &MimeApps) 
 
 /// An `Exec=` line split into arguments: spaces separate them, double
 /// quotes group them (`\"`, `` \` ``, `\$`, `\\` escaped inside).
-fn split_exec(exec: &str) -> Option<Vec<String>> {
+pub fn split_exec(exec: &str) -> Option<Vec<String>> {
     let mut args = Vec::new();
     let mut current = String::new();
     let mut started = false;
@@ -834,13 +842,19 @@ fn find_terminal() -> Option<Terminal> {
         })
 }
 
-/// `program` is a path to a file, or a file in a `$PATH` folder.
 fn on_path(program: &str) -> bool {
+    find_program(program).is_some()
+}
+
+/// Where `program` is: a path to a file, or a file in a `$PATH` folder.
+pub fn find_program(program: &str) -> Option<PathBuf> {
     if program.contains('/') {
-        return Path::new(program).is_file();
+        return Some(PathBuf::from(program)).filter(|p| p.is_file());
     }
-    std::env::var_os("PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(program))
+        .find(|p| p.is_file())
 }
 
 /// Starts `command` in `dir`, in a process group of its own so it outlives

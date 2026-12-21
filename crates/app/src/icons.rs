@@ -7,6 +7,9 @@
 //! thread so a slow file never holds up type icons. Cloud files and files on
 //! network drives are never opened: they keep their type's icon, which also
 //! stands in while a file's own icon is being made.
+//!
+//! On Linux they come from the desktop's icon theme
+//! ([`crowbar_fs_engine::icon_theme`]), by type alone.
 
 use crate::folder::FolderModel;
 use crossbeam_channel::{Receiver, Sender};
@@ -97,18 +100,26 @@ enum Slot {
     None,
 }
 
-type Answer = (Kind, Size, Option<Pixels>);
+/// An icon to make: what for, how big, and whether for light mode (only
+/// where that changes the icon: [`BY_MODE`]).
+type Key = (Kind, Size, bool);
+
+type Answer = (Key, Option<Pixels>);
+
+/// Linux themes' one-colour icons are drawn in the mode's text colour;
+/// Windows' icons are the same in both.
+const BY_MODE: bool = cfg!(not(windows));
 
 pub struct Icons {
     ctx: egui::Context,
     /// Type icons.
-    asks: Option<Sender<(Kind, Size)>>,
+    asks: Option<Sender<Key>>,
     /// Per-file icons: these open the file, so they get a thread of their own.
-    own_asks: Option<Sender<(Kind, Size)>>,
+    own_asks: Option<Sender<Key>>,
     answers: Receiver<Answer>,
-    known: HashMap<(Kind, Size), Slot>,
+    known: HashMap<Key, Slot>,
     /// Per-file entries in `known`, oldest first.
-    own_order: Vec<(Kind, Size)>,
+    own_order: Vec<Key>,
     /// Material icons in front of the shell's, when they are on.
     material: Option<crate::material::Material>,
     /// Light mode: the theme has lighter variants of a few icons.
@@ -163,16 +174,16 @@ impl Icons {
         if let Some(material) = &mut self.material {
             material.poll();
         }
-        for (kind, size, pixels) in self.answers.try_iter() {
+        for (key, pixels) in self.answers.try_iter() {
             let slot = match pixels {
                 Some(p) => {
                     let image = ColorImage::from_rgba_premultiplied([p.width, p.height], &p.rgba);
-                    let name = format!("icon {kind:?} {}", size.px());
+                    let name = format!("icon {:?} {}", key.0, key.1.px());
                     Slot::Ready(self.ctx.load_texture(name, image, TextureOptions::LINEAR))
                 }
                 None => Slot::None,
             };
-            self.known.insert((kind, size), slot);
+            self.known.insert(key, slot);
         }
     }
 
@@ -207,7 +218,7 @@ impl Icons {
     }
 
     fn lookup(&mut self, kind: Kind, size: Size) -> Option<TextureId> {
-        let key = (kind, size);
+        let key = (kind, size, BY_MODE && self.light);
         match self.known.get(&key) {
             Some(Slot::Ready(texture)) => Some(texture.id()),
             Some(Slot::Asked | Slot::None) => None,
@@ -247,15 +258,15 @@ impl Icons {
 }
 
 /// Starts one icon thread, answering on `send`; None if it cannot start.
-fn spawn(name: &str, send: Sender<Answer>, notify: egui::Context) -> Option<Sender<(Kind, Size)>> {
-    let (asks, work) = crossbeam_channel::unbounded::<(Kind, Size)>();
+fn spawn(name: &str, send: Sender<Answer>, notify: egui::Context) -> Option<Sender<Key>> {
+    let (asks, work) = crossbeam_channel::unbounded::<Key>();
     std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
             let _com = imp::Com::init();
-            for (kind, size) in work {
-                let pixels = imp::icon(&kind, size);
-                if send.send((kind, size, pixels)).is_err() {
+            for key in work {
+                let pixels = imp::icon(&key.0, key.1, key.2);
+                if send.send((key, pixels)).is_err() {
                     return;
                 }
                 notify.request_repaint();
@@ -305,7 +316,7 @@ mod imp {
         }
     }
 
-    pub fn icon(kind: &Kind, size: Size) -> Option<Pixels> {
+    pub fn icon(kind: &Kind, size: Size, _light: bool) -> Option<Pixels> {
         // The shell's icon lists are shared by the process. Made from two
         // threads at once, a list can come out without the first icons; a
         // file's icon is also only added to lists that already exist. So all
@@ -540,7 +551,7 @@ mod imp {
                 Kind::Extension("txt".into()),
                 Kind::Extension(String::new()),
             ] {
-                let p = icon(&kind, Size::S32).unwrap_or_else(|| panic!("{kind:?}"));
+                let p = icon(&kind, Size::S32, false).unwrap_or_else(|| panic!("{kind:?}"));
                 assert_eq!((p.width, p.height), (32, 32), "{kind:?}");
                 assert!(
                     p.rgba.as_chunks::<4>().0.iter().any(|q| q[3] == 255),
@@ -554,7 +565,7 @@ mod imp {
                     .iter()
                     .all(|q| q[0] <= q[3] && q[1] <= q[3] && q[2] <= q[3]));
             }
-            let big = icon(&Kind::Folder, Size::S256).unwrap();
+            let big = icon(&Kind::Folder, Size::S256, false).unwrap();
             assert!(big.width == 256 || big.width == 48, "{}", big.width);
         }
 
@@ -565,13 +576,13 @@ mod imp {
                 return;
             };
             let program = std::path::Path::new(&windows).join("explorer.exe");
-            let own = icon(&Kind::Own(program), Size::S32).expect("explorer.exe");
-            let generic = icon(&Kind::Extension("exe".into()), Size::S32).expect("exe");
+            let own = icon(&Kind::Own(program), Size::S32, false).expect("explorer.exe");
+            let generic = icon(&Kind::Extension("exe".into()), Size::S32, false).expect("exe");
             assert_eq!((own.width, own.height), (32, 32));
             assert_ne!(own.rgba, generic.rgba, "explorer.exe drew the generic icon");
             // Missing files and network paths have none (the type icon stays).
             let gone = std::path::Path::new(&windows).join("no-such-program-crowbar.exe");
-            assert!(icon(&Kind::Own(gone), Size::S32).is_none());
+            assert!(icon(&Kind::Own(gone), Size::S32, false).is_none());
             assert!(file_index(std::path::Path::new(r"\\server\share\a.exe")).is_none());
         }
     }
@@ -580,6 +591,9 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use super::{Kind, Pixels, Size};
+    use crowbar_fs_engine::icon_theme::{IconTheme, Picture};
+    use resvg::{tiny_skia, usvg};
+    use std::sync::OnceLock;
 
     pub struct Com;
 
@@ -589,8 +603,114 @@ mod imp {
         }
     }
 
-    pub fn icon(_kind: &Kind, _size: Size) -> Option<Pixels> {
-        None
+    /// The desktop theme's icon. Reads the disk: for the icon threads.
+    pub fn icon(kind: &Kind, size: Size, light: bool) -> Option<Pixels> {
+        static THEME: OnceLock<IconTheme> = OnceLock::new();
+        let theme = || THEME.get_or_init(IconTheme::load);
+        // Breeze's 16 px icons are thin one-colour marks, some hard to see on
+        // a dark list: the 32 px design, drawn small, keeps its colours.
+        let design = size.px().max(32);
+        let picture = match kind {
+            Kind::Folder => theme().folder(design),
+            Kind::Extension(ext) => theme().extension(ext, design),
+            // Programs for Windows carry icons only Windows reads.
+            Kind::Own(_) => None,
+        }?;
+        match picture {
+            Picture::Svg(data) => svg(&data, size.px(), light),
+            Picture::Png(data) => png(&data),
+        }
+    }
+
+    /// Draws an SVG centred in a square of `px`.
+    pub(super) fn svg(data: &[u8], px: u32, light: bool) -> Option<Pixels> {
+        // KDE's themes leave their text colour to the program: a dark
+        // theme's white outlines would vanish on a light window.
+        let text = if light { "#232629" } else { "#fcfcfc" };
+        let options = usvg::Options {
+            style_sheet: Some(format!(".ColorScheme-Text {{ color: {text} !important; }}")),
+            ..Default::default()
+        };
+        let tree = usvg::Tree::from_data(data, &options, &usvg::Resolvers::default()).ok()?;
+        let mut pixmap = tiny_skia::Pixmap::new(px, px)?;
+        let (w, h) = (tree.size().width(), tree.size().height());
+        let full = px as f32;
+        let scale = full / w.max(h);
+        let transform = tiny_skia::Transform::from_scale(scale, scale)
+            .post_translate((full - w * scale) / 2.0, (full - h * scale) / 2.0);
+        resvg::render(&tree, transform, &mut pixmap.as_mut());
+        Some(Pixels {
+            width: px as usize,
+            height: px as usize,
+            rgba: pixmap.take(),
+        })
+    }
+
+    fn png(data: &[u8]) -> Option<Pixels> {
+        let image = eframe::icon_data::from_png_bytes(data).ok()?;
+        let (width, height) = (image.width as usize, image.height as usize);
+        // Icons are small and square; anything else is not one.
+        if width != height || !(1..=1024).contains(&width) {
+            return None;
+        }
+        let mut rgba = image.rgba;
+        for p in rgba.as_chunks_mut::<4>().0 {
+            let a = p[3] as u32;
+            for c in &mut p[..3] {
+                *c = (*c as u32 * a / 255) as u8;
+            }
+        }
+        Some(Pixels {
+            width,
+            height,
+            rgba,
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const FOLDER: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+            <style type="text/css">.ColorScheme-Text { color: #fcfcfc; }</style>
+            <path style="fill:currentColor" class="ColorScheme-Text" d="M0 0H16V16H0Z"/></svg>"#;
+
+        #[test]
+        fn one_colour_icons_follow_the_mode() {
+            let at = |light| svg(FOLDER.as_bytes(), 16, light).unwrap().rgba[..4].to_vec();
+            assert_eq!(at(true), [0x23, 0x26, 0x29, 255]);
+            assert_eq!(at(false), [0xfc, 0xfc, 0xfc, 255]);
+        }
+
+        /// Shows what this desktop's theme gives:
+        /// `cargo test --release -p crowbar-app theme_icons -- --ignored --nocapture`
+        #[test]
+        #[ignore]
+        fn theme_icons() {
+            let kinds = [
+                "", "pdf", "txt", "rs", "png", "mp3", "mp4", "zip", "gz", "json", "exe", "sh",
+                "docx", "xlsx", "iso", "desktop", "svg", "html", "py", "toml", "zzqq",
+            ]
+            .map(|e| Kind::Extension(e.into()));
+            for kind in [Kind::Folder].iter().chain(&kinds) {
+                for size in [Size::S16, Size::S32, Size::S48, Size::S256] {
+                    let start = std::time::Instant::now();
+                    let made = icon(kind, size, false);
+                    let ms = start.elapsed().as_secs_f64() * 1e3;
+                    let p = made.unwrap_or_else(|| panic!("{kind:?} {size:?}: none"));
+                    // The part of the square its visible pixels span.
+                    let seen: Vec<usize> = (0..p.width * p.height)
+                        .filter(|i| p.rgba[i * 4 + 3] > 0)
+                        .collect();
+                    let rows = seen.last().unwrap() / p.width - seen[0] / p.width + 1;
+                    let tall = rows * 100 / p.height;
+                    println!(
+                        "{kind:?} {size:?}: {} px, {tall}% tall, {ms:.2} ms",
+                        p.width
+                    );
+                }
+            }
+        }
     }
 }
 

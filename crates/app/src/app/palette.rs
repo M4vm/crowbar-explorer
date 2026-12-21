@@ -145,7 +145,11 @@ impl CrowbarApp {
             ),
             ask(
                 if state.material_icons {
-                    "Icons: Windows' own"
+                    if cfg!(windows) {
+                        "Icons: Windows' own"
+                    } else {
+                        "Icons: The desktop's own"
+                    }
                 } else {
                     "Icons: Material"
                 },

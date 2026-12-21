@@ -667,7 +667,11 @@ fn view_menu(ui: &mut Ui, state: &State) -> Option<Ask> {
         let r = ui.add(b);
         let r = if what == Ask::MaterialIcons {
             r.on_hover_text(
-                "Icons for each file type and folder name (Material Icon Theme); off: Windows' icons",
+                if cfg!(windows) {
+                    "Icons for each file type and folder name (Material Icon Theme); off: Windows' icons"
+                } else {
+                    "Icons for each file type and folder name (Material Icon Theme); off: the desktop's icons"
+                },
             )
         } else {
             r

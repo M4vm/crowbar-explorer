@@ -37,6 +37,8 @@ pub mod archive;
 mod disk;
 #[cfg(windows)]
 mod find_first;
+#[cfg(unix)]
+pub mod icon_theme;
 pub mod locks;
 #[cfg(target_os = "linux")]
 mod mounts;

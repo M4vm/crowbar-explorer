@@ -98,17 +98,17 @@ fn no_terminal() -> io::Error {
 }
 
 /// Where the desktop's data and settings are (the XDG base folders).
-struct Dirs {
+pub(crate) struct Dirs {
     /// `$XDG_DATA_HOME`, then `$XDG_DATA_DIRS`.
-    data: Vec<PathBuf>,
+    pub(crate) data: Vec<PathBuf>,
     /// `$XDG_CONFIG_HOME`, then `$XDG_CONFIG_DIRS`.
-    config: Vec<PathBuf>,
+    pub(crate) config: Vec<PathBuf>,
     /// `$XDG_CURRENT_DESKTOP`, lower case ("kde", "gnome").
-    desktops: Vec<String>,
+    pub(crate) desktops: Vec<String>,
 }
 
 impl Dirs {
-    fn from_env() -> Dirs {
+    pub(crate) fn from_env() -> Dirs {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let one = |var: &str, fallback: &str| {
             std::env::var_os(var)
@@ -160,14 +160,14 @@ struct Glob {
 }
 
 #[derive(Default)]
-struct MimeDb {
+pub(crate) struct MimeDb {
     globs: Vec<Glob>,
     parents: HashMap<String, Vec<String>>,
     aliases: HashMap<String, String>,
 }
 
 impl MimeDb {
-    fn load(data: &[PathBuf]) -> MimeDb {
+    pub(crate) fn load(data: &[PathBuf]) -> MimeDb {
         let mut db = MimeDb::default();
         // Later folders first, so earlier ones (the user's) come last and win
         // ties in `glob_type` and override in the maps.
@@ -241,7 +241,7 @@ impl MimeDb {
 
     /// The type of a file by its name: the heaviest matching pattern, the
     /// longest among equals, a case-sensitive one before one that is not.
-    fn glob_type(&self, name: &str) -> Option<String> {
+    pub(crate) fn glob_type(&self, name: &str) -> Option<String> {
         let lower = name.to_lowercase();
         self.globs
             .iter()
@@ -273,7 +273,7 @@ impl MimeDb {
 
     /// `mime` and its ancestors, nearest first; every `text/*` is also
     /// `text/plain`.
-    fn with_parents(&self, mime: &str) -> Vec<String> {
+    pub(crate) fn with_parents(&self, mime: &str) -> Vec<String> {
         let mut out = vec![mime.to_owned()];
         let mut i = 0;
         while i < out.len() && out.len() < 32 {

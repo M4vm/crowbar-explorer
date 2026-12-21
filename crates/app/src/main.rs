@@ -103,6 +103,9 @@ fn main() -> anyhow::Result<()> {
     for (name, value) in &args.root_env {
         std::env::set_var(name, value);
     }
+    // Reads the time zone's file now, so that no frame does.
+    #[cfg(target_os = "linux")]
+    let _ = crowbar_fs_engine::local_time(std::time::SystemTime::now());
     // First: it reads while the window opens.
     let accent = theme::AccentWatch::spawn();
     if !args.explorer.is_empty() {

@@ -2,6 +2,10 @@
 
 Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
+## Unreleased
+
+- **Dates on Linux** are in your time zone, not UTC: Date modified, the preview pane and Properties
+
 ## 1.10.0: trash, folder sizes, drives and Open as root on Linux
 
 - **Drives on Linux**: the navigation pane lists every mounted disk and USB stick (it showed only `/`), with its usage bar and free space, as on Windows; one plugged in or taken out shows within a few seconds

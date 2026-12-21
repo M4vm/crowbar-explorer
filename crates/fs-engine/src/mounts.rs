@@ -182,7 +182,7 @@ fn unhex(name: Vec<u8>) -> Vec<u8> {
 
 /// Whether the block device `name` ("sda1", "dm-0") is on USB or can be
 /// taken out. An encrypted one is looked up by the disk under it.
-fn is_removable(name: &std::ffi::OsStr, depth: u32) -> bool {
+pub(crate) fn is_removable(name: &std::ffi::OsStr, depth: u32) -> bool {
     let Ok(device) = std::fs::canonicalize(Path::new("/sys/class/block").join(name)) else {
         return false;
     };
@@ -203,7 +203,7 @@ fn is_removable(name: &std::ffi::OsStr, depth: u32) -> bool {
 }
 
 /// Undoes the `\040` escapes (space, tab, newline, backslash).
-fn unescape(field: &[u8]) -> Vec<u8> {
+pub(crate) fn unescape(field: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(field.len());
     let mut rest = field;
     while let Some((&b, tail)) = rest.split_first() {

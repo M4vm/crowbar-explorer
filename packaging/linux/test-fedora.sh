@@ -23,6 +23,7 @@ check 'desktop-file-validate /usr/share/applications/crowbar-explorer.desktop' "
 check '[ -f /usr/share/icons/hicolor/256x256/apps/crowbar-explorer.png ]' "rpm: icon"
 check '[ -f /usr/share/licenses/crowbar-explorer/LICENSE ]' "rpm: license"
 check 'rpm -q --requires crowbar-explorer | grep -q xdg-utils' "rpm: requires xdg-utils"
+check 'rpm -q --requires crowbar-explorer | grep -q "libstdc++"' "rpm: requires libstdc++"
 
 export XDG_RUNTIME_DIR=/tmp/runtime-root
 mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"

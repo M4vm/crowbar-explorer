@@ -872,6 +872,7 @@ dependencies = [
  "sevenz-rust2",
  "tar",
  "unrar-ng",
+ "unrar-ng-sys",
  "windows 0.101.0",
  "windows-core 0.101.0",
  "zip",

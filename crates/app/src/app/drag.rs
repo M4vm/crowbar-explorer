@@ -2,7 +2,7 @@
 //! Windows runs a drag inside one call; here it goes on from frame to frame.
 
 use super::CrowbarApp;
-use crate::shell::dragdrop::linux::{clear, lock, Judge, Load, Says};
+use crate::shell::dragdrop::linux::{clear, lock, Flight, Judge, Load, Says, Stage};
 use crate::shell::dragdrop::{Allowed, Keys, Kind};
 use std::path::Path;
 use std::sync::Arc;
@@ -10,6 +10,8 @@ use std::sync::Arc;
 /// A drag of the selection, until the button is let go or Esc.
 pub(super) struct Carry {
     judge: Judge,
+    /// The same drag, as handed to the desktop.
+    flight: Arc<Flight>,
 }
 
 impl CrowbarApp {
@@ -29,8 +31,10 @@ impl CrowbarApp {
             moving: true,
         };
         let load = Arc::new(Load::new(paths, both));
+        let notify = ctx.clone();
         self.carry = Some(Carry {
-            judge: Judge::new(load, ctx),
+            flight: self.desktop.drag(&load),
+            judge: Judge::new(load, move || notify.request_repaint()),
         });
     }
 
@@ -41,6 +45,10 @@ impl CrowbarApp {
             return;
         };
         if take_escape(ctx) {
+            self.desktop.cancel();
+            if carry.flight.stage() != Stage::Here {
+                self.release_left = true;
+            }
             clear(&mut lock(&self.zone));
             return;
         }
@@ -51,13 +59,30 @@ impl CrowbarApp {
             };
             (i.pointer.latest_pos(), i.pointer.primary_down(), keys)
         });
+        match carry.flight.stage() {
+            Stage::Here => {}
+            // The desktop's thread watches the pointer and sends the drop.
+            Stage::Away => {
+                self.carry = Some(carry);
+                return;
+            }
+            Stage::Over => {
+                // The desktop took the button's release: egui still thinks
+                // it is down.
+                self.release_left = true;
+                ctx.request_repaint();
+                return;
+            }
+        }
         // Past the window's edge there is nothing to drop on.
         let at = at.filter(|at| ctx.content_rect().contains(*at));
         let mut zone = lock(&self.zone);
         let plan = at.and_then(|at| carry.judge.plan(&zone, at, keys));
         if down {
             match at {
-                Some(at) => carry.judge.show(&mut zone, at, plan.as_ref()),
+                Some(at) => {
+                    carry.judge.show(&mut zone, at, plan.as_ref());
+                }
                 None => clear(&mut zone),
             }
             drop(zone);

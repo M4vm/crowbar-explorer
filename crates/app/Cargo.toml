@@ -86,6 +86,11 @@ mesa-vulkan-drivers = "*"
 [target."cfg(target_os = \"linux\")".dependencies]
 arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
 wl-clipboard-rs = "0.9.5"
+# Drag and drop on Wayland, over winit's own connection (shell/dragdrop/
+# wayland.rs). All three already come with winit.
+raw-window-handle = "0.6.2"
+rustix = { version = "1.1.6", features = ["event", "fs", "pipe"] }
+wayland-client = { version = "0.31.15", features = ["system"] }
 
 [target."cfg(windows)".dependencies]
 raw-window-handle = "0.6.2"

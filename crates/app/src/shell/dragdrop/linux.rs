@@ -2,12 +2,20 @@
 //!
 //! A drag starts inside the app: the pointer is egui's, the rules and the
 //! highlight are the ones Windows' drop target uses, and the drop goes the
-//! same way (a `Dropped` for the file-operation queue).
+//! same way (a `Dropped` for the file-operation queue). Where the desktop
+//! takes drags (`wayland.rs`) it is handed over at once, so the files can go
+//! to other programs too, and comes back to us as a drag from outside does.
+//! Where it does not, the drag goes on inside the app.
+
+// Next to this file: `dragdrop/wayland.rs`.
+#[path = "wayland.rs"]
+mod wayland;
 
 use super::{choose, drop_op, Allowed, Dropped, Keys, Kind, Zone};
 use crowbar_fs_engine::Volumes;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// The drag over the window, as the label under the pointer says it.
@@ -74,6 +82,33 @@ fn takes_files(dest: &Path) -> bool {
         && crowbar_fs_engine::trash::bin_of(dest).is_none()
 }
 
+/// At most this much of another program's file list is read, and this many
+/// files taken from it. A longer list is refused, not cut short.
+const MAX_LIST: usize = 16 * 1024 * 1024;
+const MAX_FILES: usize = 100_000;
+
+/// The files in a `text/uri-list` from another program: local, absolute and
+/// spelled plainly (no `..`, so the folder rules hold). None if there are
+/// none, or too many.
+fn files_in(list: &[u8]) -> Option<Vec<PathBuf>> {
+    let text = std::str::from_utf8(list).ok()?;
+    let mut files = Vec::new();
+    for path in crate::shell::clipboard::desktop::parse_uris(text) {
+        let plain = path
+            .components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
+        let whole = !path.as_os_str().as_encoded_bytes().contains(&0);
+        if plain && whole && path.is_absolute() && path.file_name().is_some() {
+            if files.len() == MAX_FILES {
+                return None;
+            }
+            // Without a slash at the end or doubled ones.
+            files.push(path.components().collect());
+        }
+    }
+    (!files.is_empty()).then_some(files)
+}
+
 /// Looks each folder up once: a drag is mostly from one.
 fn any_in_trash(paths: &[PathBuf]) -> bool {
     let mut last = None;
@@ -107,11 +142,11 @@ pub struct Judge {
 }
 
 impl Judge {
-    pub fn new(load: Arc<Load>, ctx: &egui::Context) -> Judge {
-        let ctx = ctx.clone();
+    /// `notify` runs when the answer may have changed (a drive was found).
+    pub fn new(load: Arc<Load>, notify: impl Fn() + Send + 'static) -> Judge {
         Judge {
             what: load.what(),
-            volumes: Volumes::start(move || ctx.request_repaint()),
+            volumes: Volumes::start(notify),
             load,
             last: None,
         }
@@ -139,8 +174,14 @@ impl Judge {
 
     /// The drop at `at` (window points) with `keys` held.
     pub fn plan(&mut self, zone: &Zone, at: egui::Pos2, keys: Keys) -> Option<Plan> {
-        let (into, row) = zone.target_at(at);
+        let (into, _) = zone.target_at(at);
         let kind = self.pick(&into, keys)?;
+        self.plan_kind(zone, at, kind)
+    }
+
+    /// The drop at `at` that does `kind`, picked by the desktop.
+    fn plan_kind(&mut self, zone: &Zone, at: egui::Pos2, kind: Kind) -> Option<Plan> {
+        let (into, row) = zone.target_at(at);
         let (copy, moving) = self.fits(&into);
         let fits = match kind {
             Kind::Copy => copy,
@@ -149,14 +190,41 @@ impl Judge {
         fits.then_some(Plan { kind, into, row })
     }
 
-    /// Highlights where the drop would go and says what it would do.
-    pub fn show(&self, zone: &mut Zone, at: egui::Pos2, plan: Option<&Plan>) {
-        zone.hover = plan.and_then(|p| p.row);
-        zone.says = Some(Says {
+    /// What to tell the desktop we take at `at`, and which it should pick if
+    /// no key says otherwise. None: nothing. All the source allows is named
+    /// when any of it does something: a move into the files' own folder does
+    /// not, but Ctrl makes a copy there, and only the desktop knows of Ctrl.
+    fn takes(&mut self, zone: &Zone, at: egui::Pos2) -> Option<(Allowed, Kind)> {
+        let (into, _) = zone.target_at(at);
+        let (copy, moving) = self.fits(&into);
+        let first = self.pick(&into, Keys::default())?;
+        (copy || moving).then_some((self.load.allowed, first))
+    }
+
+    /// Highlights where the drop would go and says what it would do. True
+    /// when that changed.
+    pub fn show(&self, zone: &mut Zone, at: egui::Pos2, plan: Option<&Plan>) -> bool {
+        let hover = plan.and_then(|p| p.row);
+        let says = Some(Says {
             at,
             does: plan.map(|p| (p.kind, p.into.clone())),
             what: self.what.clone(),
         });
+        let changed = zone.hover != hover || zone.says != says;
+        zone.hover = hover;
+        zone.says = says;
+        changed
+    }
+
+    /// The operation for a drop of `kind` into `into`, if it is allowed.
+    fn dropped_into(&self, into: PathBuf, kind: Kind) -> Option<Dropped> {
+        let fits = self.load.fits(&into, kind);
+        let plan = Plan {
+            kind,
+            into,
+            row: None,
+        };
+        fits.then(|| self.dropped(plan)).flatten()
     }
 
     /// The operation for the app to carry out.
@@ -180,7 +248,103 @@ pub fn lock(zone: &Mutex<Zone>) -> std::sync::MutexGuard<'_, Zone> {
     zone.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Nothing to undo without a drop target.
+/// Who has the drag of our own files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Stage {
+    /// The app: the desktop was asked and has not taken it (it may never).
+    Here,
+    /// The desktop: the pointer and the button are its own.
+    Away,
+    /// Nobody: it was dropped or given up.
+    Over,
+}
+
+/// A drag of our own files, as the UI and the desktop's thread both see it.
+#[derive(Debug, Default)]
+pub struct Flight {
+    stage: AtomicU8,
+}
+
+impl Flight {
+    pub fn stage(&self) -> Stage {
+        match self.stage.load(Ordering::Acquire) {
+            0 => Stage::Here,
+            1 => Stage::Away,
+            _ => Stage::Over,
+        }
+    }
+
+    /// The desktop has it now.
+    fn leave_app(&self) {
+        // Over stays over.
+        let _ = self.stage.compare_exchange(
+            Stage::Here as u8,
+            Stage::Away as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    fn land(&self) {
+        self.stage.store(Stage::Over as u8, Ordering::Release);
+    }
+}
+
+/// Drags to and from other programs, where the desktop can.
+pub struct Desktop(Option<wayland::Desktop>);
+
+impl Desktop {
+    /// For the app's window. Without it drags stay in the app, silently.
+    pub fn start(
+        cc: &eframe::CreationContext<'_>,
+        zone: &Arc<Mutex<Zone>>,
+        drops: &crossbeam_channel::Sender<Dropped>,
+    ) -> Desktop {
+        use raw_window_handle::{
+            HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
+        };
+        let display = cc.display_handle().map(|h| h.as_raw());
+        let window = cc.window_handle().map(|h| h.as_raw());
+        Desktop(match (display, window) {
+            (Ok(RawDisplayHandle::Wayland(display)), Ok(RawWindowHandle::Wayland(window))) => {
+                // SAFETY: both come from the live window. eframe drops the
+                // app, and this with it, before its window and event loop,
+                // and dropping it waits for the thread that uses them.
+                unsafe {
+                    wayland::Desktop::start(
+                        display.display.as_ptr(),
+                        window.surface.as_ptr(),
+                        Arc::clone(zone),
+                        drops.clone(),
+                        cc.egui_ctx.clone(),
+                    )
+                }
+                .ok()
+            }
+            _ => None,
+        })
+    }
+
+    /// Hands a drag of `load` to the desktop. The `Flight` stays `Here` if
+    /// it does not take it.
+    pub fn drag(&self, load: &Arc<Load>) -> Arc<Flight> {
+        let flight = Arc::new(Flight::default());
+        if let Some(desktop) = &self.0 {
+            desktop.drag(load, &flight);
+        }
+        flight
+    }
+
+    /// Ends our drag without a drop.
+    pub fn cancel(&self) {
+        if let Some(desktop) = &self.0 {
+            desktop.cancel();
+        }
+    }
+}
+
+/// Windows' drop target; here `Desktop` is.
 pub struct Registration;
 
 pub fn register(
@@ -258,8 +422,7 @@ mod tests {
 
     #[test]
     fn a_drag_goes_where_the_pointer_is() {
-        let ctx = egui::Context::default();
-        let mut judge = Judge::new(Arc::new(load(&["/left/a.txt"])), &ctx);
+        let mut judge = Judge::new(Arc::new(load(&["/left/a.txt"])), || {});
         let zone = Zone {
             folder: PathBuf::from("/left"),
             scale: 1.0,
@@ -301,13 +464,51 @@ mod tests {
         assert_eq!(judge.plan(&zone, pos2(50.0, 80.0), shift), None);
         assert!(judge.plan(&zone, pos2(50.0, 80.0), ctrl).is_some());
 
+        // The desktop is told of both where Ctrl would make a copy, and of
+        // nothing where nothing would happen.
+        let (all, _) = judge.takes(&zone, pos2(50.0, 80.0)).unwrap();
+        assert!(all.copy && all.moving);
+        assert_eq!(judge.plan_kind(&zone, pos2(50.0, 80.0), Kind::Move), None);
+        assert!(judge.dropped_into("/left".into(), Kind::Move).is_none());
+        assert!(judge.dropped_into("/right".into(), Kind::Move).is_some());
+
         let mut zone = zone;
-        judge.show(&mut zone, pos2(50.0, 15.0), Some(&on_row));
+        assert!(judge.show(&mut zone, pos2(50.0, 15.0), Some(&on_row)));
+        assert!(!judge.show(&mut zone, pos2(50.0, 15.0), Some(&on_row)));
         assert_eq!(zone.hover, Some((1, 4)));
         let says = zone.says.clone().unwrap();
         assert_eq!(says.does, Some((Kind::Move, PathBuf::from("/left/sub"))));
         assert_eq!(says.what, "a.txt");
         clear(&mut zone);
         assert!(zone.hover.is_none() && zone.says.is_none());
+    }
+
+    #[test]
+    fn another_programs_list_gives_only_plain_local_files() {
+        let list = b"# a comment\r\nfile:///home/me/a%20b.txt\r\nfile:///home/me/dir/\r\n\
+            https://example.org/x\r\nfile://host/share\r\nsftp://host/x\r\nrelative\r\n\
+            file:///home/me/../you/x\r\nfile:///a%00b\r\nfile:///\r\nfile:///home//me/./c\r\n";
+        let files = files_in(list).unwrap();
+        let want = ["/home/me/a b.txt", "/home/me/dir", "/home/me/c"].map(PathBuf::from);
+        assert_eq!(files, want);
+        // Byte for byte: no slash at the end.
+        assert_eq!(files[1].as_os_str(), "/home/me/dir");
+        assert_eq!(files_in(b""), None);
+        assert_eq!(files_in(b"\xff\xfe"), None);
+        assert_eq!(files_in(b"trash:/x\r\n"), None);
+        let many = |n: usize| "file:///x\n".repeat(n).into_bytes();
+        assert_eq!(files_in(&many(MAX_FILES)).unwrap().len(), MAX_FILES);
+        assert_eq!(files_in(&many(MAX_FILES + 1)), None);
+    }
+
+    #[test]
+    fn a_drag_over_does_not_come_back() {
+        let flight = Flight::default();
+        assert_eq!(flight.stage(), Stage::Here);
+        flight.leave_app();
+        assert_eq!(flight.stage(), Stage::Away);
+        flight.land();
+        flight.leave_app();
+        assert_eq!(flight.stage(), Stage::Over);
     }
 }

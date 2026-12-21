@@ -154,6 +154,9 @@ pub struct CrowbarApp {
     /// The files being dragged (Linux, where a drag spans many frames).
     #[cfg(target_os = "linux")]
     carry: Option<drag::Carry>,
+    /// Drags to and from other programs (Linux).
+    #[cfg(target_os = "linux")]
+    desktop: crate::shell::dragdrop::linux::Desktop,
     /// A drag just ended: egui must hear the left button's release it took.
     release_left: bool,
     /// The logo in the title row.
@@ -332,6 +335,8 @@ impl CrowbarApp {
             crate::shell::dragdrop::Zone::default(),
         ));
         let (drop_sender, drops) = crossbeam_channel::unbounded();
+        #[cfg(target_os = "linux")]
+        let desktop = crate::shell::dragdrop::linux::Desktop::start(cc, &zone, &drop_sender);
         let (drop_target, message) = match crate::shell::dragdrop::register(
             hwnd,
             Arc::clone(&zone),
@@ -404,6 +409,8 @@ impl CrowbarApp {
             drag: None,
             #[cfg(target_os = "linux")]
             carry: None,
+            #[cfg(target_os = "linux")]
+            desktop,
             release_left: false,
             logo: ui::title_bar::Logo::default(),
             zone,

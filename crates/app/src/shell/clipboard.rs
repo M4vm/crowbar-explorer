@@ -367,7 +367,7 @@ mod portable {
 /// all made off the UI thread (see `portable`), so a program that does not
 /// answer cannot hang the window.
 #[cfg(target_os = "linux")]
-mod desktop {
+pub(crate) mod desktop {
     use super::{Effect, Files};
     use std::io::Read;
     use std::path::PathBuf;
@@ -375,7 +375,7 @@ mod desktop {
     use std::time::Duration;
     use wl_clipboard_rs::{copy, paste};
 
-    const URI_LIST: &str = "text/uri-list";
+    pub const URI_LIST: &str = "text/uri-list";
     const GNOME: &str = "x-special/gnome-copied-files";
     const KDE_CUT: &str = "application/x-kde-cutselection";
     const WAIT: Duration = Duration::from_millis(800);

@@ -208,7 +208,12 @@ pub fn show(ui: &mut Ui, logo: &mut Logo, tabs: &[TabLabel], active: usize) -> T
         text.gamma_multiply(0.5)
     };
     let buttons_left = rect.right() - BUTTON_WIDTH * 3.0;
-    let tab = draw_tabs(ui, rect, buttons_left, tabs, active, text);
+    let tabs_right = if crowbar_fs_engine::is_root() {
+        root_badge(ui, rect, buttons_left)
+    } else {
+        buttons_left
+    };
+    let tab = draw_tabs(ui, rect, tabs_right, tabs, active, text);
     let mut right = rect.right();
     for button in buttons(maximized) {
         let at = Rect::from_min_max(
@@ -251,6 +256,29 @@ pub fn show(ui: &mut Ui, logo: &mut Logo, tabs: &[TabLabel], active: usize) -> T
         }
     }
     TitleOut { moving, tab }
+}
+
+/// A red "Root" left of the window buttons (`right`), in a window that may
+/// change anything; where the tabs must end.
+fn root_badge(ui: &mut Ui, rect: Rect, right: f32) -> f32 {
+    let at = Rect::from_center_size(
+        egui::pos2(right - 34.0, rect.center().y),
+        Vec2::new(52.0, 22.0),
+    );
+    ui.interact(at, Id::unique("root badge"), Sense::hover())
+        .on_hover_text(
+            "This window runs as root: it can change or delete any file, the \
+             system's too. Files and programs do not open from here.",
+        );
+    ui.painter().rect_filled(at, 4.0, CLOSE_RED);
+    ui.painter().text(
+        at.center(),
+        Align2::CENTER_CENTER,
+        "Root",
+        FontId::proportional(13.0),
+        Color32::WHITE,
+    );
+    at.left() - 8.0
 }
 
 /// The tabs from the logo on, then "+". A click shows a tab, its x or a

@@ -166,7 +166,7 @@ On at the start; Alt+P or View ▾ → Preview pane: a large picture, the name, 
 
 ### Folder sizes
 
-The Size column shows each folder's total and a bar, from the index (helper installed, or run as administrator); sort by Size to find what takes the space
+The Size column shows each folder's total and a bar, from the index (helper installed, or run as administrator); sort by Size to find what takes the space. On Linux, which has no index, the app walks the folders instead: see [Linux](#linux)
 
 ### Icons
 
@@ -233,6 +233,8 @@ The Linux build lists, sorts, tabs, splits, copies, moves, renames and opens arc
 
 - **Live updates** through inotify: a folder changed by another program updates by itself.
 - **The trash** (Del): the desktop's own, by the freedesktop.org spec, so GNOME Files, Dolphin and the rest list and restore what Crowbar trashed, and Ctrl+Z brings it back. Files on another drive go to that drive's `.Trash-<uid>`.
+- **Trash in the navigation pane**: click it to see what is in it. Right-click an item (or use the command bar) for Restore, which puts it back where it was; Del there deletes for good, after asking. Empty Trash is on the row's right-click menu, in the command bar while the trash is shown, and in the command palette; it asks first. Another drive's trash has a row of its own while there is something in it, and is emptied on its own.
+- **Folder sizes**: the folders shown are walked in the background, a few threads at a time, so a big folder's sizes take a moment to appear, and changes deep inside show up after 10 seconds or more. Only disks of this computer are read: network shares, FUSE mounts and `/proc` show no size, nor do folders you may not open.
 - **Opening files** in their default program, through `xdg-open`.
 - **Right-click** (Shift adds Delete permanently): Open, Open with (the desktop's programs for the file, the default first), Open in new tab, Open in terminal, Pin to Quick access, Cut, Copy, Copy path, Copy and Move to other pane, Compress to ZIP, Extract here, Extract to folder, Rename, Move to Trash, Properties. On the background: Paste, New folder, Refresh, Open terminal here, Copy folder path, Pin, Properties.
 - **Clipboard**: files copied or cut here paste in Dolphin, GNOME Files and other programs, and theirs paste here, on Wayland and X11.

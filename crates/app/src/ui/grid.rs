@@ -292,9 +292,8 @@ pub fn paint_picture(ui: &Ui, square: Rect, look: Look, visuals: &egui::Visuals,
             ui.painter().image(icon, square, uv, tint);
             return;
         }
-        let icon = Rect::from_center_size(square.center(), Vec2::splat(square.width() * 0.6));
         let color = visuals.widgets.inactive.fg_stroke.color;
-        return paint_icon(ui, icon, look.is_dir, color);
+        return paint_icon(ui, square, look.is_dir, color);
     };
     let asked = look.asked;
     let ppp = ui.ctx().pixels_per_point();

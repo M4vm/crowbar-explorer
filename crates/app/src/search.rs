@@ -213,23 +213,26 @@ impl Searcher {
         self.inner.set_source(Source::Walk(NoIndex::Unsupported));
     }
 
-    /// Asks the index for the total size of `folder` and of each folder in it,
+    /// Asks the index for the total size of `folder` and of each folder in it
+    /// (where there is no index to be had, walks it until `stop` is set),
     /// on a thread of its own; the answer arrives on the returned channel and
     /// `notify` runs then. An error says why there is none (no index, a
     /// folder the index does not cover, sizes still being read).
     pub fn folder_sizes(
         &self,
         folder: &Path,
+        stop: &Arc<AtomicBool>,
         notify: impl Fn() + Send + 'static,
     ) -> Receiver<Result<FolderSizes, String>> {
         let (reply, answer) = crossbeam_channel::bounded(1);
         let inner = Arc::clone(&self.inner);
         let source = self.source();
         let path = folder.to_path_buf();
+        let stop = Arc::clone(stop);
         let spawned = std::thread::Builder::new()
             .name("crowbar-sizes".into())
             .spawn(move || {
-                let _ = reply.send(sizes_of(&inner, source, &path));
+                let _ = reply.send(sizes_of(&inner, source, &path, &stop));
                 notify();
             });
         if spawned.is_err() {
@@ -518,7 +521,15 @@ fn engine_search(
 }
 
 /// Asks the source for `path`'s folder sizes (see [`Searcher::folder_sizes`]).
-fn sizes_of(inner: &Arc<Inner>, source: Source, path: &Path) -> Result<FolderSizes, String> {
+fn sizes_of(
+    inner: &Arc<Inner>,
+    source: Source,
+    path: &Path,
+    stop: &AtomicBool,
+) -> Result<FolderSizes, String> {
+    if source == Source::Walk(NoIndex::Unsupported) {
+        return walked_sizes(inner.lister.as_ref(), path, stop);
+    }
     let scope = index_scope(path)?;
     let (total, folders) = match source {
         #[cfg(windows)]
@@ -549,7 +560,33 @@ fn sizes_of(inner: &Arc<Inner>, source: Source, path: &Path) -> Result<FolderSiz
             .map(|f| (os_string(&f.name), f.size))
             .collect(),
         badges,
+        unknown: Default::default(),
     })
+}
+
+/// `path`'s folder sizes by walking it, where there is no index. Project
+/// badges are the index's: none here.
+fn walked_sizes(
+    lister: &dyn Lister,
+    path: &Path,
+    stop: &AtomicBool,
+) -> Result<FolderSizes, String> {
+    let walked = crowbar_fs_engine::child_sizes(lister, path, stop).map_err(|e| e.to_string())?;
+    let mut sizes = FolderSizes {
+        total: walked.total,
+        ..Default::default()
+    };
+    for (name, size) in walked.folders {
+        match size {
+            Some(size) => {
+                sizes.folders.insert(name, size);
+            }
+            None => {
+                sizes.unknown.insert(name);
+            }
+        }
+    }
+    Ok(sizes)
 }
 
 /// Asks the source for recent changes (see [`Searcher::recent_changes`]).

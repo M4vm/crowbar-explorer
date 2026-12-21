@@ -29,6 +29,7 @@ GLYPHS = {
     0xE72A: "arrow_right",
     0xE72B: "arrow_left",
     0xE74A: "arrow_up",
+    0xE74D: "delete",
     0xE756: "window_console",
     0xE768: "play",
     0xE769: "pause",

@@ -19,6 +19,7 @@ pub mod status;
 pub mod suggest;
 pub mod table;
 pub mod title_bar;
+pub mod trash;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

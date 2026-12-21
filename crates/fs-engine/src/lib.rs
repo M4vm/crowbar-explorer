@@ -32,12 +32,30 @@ use std::time::SystemTime;
 
 pub use std::ops::ControlFlow;
 
+/// Whether this process runs as root (Linux). Programs are then not
+/// started: they would run as root too ([`Op::Open`] and the like fail).
+pub fn is_root() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: no arguments, and it cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 pub mod apps;
 pub mod archive;
 mod disk;
 #[cfg(windows)]
 mod find_first;
+#[cfg(unix)]
+pub mod icon_theme;
 pub mod locks;
+#[cfg(target_os = "linux")]
+mod mounts;
 #[cfg(windows)]
 mod ntquery;
 mod ops;
@@ -45,16 +63,20 @@ mod queue;
 pub mod rename;
 mod stream;
 #[cfg(target_os = "linux")]
-mod trash;
+pub mod trash;
 pub mod uri;
 mod walk;
 mod watch;
 #[cfg(windows)]
 mod win;
 
+#[cfg(target_os = "linux")]
+pub use disk::disk_space;
 pub use disk::is_spinning_root;
 #[cfg(windows)]
 pub use find_first::FindFirstLister;
+#[cfg(target_os = "linux")]
+pub use mounts::{disks, mounts_stamp, Disk};
 #[cfg(windows)]
 pub use ntquery::NtQueryLister;
 #[cfg(windows)]
@@ -64,7 +86,7 @@ pub use queue::{
     CopyQueue, JobId, JobView, Kind as CopyKind, Phase as CopyPhase, Problem as CopyProblem,
 };
 pub use stream::{list_in_background, ListEvent, Listing};
-pub use walk::{folder_size, FolderSize};
+pub use walk::{child_sizes, folder_size, ChildSizes, FolderSize};
 pub use watch::{watch_folder, WatchEvent, Watcher};
 
 /// One directory entry, with all the metadata the details view needs.

@@ -90,3 +90,36 @@ fn drive_seeks(letter: u8) -> bool {
         && returned as usize >= size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>()
         && answer.IncursSeekPenalty != 0
 }
+
+/// The size of the filesystem holding `path` and what this user may still
+/// fill (as `df` says it), in bytes. Can hang on a network mount: call it
+/// from a background thread.
+#[cfg(target_os = "linux")]
+pub fn disk_space(path: &std::path::Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: a NUL-terminated path, and room for the one struct it fills.
+    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: filled in, as the call succeeded.
+    let stat = unsafe { stat.assume_init() };
+    let block = stat.f_frsize;
+    Ok((
+        stat.f_blocks.saturating_mul(block),
+        stat.f_bavail.saturating_mul(block),
+    ))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod space_tests {
+    use std::path::Path;
+
+    #[test]
+    fn the_root_disk_has_a_size() {
+        let (total, free) = super::disk_space(Path::new("/")).unwrap();
+        assert!(total > 0 && free <= total, "{free} of {total}");
+        assert!(super::disk_space(Path::new("/no/such/crowbar")).is_err());
+    }
+}

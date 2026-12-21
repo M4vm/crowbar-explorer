@@ -40,7 +40,15 @@ impl CrowbarApp {
                 "F2 on many",
                 Ask::BatchRename,
             ),
-            ask("Delete (to the Recycle Bin)", "Del", Ask::Delete),
+            ask(
+                if cfg!(windows) {
+                    "Delete (to the Recycle Bin)"
+                } else {
+                    "Delete (to the Trash)"
+                },
+                "Del",
+                Ask::Delete,
+            ),
             ask("Properties", "Alt+Enter", Ask::Properties),
             ask("Select all", "Ctrl+A", Ask::SelectAll),
             ask("Share", "", Ask::Share),
@@ -137,7 +145,11 @@ impl CrowbarApp {
             ),
             ask(
                 if state.material_icons {
-                    "Icons: Windows' own"
+                    if cfg!(windows) {
+                        "Icons: Windows' own"
+                    } else {
+                        "Icons: The desktop's own"
+                    }
                 } else {
                     "Icons: Material"
                 },
@@ -203,6 +215,23 @@ impl CrowbarApp {
         for p in &places.quick {
             e.push(place(format!("Go to {}", p.name), &p.path));
         }
+        for t in &places.trash {
+            e.push(place(format!("Go to {}", t.name), &t.path));
+        }
+        if state.has_trash {
+            e.push(Entry::command(
+                "Empty Trash",
+                "",
+                true,
+                Action::Ask(Ask::EmptyTrash),
+            ));
+            e.push(Entry::command(
+                "Restore from the Trash",
+                "",
+                command_bar::enabled(&Ask::PutBack, &state),
+                Action::Ask(Ask::PutBack),
+            ));
+        }
         for d in &places.drives {
             e.push(place(format!("Go to {}", d.title()), &d.root));
         }
@@ -254,6 +283,9 @@ impl CrowbarApp {
             redo: self.history_verbs().1,
             explorer_default: self.explorer_switch.on(),
             explorer_busy: self.explorer_switch.busy(),
+            in_trash: self.in_trash(),
+            trash_shown: self.trash_shown(),
+            has_trash: cfg!(target_os = "linux"),
         }
     }
 

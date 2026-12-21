@@ -1,5 +1,6 @@
 //! Running a program as administrator (the UAC prompt): installing the index
-//! helper, and restarting Crowbar elevated.
+//! helper, and restarting Crowbar elevated. On Linux, a window of its own
+//! as root ([`root`]).
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -85,6 +86,193 @@ fn from_wide_portable(wide: &[u16]) -> OsString {
 #[cfg(not(windows))]
 fn from_wide_portable(wide: &[u16]) -> OsString {
     String::from_utf16_lossy(wide).into()
+}
+
+/// A second Crowbar as root, for folders the user may not read.
+///
+/// `pkexec` asks for the password (we never see it) and starts the program
+/// with a clean environment, root's home folder among it. What the new
+/// window needs to reach the user's screen is handed over as arguments
+/// ([`FLAG`](root::FLAG)), and only the names in `HANDED` are taken.
+#[cfg(target_os = "linux")]
+pub mod root {
+    use crossbeam_channel::Receiver;
+    use std::ffi::{OsStr, OsString};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    /// `--root-env NAME=VALUE`: one variable for the root window.
+    pub const FLAG: &str = "--root-env";
+
+    /// The variables handed over: the display, and the desktop's name (for
+    /// its icon theme).
+    const HANDED: [&str; 5] = [
+        "WAYLAND_DISPLAY",
+        "DISPLAY",
+        "XAUTHORITY",
+        "XDG_SESSION_TYPE",
+        "XDG_CURRENT_DESKTOP",
+    ];
+
+    /// The variables to hand over, from ours (`var`).
+    fn handed(var: impl Fn(&str) -> Option<OsString>) -> Vec<(&'static str, OsString)> {
+        let var = |name: &str| var(name).filter(|v| !v.is_empty());
+        HANDED
+            .into_iter()
+            .filter_map(|name| {
+                let value = match name {
+                    // Usually a name in the user's runtime folder, which
+                    // root does not look in: the whole path instead.
+                    "WAYLAND_DISPLAY" => {
+                        let path = PathBuf::from(var(name)?);
+                        if path.is_absolute() {
+                            path.into()
+                        } else {
+                            PathBuf::from(var("XDG_RUNTIME_DIR")?).join(path).into()
+                        }
+                    }
+                    // Without it, X programs look in their own home folder.
+                    "XAUTHORITY" => var(name).or_else(|| {
+                        var("DISPLAY")?;
+                        Some(PathBuf::from(var("HOME")?).join(".Xauthority").into())
+                    })?,
+                    _ => var(name)?,
+                };
+                Some((name, value))
+            })
+            .collect()
+    }
+
+    /// A `NAME=VALUE` argument, if the name is one we hand over.
+    pub fn parse(arg: &OsStr) -> Option<(&'static str, OsString)> {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let bytes = arg.as_bytes();
+        let at = bytes.iter().position(|&b| b == b'=')?;
+        let name = HANDED.into_iter().find(|n| n.as_bytes() == &bytes[..at])?;
+        Some((name, OsString::from_vec(bytes[at + 1..].to_vec())))
+    }
+
+    fn command(exe: &Path, folder: &Path) -> Command {
+        let mut command = Command::new("pkexec");
+        command.arg(exe);
+        for (name, value) in handed(|name| std::env::var_os(name)) {
+            let mut pair = OsString::from(name);
+            pair.push("=");
+            pair.push(value);
+            command.arg(FLAG).arg(pair);
+        }
+        command.arg(folder);
+        command
+    }
+
+    /// A root window that is open, or waiting for the password.
+    pub struct Window {
+        pub folder: PathBuf,
+        ended: Receiver<Option<String>>,
+    }
+
+    impl Window {
+        /// Asks for the password and opens `folder` as root. `notify` wakes
+        /// the UI when the window has closed or could not open.
+        pub fn open(
+            folder: PathBuf,
+            notify: impl Fn() + Send + 'static,
+        ) -> std::io::Result<Window> {
+            let exe = std::env::current_exe()?;
+            let (send, ended) = crossbeam_channel::bounded(1);
+            let path = folder.clone();
+            std::thread::Builder::new()
+                .name("crowbar-root".into())
+                .spawn(move || {
+                    // No pipes: the root window may outlive this one.
+                    let status = command(&exe, &path)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                    let _ = send.send(match status {
+                        Ok(status) => problem(status.code()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            Some("Cannot open as root: pkexec (polkit) is not installed".into())
+                        }
+                        Err(e) => Some(format!("Cannot open as root: {e}")),
+                    });
+                    notify();
+                })?;
+            Ok(Window { folder, ended })
+        }
+
+        /// Once it has ended: what went wrong, if anything did.
+        pub fn poll(&self) -> Option<Option<String>> {
+            match self.ended.try_recv() {
+                Ok(end) => Some(end),
+                Err(crossbeam_channel::TryRecvError::Empty) => None,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => Some(None),
+            }
+        }
+    }
+
+    /// What to say for pkexec's exit code (Crowbar's own, once it ran).
+    fn problem(code: Option<i32>) -> Option<String> {
+        match code {
+            // 126: the password prompt was closed.
+            Some(0 | 126) => None,
+            Some(127) => Some(
+                "Cannot open as root: not authorized, or this desktop has no password prompt"
+                    .into(),
+            ),
+            _ => Some("The root window ended with an error: this desktop may not allow one".into()),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn from(vars: &'static [(&str, &str)]) -> Vec<(&'static str, OsString)> {
+            handed(|name| {
+                let found = vars.iter().find(|(n, _)| *n == name);
+                found.map(|(_, v)| OsString::from(v))
+            })
+        }
+
+        #[test]
+        fn the_display_is_handed_over_and_nothing_else() {
+            let got = from(&[
+                ("WAYLAND_DISPLAY", "wayland-1"),
+                ("XDG_RUNTIME_DIR", "/run/user/1000"),
+                ("DISPLAY", ":0"),
+                ("HOME", "/home/me"),
+                ("LD_PRELOAD", "x.so"),
+            ]);
+            let want = [
+                ("WAYLAND_DISPLAY", "/run/user/1000/wayland-1"),
+                ("DISPLAY", ":0"),
+                ("XAUTHORITY", "/home/me/.Xauthority"),
+            ]
+            .map(|(n, v)| (n, OsString::from(v)));
+            assert_eq!(got, want);
+            assert!(from(&[("HOME", "/home/me")]).is_empty());
+        }
+
+        #[test]
+        fn only_known_names_are_taken() {
+            assert_eq!(
+                parse(OsStr::new("DISPLAY=:0=x")),
+                Some(("DISPLAY", OsString::from(":0=x")))
+            );
+            assert_eq!(parse(OsStr::new("LD_PRELOAD=x.so")), None);
+            assert_eq!(parse(OsStr::new("DISPLAY")), None);
+        }
+
+        #[test]
+        fn a_closed_prompt_is_not_an_error() {
+            assert_eq!(problem(Some(0)), None);
+            assert_eq!(problem(Some(126)), None);
+            assert!(problem(Some(127)).is_some());
+            assert!(problem(None).is_some());
+        }
+    }
 }
 
 #[cfg(windows)]

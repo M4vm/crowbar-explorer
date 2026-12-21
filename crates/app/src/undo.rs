@@ -154,6 +154,8 @@ impl Plan {
             Op::Delete { recycle: false, .. }
             | Op::Open { .. }
             | Op::Restore { .. }
+            | Op::PutBack { .. }
+            | Op::EmptyTrash { .. }
             | Op::OpenWith { .. }
             | Op::Terminal { .. } => return None,
         };

@@ -122,6 +122,9 @@ pub struct CrowbarApp {
     updates: crate::updates::Updates,
     /// "Open folders in Crowbar": read from and written to the registry.
     pub(crate) explorer_switch: crate::explorer_switch::ExplorerSwitch,
+    /// Root windows opened from this one, or waiting for the password.
+    #[cfg(target_os = "linux")]
+    root_windows: Vec<crate::shell::elevate::root::Window>,
     /// A right-click menu to show next frame.
     menu: Option<MenuAsk>,
     /// The app's own right-click menu, open where the system has none.
@@ -138,6 +141,8 @@ pub struct CrowbarApp {
     )>,
     /// The Properties window (where the system has none).
     properties: Option<crate::properties::Properties>,
+    /// Asked before deleting from the trash for good.
+    trash_question: Option<ui::trash::Question>,
     /// How long the last menu took to build (F12 overlay).
     menu_build: Option<std::time::Duration>,
     /// The shell extensions were loaded in the background.
@@ -380,12 +385,15 @@ impl CrowbarApp {
             notice: None,
             updates: crate::updates::Updates::new(),
             explorer_switch: crate::explorer_switch::ExplorerSwitch::new(),
+            #[cfg(target_os = "linux")]
+            root_windows: Vec::new(),
             menu: None,
             app_menu: None,
             menu_apps: Vec::new(),
             apps_found: None,
             paste_wait: None,
             properties: None,
+            trash_question: None,
             menu_build: None,
             menu_warmed: false,
             drag: None,
@@ -641,6 +649,34 @@ impl CrowbarApp {
         }
     }
 
+    /// Opens the folder shown in a window of its own as root.
+    #[cfg(target_os = "linux")]
+    fn open_as_root(&mut self, ctx: &egui::Context) {
+        self.message = None;
+        let notify = ctx.clone();
+        let folder = self.pane.folder.path().to_path_buf();
+        match crate::shell::elevate::root::Window::open(folder, move || notify.request_repaint()) {
+            Ok(window) => self.root_windows.push(window),
+            Err(e) => self.message = Some(format!("Cannot open as root: {e}")),
+        }
+    }
+
+    /// Root windows that closed, or never opened.
+    #[cfg(target_os = "linux")]
+    fn poll_root_windows(&mut self) {
+        let mut said = None;
+        self.root_windows.retain(|window| match window.poll() {
+            Some(end) => {
+                said = end.or(said.take());
+                false
+            }
+            None => true,
+        });
+        if said.is_some() {
+            self.message = said;
+        }
+    }
+
     /// F5: re-list the folder now, keeping the selection; restarts a watcher
     /// that had stopped.
     fn refresh_now(&mut self, ctx: &egui::Context) {
@@ -759,12 +795,13 @@ impl CrowbarApp {
     }
 
     /// One frame of the pane swapped in: its listings, watcher, sorting,
-    /// refresh and folder sizes; of `results` it takes those for its lists.
+    /// refresh and folder sizes (`shown`: it is on screen); of `results` it takes those for its lists.
     fn pane_logic(
         &mut self,
         ctx: &egui::Context,
         now: Instant,
         results: &mut [Option<crate::sort::SortResult>],
+        shown: bool,
     ) {
         let pane = &mut self.pane;
         pane.folder.poll();
@@ -803,7 +840,7 @@ impl CrowbarApp {
         self.step_refresh(ctx, now);
         self.pane
             .sizes
-            .step(&mut self.pane.folder, &self.searcher, ctx, now);
+            .step(&mut self.pane.folder, &self.searcher, shown, ctx, now);
         self.select_waiting(now);
     }
 
@@ -830,6 +867,7 @@ impl CrowbarApp {
             || self.locks.is_some()
             || self.batch_rename.is_some()
             || self.explorer_switch.asking
+            || self.trash_question.is_some()
         {
             return None;
         }
@@ -1030,10 +1068,16 @@ impl eframe::App for CrowbarApp {
         self.poll_ops(now);
         self.poll_queue(ctx, now);
         self.poll_install();
+        #[cfg(target_os = "linux")]
+        self.poll_root_windows();
         // Every pane's, shown or not: listings, watchers, sorting, refreshes.
         let mut results: Vec<Option<crate::sort::SortResult>> =
             self.sort.try_results().map(Some).collect();
-        self.each_pane(|app| app.pane_logic(ctx, now, &mut results));
+        let active = self.active;
+        self.each_pane(|app| {
+            let shown = app.active == active;
+            app.pane_logic(ctx, now, &mut results, shown);
+        });
         self.recent.step(&self.searcher, ctx, now);
         self.saved_searches.poll();
         self.bench_step(ctx, previous_frame);
@@ -1070,6 +1114,7 @@ impl eframe::App for CrowbarApp {
             || self.explorer_switch.asking
             || self.app_menu.is_some()
             || self.properties.is_some()
+            || self.trash_question.is_some()
             || self.pane.rename.is_some();
         if !busy {
             if let Some(key) = pane::tab_key(ui) {
@@ -1194,7 +1239,9 @@ impl eframe::App for CrowbarApp {
                                 None => {}
                             }
                         }
-                        if let Some(version) = self.updates.offer() {
+                        let offer = self.updates.offer();
+                        // Its page would open in a browser run as root.
+                        if let Some(version) = offer.filter(|_| !crowbar_fs_engine::is_root()) {
                             match ui::status::update_offer(ui, version) {
                                 Some(ui::status::UpdateAsk::Open) => {
                                     crate::updates::open_in_browser(crate::updates::page(version));
@@ -1235,6 +1282,7 @@ impl eframe::App for CrowbarApp {
         self.pinned();
         let places = self.places.get();
         let (mut open_saved, mut unsave, mut new_tab, mut unpin) = (None, None, None, None);
+        let mut empty_trash = None;
         if self.nav_pane {
             let pane = egui::Frame::side_top_panel(ui.style())
                 .fill(ui.visuals().panel_fill)
@@ -1263,6 +1311,7 @@ impl eframe::App for CrowbarApp {
                         }
                         Some(ui::nav_pane::Pick::NewTab(path)) => new_tab = Some(path),
                         Some(ui::nav_pane::Pick::Unpin(path)) => unpin = Some(path),
+                        Some(ui::nav_pane::Pick::EmptyTrash(path)) => empty_trash = Some(path),
                         Some(ui::nav_pane::Pick::File(path)) => {
                             if let Some(c) = self.reveal(&path) {
                                 command = Some(c);
@@ -1275,6 +1324,9 @@ impl eframe::App for CrowbarApp {
         }
         if let Some(path) = unpin {
             self.unpin(&path);
+        }
+        if let Some(path) = empty_trash {
+            self.ask_empty_trash(Some(path));
         }
         self.preview_want = None;
         if self.preview {
@@ -1362,6 +1414,7 @@ impl eframe::App for CrowbarApp {
                 self.properties = None;
             }
         }
+        self.show_trash_question(&ctx);
         match self.explorer_switch.poll() {
             Some(crate::explorer_switch::Note::Done(text)) => {
                 self.notice = Some(ui::status::Notice::new(text, Instant::now()));
@@ -1625,6 +1678,16 @@ impl CrowbarApp {
         if let (LoadState::Failed(err), 0) = (self.pane.folder.state(), self.pane.folder.len()) {
             let err = err.clone();
             let mut again = false;
+            #[cfg(target_os = "linux")]
+            let mut as_root = false;
+            // Root windows get none: root was refused, so it would not help.
+            #[cfg(target_os = "linux")]
+            let offer_root = self.pane.folder.denied() && !crowbar_fs_engine::is_root();
+            #[cfg(target_os = "linux")]
+            let has_root = {
+                let path = self.pane.folder.path();
+                self.root_windows.iter().any(|w| w.folder == path)
+            };
             ui.vertical_centered(|ui| {
                 ui.add_space((area.height() * 0.4 - 30.0).max(0.0));
                 ui.colored_label(ui.visuals().error_fg_color, err);
@@ -1632,7 +1695,22 @@ impl CrowbarApp {
                 let line = crate::theme::control_line(ui.visuals());
                 let button = egui::Button::new("Try again").stroke(egui::Stroke::new(1.0, line));
                 again = ui.add(button).on_hover_text("F5").clicked();
+                #[cfg(target_os = "linux")]
+                if offer_root {
+                    ui.add_space(6.0);
+                    let button =
+                        egui::Button::new("Open as root").stroke(egui::Stroke::new(1.0, line));
+                    as_root = ui
+                        .add_enabled(!has_root, button)
+                        .on_hover_text("Opens this folder in a new window. Asks for your password.")
+                        .on_disabled_hover_text("Already open as root, or waiting for the password")
+                        .clicked();
+                }
             });
+            #[cfg(target_os = "linux")]
+            if as_root {
+                self.open_as_root(ctx);
+            }
             return again.then_some(NavCommand::Refresh);
         }
         // Nothing yet, for a while: say what it waits for.
@@ -2073,6 +2151,9 @@ fn window_handle(_cc: &eframe::CreationContext<'_>) -> isize {
 /// A folder's name for display: the last component, or the whole path for a
 /// drive root.
 pub(crate) fn folder_name(path: &std::path::Path) -> String {
+    if commands::bin_of(path) == Some(path) {
+        return "Trash".to_owned(); // its folder is called "files"
+    }
     path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),

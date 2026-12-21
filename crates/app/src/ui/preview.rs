@@ -215,8 +215,7 @@ fn details(ui: &mut Ui, folder: &FolderModel, entry: &Entry, tight: bool) {
 
     // The spec sheet: what the file is, in figures, one fact a line.
     // A folder's size only once the index has added it up.
-    let known = !entry.is_dir || (folder.totals().is_some() && !entry.link);
-    let bytes = known.then(|| format::total(entry.size));
+    let bytes = folder.size_known(entry).then(|| format::total(entry.size));
     // Display only.
     let place = if folder.is_results() {
         crate::search::parent(&entry.name)

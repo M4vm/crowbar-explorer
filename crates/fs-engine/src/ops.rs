@@ -50,6 +50,11 @@ pub enum Op {
     Renames { pairs: Vec<(PathBuf, PathBuf)> },
     /// Put items back from the Recycle Bin, each at the path it had.
     Restore { items: Vec<(BinItem, PathBuf)> },
+    /// Put items shown in a trash (in its `files/`) back where each says
+    /// it was (Linux).
+    PutBack { items: Vec<PathBuf> },
+    /// Delete everything in the trash shown as `folder` for good (Linux).
+    EmptyTrash { folder: PathBuf },
     /// Open `items` with `app` ("Open with"; Linux).
     OpenWith {
         app: crate::apps::App,
@@ -276,7 +281,10 @@ mod shell {
         if let Op::Restore { items } = op {
             return restore(id, items, options, events, notify);
         }
-        if matches!(op, Op::OpenWith { .. } | Op::Terminal { .. }) {
+        if matches!(
+            op,
+            Op::OpenWith { .. } | Op::Terminal { .. } | Op::PutBack { .. } | Op::EmptyTrash { .. }
+        ) {
             // The shell's own menu does these on Windows.
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -430,6 +438,8 @@ mod shell {
                 // Run elsewhere: `open`, `restore` and `renames`.
                 Op::Open { .. }
                 | Op::Restore { .. }
+                | Op::PutBack { .. }
+                | Op::EmptyTrash { .. }
                 | Op::Renames { .. }
                 | Op::OpenWith { .. }
                 | Op::Terminal { .. } => {}
@@ -802,6 +812,7 @@ mod portable {
                 path,
             })
         };
+        may_run(op, crate::is_root())?;
         match op {
             Op::Copy { sources, dest } => {
                 for source in sources {
@@ -860,8 +871,20 @@ mod portable {
                     });
                 }
             }
+            #[cfg(target_os = "linux")]
+            Op::PutBack { items } => {
+                for item in items {
+                    let to = crate::trash::put_back(item)?;
+                    created(None, to);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Op::EmptyTrash { folder } => crate::trash::empty(folder)?,
             #[cfg(not(target_os = "linux"))]
-            Op::Restore { .. } | Op::Delete { recycle: true, .. } => {
+            Op::Restore { .. }
+            | Op::PutBack { .. }
+            | Op::EmptyTrash { .. }
+            | Op::Delete { recycle: true, .. } => {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "no Recycle Bin on this platform",
@@ -872,14 +895,7 @@ mod portable {
                 recycle: false,
             } => {
                 for item in items {
-                    let Ok(meta) = fs::symlink_metadata(item) else {
-                        continue; // gone already
-                    };
-                    if meta.is_dir() {
-                        fs::remove_dir_all(item)?;
-                    } else {
-                        fs::remove_file(item)?;
-                    }
+                    erase(item)?;
                 }
             }
             Op::Rename { item, new_name } => {
@@ -927,6 +943,52 @@ mod portable {
             }
         }
         Ok(())
+    }
+
+    /// As root, no program is started: it would run as root too.
+    fn may_run(op: &Op, root: bool) -> io::Result<()> {
+        let starts = matches!(
+            op,
+            Op::Open { .. } | Op::OpenWith { .. } | Op::Terminal { .. }
+        );
+        if root && starts {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "programs are not started from a root window",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn root_starts_no_programs() {
+        let item = PathBuf::from("/x");
+        let open = Op::Open { item: item.clone() };
+        let terminal = Op::Terminal { folder: item };
+        assert!(may_run(&open, true).is_err());
+        assert!(may_run(&terminal, true).is_err());
+        assert!(may_run(&open, false).is_ok());
+        let copy = Op::Copy {
+            sources: Vec::new(),
+            dest: PathBuf::from("/y"),
+        };
+        assert!(may_run(&copy, true).is_ok());
+    }
+
+    /// Deletes `item` for good. Out of the trash, its record goes too.
+    #[cfg(target_os = "linux")]
+    fn erase(item: &Path) -> io::Result<()> {
+        crate::trash::erase(item)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn erase(item: &Path) -> io::Result<()> {
+        match fs::symlink_metadata(item) {
+            Ok(meta) if meta.is_dir() => fs::remove_dir_all(item),
+            Ok(_) => fs::remove_file(item),
+            Err(_) => Ok(()), // gone already
+        }
     }
 
     /// Opens `item` in its default program through `xdg-open`, which the

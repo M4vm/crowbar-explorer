@@ -2,6 +2,14 @@
 
 Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
+## Unreleased
+
+- **Drives on Linux**: the navigation pane lists every mounted disk and USB stick (it showed only `/`), with its usage bar and free space, as on Windows; one plugged in or taken out shows within a few seconds
+- **Open as root on Linux**: a folder you may not read offers a second window as root, after the desktop asks for your password (`pkexec`); that window is marked with a red "Root", keeps its own settings and starts no programs
+- **The trash on Linux**: a Trash row in the navigation pane, Restore, Delete permanently (asks first) and Empty Trash (asks first); other drives' trashes too
+- **Folder sizes on Linux**: shown in the Size column, by walking the folders in the background; local disks only
+- **The desktop's own icons on Linux** (Material icons off): folders and file types show the icons of the desktop's icon theme (Breeze, Adwaita and others), instead of the same small outline for everything; the outline, now full size, shows only until an icon is drawn
+
 ## 1.9.0: a right-click menu on Linux
 
 - **Right-click on Linux**: a menu of the app's own (Windows keeps its shell menu): Open with (the desktop's programs for the file, from the `.desktop` files and `mimeapps.list`), open in a new tab or a terminal, pin, cut, copy, copy path, copy and move to the other pane, Compress to ZIP, Extract here, Extract to folder, rename, trash, Properties; on the background, Paste, New folder, Refresh, Open terminal here

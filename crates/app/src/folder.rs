@@ -63,6 +63,8 @@ pub struct FolderModel {
     starts: Vec<usize>,
     len: usize,
     state: LoadState,
+    /// The listing failed for want of permission.
+    denied: bool,
     /// Dropping it cancels the listing, so it lives exactly as long as the model.
     listing: Option<Listing>,
     /// When the model was made; a fallback when the listing has no stamp.
@@ -88,6 +90,8 @@ pub struct FolderModel {
     sizes: Option<Totals>,
     /// Subfolders that hold a project, by name, from the same answer.
     badges: Arc<std::collections::HashMap<OsString, crowbar_index::Badge>>,
+    /// Subfolders whose size could not be found out.
+    unsized_folders: std::collections::HashSet<OsString>,
 }
 
 /// What the folder sizes add up to.
@@ -159,6 +163,7 @@ impl FolderModel {
             starts: Vec::new(),
             len: 0,
             state: LoadState::Loading,
+            denied: false,
             listing: None,
             started: Instant::now(),
             patience: None,
@@ -180,6 +185,7 @@ impl FolderModel {
             search: None,
             sizes: None,
             badges: Arc::default(),
+            unsized_folders: Default::default(),
         }
     }
 
@@ -312,6 +318,9 @@ impl FolderModel {
                         .and_then(Listing::done_at)
                         .unwrap_or_else(Instant::now),
                 );
+                self.denied = result
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
                 self.state = match result {
                     Ok(()) => LoadState::Done,
                     Err(e) => LoadState::Failed(e.to_string()),
@@ -476,6 +485,11 @@ impl FolderModel {
         self.len
     }
 
+    /// Whether the folder could not be listed for want of permission.
+    pub fn denied(&self) -> bool {
+        self.denied
+    }
+
     pub fn state(&self) -> &LoadState {
         &self.state
     }
@@ -491,6 +505,13 @@ impl FolderModel {
     /// The project badge of subfolder `name`, if the index found one.
     pub fn badge(&self, name: &OsStr) -> Option<crowbar_index::Badge> {
         self.badges.get(name).copied()
+    }
+
+    /// Whether `entry`'s size is known: a file's is, a folder's once its
+    /// total has come, a link's to a folder never.
+    pub fn size_known(&self, entry: &Entry) -> bool {
+        !entry.is_dir
+            || (self.sizes.is_some() && !entry.link && !self.unsized_folders.contains(&entry.name))
     }
 
     /// The folder sizes applied, if any.
@@ -528,6 +549,10 @@ impl FolderModel {
         };
         changed |= self.sizes != Some(totals);
         self.sizes = Some(totals);
+        if self.unsized_folders != sizes.unknown {
+            self.unsized_folders = sizes.unknown.clone();
+            changed = true;
+        }
         if *self.badges != sizes.badges {
             self.badges = Arc::new(sizes.badges.clone());
             changed = true;
@@ -728,6 +753,7 @@ mod tests {
             total: 1_000,
             folders: [("Docs".into(), 300), ("Music".into(), 600)].into(),
             badges: [("Music".into(), crowbar_index::Badge::Git)].into(),
+            ..Default::default()
         };
         assert!(m.set_folder_sizes(&sizes));
         let size = |m: &FolderModel, i| m.get(i).unwrap().size;
@@ -812,6 +838,7 @@ mod tests {
         m.apply(ListEvent::Batch(vec![entry("a")]));
         m.apply(ListEvent::Done(Err(std::io::Error::other("boom"))));
         assert_eq!(m.state(), &LoadState::Failed("boom".into()));
+        assert!(!m.denied());
         assert_eq!(m.len(), 1, "entries before the error stay");
 
         let mut m = model();

@@ -47,6 +47,10 @@ pub struct Menu {
     pub open_with: OpenWith,
     /// The "Open with" submenu is showing.
     pub submenu: bool,
+    /// For a trash, or a folder in one: what can be done there.
+    pub trash: bool,
+    /// The items are directly in the trash: "Restore".
+    pub put_back: bool,
 }
 
 impl Menu {
@@ -65,6 +69,8 @@ impl Menu {
             archives: false,
             open_with: OpenWith::None,
             submenu: false,
+            trash: false,
+            put_back: false,
         }
     }
 }
@@ -86,6 +92,9 @@ pub enum Pick {
     /// To the trash.
     Delete,
     DeleteForever,
+    /// Out of the trash, to where it was.
+    PutBack,
+    EmptyTrash,
     ToOtherPane {
         moving: bool,
     },
@@ -134,6 +143,9 @@ fn item(pick: Pick, name: &str, keys: &'static str) -> Row {
 
 /// The menu's rows, top to bottom.
 pub fn rows(menu: &Menu) -> Vec<Row> {
+    if menu.trash {
+        return trash_rows(menu);
+    }
     let mut rows = Vec::new();
     if menu.items {
         rows.push(item(Pick::Open, "Open", "Enter"));
@@ -196,6 +208,30 @@ pub fn rows(menu: &Menu) -> Vec<Row> {
         }
         rows.push(item(Pick::CopyPath, "Copy folder path", ""));
         push_pin(&mut rows, menu.pinned);
+    }
+    rows.push(Row::Line);
+    rows.push(item(Pick::Properties, "Properties", "Alt+Enter"));
+    rows
+}
+
+/// The menu in a trash: nothing that would make or rename items there.
+fn trash_rows(menu: &Menu) -> Vec<Row> {
+    let mut rows = Vec::new();
+    if menu.items {
+        if menu.put_back {
+            rows.push(item(Pick::PutBack, "Restore", ""));
+            rows.push(Row::Line);
+        }
+        rows.push(item(Pick::Open, "Open", "Enter"));
+        rows.push(item(Pick::Copy, "Copy", "Ctrl+C"));
+        rows.push(item(Pick::CopyPath, "Copy path", "Ctrl+Shift+C"));
+        rows.push(Row::Line);
+        rows.push(item(Pick::DeleteForever, "Delete permanently", "Del"));
+    } else {
+        rows.push(item(Pick::EmptyTrash, "Empty Trash", ""));
+        rows.push(Row::Line);
+        rows.push(item(Pick::Refresh, "Refresh", "F5"));
+        rows.push(item(Pick::CopyPath, "Copy folder path", ""));
     }
     rows.push(Row::Line);
     rows.push(item(Pick::Properties, "Properties", "Alt+Enter"));
@@ -383,6 +419,27 @@ mod tests {
                 Pick::Properties
             ]
         );
+    }
+
+    #[test]
+    fn the_trash_offers_restore_and_empty_only_there() {
+        let trash = |items| Menu {
+            trash: true,
+            put_back: items,
+            ..menu(items)
+        };
+        let items = picks(&trash(true));
+        assert_eq!(items.first(), Some(&Pick::PutBack));
+        assert!(items.contains(&Pick::DeleteForever));
+        for no in [Pick::Delete, Pick::Cut, Pick::Rename] {
+            assert!(!items.contains(&no), "{no:?}");
+        }
+        let background = picks(&trash(false));
+        assert_eq!(background.first(), Some(&Pick::EmptyTrash));
+        assert!(!background.contains(&Pick::Paste));
+        assert!(!background.contains(&Pick::NewFolder));
+        assert!(!picks(&menu(false)).contains(&Pick::EmptyTrash));
+        assert!(!picks(&menu(true)).contains(&Pick::PutBack));
     }
 
     #[test]

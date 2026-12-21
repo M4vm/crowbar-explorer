@@ -35,6 +35,7 @@ pub mod glyph {
     pub const BACK: char = '\u{E72B}';
     pub const FORWARD: char = '\u{E72A}';
     pub const UP: char = '\u{E74A}';
+    pub const DELETE: char = '\u{E74D}';
     pub const SEARCH: char = '\u{E721}';
     pub const PALETTE: char = '\u{E756}';
     pub const DUAL_PANE: char = '\u{E89A}';
@@ -96,6 +97,10 @@ pub enum Ask {
     ExplorerDefault,
     /// The folder shown, or the one item selected, in File Explorer.
     OpenInExplorer,
+    /// Put the selected items in the trash back where they were.
+    PutBack,
+    /// Delete everything in the trash for good (asks first).
+    EmptyTrash,
 }
 
 /// What can be used right now.
@@ -128,6 +133,12 @@ pub struct State {
     pub explorer_default: Option<bool>,
     /// The registry is being changed.
     pub explorer_busy: bool,
+    /// The folder shown is a trash, or in one.
+    pub in_trash: bool,
+    /// It is a trash itself: its items can be put back.
+    pub trash_shown: bool,
+    /// There is a trash the app can empty.
+    pub has_trash: bool,
 }
 
 /// Whether `ask` can be used now: the buttons and the command palette
@@ -135,19 +146,24 @@ pub struct State {
 pub fn enabled(ask: &Ask, state: &State) -> bool {
     let any = state.selected > 0;
     let writable = !state.in_archive;
+    // Nothing is made or renamed in the trash: it keeps a record of each item.
+    let editable = writable && !state.in_trash;
     match ask {
         Ask::Undo => state.undo.is_some(),
         Ask::Redo => state.redo.is_some(),
-        Ask::NewFolder => state.in_folder && writable,
-        Ask::Cut | Ask::Rename | Ask::Delete | Ask::Share | Ask::WhoUses | Ask::BatchRename => {
-            any && writable
-        }
+        Ask::NewFolder => state.in_folder && editable,
+        Ask::Cut | Ask::Rename | Ask::BatchRename => any && editable,
+        Ask::Delete | Ask::Share | Ask::WhoUses => any && writable,
+        Ask::PutBack => any && state.trash_shown,
+        Ask::EmptyTrash => state.has_trash,
         Ask::Copy | Ask::CopyPath => any,
-        Ask::Paste => state.in_folder && state.can_paste && writable,
+        Ask::Paste => state.in_folder && state.can_paste && editable,
         Ask::Properties => (any || state.in_folder) && writable,
         Ask::ExtractAll => state.in_archive || state.archive_selected,
         // Out of an archive only by copying the selection (Ctrl+C).
-        Ask::ToOtherPane { .. } => any && state.split && writable,
+        Ask::ToOtherPane { moving } => {
+            any && state.split && if *moving { editable } else { writable }
+        }
         Ask::SaveSearch => state.searching && !state.search_saved,
         Ask::ExplorerDefault => state.explorer_default.is_some() && !state.explorer_busy,
         // An archive's insides are Crowbar's own: Explorer shows its file.
@@ -248,6 +264,20 @@ pub fn show(ui: &mut Ui, state: &State) -> Option<Ask> {
             ("Rename", Ask::Rename, "F2", "F2"),
             ("Delete", Ask::Delete, "Del", "Del"),
         ];
+        if state.trash_shown {
+            actions.push((
+                "Restore",
+                Ask::PutBack,
+                "Put the selected items back where they were",
+                "",
+            ));
+            actions.push((
+                "Empty Trash",
+                Ask::EmptyTrash,
+                "Delete everything in the trash for good",
+                "",
+            ));
+        }
         if state.in_archive || state.archive_selected {
             actions.push((
                 "Extract all",
@@ -637,7 +667,11 @@ fn view_menu(ui: &mut Ui, state: &State) -> Option<Ask> {
         let r = ui.add(b);
         let r = if what == Ask::MaterialIcons {
             r.on_hover_text(
-                "Icons for each file type and folder name (Material Icon Theme); off: Windows' icons",
+                if cfg!(windows) {
+                    "Icons for each file type and folder name (Material Icon Theme); off: Windows' icons"
+                } else {
+                    "Icons for each file type and folder name (Material Icon Theme); off: the desktop's icons"
+                },
             )
         } else {
             r

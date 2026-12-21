@@ -656,14 +656,34 @@ fn local_time(y: u16, mo: u8, d: u8, h: u8, mi: u8, s: u8) -> Option<SystemTime>
             utc.wSecond as u8,
         )
     };
-    let days = days_from_civil(i64::from(y), i64::from(mo), i64::from(d));
-    let secs = days * 86_400 + i64::from(h) * 3_600 + i64::from(mi) * 60 + i64::from(s);
+    #[cfg(target_os = "linux")]
+    let secs = {
+        // SAFETY: plain data, for which zeros are valid.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        tm.tm_year = i32::from(y) - 1900;
+        tm.tm_mon = i32::from(mo) - 1;
+        tm.tm_mday = d.into();
+        tm.tm_hour = h.into();
+        tm.tm_min = mi.into();
+        tm.tm_sec = s.into();
+        tm.tm_isdst = -1; // summer time as on that day
+                          // SAFETY: a live struct, which it may put in order; thread-safe.
+                          // Before 1970 (or on failure, -1) there is no time below.
+        #[allow(clippy::useless_conversion)] // 32 bits on some targets.
+        i64::from(unsafe { libc::mktime(&mut tm) })
+    };
+    #[cfg(not(target_os = "linux"))]
+    let secs = days_from_civil(i64::from(y), i64::from(mo), i64::from(d)) * 86_400
+        + i64::from(h) * 3_600
+        + i64::from(mi) * 60
+        + i64::from(s);
     u64::try_from(secs)
         .ok()
         .map(|s| UNIX_EPOCH + Duration::from_secs(s))
 }
 
 /// Days from 1970-01-01 to a date (Howard Hinnant's algorithm).
+#[cfg(any(not(target_os = "linux"), test))]
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
@@ -2118,6 +2138,19 @@ mod tests {
             assert!(got.is_err(), "{name}: {got:?}");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Summer and winter: a time put in a ZIP comes back the same.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn zip_times_are_local_both_ways() {
+        for secs in [1_705_320_000, 1_721_044_800] {
+            let (y, mo, d, h, mi, s) = local_parts(secs).unwrap();
+            let back = local_time(y, mo, d, h, mi, s);
+            let want = UNIX_EPOCH + Duration::from_secs(secs as u64);
+            assert_eq!(back, Some(want));
+        }
+        assert_eq!(local_time(2024, 0, 1, 0, 0, 0), None);
     }
 
     #[test]

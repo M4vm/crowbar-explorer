@@ -890,7 +890,10 @@ dependencies = [
 name = "crowbar-index"
 version = "1.10.0"
 dependencies = [
+ "crc32fast",
  "crossbeam-channel",
+ "crowbar-fs-engine",
+ "libc",
  "memchr",
  "rayon",
  "rkyv",

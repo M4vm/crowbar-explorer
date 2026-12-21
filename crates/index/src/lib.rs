@@ -17,6 +17,9 @@
 //! Those records carry no sizes: [`read_volume_sized`] reads them from the
 //! MFT's own records afterwards, and following keeps them and every folder's
 //! total current. The index holds no dates.
+//!
+//! On Linux there is no such list of names to read: `local` walks the disks
+//! instead, with the user's own rights, into the same [`VolumeIndex`].
 
 use std::io;
 use std::path::Path;
@@ -25,6 +28,8 @@ mod badge;
 mod engine;
 pub mod fuzzy;
 mod journal;
+#[cfg(target_os = "linux")]
+pub mod local;
 mod mft;
 mod persist;
 #[cfg(windows)]

@@ -194,7 +194,12 @@ impl Locks {
                     Answer::Did(
                         locks::close(&l)
                             .map(|_| {
-                                format!("Asked {} to close. It may ask to save first.", l.name)
+                                let more = if cfg!(windows) {
+                                    " It may ask to save first."
+                                } else {
+                                    ""
+                                };
+                                format!("Asked {} to close.{more}", l.name)
                             })
                             .map_err(|e| format!("Cannot close {}: {e}", l.name)),
                     )
@@ -260,10 +265,10 @@ mod tests {
         assert!(locks.ask(LocksAsk::Refresh, Instant::now()));
         wait_found(&mut locks);
         let found = locks.found.as_ref().expect("an answer");
-        if cfg!(windows) {
+        if cfg!(any(windows, target_os = "linux")) {
             assert_eq!(found.as_ref().map(|f| f.lockers.len()), Ok(0));
         } else {
-            assert!(found.is_err(), "only on Windows");
+            assert!(found.is_err(), "not looked up here");
         }
         assert!(!locks.ask(LocksAsk::Dismiss, Instant::now()));
     }

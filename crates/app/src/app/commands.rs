@@ -15,7 +15,7 @@ use crate::shell::context_menu::{self, Choice, Request, Target};
 use crate::shell::dragdrop::{self, same_path, Zone, ZoneRow};
 use crate::ui::address::NavCommand;
 use crate::ui::command_bar::Ask;
-use crate::ui::context_menu::{Menu as AppMenu, OpenWith, Pick, Shown};
+use crate::ui::context_menu::{Menu as AppMenu, OpenWith, Pick, Shown, NEW_FILES};
 use crate::ui::queue::QueueAsk;
 use crate::ui::rename::{validate, Rename, RenameEnd};
 use crate::ui::status::Notice;
@@ -665,6 +665,9 @@ impl CrowbarApp {
                 } else {
                     OpenWith::None
                 };
+                if !ask.items {
+                    self.look_up_templates(ctx);
+                }
                 self.app_menu = Some(AppMenu {
                     extended: ask.extended,
                     can_paste: request.can_paste,
@@ -676,6 +679,7 @@ impl CrowbarApp {
                         && (!ask.items || self.first_selected_dir().is_some()),
                     compress: ask.items && real_folder,
                     archives: ask.items && real_folder && !self.selected_archives(64).is_empty(),
+                    who_uses: ask.items && !self.in_archive(),
                     open_with,
                     trash: self.in_trash(),
                     put_back: self.trash_shown(),
@@ -698,6 +702,15 @@ impl CrowbarApp {
                 menu.open_with = OpenWith::Ready(names);
             }
             self.menu_apps = apps;
+        }
+        let found = self.templates_found.as_ref();
+        if let Some(files) = found.and_then(|rx| rx.try_recv().ok()) {
+            self.templates_found = None;
+            if let Some(menu) = &mut self.app_menu {
+                let name = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned());
+                menu.templates = files.iter().filter_map(name).collect();
+            }
+            self.menu_templates = files;
         }
         let can_paste = clipboard::has_files();
         let menu = self.app_menu.as_mut()?;
@@ -729,6 +742,18 @@ impl CrowbarApp {
             Pick::EmptyTrash => self.ask_empty_trash(None),
             Pick::ToOtherPane { moving } => self.send_to_other_pane(moving),
             Pick::NewFolder => self.new_folder(),
+            Pick::NewFile(i) => {
+                if let Some((_, name)) = NEW_FILES.get(i) {
+                    self.new_file(name.into(), None);
+                }
+            }
+            Pick::FromTemplate(i) => {
+                let template = self.menu_templates.get(i).cloned();
+                let name = template.as_ref().and_then(|t| t.file_name());
+                if let Some(name) = name.map(ToOwned::to_owned) {
+                    self.new_file(name, template);
+                }
+            }
             Pick::Refresh => self.pane.refresh.now(Instant::now()),
             Pick::Pin => self.pin(items, true),
             Pick::Unpin => self.pin(items, false),
@@ -737,6 +762,7 @@ impl CrowbarApp {
             Pick::Compress => self.compress(),
             Pick::ExtractHere => self.extract_selected(Purpose::Here),
             Pick::ExtractToFolder => self.extract_selected(Purpose::All),
+            Pick::WhoUses => self.who_uses(ctx, self.selected_paths()),
             Pick::Properties => self.open_properties(ctx, items),
         }
         None
@@ -756,6 +782,20 @@ impl CrowbarApp {
             });
         self.menu_apps.clear();
         self.apps_found = started.is_ok().then_some(found);
+    }
+
+    /// Looks up, on a thread, the user's templates for the menu's "New file".
+    fn look_up_templates(&mut self, ctx: &egui::Context) {
+        let (send, found) = crossbeam_channel::bounded(1);
+        let repaint = ctx.clone();
+        let started = std::thread::Builder::new()
+            .name("crowbar-templates".into())
+            .spawn(move || {
+                let _ = send.send(crowbar_fs_engine::templates::list());
+                repaint.request_repaint();
+            });
+        self.menu_templates.clear();
+        self.templates_found = started.is_ok().then_some(found);
     }
 
     /// "Open with": the selection in the program at `index` in the list.
@@ -969,6 +1009,11 @@ impl CrowbarApp {
             ctx.request_repaint();
             return;
         }
+        self.start_drag(ctx);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn start_drag(&mut self, ctx: &egui::Context) {
         // Let go already (a quick flick): nothing to drag.
         if !dragdrop::left_button_down() {
             return;
@@ -991,9 +1036,13 @@ impl CrowbarApp {
     /// Carries out drops onto the window (sent by the drop target).
     pub(super) fn poll_drops(&mut self) {
         while let Ok(dropped) = self.drops.try_recv() {
-            let here = same_path(&dropped.into, self.pane.folder.path());
-            self.copy_or_submit(dropped.op, here, None, false);
+            self.take_drop(dropped);
         }
+    }
+
+    pub(super) fn take_drop(&mut self, dropped: dragdrop::Dropped) {
+        let here = same_path(&dropped.into, self.pane.folder.path());
+        self.copy_or_submit(dropped.op, here, None, false);
     }
 
     /// Tells the drop target where things are, as drawn this frame.
@@ -1003,7 +1052,7 @@ impl CrowbarApp {
         let Ok(mut zone) = self.zone.lock() else {
             return;
         };
-        let zone: &mut Zone = &mut zone;
+        let zone: &mut Zone = zone.drawing();
         if zone.folder != self.pane.folder.path() {
             zone.folder = self.pane.folder.path().to_path_buf();
         }
@@ -1017,7 +1066,7 @@ impl CrowbarApp {
         let Ok(mut zone) = self.zone.lock() else {
             return;
         };
-        let zone: &mut Zone = &mut zone;
+        let zone: &mut Zone = zone.drawing();
         let id = self.pane.id;
         zone.panes
             .push((id, area, self.pane.folder.path().to_path_buf()));
@@ -1203,7 +1252,7 @@ impl CrowbarApp {
     }
 
     /// The selected items' full paths.
-    fn selected_paths(&self) -> Vec<PathBuf> {
+    pub(super) fn selected_paths(&self) -> Vec<PathBuf> {
         self.pane
             .selection
             .flats()
@@ -1302,6 +1351,23 @@ impl CrowbarApp {
         let op = self.submit(Op::NewFolder {
             parent,
             name: "New folder".into(),
+        });
+        self.want_select(op, true);
+    }
+
+    /// "New file": `name` (numbered if taken), empty or as `template` is,
+    /// then rename it.
+    fn new_file(&mut self, name: OsString, template: Option<PathBuf>) {
+        if self.read_only("New file")
+            || self.refuse_in_trash("New file")
+            || self.needs_folder("New file")
+        {
+            return;
+        }
+        let op = self.submit(Op::NewFile {
+            parent: self.pane.folder.path().to_path_buf(),
+            name,
+            template,
         });
         self.want_select(op, true);
     }
@@ -1862,6 +1928,7 @@ fn describe(op: &Op) -> &'static str {
         Op::Delete { .. } => "Delete",
         Op::Rename { .. } => "Rename",
         Op::NewFolder { .. } => "New folder",
+        Op::NewFile { .. } => "New file",
         Op::Open { .. } => "Open",
         Op::MoveTo { .. } => "Move",
         Op::Renames { .. } => "Rename",

@@ -31,7 +31,7 @@ sed "s|^Exec=crowbar-explorer|Exec=$bin/crowbar-explorer|" \
     "$here/crowbar-explorer.desktop" > "$apps/crowbar-explorer.desktop"
 chmod 644 "$apps/crowbar-explorer.desktop"
 install -m 755 "$here/uninstall.sh" "$lib/uninstall.sh"
-install -m 644 "$here/LICENSE" "$here/LICENSE-material-icons" "$here/LICENSE-fluent-system-icons" "$lib/"
+install -m 644 "$here/LICENSE" "$here/LICENSE-material-icons" "$here/LICENSE-fluent-system-icons" "$here/LICENSE-unrar" "$lib/"
 ln -sf "$lib/uninstall.sh" "$bin/crowbar-explorer-uninstall"
 
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q "$apps" || true

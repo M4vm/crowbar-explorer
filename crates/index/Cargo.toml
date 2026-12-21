@@ -18,6 +18,13 @@ windows = { version = "0.101.0", features = [
     "Win32_System_Threading",
 ]}
 
+# The Linux index (src/local): which mounts to read, inotify, and a checksum
+# for the saved file (zip and flate2 bring crc32fast already).
+[target."cfg(target_os = \"linux\")".dependencies]
+crc32fast = "1.5.6"
+crowbar-fs-engine.workspace = true
+libc = "0.2.191"
+
 [dependencies]
 crossbeam-channel = "0.5.17"
 memchr = "2"

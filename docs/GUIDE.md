@@ -30,7 +30,7 @@ From [Releases](https://github.com/M4vm/crowbar-explorer/releases):
   `./install.sh` (into `~/.local`) or `sudo ./install.sh --system` (into `/usr/local`);
   `crowbar-explorer-uninstall` removes it (`--purge` also your settings, kept in
   `~/.local/share/crowbar-explorer`). Linux lacks the Windows-only parts: the shell's
-  right-click menu (the app has its own), the index service, Windows' fonts.
+  right-click menu (the app has its own) and Windows' fonts.
 
 ## Starting it
 
@@ -166,7 +166,7 @@ On at the start; Alt+P or View ▾ → Preview pane: a large picture, the name, 
 
 ### Folder sizes
 
-The Size column shows each folder's total and a bar, from the index (helper installed, or run as administrator); sort by Size to find what takes the space. On Linux, which has no index, the app walks the folders instead: see [Linux](#linux)
+The Size column shows each folder's total and a bar, from the index (helper installed, or run as administrator); sort by Size to find what takes the space. On Linux the app keeps an index of its own: see [Linux](#linux)
 
 ### Icons
 
@@ -234,15 +234,20 @@ The Linux build lists, sorts, tabs, splits, copies, moves, renames and opens arc
 - **Live updates** through inotify: a folder changed by another program updates by itself.
 - **The trash** (Del): the desktop's own, by the freedesktop.org spec, so GNOME Files, Dolphin and the rest list and restore what Crowbar trashed, and Ctrl+Z brings it back. Files on another drive go to that drive's `.Trash-<uid>`.
 - **Trash in the navigation pane**: click it to see what is in it. Right-click an item (or use the command bar) for Restore, which puts it back where it was; Del there deletes for good, after asking. Empty Trash is on the row's right-click menu, in the command bar while the trash is shown, and in the command palette; it asks first. Another drive's trash has a row of its own while there is something in it, and is emptied on its own.
-- **Folder sizes**: the folders shown are walked in the background, a few threads at a time, so a big folder's sizes take a moment to appear, and changes deep inside show up after 10 seconds or more. Only disks of this computer are read: network shares, FUSE mounts and `/proc` show no size, nor do folders you may not open.
+- **Instant search**: Crowbar keeps an index of the names and sizes on this computer's built-in disks, made at the first start (seconds to minutes) and kept in `~/.local/share/crowbar-explorer/index`, readable only by you. It needs no admin rights, so folders you may not open are not in it. Not in it either: USB sticks, network and FUSE mounts, NTFS through ntfs-3g; those are searched by walking them when open. Changes in your home folder show within about a second; in system folders, caches, `.git`, `node_modules` and `target`, within about 20 minutes. A file rewritten in place there can show its old size for up to a day. Ctrl+P → "Search index: Turn off and delete it" turns it off.
+- **Folder sizes** come from the index; folders outside it on a local disk are walked in the background. Network shares, FUSE mounts and `/proc` show no size, nor do folders you may not open.
+- **Who's using it** (right-click, Home, or the palette): the programs with the selection open, found without admin rights, so other users' and system programs cannot be checked; the window says so. Close asks a program to quit, and most quit without asking to save; End task stops it at once. The desktop's own parts cannot be closed.
 - **Opening files** in their default program, through `xdg-open`.
-- **Right-click** (Shift adds Delete permanently): Open, Open with (the desktop's programs for the file, the default first), Open in new tab, Open in terminal, Pin to Quick access, Cut, Copy, Copy path, Copy and Move to other pane, Compress to ZIP, Extract here, Extract to folder, Rename, Move to Trash, Properties. On the background: Paste, New folder, Refresh, Open terminal here, Copy folder path, Pin, Properties.
+- **Right-click** (Shift adds Delete permanently): Open, Open with (the desktop's programs for the file, the default first), Open in new tab, Open in terminal, Pin to Quick access, Cut, Copy, Copy path, Copy and Move to other pane, Compress to ZIP, Extract here, Extract to folder, Rename, Move to Trash, Properties. On the background: Paste, New folder, New file, Refresh, Open terminal here, Copy folder path, Pin, Properties. New file offers a text document, a Markdown document, an empty file, and each file in your Templates folder (`~/Templates`, or where your desktop has it): put a letter or a script there to start from a copy of it.
 - **Clipboard**: files copied or cut here paste in Dolphin, GNOME Files and other programs, and theirs paste here, on Wayland and X11.
+- **Drag and drop**: onto a folder or into the other pane, and to and from other programs, on Wayland and X11. A drop on the same drive moves, on another drive copies; Ctrl copies, Shift moves, Esc cancels; the label at the pointer says which. In a root window, only inside Crowbar.
 - **Quick access** shows the GTK bookmarks, the ones GNOME Files shows; pinning and unpinning changes them there too.
 - **Properties** (Alt+Enter): type, location, size (a folder's is totalled in the background), dates, owner and permissions.
-- **Drives**: the navigation pane lists the mounted disks, USB sticks and discs by their label, with a usage bar and free space; one plugged in or taken out shows within a few seconds. System partitions (`/boot` and the like), drives not mounted yet and network shares are not listed: mount a drive with your desktop first.
+- **Drives**: the navigation pane lists the mounted disks, USB sticks and discs by their label, with a usage bar and free space; one plugged in or taken out shows within a few seconds. A disk not mounted yet says "mount": click to mount and open it (needs `udisks2`, which desktops install; yours may ask for a password). Network folders you have mounted, or opened in GNOME Files, are listed too. System partitions (`/boot` and the like) are not.
 - **Open as root**: a folder you may not read offers it. Your desktop asks for the password (`pkexec`, part of polkit), and the folder opens in a second window marked with a red Root. That window can change or delete any file, the system's too. It has settings and a trash of its own (root's), and opens no files, programs or terminals, as they would run as root. Some desktops do not allow root windows.
-- **Icons**: with View → Material icons off, folders and file types show your desktop's icon theme (Breeze, Adwaita and others); after changing the theme, restart Crowbar. They go by the file's extension, so `README` has the plain page. The buttons' icons are the app's own (Fluent UI System Icons), as Windows' icon font is not there.
-- **Thumbnails**: pictures (JPEG, PNG, GIF, WebP, BMP, TIFF, ICO) are made by the app, turned upright. Everything else (videos, PDFs, documents) shows the thumbnail your desktop's file manager already made, from the shared `~/.cache/thumbnails`, and the app adds its own picture thumbnails there (128 and 256 px) for the others to use. Its own cache is `~/.cache/crowbar-explorer`.
+- **Icons**: with View → Material icons off, folders and file types show your desktop's icon theme (Breeze, Adwaita and others); after changing the theme, restart Crowbar. They go by the file's extension, or its whole name for `README`, `Makefile` and the like. The buttons' icons are the app's own (Fluent UI System Icons), as Windows' icon font is not there.
+- **Thumbnails**: pictures (JPEG, PNG, GIF, WebP, BMP, TIFF, ICO) are made by the app, turned upright. Videos, PDFs and documents are done by your desktop's own thumbnailers, or by `ffmpeg` (videos) and `pdftoppm` (PDFs, in `poppler-utils`) if installed; in a sandbox when `bubblewrap` is there, for at most 10 seconds each, and never from a network folder or in a root window. An office file has a picture only if one was saved in it. All are kept in the shared `~/.cache/thumbnails`, which other file managers use too. Its own cache is `~/.cache/crowbar-explorer`.
 
-Missing there: the index service (search walks the open folder), thumbnails for videos and documents no other program has shown yet, Windows' fonts. Settings, tabs and saved searches are kept in `~/.local/share/crowbar-explorer`.
+- **Look**: dates follow your language setting (`LC_TIME`); Ctrl+P → "Accent: As the desktop" follows KDE's or GNOME's accent colour. The window's size is remembered; where it was is up to the desktop.
+
+Missing there: Windows' Share and Windows' fonts. Settings, tabs and saved searches are kept in `~/.local/share/crowbar-explorer`.

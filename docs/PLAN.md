@@ -112,7 +112,7 @@ After v1, in order:
      clipboard, Extract all makes a folder beside it. The index is read once and kept
      for 8 archives (docs/BENCHMARKS.md, "Archives as folders"). Then 7z (`sevenz-rust2`,
      Rust: LZMA/LZMA2, PPMd, BZip2, Deflate, BCJ) and RAR 1.5–5 (`unrar-ng`, RARLAB's
-     UnRAR built from its C++ source; Windows only). No passwords yet
+     UnRAR built from its C++ source). No passwords yet
 - **v1.3**: tabs + split panes (GPU semantic search was dropped)
   1. Tabs + split panes: **done**. A `Pane` holds one folder view (listing, watcher,
      history, selection, search, view); a tab holds one or two. The focused pane is
@@ -253,6 +253,18 @@ After v1, in order:
      may not list; it starts no programs
   5. Mounted disks and USB sticks in the nav pane, with their space. Later:
      drives not mounted yet, network shares
+- **Unreleased** (Linux, the gaps to Windows)
+  1. Who's using it, from `/proc`; signals through a pidfd after comparing
+     the process's start time
+  2. RAR: UnRAR unpacks into memory only and the app writes the files
+  3. Drag and drop: inside the app by its own drawing; with other programs
+     through a second `wl_data_device` on winit's connection, and XDND
+  4. Thumbnails by `.thumbnailer` programs, ffmpeg and pdftoppm, in `bwrap`
+  5. An index in the app's own process (`crates/index/src/local`): walked,
+     saved, then kept current by inotify and a rescan every 20 minutes
+     (docs/BENCHMARKS.md, "The index on Linux")
+  6. Disks to mount and network folders in the nav pane; the desktop's
+     accent, dates and icons by name; the window's size
 - **Next**: not decided. Open ideas: undo for operations chosen in Windows'
   right-click menu; search from the last keystroke's matches in the service
   (below 16 ms); compare the two panes

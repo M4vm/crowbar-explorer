@@ -46,13 +46,19 @@ pub fn is_root() -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub mod accent;
 pub mod apps;
 pub mod archive;
+#[cfg(target_os = "linux")]
+mod clock;
 mod disk;
 #[cfg(windows)]
 mod find_first;
 #[cfg(unix)]
 pub mod icon_theme;
+#[cfg(target_os = "linux")]
+mod index_mounts;
 pub mod locks;
 #[cfg(target_os = "linux")]
 mod mounts;
@@ -62,21 +68,28 @@ mod ops;
 mod queue;
 pub mod rename;
 mod stream;
+pub mod templates;
 #[cfg(target_os = "linux")]
 pub mod trash;
 pub mod uri;
+#[cfg(target_os = "linux")]
+mod volumes;
 mod walk;
 mod watch;
 #[cfg(windows)]
 mod win;
 
 #[cfg(target_os = "linux")]
+pub use clock::{local_date_time, local_time};
+#[cfg(target_os = "linux")]
 pub use disk::disk_space;
 pub use disk::is_spinning_root;
 #[cfg(windows)]
 pub use find_first::FindFirstLister;
 #[cfg(target_os = "linux")]
-pub use mounts::{disks, mounts_stamp, Disk};
+pub use index_mounts::IndexMounts;
+#[cfg(target_os = "linux")]
+pub use mounts::{disks, mount, mounts_stamp, shares, unmounted, Disk, Mounts, Share, Unmounted};
 #[cfg(windows)]
 pub use ntquery::NtQueryLister;
 #[cfg(windows)]
@@ -86,6 +99,8 @@ pub use queue::{
     CopyQueue, JobId, JobView, Kind as CopyKind, Phase as CopyPhase, Problem as CopyProblem,
 };
 pub use stream::{list_in_background, ListEvent, Listing};
+#[cfg(target_os = "linux")]
+pub use volumes::Volumes;
 pub use walk::{child_sizes, folder_size, ChildSizes, FolderSize};
 pub use watch::{watch_folder, WatchEvent, Watcher};
 

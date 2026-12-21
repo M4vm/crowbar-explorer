@@ -18,6 +18,7 @@
 //! updates-checked<tab>1765800000
 //! updates-latest<tab>1.7.0
 //! updates-dismissed<tab>1.7.0
+//! search-index<tab>on
 //! ```
 //!
 //! The window line is Windows' placement (`shell::placement`): the restored
@@ -101,6 +102,8 @@ pub struct Settings {
     /// The newest version it named, and the one waved away.
     pub updates_latest: Option<Version>,
     pub updates_dismissed: Option<Version>,
+    /// The index of this computer's disks (Linux only).
+    pub search_index: bool,
 }
 
 pub const NAV_WIDTH: f32 = 240.0;
@@ -122,6 +125,7 @@ impl Default for Settings {
             updates_checked: 0,
             updates_latest: None,
             updates_dismissed: None,
+            search_index: true,
         }
     }
 }
@@ -224,6 +228,9 @@ impl Kept for Settings {
         if let Some(v) = self.updates_dismissed {
             text.push_str(&format!("updates-dismissed\t{v}\n"));
         }
+        if cfg!(target_os = "linux") {
+            text.push_str(&format!("search-index\t{}\n", on_off(self.search_index)));
+        }
         text
     }
 
@@ -260,6 +267,7 @@ impl Kept for Settings {
                 "updates" => s.updates = flag(value).unwrap_or(s.updates),
                 "updates-checked" => s.updates_checked = value.parse().unwrap_or(0),
                 "updates-latest" => s.updates_latest = Version::parse(value),
+                "search-index" => s.search_index = flag(value).unwrap_or(s.search_index),
                 "updates-dismissed" => s.updates_dismissed = Version::parse(value),
                 _ => {}
             }
@@ -294,6 +302,7 @@ mod tests {
             updates_checked: 1_765_800_000,
             updates_latest: Some(Version(1, 7, 0)),
             updates_dismissed: Some(Version(1, 6, 9)),
+            search_index: !cfg!(target_os = "linux"),
         }
     }
 

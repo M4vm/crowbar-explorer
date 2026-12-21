@@ -59,6 +59,9 @@ pub enum Kind {
     Folder,
     Extension(String),
     Own(PathBuf),
+    /// A type that goes by the whole name ("Makefile"): its MIME type.
+    #[cfg(not(windows))]
+    Named(String),
 }
 
 impl Kind {
@@ -69,6 +72,10 @@ impl Kind {
         }
         // Display only: the name decides the type, nothing more.
         let leaf = crate::search::leaf(&entry.name);
+        #[cfg(not(windows))]
+        if let Some(mime) = imp::named(leaf) {
+            return Kind::Named(mime);
+        }
         let ext = Path::new(leaf)
             .extension()
             .map(|e| e.to_string_lossy().to_lowercase())
@@ -591,9 +598,19 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use super::{Kind, Pixels, Size};
-    use crowbar_fs_engine::icon_theme::{IconTheme, Picture};
+    use crowbar_fs_engine::icon_theme::{IconTheme, NamedTypes, Picture};
     use resvg::{tiny_skia, usvg};
     use std::sync::OnceLock;
+
+    /// Set by the icon threads with the first icon; until then a file goes
+    /// by its extension.
+    static NAMED: OnceLock<NamedTypes> = OnceLock::new();
+
+    /// The type of a file whose whole name says it. Memory only.
+    pub fn named(leaf: &std::ffi::OsStr) -> Option<String> {
+        let name = leaf.to_str()?.to_lowercase();
+        NAMED.get()?.of(&name).map(str::to_owned)
+    }
 
     pub struct Com;
 
@@ -606,13 +623,18 @@ mod imp {
     /// The desktop theme's icon. Reads the disk: for the icon threads.
     pub fn icon(kind: &Kind, size: Size, light: bool) -> Option<Pixels> {
         static THEME: OnceLock<IconTheme> = OnceLock::new();
-        let theme = || THEME.get_or_init(IconTheme::load);
+        let theme = || {
+            let theme = THEME.get_or_init(IconTheme::load);
+            NAMED.get_or_init(|| theme.named_types());
+            theme
+        };
         // Breeze's 16 px icons are thin one-colour marks, some hard to see on
         // a dark list: the 32 px design, drawn small, keeps its colours.
         let design = size.px().max(32);
         let picture = match kind {
             Kind::Folder => theme().folder(design),
             Kind::Extension(ext) => theme().extension(ext, design),
+            Kind::Named(mime) => theme().mime(mime, design),
             // Programs for Windows carry icons only Windows reads.
             Kind::Own(_) => None,
         }?;

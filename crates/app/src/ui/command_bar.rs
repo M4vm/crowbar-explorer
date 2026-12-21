@@ -70,6 +70,7 @@ pub enum Ask {
     Delete,
     Properties,
     SelectAll,
+    #[cfg_attr(not(windows), allow(dead_code))] // Windows' share window.
     Share,
     CopyPath,
     View(View),
@@ -237,6 +238,7 @@ pub fn show(ui: &mut Ui, state: &State) -> Option<Ask> {
         ui.menu_button(menu("Share"), |ui| {
             roomy(ui);
             let items = [
+                #[cfg(windows)]
                 (Ask::Share, "Share", "Windows' share window"),
                 (Ask::CopyPath, "Copy path", "Ctrl+Shift+C"),
             ];

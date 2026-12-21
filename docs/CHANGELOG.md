@@ -2,6 +2,21 @@
 
 Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
+## Unreleased
+
+- **Instant search on Linux**: Crowbar keeps an index of the files on your built-in disks, for you only and without admin rights; Recent changes, project badges and folder sizes use it too. Turn it off, and delete it, in the command palette: "Search index"
+- **Who's using it on Linux**: the programs that have a file or folder open, with Close and End task; in the right-click menu too. System programs, which only an administrator may look into, are mentioned
+- **Drag and drop on Linux**: onto folders and into the other pane, and to and from other programs, on Wayland and X11; the same copy and move rules as on Windows (Ctrl copies, Shift moves, Esc cancels)
+- **New file on Linux**: right-click the background → New file: a text document, a Markdown document, an empty file, or a copy of any file in your Templates folder
+- **RAR on Linux**: opens as a folder and extracts, split and solid archives too
+- **Video, PDF and document thumbnails on Linux**, made by your desktop's thumbnailers, or by ffmpeg and pdftoppm if they are installed; in a sandbox (bubblewrap) without network or your files, and never in a root window
+- **Drives on Linux**: disks not mounted yet are listed and mounted by a click; mounted network folders are listed
+- **The window's size** is remembered on Linux (Wayland tells no program where its window is)
+- **Accent: As the desktop** follows KDE's or GNOME's accent colour
+- **Dates on Linux** are in your time zone, not UTC, and written as your language writes them; dates in ZIP archives too
+- **README, Makefile** and other files known by name have the desktop's own icons (Material icons off)
+- Windows' Share is gone from the Linux menus
+
 ## 1.10.0: trash, folder sizes, drives and Open as root on Linux
 
 - **Drives on Linux**: the navigation pane lists every mounted disk and USB stick (it showed only `/`), with its usage bar and free space, as on Windows; one plugged in or taken out shows within a few seconds

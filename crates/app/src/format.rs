@@ -69,7 +69,12 @@ fn local_date_time(t: SystemTime) -> String {
     win::local_date_time(t).unwrap_or_else(|| utc_date_time(t))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn local_date_time(t: SystemTime) -> String {
+    crowbar_fs_engine::local_date_time(t).unwrap_or_else(|| utc_date_time(t))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn local_date_time(t: SystemTime) -> String {
     utc_date_time(t)
 }

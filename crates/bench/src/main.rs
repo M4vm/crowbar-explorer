@@ -14,6 +14,8 @@
 //!                                               then load + catch up after 1,000 new files (admin)
 //!   crowbar-bench --search <folder> [--runs N]  search the folder's drive, everywhere and
 //!                                               below <folder> (admin)
+//!   crowbar-bench --local-index <work folder> [--runs N]  build, save, load and search the
+//!                                               index of this computer's disks (Linux)
 //!   crowbar-bench --thumbs <folder> [--runs N] decode, downscale and BC7-encode the
 //!                                               images in <folder> every way (Windows)
 //!   crowbar-bench --thumbs-cold <folder> [--runs N]  the thumbnail pool on <folder>'s images
@@ -44,6 +46,8 @@ use std::time::{Duration, Instant};
 mod copy;
 #[cfg(windows)]
 mod fuzzy;
+#[cfg(target_os = "linux")]
+mod local;
 #[cfg(windows)]
 mod thumbs;
 
@@ -103,6 +107,13 @@ fn main() -> ExitCode {
         Some("--search") => match args.get(1) {
             Some(folder) => {
                 parse_runs(&args[2..], 5).and_then(|runs| search(Path::new(folder), runs))
+            }
+            None => Err(usage()),
+        },
+        #[cfg(target_os = "linux")]
+        Some("--local-index") => match args.get(1) {
+            Some(work) => {
+                parse_runs(&args[2..], 2).and_then(|runs| local::run(Path::new(work), runs))
             }
             None => Err(usage()),
         },
@@ -191,6 +202,7 @@ fn usage() -> String {
      crowbar-bench --journal <folder> [--runs N]\n  \
      crowbar-bench --save <folder> [--runs N]\n  \
      crowbar-bench --search <folder> [--runs N]\n  \
+     crowbar-bench --local-index <work folder> [--runs N]\n  \
      crowbar-bench --fuzzy [drive] [--runs N]\n  \
      crowbar-bench --copy <work folder> [dest folder] [--runs N]\n  \
      crowbar-bench --locks <file or folder>... [--runs N]\n  \

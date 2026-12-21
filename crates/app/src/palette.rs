@@ -35,6 +35,9 @@ pub enum Action {
     Tab(TabAction),
     /// Ask GitHub for new versions once a day (true), or never.
     Updates(bool),
+    /// The index of this computer's disks, on or off (Linux).
+    #[cfg(target_os = "linux")]
+    SearchIndex(bool),
     /// Ask GitHub now, and say the answer.
     CheckUpdates,
 }

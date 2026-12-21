@@ -6,13 +6,20 @@
 //! file's URI>.png` (128, 256, 512 and 1024 px), written by GNOME Files,
 //! Dolphin, Thunar and others. A PNG there is used only while its
 //! `Thumb::MTime` (and `Thumb::Size`, when given) match the file, so a
-//! changed file never shows its old picture. That is how videos, PDFs and
-//! documents get thumbnails here: from the programs that made them.
+//! changed file never shows its old picture.
+//!
+//! Videos, PDFs and documents without one there are made on Linux by other
+//! programs ([`crate::programs`]) and written back too. A file that failed
+//! is remembered under `fail/`, as the standard asks, and not tried again
+//! until it changes. None are made as root, nor for files on network shares
+//! and FUSE mounts.
 //!
 //! Pictures (JPEG, PNG, GIF, WebP, BMP, TIFF, ICO) are decoded with the
 //! `image` crate, scaled, turned upright (EXIF), and the 256 px ones are
 //! written back to the shared cache (`large`) for the other programs.
 
+#[cfg(target_os = "linux")]
+use crate::programs::{Fail, Programs, Tool};
 use crate::{thumb_size, Decoder, Error, Image, MAX_PIXELS};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Write};
@@ -45,6 +52,10 @@ pub struct Freedesktop {
     shared: Option<PathBuf>,
     /// Whether pictures decoded here are written to the shared cache.
     write: bool,
+    /// The programs that make other files' thumbnails; found when first
+    /// needed. `None` as root: a root window starts no programs.
+    #[cfg(target_os = "linux")]
+    programs: std::sync::OnceLock<Option<Programs>>,
 }
 
 impl Freedesktop {
@@ -53,13 +64,139 @@ impl Freedesktop {
         Self {
             shared: shared_dir(),
             write: true,
+            #[cfg(target_os = "linux")]
+            programs: Default::default(),
         }
     }
 
-    /// A decoder with its shared cache at `shared` (tests).
+    /// A decoder with its shared cache at `shared`, and no programs (tests).
     #[cfg(test)]
     fn at(shared: Option<PathBuf>, write: bool) -> Self {
-        Self { shared, write }
+        Self {
+            shared,
+            write,
+            #[cfg(target_os = "linux")]
+            programs: std::sync::OnceLock::from(None),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn programs(&self) -> Option<&Programs> {
+        self.programs
+            .get_or_init(|| (!crowbar_fs_engine::is_root()).then(Programs::load))
+            .as_ref()
+    }
+
+    /// The program to make `path`'s thumbnail with, or why there is none.
+    #[cfg(target_os = "linux")]
+    fn tool_for(&self, path: &Path) -> Result<Tool, Error> {
+        let tool = self
+            .programs()
+            .and_then(|p| p.tool_for(path))
+            .ok_or(Error::Unsupported)?;
+        let fail = |e: io::Error| Error::Decode(e.to_string());
+        // Links resolved: what counts is where the file really is.
+        let real = fs::canonicalize(path).map_err(fail)?;
+        if !fs::metadata(&real).map_err(fail)?.is_file() {
+            return Err(Error::Unsupported);
+        }
+        // The standard: never thumbnail the thumbnails.
+        if self.shared.as_ref().is_some_and(|s| real.starts_with(s)) {
+            return Err(Error::Unsupported);
+        }
+        if !is_local(&real) {
+            return Err(Error::Skipped("the file is not on a local disk"));
+        }
+        if self.has_failed(path, &tool) {
+            return Err(Error::Decode("it could not be made before".into()));
+        }
+        Ok(tool)
+    }
+
+    /// The file that says `path` has no thumbnail, and `path`'s URI.
+    #[cfg(target_os = "linux")]
+    fn fail_file(&self, path: &Path) -> Option<(PathBuf, String, String)> {
+        let folder = self
+            .shared
+            .as_ref()?
+            .join("fail")
+            .join(concat!("crowbar-explorer-", env!("CARGO_PKG_VERSION")));
+        let uri = file_uri(path)?;
+        let name = format!("{:x}.png", md5::compute(uri.as_bytes()));
+        Some((folder, name, uri))
+    }
+
+    /// Whether `tool` failed on `path` as it is now.
+    #[cfg(target_os = "linux")]
+    fn has_failed(&self, path: &Path, tool: &Tool) -> bool {
+        let known = || {
+            let (folder, name, uri) = self.fail_file(path)?;
+            let keys = texts(&fs::read(folder.join(name)).ok()?);
+            let same_tool = (FAILED_TOOL.to_owned(), tool.id());
+            Some(is_current(&keys, &uri, &Stat::of(path)?) && keys.contains(&same_tool))
+        };
+        known().unwrap_or(false)
+    }
+
+    /// Remembers that `tool` failed on `path`.
+    #[cfg(target_os = "linux")]
+    fn remember_failure(&self, path: &Path, tool: &Tool, stat: &Stat) {
+        let Some((folder, name, uri)) = self.fail_file(path).filter(|_| self.write) else {
+            return;
+        };
+        let id = tool.id();
+        let blank = image::RgbaImage::new(1, 1);
+        let _ = write_shared(&folder, &name, &uri, stat, &blank, Some((FAILED_TOOL, &id)));
+    }
+
+    /// Makes `path`'s thumbnail with a program, for `edge`.
+    #[cfg(target_os = "linux")]
+    fn make(&self, path: &Path, edge: u32, cancelled: &dyn Fn() -> bool) -> Result<Image, Error> {
+        let tool = self.tool_for(path)?;
+        let programs = self.programs().ok_or(Error::Unsupported)?;
+        let gone = || Error::Decode("the file is gone".into());
+        let stat = Stat::of(path).ok_or_else(gone)?;
+        // A file that cannot be opened is not a failure to remember.
+        File::open(path).map_err(|e| Error::Decode(e.to_string()))?;
+        wait_until_settled(path, cancelled);
+        if Stat::of(path) != Some(stat) {
+            // Still being written: its next size is a new request.
+            return Err(Error::Skipped("the file is being written"));
+        }
+        // At least 256 px: one run then serves every icon size.
+        let (folder, side) = FOLDERS
+            .into_iter()
+            .find(|(_, side)| *side >= edge.max(256))
+            .unwrap_or(FOLDERS[FOLDERS.len() - 1]);
+        let made = programs.make(&tool, path, side, cancelled);
+        let changed = Stat::of(path) != Some(stat);
+        let mut straight = match made {
+            Ok(image) => image,
+            Err(Fail::Cancelled) => return Err(Error::Skipped("no longer wanted")),
+            Err(_) if changed => return Err(Error::Skipped("the file is being written")),
+            Err(Fail::Run(e)) => {
+                eprintln!("thumbnails: {}: {e}", tool.id());
+                return Err(Error::Skipped("the program could not be run"));
+            }
+            Err(e @ (Fail::Made(_) | Fail::TimedOut)) => {
+                self.remember_failure(path, &tool, &stat);
+                return Err(match e {
+                    Fail::TimedOut => Error::TimedOut,
+                    e => Error::Decode(e.to_string()),
+                });
+            }
+        };
+        let (w, h) = thumb_size(straight.width(), straight.height(), side);
+        if (w, h) != straight.dimensions() {
+            premultiply(&mut straight);
+            straight = image::imageops::thumbnail(&straight, w, h);
+            unpremultiply(&mut straight);
+        }
+        if !changed {
+            self.share(path, folder, &straight);
+        }
+        let (w, h) = thumb_size(w, h, edge);
+        Ok(premultiply_scale(straight, w, h))
     }
 
     /// The shared cache's thumbnail of `path` for `edge`, if there is a
@@ -102,8 +239,39 @@ impl Freedesktop {
         };
         let folder = shared.join(folder);
         let name = format!("{:x}.png", md5::compute(uri.as_bytes()));
-        let _ = write_shared(&folder, &name, &uri, &stat, straight);
+        let _ = write_shared(&folder, &name, &uri, &stat, straight, None);
     }
+}
+
+/// In a failure's PNG: the program that failed ([`Tool::id`]).
+#[cfg(target_os = "linux")]
+const FAILED_TOOL: &str = "X-Crowbar::Program";
+
+/// A file changed this recently may still be being written.
+#[cfg(target_os = "linux")]
+const SETTLED: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Waits until `path` was last changed [`SETTLED`] ago (so at most that
+/// long), or `cancelled` turns true.
+#[cfg(target_os = "linux")]
+fn wait_until_settled(path: &Path, cancelled: &dyn Fn() -> bool) {
+    let changed = fs::metadata(path).and_then(|m| m.modified());
+    // A time in the future says nothing.
+    let age = changed.ok().and_then(|t| t.elapsed().ok());
+    let Some(rest) = age.and_then(|age| SETTLED.checked_sub(age)) else {
+        return;
+    };
+    let until = std::time::Instant::now() + rest;
+    while std::time::Instant::now() < until && !cancelled() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Whether `path` (links resolved) is on a disk of this computer. Tests may
+/// run on a container's overlay, which is not one.
+#[cfg(target_os = "linux")]
+fn is_local(path: &Path) -> bool {
+    cfg!(test) || crowbar_fs_engine::Mounts::read().is_local(path)
 }
 
 impl Default for Freedesktop {
@@ -115,9 +283,17 @@ impl Default for Freedesktop {
 impl Decoder for Freedesktop {
     fn decode(&self, path: &Path, edge: u32) -> Result<Image, Error> {
         if !is_picture(path) {
-            return self
-                .shared_thumb(path, edge, true)
-                .ok_or(Error::Unsupported);
+            #[cfg(target_os = "linux")]
+            let why = match self.shared_thumb(path, edge, false) {
+                Some(image) => return Ok(image),
+                None => match self.tool_for(path) {
+                    Ok(_) => return Err(Error::NeedsProgram),
+                    Err(why) => why,
+                },
+            };
+            #[cfg(not(target_os = "linux"))]
+            let why = Error::Unsupported;
+            return self.shared_thumb(path, edge, true).ok_or(why);
         }
         if let Some(image) = self.shared_thumb(path, edge, false) {
             return Ok(image);
@@ -138,6 +314,31 @@ impl Decoder for Freedesktop {
 
     fn cached_only(&self, path: &Path, edge: u32) -> Result<Image, Error> {
         self.shared_thumb(path, edge, true).ok_or(Error::Cloud)
+    }
+
+    fn reads_whole(&self, path: &Path) -> bool {
+        is_picture(path)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn program_threads(&self) -> usize {
+        if crowbar_fs_engine::is_root() {
+            0
+        } else {
+            crate::programs::MAX_PROGRAMS
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_program(
+        &self,
+        path: &Path,
+        edge: u32,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Image, Error> {
+        // A smaller picture from the shared cache beats none.
+        self.make(path, edge, cancelled)
+            .or_else(|e| self.shared_thumb(path, edge, true).ok_or(e))
     }
 }
 
@@ -294,12 +495,14 @@ fn texts(png: &[u8]) -> Vec<(String, String)> {
 /// Writes the thumbnail as the standard asks: a PNG with `Thumb::URI`,
 /// `Thumb::MTime` and `Thumb::Size`, private (0600, its folders 0700),
 /// written to a temporary name and renamed, so readers never see half.
+/// `extra` is one more key and its value.
 fn write_shared(
     folder: &Path,
     name: &str,
     uri: &str,
     stat: &Stat,
     straight: &image::RgbaImage,
+    extra: Option<(&str, &str)>,
 ) -> io::Result<()> {
     make_private_dirs(folder)?;
     // Each write its own temporary name: two workers may share the same
@@ -323,6 +526,9 @@ fn write_shared(
             .map_err(text)?;
         png.add_text_chunk("Software".into(), "Crowbar Explorer".into())
             .map_err(text)?;
+        if let Some((key, value)) = extra {
+            png.add_text_chunk(key.into(), value.into()).map_err(text)?;
+        }
         let mut writer = png.write_header().map_err(text)?;
         writer.write_image_data(straight.as_raw()).map_err(text)?;
         writer.finish().map_err(text)?;
@@ -747,7 +953,7 @@ mod tests {
         let uri = file_uri(&video).unwrap();
         let name = format!("{:x}.png", md5::compute(uri.as_bytes()));
         let frame = image::RgbaImage::from_pixel(128, 72, image::Rgba([10, 20, 30, 255]));
-        write_shared(&shared.join("normal"), &name, &uri, &stat, &frame).unwrap();
+        write_shared(&shared.join("normal"), &name, &uri, &stat, &frame, None).unwrap();
 
         let small = fdo.decode(&video, 96).unwrap();
         assert_eq!((small.width, small.height), (96, 54));
@@ -807,5 +1013,197 @@ mod tests {
         assert!(texts(b"garbage").is_empty());
         assert!(texts(b"\x89PNG\r\n\x1a\n\x00\x00\xff\xfftEXt").is_empty());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A decoder whose only program is a script that notes each run in
+    /// `runs`, then does `script` (`$1` input, `$2` output), and a file for it.
+    #[cfg(target_os = "linux")]
+    fn with_program(dir: &Path, script: &str) -> (Freedesktop, PathBuf) {
+        let data = dir.join("data");
+        fs::create_dir_all(data.join("mime")).unwrap();
+        fs::create_dir_all(data.join("thumbnailers")).unwrap();
+        fs::write(data.join("mime/globs2"), "50:application/x-fake:*.fake\n").unwrap();
+        let program = dir.join("fake-thumbnailer");
+        let runs = dir.join("runs").display().to_string();
+        crate::programs::write_script(&program, &format!("#!/bin/sh\necho >> {runs}\n{script}\n"));
+        fs::write(
+            data.join("thumbnailers/fake.thumbnailer"),
+            format!(
+                "[Thumbnailer Entry]\nExec={} %i %o\nMimeType=application/x-fake;\n",
+                program.display()
+            ),
+        )
+        .unwrap();
+        let mut fdo = Freedesktop::at(Some(dir.join("thumbnails")), true);
+        let programs = Programs::bare(&[data], std::time::Duration::from_secs(10));
+        fdo.programs = std::sync::OnceLock::from(Some(programs));
+        let file = dir.join("a.fake");
+        save_png(&dir.join("sample.png"), 600, 300, 255);
+        fs::rename(dir.join("sample.png"), &file).unwrap();
+        age(&file, 60);
+        (fdo, file)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn age(file: &Path, seconds: u64) {
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds);
+        let open = File::options().append(true).open(file).unwrap();
+        open.set_modified(then).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn runs(dir: &Path) -> usize {
+        fs::read_to_string(dir.join("runs")).map_or(0, |t| t.lines().count())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn programs_make_thumbnails_that_are_shared() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("program");
+        let (fdo, file) = with_program(&dir, r#"cat "$1" > "$2""#);
+        assert_eq!(fdo.decode(&file, 96), Err(Error::NeedsProgram));
+        let image = fdo.run_program(&file, 96, &|| false).unwrap();
+        assert_eq!((image.width, image.height), (96, 48));
+        // Shared at 256 px, private, and enough for every size from then on.
+        let uri = file_uri(&file).unwrap();
+        let name = format!("{:x}.png", md5::compute(uri.as_bytes()));
+        let written = dir.join("thumbnails/large").join(name);
+        let stat = Stat::of(&file).unwrap();
+        let back = read_shared(&written, &uri, &stat).unwrap();
+        assert_eq!(back.dimensions(), (256, 128));
+        let mode = fs::metadata(&written).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(fdo.decode(&file, 256).map(|i| i.width), Ok(256));
+        assert_eq!(fdo.decode(&file, 32).map(|i| i.width), Ok(32));
+        assert_eq!(runs(&dir), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failure_is_remembered_until_the_file_or_the_program_changes() {
+        let dir = scratch("fail");
+        let (fdo, file) = with_program(&dir, "exit 1");
+        let failed = fdo.run_program(&file, 96, &|| false);
+        assert!(matches!(failed, Err(Error::Decode(_))), "{failed:?}");
+        for _ in 0..2 {
+            assert!(matches!(fdo.decode(&file, 96), Err(Error::Decode(_))));
+        }
+        assert_eq!(runs(&dir), 1);
+        age(&file, 30);
+        assert_eq!(fdo.decode(&file, 96), Err(Error::NeedsProgram));
+        let _ = fdo.run_program(&file, 96, &|| false);
+        assert!(matches!(fdo.decode(&file, 96), Err(Error::Decode(_))));
+        age(&dir.join("fake-thumbnailer"), 500);
+        assert_eq!(fdo.decode(&file, 96), Err(Error::NeedsProgram));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_program_runs_on_files_being_written_or_in_the_cache_or_as_root() {
+        let dir = scratch("skip");
+        let (mut fdo, file) = with_program(&dir, r#"cat "$1" > "$2""#);
+        // Written to while its last change is waited out.
+        age(&file, 0);
+        let writer = {
+            let file = file.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                File::options()
+                    .append(true)
+                    .open(file)
+                    .unwrap()
+                    .write_all(b"more")
+                    .unwrap();
+            })
+        };
+        let made = fdo.run_program(&file, 96, &|| false);
+        assert!(matches!(made, Err(Error::Skipped(_))), "{made:?}");
+        writer.join().unwrap();
+
+        let inside = dir.join("thumbnails/b.fake");
+        fs::create_dir_all(dir.join("thumbnails")).unwrap();
+        fs::copy(&file, &inside).unwrap();
+        assert_eq!(fdo.decode(&inside, 96), Err(Error::Unsupported));
+
+        // What a root window has.
+        fdo.programs = std::sync::OnceLock::from(None);
+        assert_eq!(fdo.decode(&file, 96), Err(Error::Unsupported));
+        assert_eq!(runs(&dir), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The real decoder and pool on the files in `$CROWBAR_FILES`, each
+    /// file's time, then all at once with their pictures' last answer. Set
+    /// `XDG_CACHE_HOME` to a scratch folder:
+    /// `cargo test -p crowbar-thumbs --release -- --ignored program_speed --nocapture`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn program_speed() {
+        use crate::{Request, Thumbnailer};
+        let Some(dir) = std::env::var_os("CROWBAR_FILES") else {
+            return;
+        };
+        let mut files: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        files.sort();
+        let clear = || {
+            let _ = fs::remove_dir_all(shared_dir().unwrap());
+        };
+        clear();
+        let request = |path: &PathBuf| Request {
+            path: path.clone(),
+            edge: 256,
+            size: 0,
+            modified: None,
+            cloud: false,
+        };
+        let fdo = std::sync::Arc::new(Freedesktop::new());
+        let _ = fdo.decode(Path::new("/none.mp4"), 256);
+        for f in &files {
+            let start = std::time::Instant::now();
+            let quick = fdo.decode(f, 256);
+            let first = start.elapsed();
+            let result = match quick {
+                Err(Error::NeedsProgram) => fdo.run_program(f, 256, &|| false),
+                r => r,
+            };
+            let name = f.file_name().unwrap().display();
+            println!(
+                "{:8.1} ms ({:.2} ms before the program) {name}: {result:?}",
+                start.elapsed().as_secs_f64() * 1e3,
+                first.as_secs_f64() * 1e3
+            );
+        }
+        let pictures: Vec<PathBuf> = files.iter().filter(|f| is_picture(f)).cloned().collect();
+        for (what, set) in [("pictures alone", &pictures), ("everything", &files)] {
+            for _ in 0..3 {
+                clear();
+                let (pool, answers) =
+                    Thumbnailer::new(crate::default_threads(), fdo.clone(), None, || {});
+                let start = std::time::Instant::now();
+                pool.submit(set.iter().map(request).collect());
+                let mut last_picture = start.elapsed();
+                for _ in 0..set.len() {
+                    let done = answers
+                        .recv_timeout(std::time::Duration::from_secs(60))
+                        .unwrap();
+                    if is_picture(&done.request.path) {
+                        last_picture = start.elapsed();
+                    }
+                }
+                println!(
+                    "{what}: {} files in {:.0} ms, last picture after {:.0} ms",
+                    set.len(),
+                    start.elapsed().as_secs_f64() * 1e3,
+                    last_picture.as_secs_f64() * 1e3
+                );
+            }
+        }
     }
 }

@@ -2,6 +2,8 @@
 //!
 //! - The index helper service, over its pipe (installed once, one admin prompt).
 //! - The index in this process, when the app itself runs as administrator.
+//! - On Linux, the index of the user's own disks in this process
+//!   ([`crowbar_index::local`]), unless it is turned off or this is root.
 //! - Otherwise walking the open folder with the lister: slower, and "All
 //!   drives" needs the index.
 //!
@@ -14,13 +16,19 @@
 use crate::sizes::FolderSizes;
 use crossbeam_channel::{Receiver, Sender};
 use crowbar_fs_engine::{ControlFlow, Entry, Lister};
+#[cfg(target_os = "linux")]
+use crowbar_index::local::{LocalEngine, Miss};
 use crowbar_index::proto::VolumeStatus;
-use crowbar_index::{Engine, Query};
+#[cfg(not(target_os = "linux"))]
+use crowbar_index::Engine;
+use crowbar_index::Query;
 use rayon::prelude::*;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+#[cfg(not(target_os = "linux"))]
+use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 /// Results asked for per search; the total says how many match in all.
@@ -57,7 +65,7 @@ pub enum Source {
     Starting,
     #[cfg_attr(not(windows), allow(dead_code))]
     Helper,
-    /// Running as administrator: the index lives in this process.
+    /// Running as administrator, or on Linux: the index lives in this process.
     InProcess,
     /// No index: folders are walked.
     Walk(NoIndex),
@@ -72,9 +80,24 @@ pub enum NoIndex {
     Version { helper: u32 },
     /// The helper was there but failed, or the in-process index could not start.
     Failed(String),
-    /// Not on Windows.
+    /// Not on Windows, and no index of the user's own (root, a benchmark).
     #[cfg_attr(windows, allow(dead_code))]
     Unsupported,
+    /// The user turned it off (Linux).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Off,
+}
+
+impl Source {
+    /// Whether folder sizes are walked for where the index has none.
+    pub fn may_walk(&self) -> bool {
+        self.only_walks() || (cfg!(target_os = "linux") && *self == Source::InProcess)
+    }
+
+    /// Whether folder sizes are always walked for.
+    pub fn only_walks(&self) -> bool {
+        matches!(self, Source::Walk(NoIndex::Unsupported | NoIndex::Off))
+    }
 }
 
 type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -89,11 +112,45 @@ struct Inner {
     volumes: Mutex<Vec<VolumeStatus>>,
     lister: Arc<dyn Lister>,
     notify: Notify,
+    #[cfg(not(target_os = "linux"))]
     engine: OnceLock<Arc<Engine>>,
+    #[cfg(target_os = "linux")]
+    local: Local,
     /// Running as administrator: without the helper, index in this process.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     elevated: bool,
     #[cfg(windows)]
     hub: Mutex<Option<Arc<hub::Hub>>>,
+}
+
+/// The Linux index in this process, turned on and off by the user.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Local {
+    engine: Mutex<Option<Arc<LocalEngine>>>,
+    /// Searches can be answered from it: the first read is done.
+    ready: AtomicBool,
+    /// On, as last asked for.
+    wanted: AtomicBool,
+    /// Held while turning it on or off, one at a time.
+    switch: Mutex<()>,
+}
+
+#[cfg(target_os = "linux")]
+impl Local {
+    fn engine(&self) -> Option<Arc<LocalEngine>> {
+        self.engine
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set(&self, engine: Option<Arc<LocalEngine>>) -> Option<Arc<LocalEngine>> {
+        std::mem::replace(
+            &mut *self.engine.lock().unwrap_or_else(PoisonError::into_inner),
+            engine,
+        )
+    }
 }
 
 impl Inner {
@@ -103,7 +160,10 @@ impl Inner {
             volumes: Mutex::new(Vec::new()),
             lister,
             notify,
+            #[cfg(not(target_os = "linux"))]
             engine: OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            local: Local::default(),
             elevated: false,
             #[cfg(windows)]
             hub: Mutex::new(None),
@@ -119,6 +179,61 @@ impl Inner {
     fn set_volumes(&self, volumes: Vec<VolumeStatus>) {
         *self.volumes.lock().unwrap_or_else(PoisonError::into_inner) = volumes;
         (self.notify)();
+    }
+
+    /// Starts or stops the index in this process, as last asked for. It is
+    /// kept in `file`, which goes when it is turned off.
+    #[cfg(target_os = "linux")]
+    fn switch_local(self: &Arc<Self>, file: Option<PathBuf>) {
+        let _one = self
+            .local
+            .switch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let wanted = self.local.wanted.load(Ordering::Relaxed);
+        if !wanted {
+            self.local.ready.store(false, Ordering::Relaxed);
+            self.set_source(Source::Walk(NoIndex::Off));
+            self.set_volumes(Vec::new());
+            if let Some(engine) = self.local.set(None) {
+                engine.shutdown();
+            }
+            let gone = file.as_deref().map(crowbar_index::local::forget);
+            if let Some(Err(e)) = gone {
+                eprintln!("search index: cannot remove it: {e}");
+            }
+            return;
+        }
+        if self.local.engine().is_some() {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let notify = move || {
+            if let Some(inner) = weak.upgrade() {
+                inner.local_changed();
+            }
+        };
+        let options = crowbar_index::local::Options::everything(file);
+        match LocalEngine::start(options, notify) {
+            Ok(engine) => {
+                self.local.set(Some(Arc::new(engine)));
+                self.set_source(Source::InProcess);
+                self.local_changed();
+            }
+            Err(e) => self.set_source(Source::Walk(NoIndex::Failed(e.to_string()))),
+        }
+    }
+
+    /// The index in this process says something new about itself.
+    #[cfg(target_os = "linux")]
+    fn local_changed(&self) {
+        use crowbar_index::proto::VolumeState;
+        if let Some(engine) = self.local.engine() {
+            let volumes = engine.status();
+            let ready = volumes.iter().all(|v| v.state != VolumeState::Loading);
+            self.local.ready.store(ready, Ordering::Relaxed);
+            self.set_volumes(volumes);
+        }
     }
 
     /// The index in this process (administrator, no helper): kept in the
@@ -193,6 +308,38 @@ impl Searcher {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Turns the index of this computer's disks on or off (Linux; off, the
+    /// saved index is deleted). Not as root: it would hold every user's files.
+    #[cfg(target_os = "linux")]
+    pub fn set_index(&self, on: bool) {
+        if crowbar_fs_engine::is_root() {
+            return;
+        }
+        self.inner.local.wanted.store(on, Ordering::Relaxed);
+        let inner = Arc::clone(&self.inner);
+        let file = crate::keep::data_dir().map(|d| d.join("index").join("disks.crowbar-index"));
+        let spawned = std::thread::Builder::new()
+            .name("crowbar-index-switch".into())
+            .spawn(move || inner.switch_local(file));
+        if let Err(e) = spawned {
+            self.inner
+                .set_source(Source::Walk(NoIndex::Failed(e.to_string())));
+        }
+    }
+
+    /// Whether an index answers searches now, at every keystroke; else
+    /// folders are walked.
+    pub fn is_instant(&self) -> bool {
+        match self.source() {
+            Source::Helper => true,
+            #[cfg(target_os = "linux")]
+            Source::InProcess => self.inner.local.ready.load(Ordering::Relaxed),
+            #[cfg(not(target_os = "linux"))]
+            Source::InProcess => true,
+            Source::Starting | Source::Walk(_) => false,
+        }
     }
 
     /// Looks for the helper (again, after installing it).
@@ -316,6 +463,10 @@ impl Searcher {
 
 impl Drop for Searcher {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(engine) = self.inner.local.set(None) {
+            engine.shutdown();
+        }
         #[cfg(windows)]
         if let Some(hub) = self
             .inner
@@ -404,6 +555,20 @@ fn run_job(inner: &Arc<Inner>, source: Source, job: Job) {
                 None => walk_or_refuse(inner, &job, found),
             }
         }
+        #[cfg(target_os = "linux")]
+        Source::InProcess => match inner.local.engine() {
+            Some(engine) => {
+                let lister = Arc::clone(&inner.lister);
+                let (text, scope, limit) = (job.text.clone(), job.scope.clone(), job.limit);
+                let cancel = Arc::clone(&job.cancel);
+                std::thread::spawn(move || {
+                    local_search(&engine, &*lister, &text, &scope, limit, &cancel, &found)
+                });
+                true
+            }
+            None => walk_or_refuse(inner, &job, found),
+        },
+        #[cfg(not(target_os = "linux"))]
         Source::InProcess => match inner.engine.get() {
             Some(engine) => {
                 let engine = Arc::clone(engine);
@@ -459,6 +624,10 @@ fn run_job(inner: &Arc<Inner>, source: Source, job: Job) {
         if job.cancelled() {
             return;
         }
+        // Walked for, they came with it.
+        if entries.iter().all(|e| e.modified.is_some()) {
+            continue;
+        }
         entries.par_iter_mut().for_each(fill);
         if !job.send(SearchEvent::Filled { chunk: i, entries }) {
             return;
@@ -471,9 +640,21 @@ fn run_job(inner: &Arc<Inner>, source: Source, job: Job) {
 fn walk_or_refuse(inner: &Arc<Inner>, job: &Job, found: Sender<Found>) -> bool {
     match &job.scope {
         Scope::AllDrives => {
-            let _ = found.send(Found::Done(Err(
-                "Searching all drives needs the index: install it, or run as administrator".into(),
-            )));
+            let source = inner.source.lock().unwrap_or_else(PoisonError::into_inner);
+            let why = match &*source {
+                Source::Walk(NoIndex::Off) => {
+                    "Searching all drives needs the search index: turn it on in the \
+                     command palette (Ctrl+Shift+P)"
+                }
+                Source::Walk(NoIndex::Unsupported) => {
+                    "This window has no search index: only the open folder can be searched"
+                }
+                Source::Walk(NoIndex::Failed(_)) if cfg!(target_os = "linux") => {
+                    "Searching all drives needs the search index, which could not start"
+                }
+                _ => "Searching all drives needs the index: install it, or run as administrator",
+            };
+            let _ = found.send(Found::Done(Err(why.into())));
         }
         Scope::Folder(root) => {
             let lister = Arc::clone(&inner.lister);
@@ -485,7 +666,45 @@ fn walk_or_refuse(inner: &Arc<Inner>, job: &Job, found: Sender<Found>) -> bool {
     false
 }
 
+/// Searches the Linux index, or walks a folder it does not have (on USB, on
+/// a network share, or not read yet).
+#[cfg(target_os = "linux")]
+fn local_search(
+    engine: &LocalEngine,
+    lister: &dyn Lister,
+    text: &str,
+    scope: &Scope,
+    limit: u32,
+    cancel: &AtomicBool,
+    found: &Sender<Found>,
+) {
+    let folder = match scope {
+        Scope::AllDrives => None,
+        Scope::Folder(path) => Some(path.as_path()),
+    };
+    match (engine.search(text, folder, limit as usize, cancel), folder) {
+        (Ok(Some((total, items))), _) => {
+            let entries = items
+                .into_iter()
+                .map(|i| entry_of(&i.path, i.attributes))
+                .collect();
+            let _ = found.send(Found::Items(entries, total));
+            let _ = found.send(Found::Done(Ok(())));
+        }
+        (Ok(None), _) => {}
+        (Err(Miss::NotReady | Miss::NotCovered), Some(folder)) => {
+            walk(lister, folder, &Query::parse(text), cancel, found);
+        }
+        (Err(_), None) => {
+            let _ = found.send(Found::Done(Err(
+                "The disks are being read for the first time: search all drives in a moment".into(),
+            )));
+        }
+    }
+}
+
 /// Searches the in-process index.
+#[cfg(not(target_os = "linux"))]
 fn engine_search(
     engine: &Engine,
     text: &str,
@@ -527,9 +746,46 @@ fn sizes_of(
     path: &Path,
     stop: &AtomicBool,
 ) -> Result<FolderSizes, String> {
-    if source == Source::Walk(NoIndex::Unsupported) {
+    if source.only_walks() {
         return walked_sizes(inner.lister.as_ref(), path, stop);
     }
+    #[cfg(target_os = "linux")]
+    {
+        match inner.local.engine().map(|e| e.folder_sizes(path)) {
+            Some(Ok(sizes)) => Ok(local_sizes(sizes)),
+            _ => walked_sizes(inner.lister.as_ref(), path, stop),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    index_sizes(inner, source, path)
+}
+
+/// The Linux index's answer, as the details view takes it.
+#[cfg(target_os = "linux")]
+fn local_sizes(sizes: crowbar_index::local::Sizes) -> FolderSizes {
+    let mut out = FolderSizes {
+        total: sizes.total,
+        ..Default::default()
+    };
+    for (name, size, badge) in sizes.folders {
+        if let Some(badge) = badge {
+            out.badges.insert(name.clone(), badge);
+        }
+        match size {
+            Some(size) => {
+                out.folders.insert(name, size);
+            }
+            None => {
+                out.unknown.insert(name);
+            }
+        }
+    }
+    out
+}
+
+/// `path`'s folder sizes from the helper, or the index in this process.
+#[cfg(not(target_os = "linux"))]
+fn index_sizes(inner: &Arc<Inner>, source: Source, path: &Path) -> Result<FolderSizes, String> {
     let scope = index_scope(path)?;
     let (total, folders) = match source {
         #[cfg(windows)]
@@ -560,7 +816,7 @@ fn sizes_of(
             .map(|f| (os_string(&f.name), f.size))
             .collect(),
         badges,
-        unknown: Default::default(),
+        ..Default::default()
     })
 }
 
@@ -574,6 +830,7 @@ fn walked_sizes(
     let walked = crowbar_fs_engine::child_sizes(lister, path, stop).map_err(|e| e.to_string())?;
     let mut sizes = FolderSizes {
         total: walked.total,
+        walked: true,
         ..Default::default()
     };
     for (name, size) in walked.folders {
@@ -606,6 +863,13 @@ fn recent_of(
                 .ok_or("the index helper is not connected")?;
             hub::recent(&hub, limit)?
         }
+        #[cfg(target_os = "linux")]
+        Source::InProcess => inner
+            .local
+            .engine()
+            .ok_or("the index is not started")?
+            .recent_changes(limit as usize),
+        #[cfg(not(target_os = "linux"))]
         Source::InProcess => inner
             .engine
             .get()
@@ -621,6 +885,7 @@ fn recent_of(
 
 /// The drive letter and file reference of a folder, for an index scope.
 /// Opens the folder (no data access), so never call it on the UI thread.
+#[cfg(not(target_os = "linux"))]
 fn index_scope(path: &Path) -> Result<crowbar_index::proto::Scope, String> {
     let bytes = path.as_os_str().as_encoded_bytes();
     let bytes = bytes.strip_prefix(br"\\?\").unwrap_or(bytes);
@@ -661,14 +926,19 @@ fn os_string(wtf8: &[u8]) -> OsString {
     OsString::from_wide(&crowbar_index::to_utf16(wtf8))
 }
 
-#[cfg(not(windows))]
-fn os_string(wtf8: &[u8]) -> OsString {
-    String::from_utf8_lossy(wtf8).into_owned().into()
+/// The bytes are the name as the disk holds it, whatever they are.
+#[cfg(unix)]
+fn os_string(bytes: &[u8]) -> OsString {
+    use std::os::unix::ffi::OsStringExt;
+    OsString::from_vec(bytes.to_vec())
 }
 
-/// Where the last separator is, if any.
+/// Where the last separator is, if any. Elsewhere than on Windows, `\` is a
+/// letter like any other.
 fn last_separator(bytes: &[u8]) -> Option<usize> {
-    bytes.iter().rposition(|&b| b == b'\\' || b == b'/')
+    bytes
+        .iter()
+        .rposition(|&b| b == b'/' || (cfg!(windows) && b == b'\\'))
 }
 
 /// The last component of an entry's name: the name itself in a folder, the
@@ -684,16 +954,17 @@ pub fn leaf(name: &OsStr) -> &OsStr {
 }
 
 /// The folder part of a full-path name (empty for a plain name). A drive
-/// root keeps its separator (`C:\`).
+/// root keeps its separator (`C:\`, `/`).
 pub fn parent(name: &OsStr) -> &OsStr {
     let bytes = name.as_encoded_bytes();
     match last_separator(bytes) {
         Some(at) => {
-            let end = if at > 0 && bytes[at - 1] == b':' {
-                at + 1
+            let root = if cfg!(windows) {
+                at > 0 && bytes[at - 1] == b':'
             } else {
-                at
+                at == 0
             };
+            let end = if root { at + 1 } else { at };
             // SAFETY: as in `leaf`: the cut is at or right after an ASCII
             // separator.
             unsafe { OsStr::from_encoded_bytes_unchecked(&bytes[..end]) }
@@ -770,7 +1041,7 @@ fn metadata(path: &OsStr) -> Option<Meta> {
         size: m.len(),
         modified: m.modified().ok(),
         is_dir: m.is_dir(),
-        hidden: false,
+        hidden: leaf(path).as_encoded_bytes().starts_with(b"."),
         cloud: false,
     })
 }
@@ -1115,6 +1386,18 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    #[cfg(unix)]
+    fn leaf_and_parent_split_unix_paths() {
+        assert_eq!(leaf(OsStr::new("/a/b.txt")), "b.txt");
+        assert_eq!(leaf(OsStr::new(r"/a/b\c.txt")), r"b\c.txt");
+        assert_eq!(parent(OsStr::new("/a/b.txt")), "/a");
+        assert_eq!(parent(OsStr::new("/a:/b.txt")), "/a:");
+        assert_eq!(parent(OsStr::new("/b.txt")), "/");
+        assert_eq!(parent(OsStr::new("plain")), "");
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn leaf_and_parent_split_full_paths() {
         assert_eq!(leaf(OsStr::new(r"C:\a\b.txt")), "b.txt");
         assert_eq!(leaf(OsStr::new("plain.txt")), "plain.txt");
@@ -1187,6 +1470,71 @@ mod tests {
         let (_, _, result) = collect(&searcher.search("report", &Scope::AllDrives, || {}));
         assert!(result.unwrap_err().contains("index"));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The app's own path to the Linux index: what it has, what is walked
+    /// for instead, and what turning it off does.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_linux_index_answers_and_walking_fills_in() {
+        use crowbar_index::proto::VolumeState;
+        use std::os::unix::ffi::OsStrExt;
+        let base = std::env::temp_dir().join(format!("crowbar-app-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (disk, usb) = (base.join("disk"), base.join("usb"));
+        std::fs::create_dir_all(disk.join("sub")).unwrap();
+        std::fs::create_dir_all(usb.join("sub")).unwrap();
+        let odd = disk
+            .join("sub")
+            .join(OsStr::from_bytes(b"re\\port \xff.txt"));
+        std::fs::write(&odd, b"abc").unwrap();
+        std::fs::write(disk.join("sub/.report"), b"x").unwrap();
+        std::fs::write(usb.join("sub/report"), b"12345").unwrap();
+        let file = base.join("saved");
+        let mut options = crowbar_index::local::Options::everything(Some(file.clone()));
+        (options.root, options.home) = (disk.clone(), Some(disk.clone()));
+        options.mounts = Some(Default::default());
+        let engine = Arc::new(LocalEngine::start(options, || {}).unwrap());
+        while engine.status()[0].state != VolumeState::Ready {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let lister: Arc<dyn Lister> = Arc::from(crowbar_fs_engine::default_lister());
+        let inner = Inner::new(Source::InProcess, lister, Arc::new(|| {}));
+        inner.local.set(Some(engine));
+        inner.local_changed();
+        let searcher = Searcher {
+            inner: Arc::new(inner),
+        };
+        assert!(searcher.is_instant());
+        let (entries, total, result) = collect(&searcher.search("port", &Scope::AllDrives, || {}));
+        assert_eq!((total, result), (2, Ok(())));
+        let e = entries.iter().find(|e| !e.hidden).unwrap();
+        assert_eq!(e.name, odd.as_os_str());
+        assert_eq!(leaf(&e.name).as_bytes(), b"re\\port \xff.txt");
+        assert_eq!(parent(&e.name), disk.join("sub").as_os_str());
+        // Not indexed: walked.
+        let scope = Scope::Folder(usb.clone());
+        let (entries, _, _) = collect(&searcher.search("report", &scope, || {}));
+        assert_eq!(entries[0].size, 5);
+        let sizes = |path: &Path| {
+            let stop = Arc::new(AtomicBool::new(false));
+            let answer = searcher.folder_sizes(path, &stop, || {});
+            answer.recv().unwrap().unwrap()
+        };
+        let known = sizes(&disk);
+        assert_eq!((known.total, known.walked), (4, false));
+        assert_eq!(known.of(OsStr::new("sub")), 4);
+        let walked = sizes(&usb);
+        assert_eq!((walked.total, walked.walked), (5, true));
+        // Off: the saved index goes, and searching everything says why not.
+        assert!(file.exists());
+        searcher.inner.switch_local(Some(file.clone()));
+        assert!(!file.exists() && !searcher.is_instant());
+        assert_eq!(searcher.source(), Source::Walk(NoIndex::Off));
+        let (_, _, result) = collect(&searcher.search("report", &Scope::AllDrives, || {}));
+        assert!(result.unwrap_err().contains("command palette"));
+        assert_eq!(sizes(&disk).total, 4);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     /// Against a running helper (`crowbar-helper run`): the app's own

@@ -16,6 +16,10 @@ use crate::wtf8;
 use std::io;
 use std::path::PathBuf;
 
+/// What the Linux index needs on top.
+#[cfg(target_os = "linux")]
+mod linux;
+
 /// MFT record number of a volume's root folder.
 pub const ROOT_RECORD: u64 = 5;
 /// The record number is the low 48 bits of a file reference number.
@@ -680,8 +684,18 @@ impl VolumeIndex {
             .filter(|&p| p != NONE && (p as usize) < self.nodes.len())
     }
 
-    /// The full path as WTF-8 with `\` separators, or `None` when the parents
-    /// do not lead to the root.
+    /// What goes between a path's names: `/` for a root such as `/`, else `\`.
+    fn separator(&self) -> u8 {
+        if self.root.starts_with('/') {
+            b'/'
+        } else {
+            b'\\'
+        }
+    }
+
+    /// The full path as WTF-8 with `\` separators (`/` on Linux, where names
+    /// are the bytes the disk holds), or `None` when the parents do not lead
+    /// to the root.
     pub fn path_wtf8(&self, slot: Slot) -> Option<Vec<u8>> {
         let mut parts = Vec::new();
         let mut at = slot;
@@ -693,10 +707,11 @@ impl VolumeIndex {
             parts.push(node.name);
             at = node.parent;
         }
+        let separator = self.separator();
         let mut out = self.root.as_bytes().to_vec();
         for (i, span) in parts.iter().rev().enumerate() {
             if i > 0 {
-                out.push(b'\\');
+                out.push(separator);
             }
             out.extend_from_slice(self.bytes(&self.names, *span));
         }

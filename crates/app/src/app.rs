@@ -14,6 +14,8 @@
 //! with its selection when the search ends (Esc, Back, or any navigation).
 
 mod commands;
+#[cfg(target_os = "linux")]
+mod drag;
 mod palette;
 mod pane;
 
@@ -24,7 +26,7 @@ use crate::folder::{FolderModel, LoadState};
 use crate::icons::Icons;
 use crate::perf::{BenchStep, FrameTimes, ScrollBench, Summary};
 use crate::refresh::RefreshTimer;
-use crate::search::{Scope, Searcher, Source};
+use crate::search::{Scope, Searcher};
 use crate::selection::{find_flat, Mods, Rows, Selection};
 use crate::sort::{SortKey, SortWorker};
 use crate::thumbs::Thumbs;
@@ -133,6 +135,9 @@ pub struct CrowbarApp {
     menu_apps: Vec<crowbar_fs_engine::apps::App>,
     /// Those programs, still being looked up.
     apps_found: Option<crossbeam_channel::Receiver<Vec<crowbar_fs_engine::apps::App>>>,
+    /// The template files that menu offers, and the look for them.
+    menu_templates: Vec<PathBuf>,
+    templates_found: Option<crossbeam_channel::Receiver<Vec<PathBuf>>>,
     /// A paste waiting for the clipboard to be read (Linux), and the
     /// folder it goes into.
     paste_wait: Option<(
@@ -149,6 +154,12 @@ pub struct CrowbarApp {
     menu_warmed: bool,
     /// A drag out of the window to start next frame.
     drag: Option<commands::DragAsk>,
+    /// The files being dragged (Linux, where a drag spans many frames).
+    #[cfg(target_os = "linux")]
+    carry: Option<drag::Carry>,
+    /// Drags to and from other programs (Linux).
+    #[cfg(target_os = "linux")]
+    desktop: crate::shell::dragdrop::linux::Desktop,
     /// A drag just ended: egui must hear the left button's release it took.
     release_left: bool,
     /// The logo in the title row.
@@ -159,6 +170,8 @@ pub struct CrowbarApp {
     /// Our drop target on the window; revoked when the app goes.
     _drop_target: Option<crate::shell::dragdrop::Registration>,
     searcher: Searcher,
+    /// The index of this computer's disks is on (Linux).
+    search_index: bool,
     /// An admin prompt for the helper is open; its outcome arrives here.
     installing: Option<crossbeam_channel::Receiver<std::io::Result<Option<u32>>>>,
     thumbs: Thumbs,
@@ -172,6 +185,8 @@ pub struct CrowbarApp {
     thumbs_settled: bool,
     /// The scroll benchmark waits for folder sizes (`--wait-sizes`).
     bench_waits_for_sizes: bool,
+    /// Where the window was in the last run.
+    window_was: Option<crate::shell::placement::Placement>,
     /// Windows' accent colour, followed while the app runs.
     accent: crate::theme::AccentWatch,
     /// Windows' accent is followed; otherwise Crowbar's signal orange.
@@ -231,11 +246,16 @@ impl CrowbarApp {
             preview_pane: self.preview,
             nav_width: self.nav_width,
             preview_width: self.preview_width,
-            window: crate::shell::placement::get(self.hwnd),
+            window: crate::shell::placement::now(
+                self.hwnd,
+                ctx,
+                self.settings.last().map_or(self.window_was, |s| s.window),
+            ),
             updates: self.updates.enabled,
             updates_checked: self.updates.checked,
             updates_latest: self.updates.latest,
             updates_dismissed: self.updates.dismissed,
+            search_index: self.search_index,
         }
     }
 
@@ -255,9 +275,11 @@ impl CrowbarApp {
         self.updates.checked = s.updates_checked;
         self.updates.latest = s.updates_latest;
         self.updates.dismissed = s.updates_dismissed;
+        self.window_was = s.window;
+        self.search_index = s.search_index;
         // The window is still hidden: placed now, it opens where it was.
         if let Some(window) = &s.window {
-            crate::shell::placement::set(self.hwnd, window);
+            crate::shell::placement::set(self.hwnd, ctx, window);
             if window.maximized {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
             }
@@ -278,6 +300,28 @@ impl CrowbarApp {
     /// Asks GitHub for a newer version, if checking is on and a day passed.
     pub fn check_updates(&mut self, ctx: &egui::Context) {
         self.updates.start_if_due(ctx);
+    }
+
+    /// Starts the index of this computer's disks, unless it was turned off
+    /// (Linux; Windows' helper needs no asking).
+    #[cfg(target_os = "linux")]
+    pub fn start_index(&mut self) {
+        self.searcher.set_index(self.search_index);
+    }
+
+    /// Turns that index on or off, from now on.
+    #[cfg(target_os = "linux")]
+    fn set_search_index(&mut self, on: bool) {
+        self.search_index = on;
+        self.searcher.set_index(on);
+        self.notice = Some(ui::status::Notice::new(
+            if on {
+                "The search index is on: the disks are being read"
+            } else {
+                "The search index is off, and what it kept is deleted"
+            },
+            Instant::now(),
+        ));
     }
 
     /// Whether folders open in Crowbar: read on a thread, for the View
@@ -327,6 +371,8 @@ impl CrowbarApp {
             crate::shell::dragdrop::Zone::default(),
         ));
         let (drop_sender, drops) = crossbeam_channel::unbounded();
+        #[cfg(target_os = "linux")]
+        let desktop = crate::shell::dragdrop::linux::Desktop::start(cc, &zone, &drop_sender);
         let (drop_target, message) = match crate::shell::dragdrop::register(
             hwnd,
             Arc::clone(&zone),
@@ -391,18 +437,25 @@ impl CrowbarApp {
             app_menu: None,
             menu_apps: Vec::new(),
             apps_found: None,
+            menu_templates: Vec::new(),
+            templates_found: None,
             paste_wait: None,
             properties: None,
             trash_question: None,
             menu_build: None,
             menu_warmed: false,
             drag: None,
+            #[cfg(target_os = "linux")]
+            carry: None,
+            #[cfg(target_os = "linux")]
+            desktop,
             release_left: false,
             logo: ui::title_bar::Logo::default(),
             zone,
             drops,
             _drop_target: drop_target,
             searcher,
+            search_index: true,
             installing: None,
             thumbs,
             icons: Icons::new(&cc.egui_ctx),
@@ -414,6 +467,7 @@ impl CrowbarApp {
             },
             thumbs_settled: true,
             bench_waits_for_sizes: wait_sizes,
+            window_was: None,
             accent,
             windows_accent: false,
             recent: crate::recent::RecentWatch::default(),
@@ -500,9 +554,10 @@ impl CrowbarApp {
             Scope::Folder(self.pane.history.current().to_path_buf())
         };
         self.pane.query = Some((text, scope));
-        match self.searcher.source() {
-            Source::Helper | Source::InProcess => self.pane.refresh.now(now),
-            Source::Starting | Source::Walk(_) => self.pane.refresh.changed(now),
+        if self.searcher.is_instant() {
+            self.pane.refresh.now(now);
+        } else {
+            self.pane.refresh.changed(now);
         }
         ctx.request_repaint();
     }
@@ -1063,6 +1118,8 @@ impl eframe::App for CrowbarApp {
         self.show_menu(ctx, now);
         self.poll_paste();
         self.drag_out(ctx);
+        #[cfg(target_os = "linux")]
+        self.carry_on(ctx);
         self.poll_drops();
         self.warm_up_menu();
         self.poll_ops(now);
@@ -1311,6 +1368,10 @@ impl eframe::App for CrowbarApp {
                         }
                         Some(ui::nav_pane::Pick::NewTab(path)) => new_tab = Some(path),
                         Some(ui::nav_pane::Pick::Unpin(path)) => unpin = Some(path),
+                        Some(ui::nav_pane::Pick::Mount(device)) => {
+                            self.message = None;
+                            self.places.mount(device);
+                        }
                         Some(ui::nav_pane::Pick::EmptyTrash(path)) => empty_trash = Some(path),
                         Some(ui::nav_pane::Pick::File(path)) => {
                             if let Some(c) = self.reveal(&path) {
@@ -1321,6 +1382,11 @@ impl eframe::App for CrowbarApp {
                     }
                 });
             self.nav_width = shown_nav.response.rect.width();
+        }
+        match self.places.take_mounted() {
+            Some(Ok(path)) => command = Some(NavCommand::Go(path)),
+            Some(Err(e)) => self.message = Some(format!("Cannot mount it: {e}")),
+            None => {}
         }
         if let Some(path) = unpin {
             self.unpin(&path);
@@ -1381,6 +1447,8 @@ impl eframe::App for CrowbarApp {
                     command = Some(c);
                 }
             }
+            #[cfg(target_os = "linux")]
+            self.end_zone();
         });
         // Every pane drawn asked for its thumbnails: all asked at once (each
         // ask replaces the last), the preview's large picture first.
@@ -1472,6 +1540,8 @@ impl eframe::App for CrowbarApp {
         if self.overlay {
             self.show_overlay(&ctx);
         }
+        #[cfg(target_os = "linux")]
+        self.show_drag_label(&ctx);
         if ui::title_bar::resize_edges(&ctx) {
             self.release_left = true;
         }

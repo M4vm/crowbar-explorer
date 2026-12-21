@@ -103,6 +103,9 @@ fn main() -> anyhow::Result<()> {
     for (name, value) in &args.root_env {
         std::env::set_var(name, value);
     }
+    // Reads the time zone's and language's files now, so that no frame does.
+    #[cfg(target_os = "linux")]
+    let _ = crowbar_fs_engine::local_date_time(std::time::SystemTime::now());
     // First: it reads while the window opens.
     let accent = theme::AccentWatch::spawn();
     if !args.explorer.is_empty() {
@@ -176,6 +179,8 @@ fn main() -> anyhow::Result<()> {
             if !bench && !crowbar_fs_engine::is_root() {
                 app.check_updates(&cc.egui_ctx);
                 app.read_explorer_switch(&cc.egui_ctx);
+                #[cfg(target_os = "linux")]
+                app.start_index();
             }
             Ok(Box::new(app))
         }),

@@ -909,7 +909,7 @@ mod tests {
             ..entry("")
         };
         tx.send(SearchEvent::Batch {
-            entries: vec![full(r"C:\a\report.txt"), full(r"C:\b\rep.pdf")],
+            entries: vec![full("C:/a/report.txt"), full("C:/b/rep.pdf")],
             total: 7,
         })
         .unwrap();
@@ -918,10 +918,10 @@ mod tests {
         assert_eq!(m.name(1), Some(OsStr::new("rep.pdf")));
         assert_eq!(
             m.path().join(&m.get(0).unwrap().name),
-            PathBuf::from(r"C:\a\report.txt")
+            PathBuf::from("C:/a/report.txt")
         );
         // Size and date arrive later for the same chunk; a wrong length is ignored.
-        let mut filled = vec![full(r"C:\a\report.txt"), full(r"C:\b\rep.pdf")];
+        let mut filled = vec![full("C:/a/report.txt"), full("C:/b/rep.pdf")];
         filled[1].size = 42;
         tx.send(SearchEvent::Filled {
             chunk: 0,

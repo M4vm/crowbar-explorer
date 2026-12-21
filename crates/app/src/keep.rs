@@ -131,6 +131,11 @@ impl<T: Kept> Saver<T> {
         self.last = Some(kept);
     }
 
+    /// What was kept last.
+    pub fn last(&self) -> Option<&T> {
+        self.last.as_ref()
+    }
+
     /// Keeps `kept` unless it is what was kept last.
     pub fn save(&mut self, kept: T) {
         if self.last.as_ref() == Some(&kept) {

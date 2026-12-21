@@ -172,6 +172,8 @@ pub struct CrowbarApp {
     thumbs_settled: bool,
     /// The scroll benchmark waits for folder sizes (`--wait-sizes`).
     bench_waits_for_sizes: bool,
+    /// Where the window was in the last run.
+    window_was: Option<crate::shell::placement::Placement>,
     /// Windows' accent colour, followed while the app runs.
     accent: crate::theme::AccentWatch,
     /// Windows' accent is followed; otherwise Crowbar's signal orange.
@@ -231,7 +233,11 @@ impl CrowbarApp {
             preview_pane: self.preview,
             nav_width: self.nav_width,
             preview_width: self.preview_width,
-            window: crate::shell::placement::get(self.hwnd),
+            window: crate::shell::placement::now(
+                self.hwnd,
+                ctx,
+                self.settings.last().map_or(self.window_was, |s| s.window),
+            ),
             updates: self.updates.enabled,
             updates_checked: self.updates.checked,
             updates_latest: self.updates.latest,
@@ -255,9 +261,10 @@ impl CrowbarApp {
         self.updates.checked = s.updates_checked;
         self.updates.latest = s.updates_latest;
         self.updates.dismissed = s.updates_dismissed;
+        self.window_was = s.window;
         // The window is still hidden: placed now, it opens where it was.
         if let Some(window) = &s.window {
-            crate::shell::placement::set(self.hwnd, window);
+            crate::shell::placement::set(self.hwnd, ctx, window);
             if window.maximized {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
             }
@@ -414,6 +421,7 @@ impl CrowbarApp {
             },
             thumbs_settled: true,
             bench_waits_for_sizes: wait_sizes,
+            window_was: None,
             accent,
             windows_accent: false,
             recent: crate::recent::RecentWatch::default(),
@@ -1311,6 +1319,10 @@ impl eframe::App for CrowbarApp {
                         }
                         Some(ui::nav_pane::Pick::NewTab(path)) => new_tab = Some(path),
                         Some(ui::nav_pane::Pick::Unpin(path)) => unpin = Some(path),
+                        Some(ui::nav_pane::Pick::Mount(device)) => {
+                            self.message = None;
+                            self.places.mount(device);
+                        }
                         Some(ui::nav_pane::Pick::EmptyTrash(path)) => empty_trash = Some(path),
                         Some(ui::nav_pane::Pick::File(path)) => {
                             if let Some(c) = self.reveal(&path) {
@@ -1321,6 +1333,11 @@ impl eframe::App for CrowbarApp {
                     }
                 });
             self.nav_width = shown_nav.response.rect.width();
+        }
+        match self.places.take_mounted() {
+            Some(Ok(path)) => command = Some(NavCommand::Go(path)),
+            Some(Err(e)) => self.message = Some(format!("Cannot mount it: {e}")),
+            None => {}
         }
         if let Some(path) = unpin {
             self.unpin(&path);

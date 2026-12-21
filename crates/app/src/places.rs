@@ -113,6 +113,17 @@ pub struct Places {
     /// The trash, then those of other disks with something in them. Empty
     /// on Windows, whose Recycle Bin File Explorer shows.
     pub trash: Vec<Place>,
+    /// Disks that are there but not mounted (Linux).
+    pub unmounted: Vec<Unmounted>,
+}
+
+/// A disk to mount with a click.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unmounted {
+    pub device: PathBuf,
+    /// Its label, or what it is and how big.
+    pub name: String,
+    pub kind: DriveKind,
 }
 
 /// What the places thread is asked to do.
@@ -141,22 +152,32 @@ pub struct PlacesWatch {
     /// Work for the thread; dropped with the watch, the thread stops.
     asks: Sender<Ask>,
     pinned: Receiver<PinOutcome>,
+    /// Mounts that ended: where, or why not.
+    mounted: Receiver<Result<PathBuf, String>>,
+    mounts: Sender<Result<PathBuf, String>>,
+    notify: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl PlacesWatch {
     /// Starts the thread; `notify` is called after each change.
-    pub fn start(notify: impl Fn() + Send + 'static) -> PlacesWatch {
+    pub fn start(notify: impl Fn() + Send + Sync + 'static) -> PlacesWatch {
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(notify);
+        let wake = Arc::clone(&notify);
+        let (mounts, mounted) = crossbeam_channel::unbounded();
         let (send, updates) = crossbeam_channel::unbounded();
         let (asks, asked) = crossbeam_channel::unbounded::<Ask>();
         let (send_pinned, pinned) = crossbeam_channel::unbounded();
         let _ = std::thread::Builder::new()
             .name("crowbar-places".into())
-            .spawn(move || run(&send, &asked, &send_pinned, &notify));
+            .spawn(move || run(&send, &asked, &send_pinned, &*wake));
         PlacesWatch {
             current: Arc::new(Places::default()),
             updates,
             asks,
             pinned,
+            mounted,
+            mounts,
+            notify,
         }
     }
 
@@ -169,6 +190,34 @@ impl PlacesWatch {
     /// comes from [`PlacesWatch::take_pinned`]. Never waits.
     pub fn pin(&self, folders: Vec<PathBuf>, on: bool) {
         let _ = self.asks.try_send(Ask::Pin(folders, on));
+    }
+
+    /// Mounts `device` on a thread of its own (the desktop may ask for a
+    /// password); the outcome comes from [`PlacesWatch::take_mounted`].
+    #[cfg(target_os = "linux")]
+    pub fn mount(&self, device: PathBuf) {
+        let (send, notify) = (self.mounts.clone(), Arc::clone(&self.notify));
+        let started = std::thread::Builder::new()
+            .name("crowbar-mount".into())
+            .spawn(move || {
+                let _ = send.send(crowbar_fs_engine::mount(&device).map_err(|e| e.to_string()));
+                notify();
+            });
+        if let Err(e) = started {
+            let _ = self.mounts.send(Err(e.to_string()));
+        }
+    }
+
+    /// Nothing is left unmounted for the user elsewhere.
+    #[cfg(not(target_os = "linux"))]
+    pub fn mount(&self, _device: PathBuf) {
+        let _ = self.mounts.send(Err("not on this system".into()));
+        (self.notify)();
+    }
+
+    /// Where a finished `mount` is, or why it failed. Call once per frame.
+    pub fn take_mounted(&self) -> Option<Result<PathBuf, String>> {
+        self.mounted.try_recv().ok()
     }
 
     /// A finished `pin`, if any. Call once per frame.
@@ -197,6 +246,7 @@ fn run(
         quick: imp::quick_access(),
         drives: Vec::new(),
         trash: imp::trash(),
+        unmounted: Vec::new(),
     };
     let mut mask = u32::MAX;
     let mut since_space = SPACE_EVERY;
@@ -208,6 +258,10 @@ fn run(
         let now = imp::drive_mask();
         if now != mask || since_space >= SPACE_EVERY {
             places.drives = imp::drives(now);
+            #[cfg(target_os = "linux")]
+            {
+                places.unmounted = imp::unmounted();
+            }
             if since_space >= SPACE_EVERY {
                 // Pinned elsewhere (in Explorer) shows up too.
                 places.quick = imp::quick_access();
@@ -659,6 +713,69 @@ mod imp {
                         DriveKind::Fixed
                     },
                     space: space.map(|(total, free)| super::Space { total, free }),
+                }
+            })
+            .chain(shares())
+            .collect()
+    }
+
+    /// The network folders. A server that does not answer holds one thread,
+    /// and its space is not shown.
+    #[cfg(target_os = "linux")]
+    fn shares() -> Vec<Drive> {
+        use super::{with_timeout, REMOTE_TIMEOUT};
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        use std::sync::atomic::AtomicU32;
+        static LISTING: AtomicU32 = AtomicU32::new(0);
+        static ASKING: AtomicU32 = AtomicU32::new(0);
+        let shares = with_timeout(&LISTING, 0, REMOTE_TIMEOUT, crowbar_fs_engine::shares);
+        shares
+            .unwrap_or_default()
+            .into_iter()
+            .map(|share| {
+                let mut hasher = DefaultHasher::new();
+                share.mount.hash(&mut hasher);
+                let (bit, mount) = (hasher.finish() as u32 % 32, share.mount.clone());
+                let space = with_timeout(&ASKING, bit, REMOTE_TIMEOUT, move || {
+                    crowbar_fs_engine::disk_space(&mount).ok()
+                });
+                Drive {
+                    root: share.mount,
+                    letter: None,
+                    label: share.name,
+                    kind: DriveKind::Network,
+                    space: space
+                        .flatten()
+                        .filter(|(total, _)| *total > 0)
+                        .map(|(total, free)| super::Space { total, free }),
+                }
+            })
+            .collect()
+    }
+
+    /// Disks to offer mounting. Not as root: a root window starts no programs.
+    #[cfg(target_os = "linux")]
+    pub fn unmounted() -> Vec<super::Unmounted> {
+        if crowbar_fs_engine::is_root() {
+            return Vec::new();
+        }
+        crowbar_fs_engine::unmounted()
+            .into_iter()
+            .map(|disk| {
+                let (kind, what) = if disk.removable {
+                    (DriveKind::Removable, "USB Drive")
+                } else {
+                    (DriveKind::Fixed, "Disk")
+                };
+                let name = if disk.label.is_empty() {
+                    format!("{what}, {}", crate::format::total(disk.size))
+                } else {
+                    disk.label
+                };
+                super::Unmounted {
+                    device: disk.device,
+                    name,
+                    kind,
                 }
             })
             .collect()

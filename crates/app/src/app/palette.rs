@@ -51,6 +51,7 @@ impl CrowbarApp {
             ),
             ask("Properties", "Alt+Enter", Ask::Properties),
             ask("Select all", "Ctrl+A", Ask::SelectAll),
+            #[cfg(windows)]
             ask("Share", "", Ask::Share),
             ask("Copy path", "Ctrl+Shift+C", Ask::CopyPath),
             ask("Who's using it (file in use)", "", Ask::WhoUses),
@@ -168,14 +169,32 @@ impl CrowbarApp {
                 true,
                 Action::Theme(Some(egui::Theme::Dark)),
             ),
-            Entry::command("Theme: As Windows", "", true, Action::Theme(None)),
+            Entry::command(
+                if cfg!(windows) {
+                    "Theme: As Windows"
+                } else {
+                    "Theme: As the desktop"
+                },
+                "",
+                true,
+                Action::Theme(None),
+            ),
             Entry::command(
                 "Accent: Signal orange",
                 "",
                 true,
                 Action::WindowsAccent(false),
             ),
-            Entry::command("Accent: As Windows", "", true, Action::WindowsAccent(true)),
+            Entry::command(
+                if cfg!(windows) {
+                    "Accent: As Windows"
+                } else {
+                    "Accent: As the desktop"
+                },
+                "",
+                true,
+                Action::WindowsAccent(true),
+            ),
             Entry::command("Frame times", "F12", true, Action::FrameTimes),
             ask(
                 match state.explorer_default {

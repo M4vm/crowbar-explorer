@@ -253,6 +253,24 @@ impl MimeDb {
             .map(|g| self.canonical(&g.mime))
     }
 
+    /// The patterns that are whole names, and those of a name's start.
+    #[cfg(unix)]
+    pub(crate) fn named_types(&self) -> crate::icon_theme::NamedTypes {
+        let mut out = crate::icon_theme::NamedTypes::default();
+        let special = ['*', '?', '['];
+        for g in self.globs.iter().filter(|g| !g.case_sensitive) {
+            let mime = self.canonical(&g.mime);
+            if !g.pattern.contains(special) {
+                out.whole.insert(g.pattern.clone(), mime);
+            } else if let Some(start) = g.pattern.strip_suffix('*') {
+                if !start.is_empty() && !start.contains(special) && !start.contains('.') {
+                    out.starts.push((start.to_owned(), mime));
+                }
+            }
+        }
+        out
+    }
+
     fn type_of(&self, path: &Path) -> String {
         if std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
             return "inode/directory".to_owned();

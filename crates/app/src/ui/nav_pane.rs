@@ -35,6 +35,8 @@ pub enum Pick {
     Unsave(usize),
     /// Take a folder off Windows' Quick access (its context menu).
     Unpin(PathBuf),
+    /// A disk not mounted yet, by its device: mount it, then open it.
+    Mount(PathBuf),
     /// Empty a trash, by its folder (its context menu).
     EmptyTrash(PathBuf),
 }
@@ -135,6 +137,23 @@ pub fn show(
                 };
                 if let Some(p) = folder_click(ui, row, &drive.root) {
                     pick = Some(p);
+                }
+            }
+            for disk in &places.unmounted {
+                let row = Row {
+                    name: &disk.name,
+                    tip: format!(
+                        "{}\nNot mounted: click to mount and open it",
+                        disk.device.display()
+                    ),
+                    here: false,
+                    space: None,
+                    icon: None,
+                    glyph: Some(drive_glyph(disk.kind)),
+                    side: Some("mount"),
+                };
+                if item(ui, row) {
+                    pick = Some(Pick::Mount(disk.device.clone()));
                 }
             }
             if !saved.is_empty() {

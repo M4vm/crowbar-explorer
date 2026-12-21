@@ -32,37 +32,6 @@ use std::time::SystemTime;
 
 pub use std::ops::ControlFlow;
 
-/// `t` in the computer's time zone, as it was on that day (summer or winter
-/// time): year, month, day, hour, minute. The first call reads the zone's
-/// file; later ones only compute.
-#[cfg(target_os = "linux")]
-pub fn local_time(t: SystemTime) -> Option<[i32; 5]> {
-    // Whole seconds, rounded down also before 1970.
-    let secs = match t.duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(d) => i64::try_from(d.as_secs()).ok()?,
-        Err(e) => {
-            let d = e.duration();
-            -i64::try_from(d.as_secs()).ok()? - i64::from(d.subsec_nanos() > 0)
-        }
-    };
-    let secs = libc::time_t::try_from(secs).ok()?;
-    let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
-    // SAFETY: a live time, and room for the one struct it fills; the call
-    // is thread-safe.
-    if unsafe { libc::localtime_r(&secs, tm.as_mut_ptr()) }.is_null() {
-        return None; // a year that does not fit
-    }
-    // SAFETY: filled in, as the call succeeded.
-    let tm = unsafe { tm.assume_init() };
-    Some([
-        tm.tm_year.checked_add(1900)?,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-    ])
-}
-
 /// Whether this process runs as root (Linux). Programs are then not
 /// started: they would run as root too ([`Op::Open`] and the like fail).
 pub fn is_root() -> bool {
@@ -77,8 +46,12 @@ pub fn is_root() -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub mod accent;
 pub mod apps;
 pub mod archive;
+#[cfg(target_os = "linux")]
+mod clock;
 mod disk;
 #[cfg(windows)]
 mod find_first;
@@ -102,12 +75,14 @@ mod watch;
 mod win;
 
 #[cfg(target_os = "linux")]
+pub use clock::{local_date_time, local_time};
+#[cfg(target_os = "linux")]
 pub use disk::disk_space;
 pub use disk::is_spinning_root;
 #[cfg(windows)]
 pub use find_first::FindFirstLister;
 #[cfg(target_os = "linux")]
-pub use mounts::{disks, mounts_stamp, Disk};
+pub use mounts::{disks, mount, mounts_stamp, shares, unmounted, Disk, Share, Unmounted};
 #[cfg(windows)]
 pub use ntquery::NtQueryLister;
 #[cfg(windows)]

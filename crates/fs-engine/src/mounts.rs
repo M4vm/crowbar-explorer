@@ -104,13 +104,188 @@ pub fn disks() -> Vec<Disk> {
         .collect()
 }
 
-/// A number that changes when something is mounted or unmounted.
+/// A network folder mounted here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Share {
+    pub mount: PathBuf,
+    /// "media on nas".
+    pub name: String,
+}
+
+/// The mounted network folders: those in the mount table, then the ones
+/// GNOME's programs opened. Reading the second kind asks a FUSE filesystem,
+/// which can hang: call it where that does no harm.
+pub fn shares() -> Vec<Share> {
+    let text = std::fs::read("/proc/self/mounts").unwrap_or_default();
+    let mut out = mounted_shares(&text);
+    let gvfs = lines(&text).find(|(_, _, kind)| *kind == b"fuse.gvfsd-fuse");
+    if let Some((_, at, _)) = gvfs {
+        let found = std::fs::read_dir(at).into_iter().flatten().flatten();
+        out.extend(found.map(|entry| Share {
+            name: gvfs_name(&entry.file_name().to_string_lossy()),
+            mount: entry.path(),
+        }));
+    }
+    out
+}
+
+fn mounted_shares(text: &[u8]) -> Vec<Share> {
+    const NETWORK: &[&[u8]] = &[
+        b"nfs",
+        b"nfs4",
+        b"cifs",
+        b"smb3",
+        b"fuse.sshfs",
+        b"fuse.rclone",
+        b"fuse.davfs",
+        b"davfs",
+        b"9p",
+        b"ceph",
+    ];
+    lines(text)
+        .filter(|(_, at, kind)| NETWORK.contains(kind) && !is_system(at))
+        .map(|(source, mount, _)| Share {
+            name: share_name(&source.to_string_lossy(), &mount),
+            mount,
+        })
+        .collect()
+}
+
+/// `//nas/media` and `me@nas:/srv/media` as "media on nas"; else the
+/// folder's name.
+fn share_name(source: &str, mount: &Path) -> String {
+    let (host, path) = match source.strip_prefix("//") {
+        Some(rest) => rest.split_once('/').unwrap_or((rest, "")),
+        None => source.split_once(':').unwrap_or(("", "")),
+    };
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let folder = path.trim_end_matches('/').rsplit('/').next();
+    match folder.filter(|f| !f.is_empty()) {
+        Some(folder) if !host.is_empty() => format!("{folder} on {host}"),
+        _ if !host.is_empty() => host.to_owned(),
+        _ => mount
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| source.to_owned()),
+    }
+}
+
+/// `smb-share:server=nas,share=media` as "media on nas".
+fn gvfs_name(name: &str) -> String {
+    let value = |key: &str| {
+        let list = name.split_once(':').map_or("", |(_, list)| list);
+        list.split(',')
+            .find_map(|pair| pair.strip_prefix(key)?.strip_prefix('='))
+    };
+    match (value("server").or_else(|| value("host")), value("share")) {
+        (Some(host), Some(share)) => format!("{share} on {host}"),
+        (Some(host), None) => host.to_owned(),
+        _ => name.to_owned(),
+    }
+}
+
+/// A disk that is there but not mounted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unmounted {
+    pub device: PathBuf,
+    /// The filesystem's label, or empty.
+    pub label: String,
+    pub size: u64,
+    pub removable: bool,
+}
+
+/// The disks that could be mounted, as `lsblk` lists them. Starts a
+/// program: call it from a background thread, and not as root.
+pub fn unmounted() -> Vec<Unmounted> {
+    use std::process::{Command, Stdio};
+    let out = Command::new("lsblk")
+        .args([
+            "-Pbno",
+            "PATH,FSTYPE,LABEL,SIZE,HOTPLUG,MOUNTPOINTS,PARTTYPENAME",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    let text = out.map(|o| o.stdout).unwrap_or_default();
+    mountable(&String::from_utf8_lossy(&text))
+}
+
+/// The lines (`PATH="/dev/sda1" FSTYPE="exfat" ...`) of disks with files of
+/// the user's: not swap, encrypted or RAID parts, nor boot partitions.
+fn mountable(text: &str) -> Vec<Unmounted> {
+    let of = |line: &str| {
+        let fields: Vec<(&str, String)> = line
+            .split_inclusive("\" ")
+            .filter_map(|f| f.trim_end().split_once('='))
+            .map(|(key, value)| {
+                let value = value.trim_matches('"').as_bytes().to_vec();
+                (key, String::from_utf8_lossy(&unhex(value)).into_owned())
+            })
+            .collect();
+        let get = |key: &str| {
+            let found = fields.iter().find(|(k, _)| *k == key);
+            found.map(|(_, v)| v.as_str()).unwrap_or_default()
+        };
+        let part = get("PARTTYPENAME").to_lowercase();
+        let system = ["efi", "boot", "recovery", "reserved"]
+            .iter()
+            .any(|word| part.contains(word));
+        let free = get("MOUNTPOINTS").trim().is_empty() && LOCAL.contains(&get("FSTYPE"));
+        (free && !system && get("PATH").starts_with("/dev/")).then(|| Unmounted {
+            device: PathBuf::from(get("PATH")),
+            label: get("LABEL").to_owned(),
+            size: get("SIZE").parse().unwrap_or(0),
+            removable: get("HOTPLUG") == "1",
+        })
+    };
+    text.lines().filter_map(of).collect()
+}
+
+/// Mounts `device` through udisks, as the desktop's file managers do, and
+/// says where. The desktop may ask for a password first, so this can take
+/// as long as the user does.
+pub fn mount(device: &Path) -> std::io::Result<PathBuf> {
+    use std::process::{Command, Stdio};
+    let out = Command::new("udisksctl")
+        .args(["mount", "-b"])
+        .arg(device)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                std::io::Error::new(e.kind(), "udisks (udisksctl) is not installed")
+            }
+            _ => e,
+        })?;
+    let device = std::fs::canonicalize(device)?;
+    let text = std::fs::read("/proc/self/mounts")?;
+    // Mounted by someone else meanwhile is as good.
+    let found = lines(&text)
+        .find(|(source, ..)| std::fs::canonicalize(source).is_ok_and(|s| s == device))
+        .map(|(_, at, _)| at);
+    found.ok_or_else(|| {
+        // "Error mounting /dev/x: GDBus.Error:org...: what went wrong".
+        let said = String::from_utf8_lossy(&out.stderr);
+        let why = said.trim().rsplit(": ").next().unwrap_or_default();
+        std::io::Error::other(
+            if why.is_empty() {
+                "udisks did not mount it"
+            } else {
+                why
+            }
+            .to_owned(),
+        )
+    })
+}
+
+/// A number that changes when something is mounted or unmounted, or a disk
+/// is plugged in or taken out.
 pub fn mounts_stamp() -> u32 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hasher = DefaultHasher::new();
-    std::fs::read("/proc/self/mounts")
-        .unwrap_or_default()
-        .hash(&mut hasher);
+    for file in ["/proc/self/mounts", "/proc/partitions"] {
+        std::fs::read(file).unwrap_or_default().hash(&mut hasher);
+    }
     hasher.finish() as u32
 }
 
@@ -257,6 +432,48 @@ mod tests {
         );
         // The root is there even when the mounts cannot be read.
         assert_eq!(shown(b"").len(), 1);
+    }
+
+    #[test]
+    fn shares_are_named_by_folder_and_computer() {
+        let got = mounted_shares(
+            b"//nas/media /mnt/m cifs rw 0 0\n\
+              nas:/ /mnt/n nfs4 rw 0 0\n\
+              me@box:/srv/films/ /home/me/f fuse.sshfs rw 0 0\n\
+              /dev/sda1 /mnt/d ext4 rw 0 0\n",
+        );
+        let names: Vec<_> = got.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["media on nas", "nas", "films on box"]);
+        assert_eq!(
+            gvfs_name("smb-share:server=nas,share=media"),
+            "media on nas"
+        );
+        assert_eq!(gvfs_name("sftp:host=box,user=me"), "box");
+        assert_eq!(gvfs_name("odd"), "odd");
+    }
+
+    #[test]
+    fn only_disks_with_the_users_files_can_be_mounted() {
+        let line = |path: &str, kind: &str, label: &str, at: &str, part: &str| {
+            format!(
+                "PATH=\"{path}\" FSTYPE=\"{kind}\" LABEL=\"{label}\" SIZE=\"1000\" \
+                 HOTPLUG=\"1\" MOUNTPOINTS=\"{at}\" PARTTYPENAME=\"{part}\"\n"
+            )
+        };
+        let text = [
+            line("/dev/sda1", "exfat", r"My\x20Stick", "", "HPFS/NTFS/exFAT"),
+            line("/dev/sda2", "vfat", "VTOYEFI", "", "EFI (FAT-12/16/32)"),
+            line("/dev/sdb1", "ext4", "", "/", "Linux filesystem"),
+            line("/dev/sdb2", "crypto_LUKS", "", "", "Linux filesystem"),
+            line("/dev/sdb3", "ntfs", "", "", "Windows recovery environment"),
+            line("/dev/zram0", "swap", "", "[SWAP]", ""),
+            line("/dev/sdc", "", "", "", ""),
+        ]
+        .concat();
+        let got = mountable(&text);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].label, "My Stick");
+        assert_eq!((got[0].size, got[0].removable), (1000, true));
     }
 
     #[test]

@@ -69,13 +69,9 @@ fn local_date_time(t: SystemTime) -> String {
     win::local_date_time(t).unwrap_or_else(|| utc_date_time(t))
 }
 
-/// `2026-12-11 15:03`.
 #[cfg(target_os = "linux")]
 fn local_date_time(t: SystemTime) -> String {
-    match crowbar_fs_engine::local_time(t) {
-        Some([y, m, d, hour, minute]) => format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02}"),
-        None => utc_date_time(t),
-    }
+    crowbar_fs_engine::local_date_time(t).unwrap_or_else(|| utc_date_time(t))
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -243,26 +239,6 @@ mod tests {
         assert_eq!(utc_date_time(t), "2026-12-11 14:23 UTC");
         let before = SystemTime::UNIX_EPOCH - Duration::from_secs(86_400);
         assert_eq!(utc_date_time(before), "1969-12-31 00:00 UTC");
-    }
-
-    /// The same as `date` says, in winter, in summer and before 1970.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn local_dates_are_the_ones_date_gives() {
-        for secs in [1_796_998_980i64, 1_781_100_000, 0, -86_400] {
-            let out = std::process::Command::new("date")
-                .args(["-d", &format!("@{secs}"), "+%Y-%m-%d %H:%M"])
-                .output()
-                .unwrap();
-            let far = Duration::from_secs(secs.unsigned_abs());
-            let t = if secs < 0 {
-                SystemTime::UNIX_EPOCH - far
-            } else {
-                SystemTime::UNIX_EPOCH + far
-            };
-            let want = String::from_utf8(out.stdout).unwrap();
-            assert_eq!(local_date_time(t), want.trim(), "{secs}");
-        }
     }
 
     #[cfg(windows)]

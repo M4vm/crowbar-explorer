@@ -469,7 +469,63 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod imp {
+    use super::Accent;
+    use crossbeam_channel::{RecvTimeoutError, Sender};
+    use egui::Color32;
+    use std::time::Duration;
+
+    /// How often the desktop's settings files are looked at.
+    const EVERY: Duration = Duration::from_secs(5);
+
+    /// Stops the watching thread when dropped.
+    pub struct Watch {
+        _stop: Sender<()>,
+    }
+
+    /// The desktop's accent now, and a thread that calls `changed` with each
+    /// new one.
+    pub fn start(changed: impl Fn(Accent) + Send + Sync + 'static) -> (Accent, Option<Watch>) {
+        let read = || crowbar_fs_engine::accent::accent().map_or_else(Accent::default, shades);
+        let mut stamp = crowbar_fs_engine::accent::stamp();
+        let first = read();
+        let mut last = first;
+        let (stop, stopped) = crossbeam_channel::bounded(0);
+        let spawned = std::thread::Builder::new()
+            .name("crowbar-accent".into())
+            .spawn(move || {
+                while stopped.recv_timeout(EVERY) == Err(RecvTimeoutError::Timeout) {
+                    let now = crowbar_fs_engine::accent::stamp();
+                    if now == stamp {
+                        continue;
+                    }
+                    stamp = now;
+                    let accent = read();
+                    if accent != last {
+                        last = accent;
+                        changed(accent);
+                    }
+                }
+            });
+        (first, spawned.is_ok().then_some(Watch { _stop: stop }))
+    }
+
+    /// The colour's shades, about as far apart as Windows makes them.
+    pub(super) fn shades([r, g, b]: [u8; 3]) -> Accent {
+        let mix = |to: u8, share: f32| {
+            let one = |c: u8| (f32::from(c) + (f32::from(to) - f32::from(c)) * share).round() as u8;
+            Color32::from_rgb(one(r), one(g), one(b))
+        };
+        Accent {
+            base: Color32::from_rgb(r, g, b),
+            light: [mix(255, 0.15), mix(255, 0.35), mix(255, 0.6)],
+            dark: [mix(0, 0.2), mix(0, 0.4), mix(0, 0.6)],
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod imp {
     use super::Accent;
 

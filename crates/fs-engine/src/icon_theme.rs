@@ -24,6 +24,25 @@ pub enum Picture {
     Png(Vec<u8>),
 }
 
+/// File types that go by a whole name ("Makefile", "CMakeLists.txt"), or
+/// by its start for names without an extension ("README").
+#[derive(Debug, Default)]
+pub struct NamedTypes {
+    pub(crate) whole: HashMap<String, String>,
+    pub(crate) starts: Vec<(String, String)>,
+}
+
+impl NamedTypes {
+    /// The type of a file called `name` (lower case), if it is one of these.
+    pub fn of(&self, name: &str) -> Option<&str> {
+        let start = || {
+            let found = self.starts.iter().find(|(s, _)| name.starts_with(s));
+            found.filter(|_| !name.contains('.')).map(|(_, t)| t)
+        };
+        self.whole.get(name).or_else(start).map(String::as_str)
+    }
+}
+
 /// The desktop's theme and file types, read once.
 pub struct IconTheme {
     /// Folders themes are in, the user's first.
@@ -115,6 +134,16 @@ impl IconTheme {
         let unknown = ["unknown", "application-x-generic", "text-x-generic"].map(str::to_owned);
         mime.and_then(|m| self.find(&self.names(&m), px))
             .or_else(|| self.find(&unknown, px))
+    }
+
+    /// The icon of a file type (`text/x-readme`), for `px` pixels.
+    pub fn mime(&self, mime: &str, px: u32) -> Option<Picture> {
+        self.find(&self.names(mime), px)
+    }
+
+    /// The types some names have whatever their extension.
+    pub fn named_types(&self) -> NamedTypes {
+        self.mime.named_types()
     }
 
     /// Icon names for a type, the closest first.
@@ -259,9 +288,14 @@ fn sections(text: &str) -> Vec<(&str, HashMap<&str, &str>)> {
     out
 }
 
+/// Whether the desktop is one of `names` (lower case).
+pub(crate) fn on_desktop(dirs: &Dirs, names: &[&str]) -> bool {
+    dirs.desktops.iter().any(|d| names.contains(&d.as_str()))
+}
+
 /// The icon theme the desktop is set to.
 fn theme_name(dirs: &Dirs) -> Option<String> {
-    let on = |names: &[&str]| dirs.desktops.iter().any(|d| names.contains(&d.as_str()));
+    let on = |names: &[&str]| on_desktop(dirs, names);
     let gsettings = |schema: &str| asked("gsettings", &["get", schema, "icon-theme"]);
     let gnome = || gsettings("org.gnome.desktop.interface");
     let own = if on(&["kde"]) {
@@ -294,7 +328,11 @@ fn theme_name(dirs: &Dirs) -> Option<String> {
 }
 
 /// A key's value in the first of `files` that has it.
-fn setting(files: impl Iterator<Item = PathBuf>, section: &str, key: &str) -> Option<String> {
+pub(crate) fn setting(
+    files: impl Iterator<Item = PathBuf>,
+    section: &str,
+    key: &str,
+) -> Option<String> {
     let of = |file: &Path| {
         let text = std::fs::read_to_string(file).ok()?;
         let sections = sections(&text);
@@ -305,7 +343,7 @@ fn setting(files: impl Iterator<Item = PathBuf>, section: &str, key: &str) -> Op
 }
 
 /// What a settings program answers.
-fn asked(program: &str, args: &[&str]) -> Option<String> {
+pub(crate) fn asked(program: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -316,7 +354,7 @@ fn asked(program: &str, args: &[&str]) -> Option<String> {
     out.status.success().then(|| clean(&text)).flatten()
 }
 
-/// A theme name without its quotes; none if it is empty or a path.
+/// A value without its quotes; none if it is empty or a path.
 fn clean(value: &str) -> Option<String> {
     let name = value.trim().trim_matches(['\'', '"']);
     (!name.is_empty() && !name.contains('/')).then(|| name.to_owned())
@@ -437,6 +475,23 @@ mod tests {
             theme.extension("pdf", 16),
             Some(Picture::Png(b"png".to_vec()))
         );
+    }
+
+    #[test]
+    fn some_names_have_a_type_of_their_own() {
+        let t = Temp::new("icon-named");
+        t.put(
+            "mime/globs2",
+            "50:text/x-makefile:makefile\n50:text/x-cmake:cmakelists.txt\n\
+             10:text/x-readme:readme*\n50:text/plain:*.txt\n10:text/x-makefile:makefile.*\n",
+        );
+        let names = IconTheme::with(Vec::new(), None, std::slice::from_ref(&t.0)).named_types();
+        assert_eq!(names.of("makefile"), Some("text/x-makefile"));
+        assert_eq!(names.of("cmakelists.txt"), Some("text/x-cmake"));
+        assert_eq!(names.of("readme"), Some("text/x-readme"));
+        // An extension says more than how the name starts.
+        assert_eq!(names.of("readme.txt"), None);
+        assert_eq!(names.of("notes.txt"), None);
     }
 
     #[test]

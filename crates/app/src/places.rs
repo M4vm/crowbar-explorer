@@ -624,13 +624,26 @@ mod imp {
     }
 
     pub fn drives(_mask: u32) -> Vec<Drive> {
+        let root = PathBuf::from("/");
+        let space = space(&root);
         vec![Drive {
-            root: PathBuf::from("/"),
+            root,
             letter: '/',
             label: String::new(),
             kind: DriveKind::Fixed,
-            space: None,
+            space,
         }]
+    }
+
+    #[cfg(target_os = "linux")]
+    fn space(root: &std::path::Path) -> Option<super::Space> {
+        let (total, free) = crowbar_fs_engine::disk_space(root).ok()?;
+        Some(super::Space { total, free })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn space(_root: &std::path::Path) -> Option<super::Space> {
+        None
     }
 
     /// Pins live in the GTK bookmarks file.

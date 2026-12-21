@@ -70,6 +70,8 @@ mod watch;
 #[cfg(windows)]
 mod win;
 
+#[cfg(target_os = "linux")]
+pub use disk::disk_space;
 pub use disk::is_spinning_root;
 #[cfg(windows)]
 pub use find_first::FindFirstLister;

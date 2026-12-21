@@ -257,11 +257,13 @@ After v1, in order:
   1. Who's using it, from `/proc`; signals through a pidfd after comparing
      the process's start time
   2. RAR: UnRAR unpacks into memory only and the app writes the files
-  3. Thumbnails by `.thumbnailer` programs, ffmpeg and pdftoppm, in `bwrap`
-  4. An index in the app's own process (`crates/index/src/local`): walked,
+  3. Drag and drop: inside the app by its own drawing; with other programs
+     through a second `wl_data_device` on winit's connection, and XDND
+  4. Thumbnails by `.thumbnailer` programs, ffmpeg and pdftoppm, in `bwrap`
+  5. An index in the app's own process (`crates/index/src/local`): walked,
      saved, then kept current by inotify and a rescan every 20 minutes
      (docs/BENCHMARKS.md, "The index on Linux")
-  5. Disks to mount and network folders in the nav pane; the desktop's
+  6. Disks to mount and network folders in the nav pane; the desktop's
      accent, dates and icons by name; the window's size
 - **Next**: not decided. Open ideas: undo for operations chosen in Windows'
   right-click menu; search from the last keystroke's matches in the service

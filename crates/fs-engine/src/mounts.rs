@@ -51,6 +51,15 @@ impl Mounts {
         self.0.iter().any(|(at, local)| !local && at == path)
     }
 
+    /// The mount point `path` is under, by its name alone.
+    pub fn point_of(&self, path: &Path) -> Option<&Path> {
+        self.0
+            .iter()
+            .map(|(at, _)| at.as_path())
+            .filter(|at| path.starts_with(at))
+            .max_by_key(|at| at.components().count())
+    }
+
     /// Where the local filesystems are mounted.
     pub fn local(&self) -> impl Iterator<Item = &Path> {
         self.0
@@ -514,5 +523,8 @@ mod tests {
         assert!(!m.is_foreign_mount(Path::new("/home/me/My NAS/a")));
         assert!(!m.is_foreign_mount(Path::new("/home")));
         assert_eq!(m.local().count(), 3);
+        let point = |p: &str| m.point_of(Path::new(p)).map(Path::to_path_buf);
+        assert_eq!(point("/home/me/a"), Some(PathBuf::from("/home")));
+        assert_eq!(point("/homes/a"), Some(PathBuf::from("/")));
     }
 }

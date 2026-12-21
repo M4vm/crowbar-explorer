@@ -1,5 +1,5 @@
 //! Folder sizes for the open folder, from the index, or by walking the
-//! subfolders where there is none (Linux).
+//! subfolders where there is none (Linux: a USB disk, or no index at all).
 //!
 //! The index (the helper, or this process when elevated) keeps every folder's
 //! total current. [`SizesWatch`] asks for the open folder's subfolders once
@@ -16,7 +16,7 @@
 //! twentieth of the time ([`walk_again`]), and only while the window is used.
 
 use crate::folder::FolderModel;
-use crate::search::{NoIndex, Searcher, Source};
+use crate::search::{Searcher, Source};
 use crossbeam_channel::Receiver;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -46,6 +46,8 @@ pub struct FolderSizes {
     pub badges: HashMap<OsString, crowbar_index::Badge>,
     /// Subfolders that could not be sized: shown without a size.
     pub unknown: HashSet<OsString>,
+    /// Walked for, not from an index.
+    pub walked: bool,
 }
 
 impl FolderSizes {
@@ -57,7 +59,8 @@ impl FolderSizes {
 
 /// What came back, already compared with the last answer.
 enum Answer {
-    Same,
+    /// As before; whether it was walked for.
+    Same(bool),
     New(FolderSizes),
     Failed,
 }
@@ -88,6 +91,8 @@ pub struct SizesWatch {
     /// How long the last answer took to arrive, for the benchmark line.
     took: Option<Duration>,
     asked_at: Option<Instant>,
+    /// The last answer was walked for.
+    walked: bool,
 }
 
 impl SizesWatch {
@@ -101,8 +106,8 @@ impl SizesWatch {
         now: Instant,
     ) {
         let source = searcher.source();
-        // Nothing but a walk answers here.
-        let walks = source == Source::Walk(NoIndex::Unsupported);
+        // A walk may answer here: not worth it for a folder off screen.
+        let walks = source.may_walk();
         if walks {
             let left = |ask: &Ask| !shown || folder.is_results() || ask.path != folder.path();
             if self.ask.as_ref().is_some_and(left) {
@@ -128,7 +133,12 @@ impl SizesWatch {
                 Ok(result) => {
                     let ask = self.ask.take();
                     self.took = self.asked_at.map(|at| now - at);
-                    let (again, retry) = if walks {
+                    self.walked = match &result {
+                        Answer::Same(walked) => *walked,
+                        Answer::New(sizes) => sizes.walked,
+                        Answer::Failed => walks,
+                    };
+                    let (again, retry) = if self.walked {
                         (walk_again(self.took.unwrap_or_default()), WALK_REFRESH)
                     } else {
                         (REFRESH, RETRY)
@@ -138,7 +148,7 @@ impl SizesWatch {
                         ask.model == folder.id() || (walks && ask.path == folder.path())
                     };
                     let wait = match (result, ask) {
-                        (Answer::Same, Some(ask)) if ours(&ask) => again,
+                        (Answer::Same(_), Some(ask)) if ours(&ask) => again,
                         (Answer::New(sizes), Some(ask)) if ours(&ask) => {
                             folder.set_folder_sizes(&sizes);
                             self.last = Some((ask.path.clone(), Arc::new(sizes)));
@@ -189,7 +199,7 @@ impl SizesWatch {
             .name("crowbar-sizes-compare".into())
             .spawn(move || {
                 let answer = match sizes.recv() {
-                    Ok(Ok(s)) if previous.as_deref() == Some(&s) => Answer::Same,
+                    Ok(Ok(s)) if previous.as_deref() == Some(&s) => Answer::Same(s.walked),
                     Ok(Ok(s)) => Answer::New(s),
                     _ => Answer::Failed,
                 };

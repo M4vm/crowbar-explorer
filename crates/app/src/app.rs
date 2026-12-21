@@ -24,7 +24,7 @@ use crate::folder::{FolderModel, LoadState};
 use crate::icons::Icons;
 use crate::perf::{BenchStep, FrameTimes, ScrollBench, Summary};
 use crate::refresh::RefreshTimer;
-use crate::search::{Scope, Searcher, Source};
+use crate::search::{Scope, Searcher};
 use crate::selection::{find_flat, Mods, Rows, Selection};
 use crate::sort::{SortKey, SortWorker};
 use crate::thumbs::Thumbs;
@@ -159,6 +159,8 @@ pub struct CrowbarApp {
     /// Our drop target on the window; revoked when the app goes.
     _drop_target: Option<crate::shell::dragdrop::Registration>,
     searcher: Searcher,
+    /// The index of this computer's disks is on (Linux).
+    search_index: bool,
     /// An admin prompt for the helper is open; its outcome arrives here.
     installing: Option<crossbeam_channel::Receiver<std::io::Result<Option<u32>>>>,
     thumbs: Thumbs,
@@ -236,6 +238,7 @@ impl CrowbarApp {
             updates_checked: self.updates.checked,
             updates_latest: self.updates.latest,
             updates_dismissed: self.updates.dismissed,
+            search_index: self.search_index,
         }
     }
 
@@ -255,6 +258,7 @@ impl CrowbarApp {
         self.updates.checked = s.updates_checked;
         self.updates.latest = s.updates_latest;
         self.updates.dismissed = s.updates_dismissed;
+        self.search_index = s.search_index;
         // The window is still hidden: placed now, it opens where it was.
         if let Some(window) = &s.window {
             crate::shell::placement::set(self.hwnd, window);
@@ -278,6 +282,28 @@ impl CrowbarApp {
     /// Asks GitHub for a newer version, if checking is on and a day passed.
     pub fn check_updates(&mut self, ctx: &egui::Context) {
         self.updates.start_if_due(ctx);
+    }
+
+    /// Starts the index of this computer's disks, unless it was turned off
+    /// (Linux; Windows' helper needs no asking).
+    #[cfg(target_os = "linux")]
+    pub fn start_index(&mut self) {
+        self.searcher.set_index(self.search_index);
+    }
+
+    /// Turns that index on or off, from now on.
+    #[cfg(target_os = "linux")]
+    fn set_search_index(&mut self, on: bool) {
+        self.search_index = on;
+        self.searcher.set_index(on);
+        self.notice = Some(ui::status::Notice::new(
+            if on {
+                "The search index is on: the disks are being read"
+            } else {
+                "The search index is off, and what it kept is deleted"
+            },
+            Instant::now(),
+        ));
     }
 
     /// Whether folders open in Crowbar: read on a thread, for the View
@@ -403,6 +429,7 @@ impl CrowbarApp {
             drops,
             _drop_target: drop_target,
             searcher,
+            search_index: true,
             installing: None,
             thumbs,
             icons: Icons::new(&cc.egui_ctx),
@@ -500,9 +527,10 @@ impl CrowbarApp {
             Scope::Folder(self.pane.history.current().to_path_buf())
         };
         self.pane.query = Some((text, scope));
-        match self.searcher.source() {
-            Source::Helper | Source::InProcess => self.pane.refresh.now(now),
-            Source::Starting | Source::Walk(_) => self.pane.refresh.changed(now),
+        if self.searcher.is_instant() {
+            self.pane.refresh.now(now);
+        } else {
+            self.pane.refresh.changed(now);
         }
         ctx.request_repaint();
     }

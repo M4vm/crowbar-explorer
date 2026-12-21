@@ -316,7 +316,8 @@ pub fn index(
                 .on_hover_text(tip);
             // A live dot: green when every drive is current, amber while
             // one is being read.
-            let ready = !text.starts_with("Indexing") && !text.ends_with("starting");
+            let current = |v: &VolumeStatus| v.state == VolumeState::Ready;
+            let ready = !volumes.is_empty() && volumes.iter().all(current);
             let dark = ui.visuals().dark_mode;
             let color = match (ready, dark) {
                 (true, true) => egui::Color32::from_rgb(0x4C, 0xC3, 0x8A),
@@ -325,7 +326,9 @@ pub fn index(
             };
             let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 16.0), egui::Sense::hover());
             ui.painter().circle_filled(dot.center(), 3.0, color);
-            if *source == Source::InProcess {
+            if cfg!(target_os = "linux") {
+                label.on_hover_text(LOCAL_TIP);
+            } else if *source == Source::InProcess {
                 label.on_hover_text("Running as administrator: the index lives in this window, and dropping files from other programs does not work.");
             }
         }
@@ -340,19 +343,52 @@ pub fn index(
             ));
         }
         Source::Walk(NoIndex::Failed(why)) => {
-            offers(ui, "Reinstall the helper (admin prompt)", &mut ask);
+            if !cfg!(target_os = "linux") {
+                offers(ui, "Reinstall the helper (admin prompt)", &mut ask);
+            }
             ui.colored_label(ui.visuals().warn_fg_color, "Index unavailable")
                 .on_hover_text(why);
+        }
+        Source::Walk(NoIndex::Off) => {
+            ui.weak("Index off: search walks the open folder")
+                .on_hover_text("Turn it on in the command palette (Ctrl+Shift+P): Search index");
         }
         Source::Walk(NoIndex::Unsupported) => {}
     }
     ask
 }
 
+/// What the Linux index is, under its line.
+const LOCAL_TIP: &str = "The names and sizes of the files on this computer's disks, for \
+     instant search. It is kept in your own data folder, for you only. Changes in your home \
+     folder show within a second, elsewhere within about 20 minutes. Folders on USB disks and \
+     on the network are searched without it. Turn it off in the command palette \
+     (Ctrl+Shift+P): Search index.";
+
+/// The Linux index's line, and how it was made.
+fn local_line(v: &VolumeStatus) -> (String, String) {
+    let items = thousands(v.records);
+    let text = match v.state {
+        VolumeState::Loading => format!("Reading the disks \u{b7} {items} items so far"),
+        VolumeState::Rebuilding => format!("Index: looking for changes \u{b7} {items} items"),
+        VolumeState::Ready => format!("Index up to date \u{b7} {items} items"),
+        VolumeState::Stopped => "Index stopped".to_owned(),
+    };
+    let tip = format!(
+        "{items} items, {:.0} MB, {}",
+        v.memory as f64 / 1e6,
+        v.detail
+    );
+    (text, tip)
+}
+
 /// One line for the index's drives, and a tooltip with each one.
 fn volumes_line(volumes: &[VolumeStatus]) -> (String, String) {
     if volumes.is_empty() {
         return ("Index: starting".into(), String::new());
+    }
+    if let ([v], true) = (volumes, cfg!(target_os = "linux")) {
+        return local_line(v);
     }
     let records: u64 = volumes.iter().map(|v| v.records).sum();
     let busy: Vec<&str> = volumes
@@ -440,6 +476,30 @@ mod tests {
             v("E:\\", VolumeState::Loading, 0),
         ];
         assert_eq!(volumes_line(&loading).0, "Indexing E:");
+    }
+
+    #[test]
+    fn the_linux_index_says_how_far_it_is() {
+        let v = |state| VolumeStatus {
+            root: "/".into(),
+            state,
+            records: 1_500,
+            memory: 2_000_000,
+            detail: "read in 3.0 s".into(),
+        };
+        let line = |state| local_line(&v(state)).0;
+        assert_eq!(
+            line(VolumeState::Loading),
+            "Reading the disks \u{b7} 1,500 items so far"
+        );
+        assert_eq!(
+            line(VolumeState::Ready),
+            "Index up to date \u{b7} 1,500 items"
+        );
+        assert_eq!(
+            local_line(&v(VolumeState::Ready)).1,
+            "1,500 items, 2 MB, read in 3.0 s"
+        );
     }
 
     /// One frame of the offer, right to left as in the status bar.

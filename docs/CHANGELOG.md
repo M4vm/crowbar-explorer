@@ -4,6 +4,7 @@ Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and 
 
 ## Unreleased
 
+- **Open as root on Linux**: a folder you may not read offers a second window as root, after the desktop asks for your password (`pkexec`); that window is marked with a red "Root", keeps its own settings and starts no programs
 - **The trash on Linux**: a Trash row in the navigation pane, Restore, Delete permanently (asks first) and Empty Trash (asks first); other drives' trashes too
 - **Folder sizes on Linux**: shown in the Size column, by walking the folders in the background; local disks only
 - **The desktop's own icons on Linux** (Material icons off): folders and file types show the icons of the desktop's icon theme (Breeze, Adwaita and others), instead of the same small outline for everything; the outline, now full size, shows only until an icon is drawn

@@ -812,6 +812,7 @@ mod portable {
                 path,
             })
         };
+        may_run(op, crate::is_root())?;
         match op {
             Op::Copy { sources, dest } => {
                 for source in sources {
@@ -942,6 +943,37 @@ mod portable {
             }
         }
         Ok(())
+    }
+
+    /// As root, no program is started: it would run as root too.
+    fn may_run(op: &Op, root: bool) -> io::Result<()> {
+        let starts = matches!(
+            op,
+            Op::Open { .. } | Op::OpenWith { .. } | Op::Terminal { .. }
+        );
+        if root && starts {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "programs are not started from a root window",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn root_starts_no_programs() {
+        let item = PathBuf::from("/x");
+        let open = Op::Open { item: item.clone() };
+        let terminal = Op::Terminal { folder: item };
+        assert!(may_run(&open, true).is_err());
+        assert!(may_run(&terminal, true).is_err());
+        assert!(may_run(&open, false).is_ok());
+        let copy = Op::Copy {
+            sources: Vec::new(),
+            dest: PathBuf::from("/y"),
+        };
+        assert!(may_run(&copy, true).is_ok());
     }
 
     /// Deletes `item` for good. Out of the trash, its record goes too.

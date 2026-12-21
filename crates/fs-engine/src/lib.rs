@@ -32,6 +32,20 @@ use std::time::SystemTime;
 
 pub use std::ops::ControlFlow;
 
+/// Whether this process runs as root (Linux). Programs are then not
+/// started: they would run as root too ([`Op::Open`] and the like fail).
+pub fn is_root() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: no arguments, and it cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 pub mod apps;
 pub mod archive;
 mod disk;

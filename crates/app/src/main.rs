@@ -89,14 +89,22 @@ struct Args {
     /// `--set-explorer` (true) or `--unset-explorer` (false): change the
     /// registry (explorer_default.rs) and exit, no window.
     set_explorer: Option<bool>,
+    /// The user's display, for a window opened as root (shell/elevate.rs).
+    #[cfg(target_os = "linux")]
+    root_env: Vec<(&'static str, OsString)>,
 }
 
 fn main() -> anyhow::Result<()> {
     #[cfg(windows)]
     use_parent_console();
+    let args = parse_args(std::env::args_os().skip(1))?;
+    // Before any thread starts: the environment is not safe to change later.
+    #[cfg(target_os = "linux")]
+    for (name, value) in &args.root_env {
+        std::env::set_var(name, value);
+    }
     // First: it reads while the window opens.
     let accent = theme::AccentWatch::spawn();
-    let args = parse_args(std::env::args_os().skip(1))?;
     if !args.explorer.is_empty() {
         return hand_to_explorer(&args.explorer);
     }
@@ -164,7 +172,8 @@ fn main() -> anyhow::Result<()> {
                 app.start_split(&cc.egui_ctx);
             }
             // After the settings: they say whether, and when it last ran.
-            if !bench {
+            // Not as root: nothing goes online or starts programs there.
+            if !bench && !crowbar_fs_engine::is_root() {
                 app.check_updates(&cc.egui_ctx);
                 app.read_explorer_switch(&cc.egui_ctx);
             }
@@ -184,6 +193,8 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
     let mut windows_icons = false;
     let mut split = false;
     let mut set_explorer = None;
+    #[cfg(target_os = "linux")]
+    let mut root_env = Vec::new();
     let mut args = args;
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -193,6 +204,12 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
                     Some("dark") => egui::Theme::Dark,
                     _ => bail!("--theme takes light or dark"),
                 })
+            }
+            #[cfg(target_os = "linux")]
+            Some(shell::elevate::root::FLAG) => {
+                let pair = args.next();
+                let pair = pair.as_deref().and_then(shell::elevate::root::parse);
+                root_env.push(pair.context("--root-env takes one of the display's variables")?);
             }
             Some("--no-vsync") => no_vsync = true,
             Some("--scroll-bench") => scroll_bench = true,
@@ -262,6 +279,8 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
         split,
         explorer: Vec::new(),
         set_explorer: None,
+        #[cfg(target_os = "linux")]
+        root_env,
     })
 }
 
@@ -280,6 +299,8 @@ impl Args {
             split: false,
             explorer: Vec::new(),
             set_explorer: None,
+            #[cfg(target_os = "linux")]
+            root_env: Vec::new(),
         }
     }
 }

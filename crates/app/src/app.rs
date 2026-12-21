@@ -122,6 +122,9 @@ pub struct CrowbarApp {
     updates: crate::updates::Updates,
     /// "Open folders in Crowbar": read from and written to the registry.
     pub(crate) explorer_switch: crate::explorer_switch::ExplorerSwitch,
+    /// Root windows opened from this one, or waiting for the password.
+    #[cfg(target_os = "linux")]
+    root_windows: Vec<crate::shell::elevate::root::Window>,
     /// A right-click menu to show next frame.
     menu: Option<MenuAsk>,
     /// The app's own right-click menu, open where the system has none.
@@ -382,6 +385,8 @@ impl CrowbarApp {
             notice: None,
             updates: crate::updates::Updates::new(),
             explorer_switch: crate::explorer_switch::ExplorerSwitch::new(),
+            #[cfg(target_os = "linux")]
+            root_windows: Vec::new(),
             menu: None,
             app_menu: None,
             menu_apps: Vec::new(),
@@ -641,6 +646,34 @@ impl CrowbarApp {
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => self.message = Some(format!("Cannot install the index: {e}")),
+        }
+    }
+
+    /// Opens the folder shown in a window of its own as root.
+    #[cfg(target_os = "linux")]
+    fn open_as_root(&mut self, ctx: &egui::Context) {
+        self.message = None;
+        let notify = ctx.clone();
+        let folder = self.pane.folder.path().to_path_buf();
+        match crate::shell::elevate::root::Window::open(folder, move || notify.request_repaint()) {
+            Ok(window) => self.root_windows.push(window),
+            Err(e) => self.message = Some(format!("Cannot open as root: {e}")),
+        }
+    }
+
+    /// Root windows that closed, or never opened.
+    #[cfg(target_os = "linux")]
+    fn poll_root_windows(&mut self) {
+        let mut said = None;
+        self.root_windows.retain(|window| match window.poll() {
+            Some(end) => {
+                said = end.or(said.take());
+                false
+            }
+            None => true,
+        });
+        if said.is_some() {
+            self.message = said;
         }
     }
 
@@ -1035,6 +1068,8 @@ impl eframe::App for CrowbarApp {
         self.poll_ops(now);
         self.poll_queue(ctx, now);
         self.poll_install();
+        #[cfg(target_os = "linux")]
+        self.poll_root_windows();
         // Every pane's, shown or not: listings, watchers, sorting, refreshes.
         let mut results: Vec<Option<crate::sort::SortResult>> =
             self.sort.try_results().map(Some).collect();
@@ -1204,7 +1239,9 @@ impl eframe::App for CrowbarApp {
                                 None => {}
                             }
                         }
-                        if let Some(version) = self.updates.offer() {
+                        let offer = self.updates.offer();
+                        // Its page would open in a browser run as root.
+                        if let Some(version) = offer.filter(|_| !crowbar_fs_engine::is_root()) {
                             match ui::status::update_offer(ui, version) {
                                 Some(ui::status::UpdateAsk::Open) => {
                                     crate::updates::open_in_browser(crate::updates::page(version));
@@ -1641,6 +1678,16 @@ impl CrowbarApp {
         if let (LoadState::Failed(err), 0) = (self.pane.folder.state(), self.pane.folder.len()) {
             let err = err.clone();
             let mut again = false;
+            #[cfg(target_os = "linux")]
+            let mut as_root = false;
+            // Root windows get none: root was refused, so it would not help.
+            #[cfg(target_os = "linux")]
+            let offer_root = self.pane.folder.denied() && !crowbar_fs_engine::is_root();
+            #[cfg(target_os = "linux")]
+            let has_root = {
+                let path = self.pane.folder.path();
+                self.root_windows.iter().any(|w| w.folder == path)
+            };
             ui.vertical_centered(|ui| {
                 ui.add_space((area.height() * 0.4 - 30.0).max(0.0));
                 ui.colored_label(ui.visuals().error_fg_color, err);
@@ -1648,7 +1695,22 @@ impl CrowbarApp {
                 let line = crate::theme::control_line(ui.visuals());
                 let button = egui::Button::new("Try again").stroke(egui::Stroke::new(1.0, line));
                 again = ui.add(button).on_hover_text("F5").clicked();
+                #[cfg(target_os = "linux")]
+                if offer_root {
+                    ui.add_space(6.0);
+                    let button =
+                        egui::Button::new("Open as root").stroke(egui::Stroke::new(1.0, line));
+                    as_root = ui
+                        .add_enabled(!has_root, button)
+                        .on_hover_text("Opens this folder in a new window. Asks for your password.")
+                        .on_disabled_hover_text("Already open as root, or waiting for the password")
+                        .clicked();
+                }
             });
+            #[cfg(target_os = "linux")]
+            if as_root {
+                self.open_as_root(ctx);
+            }
             return again.then_some(NavCommand::Refresh);
         }
         // Nothing yet, for a while: say what it waits for.

@@ -657,7 +657,9 @@ impl CrowbarApp {
             Err(e) if e.kind() == io::ErrorKind::Unsupported => {
                 let pinned = self.pin_state(&self.pin_targets(ask.items));
                 let real_folder = !self.in_archive() && !self.pane.folder.is_results();
-                let open_with = if ask.items && !self.in_archive() {
+                // A root window starts no programs (fs-engine refuses them).
+                let root = crowbar_fs_engine::is_root();
+                let open_with = if ask.items && !self.in_archive() && !root {
                     self.look_up_apps(ctx);
                     OpenWith::Loading
                 } else {
@@ -669,7 +671,8 @@ impl CrowbarApp {
                     new_tab: request.new_tab,
                     other_pane: request.other_pane,
                     pinned,
-                    terminal: !self.in_archive()
+                    terminal: !root
+                        && !self.in_archive()
                         && (!ask.items || self.first_selected_dir().is_some()),
                     compress: ask.items && real_folder,
                     archives: ask.items && real_folder && !self.selected_archives(64).is_empty(),

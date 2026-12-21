@@ -63,6 +63,8 @@ pub struct FolderModel {
     starts: Vec<usize>,
     len: usize,
     state: LoadState,
+    /// The listing failed for want of permission.
+    denied: bool,
     /// Dropping it cancels the listing, so it lives exactly as long as the model.
     listing: Option<Listing>,
     /// When the model was made; a fallback when the listing has no stamp.
@@ -161,6 +163,7 @@ impl FolderModel {
             starts: Vec::new(),
             len: 0,
             state: LoadState::Loading,
+            denied: false,
             listing: None,
             started: Instant::now(),
             patience: None,
@@ -315,6 +318,9 @@ impl FolderModel {
                         .and_then(Listing::done_at)
                         .unwrap_or_else(Instant::now),
                 );
+                self.denied = result
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
                 self.state = match result {
                     Ok(()) => LoadState::Done,
                     Err(e) => LoadState::Failed(e.to_string()),
@@ -477,6 +483,11 @@ impl FolderModel {
 
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    /// Whether the folder could not be listed for want of permission.
+    pub fn denied(&self) -> bool {
+        self.denied
     }
 
     pub fn state(&self) -> &LoadState {
@@ -827,6 +838,7 @@ mod tests {
         m.apply(ListEvent::Batch(vec![entry("a")]));
         m.apply(ListEvent::Done(Err(std::io::Error::other("boom"))));
         assert_eq!(m.state(), &LoadState::Failed("boom".into()));
+        assert!(!m.denied());
         assert_eq!(m.len(), 1, "entries before the error stay");
 
         let mut m = model();

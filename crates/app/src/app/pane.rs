@@ -564,7 +564,12 @@ impl CrowbarApp {
 
     /// Sets the window title to the focused pane's, when it changed.
     pub(super) fn update_title(&mut self, ctx: &egui::Context) {
-        let title = format!("{} - Crowbar Explorer", self.pane.title());
+        let root = if crowbar_fs_engine::is_root() {
+            " (root)"
+        } else {
+            ""
+        };
+        let title = format!("{} - Crowbar Explorer{root}", self.pane.title());
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;

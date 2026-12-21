@@ -38,7 +38,8 @@ priority = "optional"
 # Loaded at run time (winit, wgpu), so $auto cannot see them. It does see
 # libstdc++6, which UnRAR is linked with.
 depends = "$auto, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libxcursor1, libxrandr2, libxi6, xdg-utils"
-recommends = "libvulkan1, mesa-vulkan-drivers"
+# The last three make thumbnails of videos and PDFs, in a sandbox.
+recommends = "libvulkan1, mesa-vulkan-drivers, ffmpeg, poppler-utils, bubblewrap"
 extended-description = """A fast, GPU-rendered file explorer: tabs and split panes, a copy queue, batch rename, archives as folders, thumbnails and undo. Written in Rust."""
 assets = [
     ["target/release/crowbar", "usr/bin/crowbar-explorer", "755"],
@@ -84,6 +85,9 @@ xdg-utils = "*"
 [package.metadata.generate-rpm.recommends]
 vulkan-loader = "*"
 mesa-vulkan-drivers = "*"
+ffmpeg-free = "*"
+poppler-utils = "*"
+bubblewrap = "*"
 
 # The desktop clipboard for files (copy and paste with other programs):
 # Wayland's data-control protocol, with arboard (X11) to fall back on. Both

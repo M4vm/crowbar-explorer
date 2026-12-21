@@ -20,6 +20,10 @@ image = { version = "0.25.10", default-features = false, features = ["bmp", "gif
 md5 = "0.8.1"
 png = "0.18.1"
 
+# Limits for the programs that make thumbnails (programs.rs).
+[target."cfg(target_os = \"linux\")".dependencies]
+libc = "0.2.191"
+
 [dev-dependencies]
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
 md5 = "0.8.1"

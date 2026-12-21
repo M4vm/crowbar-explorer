@@ -82,7 +82,7 @@ pub use disk::is_spinning_root;
 #[cfg(windows)]
 pub use find_first::FindFirstLister;
 #[cfg(target_os = "linux")]
-pub use mounts::{disks, mount, mounts_stamp, shares, unmounted, Disk, Share, Unmounted};
+pub use mounts::{disks, mount, mounts_stamp, shares, unmounted, Disk, Mounts, Share, Unmounted};
 #[cfg(windows)]
 pub use ntquery::NtQueryLister;
 #[cfg(windows)]

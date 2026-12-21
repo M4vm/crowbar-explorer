@@ -222,12 +222,13 @@ impl Thumbs {
     }
 
     /// Counts a made thumbnail, or a file that has none, for its type. Cloud
-    /// files, timeouts and oversized pictures say nothing about the type.
+    /// files, timeouts, oversized pictures and files skipped for where they
+    /// are say nothing about the type.
     fn tally(&mut self, done: &Done) {
         let made = match &done.result {
             Ok(_) => true,
             Err(Error::Unsupported | Error::Decode(_)) => false,
-            Err(Error::Cloud | Error::TooLarge(..) | Error::TimedOut) => return,
+            Err(_) => return,
         };
         let tally = self.types.entry(type_of(&done.request)).or_default();
         if made {

@@ -26,13 +26,17 @@
 //! On Windows the decoder tries WIC (pictures), then Media Foundation
 //! (video), then the shell's thumbnail providers (everything else).
 //! Elsewhere it takes the desktop's shared thumbnail cache, then decodes
-//! pictures itself ([`freedesktop`]).
+//! pictures itself ([`freedesktop`]). On Linux other files (videos, PDFs,
+//! documents) are made by programs, on threads of their own so the workers
+//! stay free for pictures ([`Decoder::run_program`]).
 
 pub mod bc7;
 pub mod cache;
 #[cfg(any(not(windows), test))]
 mod freedesktop;
 mod orient;
+#[cfg(target_os = "linux")]
+mod programs;
 #[cfg(windows)]
 mod shell;
 #[cfg(windows)]
@@ -110,6 +114,13 @@ pub enum Error {
     Decode(String),
     #[error("making the thumbnail took too long")]
     TimedOut,
+    /// Not tried, for a reason that says nothing about its type.
+    #[error("no thumbnail made: {0}")]
+    Skipped(&'static str),
+    /// From [`Decoder::decode`] only, never an answer: a program can make
+    /// it ([`Decoder::run_program`]).
+    #[error("a program makes this thumbnail")]
+    NeedsProgram,
 }
 
 /// A thumbnail's pixels, as the GPU will take them.
@@ -181,6 +192,29 @@ pub trait Decoder: Send + Sync + 'static {
     /// computer, without reading the file.
     fn cached_only(&self, _path: &Path, _edge: u32) -> Result<Image, Error> {
         Err(Error::Cloud)
+    }
+
+    /// Threads for [`Decoder::run_program`]: this many programs run at once.
+    fn program_threads(&self) -> usize {
+        0
+    }
+
+    /// Makes the thumbnail with another program, after [`Decoder::decode`]
+    /// answered [`Error::NeedsProgram`]. The program is ended when
+    /// `cancelled` turns true.
+    fn run_program(
+        &self,
+        _path: &Path,
+        _edge: u32,
+        _cancelled: &dyn Fn() -> bool,
+    ) -> Result<Image, Error> {
+        Err(Error::Unsupported)
+    }
+
+    /// Whether [`Decoder::decode`] reads the whole file, so reading it ahead
+    /// from a spinning disk pays.
+    fn reads_whole(&self, _path: &Path) -> bool {
+        true
     }
 }
 
@@ -409,6 +443,11 @@ struct State {
     spinning: Capped,
     /// Files on network drives, at most [`MAX_REMOTE`] read at once.
     remote: Capped,
+    /// Files a program makes the thumbnail of, for the program threads.
+    programs: VecDeque<Request>,
+    /// Everything in the newest generation: a program working on anything
+    /// else is ended.
+    wanted: HashSet<Request>,
     /// Being decoded now. A new request equal to one of these is not queued
     /// again: its answer is already on the way.
     in_flight: HashSet<Request>,
@@ -440,16 +479,24 @@ impl State {
         self.queue.clear();
         self.spinning.waiting.clear();
         self.remote.waiting.clear();
+        self.programs.clear();
+        self.wanted.clear();
     }
 
     fn waiting(&self) -> usize {
-        self.hits.len() + self.queue.len() + self.spinning.waiting.len() + self.remote.waiting.len()
+        self.hits.len()
+            + self.queue.len()
+            + self.spinning.waiting.len()
+            + self.remote.waiting.len()
+            + self.programs.len()
     }
 }
 
 struct Shared {
     state: Mutex<State>,
     wake: Condvar,
+    /// Wakes the program threads: something in [`State::programs`].
+    wake_programs: Condvar,
     decoder: Arc<dyn Decoder>,
     cache: Option<Arc<Cache>>,
     drives: Drives,
@@ -520,6 +567,8 @@ impl Thumbnailer {
                 queue: VecDeque::new(),
                 spinning: Capped::new(MAX_SPINNING),
                 remote: Capped::new(MAX_REMOTE),
+                programs: VecDeque::new(),
+                wanted: HashSet::new(),
                 in_flight: HashSet::new(),
                 classifying: HashSet::new(),
                 stores: VecDeque::new(),
@@ -527,12 +576,21 @@ impl Thumbnailer {
                 stop: false,
             }),
             wake: Condvar::new(),
+            wake_programs: Condvar::new(),
             decoder,
             cache,
             drives,
             roots: Mutex::new(HashMap::new()),
             done,
             notify: Box::new(notify),
+        });
+        let program_threads = shared.decoder.program_threads();
+        let programs = (0..program_threads).filter_map(|i| {
+            let shared = Arc::clone(&shared);
+            std::thread::Builder::new()
+                .name(format!("thumbs-program-{i}"))
+                .spawn(move || work_programs(&shared))
+                .ok()
         });
         let workers = (0..threads.max(1))
             .filter_map(|i| {
@@ -542,6 +600,7 @@ impl Thumbnailer {
                     .spawn(move || work(&shared))
                     .ok()
             })
+            .chain(programs)
             .collect();
         (Self { shared, workers }, answers)
     }
@@ -549,8 +608,9 @@ impl Thumbnailer {
     /// Replaces every request still waiting with `requests`, in the order
     /// given (put the visible ones first). Returns the new generation.
     ///
-    /// Requests already being worked on finish and are answered; equal ones
-    /// in `requests` are not queued again. Cached ones go first; checking
+    /// Requests already being decoded finish and are answered; equal ones
+    /// in `requests` are not queued again. Programs making a thumbnail no
+    /// longer in `requests` are ended, and that request gets no answer. Cached ones go first; checking
     /// the cache here only looks in memory.
     pub fn submit(&self, requests: Vec<Request>) -> u64 {
         // Hits never read the file; misses on a known spinning or network
@@ -579,7 +639,7 @@ impl Thumbnailer {
         state.clear_waiting();
         let mut seen = HashSet::new();
         for (r, place) in requests.into_iter().zip(places) {
-            if !state.in_flight.contains(&r) && seen.insert(r.clone()) {
+            if seen.insert(r.clone()) && !state.in_flight.contains(&r) {
                 match place {
                     Place::Hit => state.hits.push_back(r),
                     Place::Queue => state.queue.push_back(r),
@@ -590,6 +650,7 @@ impl Thumbnailer {
                 }
             }
         }
+        state.wanted = seen;
         let generation = state.generation;
         drop(state);
         self.shared.wake.notify_all();
@@ -630,7 +691,9 @@ impl Drop for Thumbnailer {
             state.stores.clear();
         }
         self.shared.wake.notify_all();
-        // Each worker finishes at most the one picture it is on.
+        self.shared.wake_programs.notify_all();
+        // Each worker finishes at most the one picture it is on; programs
+        // are ended.
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
@@ -726,6 +789,48 @@ fn work(shared: &Shared) {
     }
 }
 
+/// A program thread: makes the thumbnails that need another program, one at
+/// a time, in the order asked.
+fn work_programs(shared: &Shared) {
+    loop {
+        let (request, generation) = {
+            let mut state = shared.lock();
+            loop {
+                if state.stop {
+                    return;
+                }
+                if let Some(r) = state.programs.pop_front() {
+                    state.in_flight.insert(r.clone());
+                    break (r, state.generation);
+                }
+                state = shared
+                    .wake_programs
+                    .wait(state)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let cancelled = || {
+            let state = shared.lock();
+            state.stop || !state.wanted.contains(&request)
+        };
+        let result = shared
+            .decoder
+            .run_program(&request.path, request.edge, &cancelled);
+        if result.is_err() && cancelled() {
+            let mut state = shared.lock();
+            state.in_flight.remove(&request);
+            // Asked for again since: it was not queued then, being in work.
+            if state.wanted.contains(&request) && !state.stop {
+                state.programs.push_front(request);
+            }
+            continue;
+        }
+        if !finish(shared, &request, generation, result) {
+            return;
+        }
+    }
+}
+
 /// A worker's place among a capped drive's readers ([`Capped::take`]),
 /// given back once: when the file is read, or at the latest when dropped.
 struct Slot<'a> {
@@ -810,7 +915,11 @@ fn read(
     cached_only: bool,
 ) -> Result<Image, Error> {
     let drive = slot.drive;
-    if drive == Drive::Spinning && !cached_only && warm(&request.path, MAX_WARM) {
+    if drive == Drive::Spinning
+        && !cached_only
+        && shared.decoder.reads_whole(&request.path)
+        && warm(&request.path, MAX_WARM)
+    {
         slot.release();
     }
     let decoder = Arc::clone(&shared.decoder);
@@ -852,41 +961,74 @@ fn store(shared: &Shared, key: &Key, image: &Image) {
 
 /// Answers one request (exactly once), and queues a decoded picture the
 /// cache keeps for storing. Returns false when the answer channel is closed.
+/// Only passed on, not answered, when a program must make the thumbnail.
 fn serve(shared: &Shared, request: &Request, generation: u64, slot: &mut Slot<'_>) -> bool {
-    let send = |result: Result<Thumb, Error>, from_cache: bool| {
-        // No longer "on the way" once sent: asked for again after this, it
-        // is worked on again (even while its BC7 copy is still being stored).
-        shared.lock().in_flight.remove(request);
-        let sent = shared.done.send(Done {
-            request: request.clone(),
-            generation,
-            result,
-            from_cache,
-        });
-        if sent.is_ok() {
-            (shared.notify)();
-        }
-        sent.is_ok()
-    };
     let cached = shared.cache.as_ref().zip(Key::of(request));
     // Cached thumbnails never read the file, so they are fine for cloud files.
     if let Some((cache, key)) = &cached {
         if let Some(thumb) = cache.get(key) {
-            return send(Ok(thumb), true);
+            return send(shared, request, generation, Ok(thumb), true);
         }
     }
     if request.cloud {
         // Only what is on this computer already, and not kept: it may be a
         // smaller picture scaled up.
         let answer = read(shared, request, slot, true).map(Thumb::from);
-        return send(answer, false);
+        return send(shared, request, generation, answer, false);
     }
-    let image = match read(shared, request, slot, false) {
+    let result = read(shared, request, slot, false);
+    if result == Err(Error::NeedsProgram) {
+        let mut state = shared.lock();
+        state.in_flight.remove(request);
+        // Scrolled away meanwhile: dropped, as if it still waited.
+        if state.wanted.contains(request) {
+            state.programs.push_back(request.clone());
+            shared.wake_programs.notify_one();
+        }
+        return true;
+    }
+    finish(shared, request, generation, result)
+}
+
+/// Sends an answer. Returns false when the answer channel is closed.
+fn send(
+    shared: &Shared,
+    request: &Request,
+    generation: u64,
+    result: Result<Thumb, Error>,
+    from_cache: bool,
+) -> bool {
+    // No longer "on the way" once sent: asked for again after this, it
+    // is worked on again (even while its BC7 copy is still being stored).
+    shared.lock().in_flight.remove(request);
+    let sent = shared.done.send(Done {
+        request: request.clone(),
+        generation,
+        result,
+        from_cache,
+    });
+    if sent.is_ok() {
+        (shared.notify)();
+    }
+    sent.is_ok()
+}
+
+/// Answers `request` with a freshly made picture (or why there is none), and
+/// queues it for storing if the cache keeps its size. Returns false when the
+/// answer channel is closed.
+fn finish(
+    shared: &Shared,
+    request: &Request,
+    generation: u64,
+    result: Result<Image, Error>,
+) -> bool {
+    let send = |result: Result<Thumb, Error>| send(shared, request, generation, result, false);
+    let image = match result {
         Ok(image) => image,
-        Err(e) => return send(Err(e), false),
+        Err(e) => return send(Err(e)),
     };
-    let Some((_, key)) = cached else {
-        return send(Ok(image.into()), false);
+    let Some(key) = shared.cache.as_ref().and(Key::of(request)) else {
+        return send(Ok(image.into()));
     };
     // On screen first, as RGBA; the BC7 encode is only for next time, and
     // waits until nothing else does. Queued before the answer goes out, so
@@ -903,7 +1045,7 @@ fn serve(shared: &Shared, request: &Request, generation: u64, slot: &mut Slot<'_
     if queued {
         shared.wake.notify_one();
     }
-    let alive = send(Ok(answer), false);
+    let alive = send(Ok(answer));
     if !queued {
         store(shared, &key, &image);
         shared.lock().storing -= 1;
@@ -958,6 +1100,72 @@ mod tests {
             started,
         });
         (d, open, starts)
+    }
+
+    /// `*.video` needs a program, which runs until it is cancelled; anything
+    /// else is made at once.
+    struct Slow {
+        started: Sender<PathBuf>,
+        ended: Sender<PathBuf>,
+    }
+
+    impl Decoder for Slow {
+        fn decode(&self, path: &Path, _edge: u32) -> Result<Image, Error> {
+            if path.extension().is_some_and(|e| e == "video") {
+                return Err(Error::NeedsProgram);
+            }
+            Ok(Image {
+                width: 1,
+                height: 1,
+                rgba: vec![0; 4],
+            })
+        }
+
+        fn program_threads(&self) -> usize {
+            1
+        }
+
+        fn run_program(
+            &self,
+            path: &Path,
+            _edge: u32,
+            cancelled: &dyn Fn() -> bool,
+        ) -> Result<Image, Error> {
+            let _ = self.started.send(path.to_path_buf());
+            while !cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let _ = self.ended.send(path.to_path_buf());
+            Err(Error::Skipped("cancelled"))
+        }
+    }
+
+    #[test]
+    fn programs_never_hold_up_pictures_and_end_when_not_wanted() {
+        let (started, starts) = crossbeam_channel::unbounded();
+        let (ended, ends) = crossbeam_channel::unbounded();
+        let decoder = Arc::new(Slow { started, ended });
+        let (t, answers) = Thumbnailer::new(1, decoder, None, || {});
+        t.submit(vec![req("a.video"), req("b.video"), req("c.jpg")]);
+        // The only worker is free: the picture comes while a program runs.
+        let first = answers.recv_timeout(WAIT).unwrap();
+        assert_eq!(first.request.path, PathBuf::from("c.jpg"));
+        assert_eq!(starts.recv_timeout(WAIT).unwrap(), PathBuf::from("a.video"));
+        // Still wanted: it goes on.
+        t.submit(vec![req("a.video"), req("d.jpg")]);
+        assert_eq!(
+            answers.recv_timeout(WAIT).unwrap().request.path,
+            PathBuf::from("d.jpg")
+        );
+        assert!(ends.is_empty());
+        // Scrolled away: ended, no answer, and the new one starts.
+        t.submit(vec![req("e.video")]);
+        assert_eq!(ends.recv_timeout(WAIT).unwrap(), PathBuf::from("a.video"));
+        assert_eq!(starts.recv_timeout(WAIT).unwrap(), PathBuf::from("e.video"));
+        assert!(answers.is_empty());
+        // Closing the pool ends it too.
+        drop(t);
+        assert_eq!(ends.recv_timeout(WAIT).unwrap(), PathBuf::from("e.video"));
     }
 
     struct Panics;

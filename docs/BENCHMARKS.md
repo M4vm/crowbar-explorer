@@ -1221,6 +1221,36 @@ Two traps when measuring. Capturing a `Backtrace` loads `dbghelp.dll` and the
 app's symbols: 60 MB of private bytes. And `peak_memory` reads
 `PagefileUsage`, which is the commit charge now, not a peak.
 
+## The index on Linux
+
+`crowbar-bench --local-index <work folder>`, release build, ext4 on an NVMe
+SSD, 8 threads, 1.18 million items. The cache was warm (emptying it needs
+root), and other builds ran at times, so a first read after a start of the
+computer takes longer.
+
+| | |
+|---|---|
+| First read | 5.6 s, 1.2 s when repeated |
+| Saved index answers after | 0.16 s |
+| Load and rescan, almost nothing changed | 0.46 s (0.8 s of CPU) |
+| Index in memory | 75-81 MB |
+| Saved file | 65.8 MB |
+| Following changes, idle | 0 ms of CPU in 10 s |
+
+Search over all disks, 100 runs a query:
+
+| Query | p50 ms | p99 ms |
+|---|---|---|
+| `e` (775,000 matches) | 31 | 34 |
+| `readme` | 19 | 25 |
+| `*.rs` | 40 | 59 |
+| `main py` | 20 | 21 |
+| `crwexp` (fuzzy) | 16 | 19 |
+| `zzqxj` (nothing) | 12 | 14 |
+
+Thumbnails by other programs (machine busy): a video 0.26-0.43 s, 4K video
+0.58 s, a PDF 0.08-0.13 s, an odt 0.06 s.
+
 ## Open questions
 
 - **First batch on big real folders.** `std` delivers its first 512 entries 2 ms

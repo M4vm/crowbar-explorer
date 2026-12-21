@@ -48,10 +48,10 @@ pub enum DriveKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Drive {
-    /// `C:\`
+    /// `C:\`, or where it is mounted.
     pub root: PathBuf,
-    /// The letter, `C`.
-    pub letter: char,
+    /// The letter, `C` (Windows).
+    pub letter: Option<char>,
     /// The volume's label, or empty.
     pub label: String,
     pub kind: DriveKind,
@@ -77,7 +77,8 @@ impl Space {
 }
 
 impl Drive {
-    /// "Local Disk (C:)", "Backup (E:)", as Explorer names them.
+    /// "Local Disk (C:)", "Backup (E:)", as Explorer names them; on Linux
+    /// "Local Disk (/)" and the others by their label.
     pub fn title(&self) -> String {
         let name = if self.label.is_empty() {
             match self.kind {
@@ -91,7 +92,17 @@ impl Drive {
         } else {
             &self.label
         };
-        format!("{name} ({}:)", self.letter)
+        match self.letter {
+            Some(letter) => format!("{name} ({letter}:)"),
+            None if self.root == std::path::Path::new("/") => format!("{name} (/)"),
+            // A disk with no label is known by its folder; a stick's folder
+            // is then named by a serial number, which says nothing.
+            None if self.label.is_empty() && self.kind == DriveKind::Fixed => {
+                let folder = self.root.file_name().unwrap_or_default();
+                folder.to_string_lossy().into_owned() // Display only.
+            }
+            None => name.to_owned(),
+        }
     }
 }
 
@@ -448,7 +459,7 @@ mod imp {
             };
             out.push(Drive {
                 root: PathBuf::from(root),
-                letter,
+                letter: Some(letter),
                 label,
                 kind,
                 space,
@@ -619,31 +630,49 @@ mod imp {
 
     pub fn quiet_errors() {}
 
+    /// Changes when a drive is mounted or unmounted.
+    #[cfg(target_os = "linux")]
+    pub fn drive_mask() -> u32 {
+        crowbar_fs_engine::mounts_stamp()
+    }
+
+    #[cfg(not(target_os = "linux"))]
     pub fn drive_mask() -> u32 {
         1
     }
 
-    pub fn drives(_mask: u32) -> Vec<Drive> {
-        let root = PathBuf::from("/");
-        let space = space(&root);
-        vec![Drive {
-            root,
-            letter: '/',
-            label: String::new(),
-            kind: DriveKind::Fixed,
-            space,
-        }]
-    }
-
     #[cfg(target_os = "linux")]
-    fn space(root: &std::path::Path) -> Option<super::Space> {
-        let (total, free) = crowbar_fs_engine::disk_space(root).ok()?;
-        Some(super::Space { total, free })
+    pub fn drives(_mask: u32) -> Vec<Drive> {
+        crowbar_fs_engine::disks()
+            .into_iter()
+            .map(|disk| {
+                let space = crowbar_fs_engine::disk_space(&disk.mount).ok();
+                Drive {
+                    root: disk.mount,
+                    letter: None,
+                    label: disk.label,
+                    kind: if disk.optical {
+                        DriveKind::Optical
+                    } else if disk.removable {
+                        DriveKind::Removable
+                    } else {
+                        DriveKind::Fixed
+                    },
+                    space: space.map(|(total, free)| super::Space { total, free }),
+                }
+            })
+            .collect()
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn space(_root: &std::path::Path) -> Option<super::Space> {
-        None
+    pub fn drives(_mask: u32) -> Vec<Drive> {
+        vec![Drive {
+            root: PathBuf::from("/"),
+            letter: None,
+            label: String::new(),
+            kind: DriveKind::Fixed,
+            space: None,
+        }]
     }
 
     /// Pins live in the GTK bookmarks file.
@@ -833,7 +862,7 @@ mod tests {
     fn drive(label: &str, kind: DriveKind) -> Drive {
         Drive {
             root: PathBuf::from(r"C:\"),
-            letter: 'C',
+            letter: Some('C'),
             label: label.into(),
             kind,
             space: None,
@@ -845,6 +874,24 @@ mod tests {
         assert_eq!(drive("", DriveKind::Fixed).title(), "Local Disk (C:)");
         assert_eq!(drive("Backup", DriveKind::Fixed).title(), "Backup (C:)");
         assert_eq!(drive("", DriveKind::Network).title(), "Network Drive (C:)");
+    }
+
+    #[test]
+    fn linux_drives_go_by_label_or_folder() {
+        let at = |root: &str, label: &str, kind| {
+            Drive {
+                root: PathBuf::from(root),
+                letter: None,
+                ..drive(label, kind)
+            }
+            .title()
+        };
+        assert_eq!(at("/", "", DriveKind::Fixed), "Local Disk (/)");
+        assert_eq!(at("/mnt/data", "", DriveKind::Fixed), "data");
+        assert_eq!(at("/mnt/data", "Films", DriveKind::Fixed), "Films");
+        let stick = "/run/media/me/4E21-0000";
+        assert_eq!(at(stick, "", DriveKind::Removable), "USB Drive");
+        assert_eq!(at(stick, "Ventoy", DriveKind::Removable), "Ventoy");
     }
 
     #[test]
@@ -917,7 +964,11 @@ mod tests {
         assert!(!places.drives.is_empty(), "at least the system drive");
         #[cfg(windows)]
         {
-            let c = places.drives.iter().find(|d| d.letter == 'C').expect("C:");
+            let c = places
+                .drives
+                .iter()
+                .find(|d| d.letter == Some('C'))
+                .expect("C:");
             let space = c.space.expect("C:'s space");
             assert!(space.total > space.free && space.free > 0);
         }

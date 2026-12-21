@@ -75,6 +75,8 @@ pub use disk::disk_space;
 pub use disk::is_spinning_root;
 #[cfg(windows)]
 pub use find_first::FindFirstLister;
+#[cfg(target_os = "linux")]
+pub use mounts::{disks, mounts_stamp, Disk};
 #[cfg(windows)]
 pub use ntquery::NtQueryLister;
 #[cfg(windows)]

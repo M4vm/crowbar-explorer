@@ -40,6 +40,13 @@ pub enum Op {
     Rename { item: PathBuf, new_name: OsString },
     /// Create a folder called `name` in `parent`.
     NewFolder { parent: PathBuf, name: OsString },
+    /// Create a file called `name` in `parent`: empty, or with what is in
+    /// `template` (not on Windows, whose shell menu does it).
+    NewFile {
+        parent: PathBuf,
+        name: OsString,
+        template: Option<PathBuf>,
+    },
     /// Open `item` with its default program (or the "Open with" dialog).
     Open { item: PathBuf },
     /// Move each `from` to exactly `to` (its folder and name): for undo and
@@ -283,7 +290,11 @@ mod shell {
         }
         if matches!(
             op,
-            Op::OpenWith { .. } | Op::Terminal { .. } | Op::PutBack { .. } | Op::EmptyTrash { .. }
+            Op::NewFile { .. }
+                | Op::OpenWith { .. }
+                | Op::Terminal { .. }
+                | Op::PutBack { .. }
+                | Op::EmptyTrash { .. }
         ) {
             // The shell's own menu does these on Windows.
             return Err(io::Error::new(
@@ -441,6 +452,7 @@ mod shell {
                 | Op::PutBack { .. }
                 | Op::EmptyTrash { .. }
                 | Op::Renames { .. }
+                | Op::NewFile { .. }
                 | Op::OpenWith { .. }
                 | Op::Terminal { .. } => {}
             }
@@ -919,6 +931,11 @@ mod portable {
                 fs::create_dir(&target)?;
                 created(None, target);
             }
+            Op::NewFile {
+                parent,
+                name,
+                template,
+            } => created(None, new_file(parent, name, template.as_deref())?),
             // Run by the worker itself.
             Op::Renames { .. } => {}
             #[cfg(target_os = "linux")]
@@ -943,6 +960,43 @@ mod portable {
             }
         }
         Ok(())
+    }
+
+    /// Makes a file in `parent`, empty or with `template`'s contents, and
+    /// says where; a taken name becomes "name (2).txt". Never replaces one.
+    fn new_file(
+        parent: &Path,
+        name: &std::ffi::OsStr,
+        template: Option<&Path>,
+    ) -> io::Result<PathBuf> {
+        // Opened first: without it no file is made.
+        let mut source = template.map(fs::File::open).transpose()?;
+        let mut target = parent.join(name);
+        let mut n = 2;
+        let mut file = loop {
+            match fs::File::create_new(&target) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let name = Path::new(name);
+                    let mut numbered = name.file_stem().unwrap_or_default().to_owned();
+                    numbered.push(format!(" ({n})"));
+                    if let Some(ext) = name.extension() {
+                        numbered.push(".");
+                        numbered.push(ext);
+                    }
+                    target = parent.join(numbered);
+                    n += 1;
+                }
+                made => break made?,
+            }
+        };
+        if let Some(source) = &mut source {
+            if let Err(e) = io::copy(source, &mut file) {
+                // Ours, made just above, and only half there.
+                let _ = fs::remove_file(&target);
+                return Err(e);
+            }
+        }
+        Ok(target)
     }
 
     /// As root, no program is started: it would run as root too.
@@ -1347,6 +1401,36 @@ mod tests {
             },
         );
         result.unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn new_files_never_replace_one() {
+        let s = Scratch::new("newfile");
+        let mut ops = quiet_ops();
+        let mut make = |name: &str, template: Option<PathBuf>| {
+            let op = Op::NewFile {
+                parent: s.0.clone(),
+                name: name.into(),
+                template,
+            };
+            let (created, result) = run(&mut ops, op);
+            result.map(|()| names(&created).join("/"))
+        };
+        write(&s.0.join("a.txt"), "mine");
+        assert_eq!(make("a.txt", None).unwrap(), "a (2).txt");
+        assert_eq!(make("a.txt", None).unwrap(), "a (3).txt");
+        assert_eq!(make("New file", None).unwrap(), "New file");
+        assert_eq!(make("New file", None).unwrap(), "New file (2)");
+        assert_eq!(fs::read_to_string(s.0.join("a.txt")).unwrap(), "mine");
+        assert_eq!(fs::read_to_string(s.0.join("a (2).txt")).unwrap(), "");
+        // From a template, also into the template's own folder.
+        let template = s.0.join("a.txt");
+        assert_eq!(make("a.txt", Some(template)).unwrap(), "a (4).txt");
+        assert_eq!(fs::read_to_string(s.0.join("a (4).txt")).unwrap(), "mine");
+        // A template that is gone leaves nothing behind.
+        assert!(make("b.txt", Some(s.0.join("gone.txt"))).is_err());
+        assert!(!s.0.join("b.txt").exists());
     }
 
     #[test]

@@ -30,6 +30,11 @@ pub enum Action {
     NewFolder {
         path: PathBuf,
     },
+    /// A file made empty, or from `template`.
+    NewFile {
+        path: PathBuf,
+        template: Option<PathBuf>,
+    },
     /// Items sent to the Recycle Bin: `(where it was, its bin item)`.
     Recycle {
         items: Vec<(PathBuf, BinItem)>,
@@ -37,7 +42,7 @@ pub enum Action {
 }
 
 impl Action {
-    /// The operation that takes it back. Copies and new folders go to the
+    /// The operation that takes it back. Copies, new folders and files go to the
     /// Recycle Bin, never away for good.
     pub fn undo_op(&self) -> Op {
         let back = |pairs: &[(PathBuf, PathBuf)]| -> Vec<(PathBuf, PathBuf)> {
@@ -52,7 +57,7 @@ impl Action {
             Action::Rename { renamed } => Op::Renames {
                 pairs: back(renamed),
             },
-            Action::NewFolder { path } => Op::Delete {
+            Action::NewFolder { path } | Action::NewFile { path, .. } => Op::Delete {
                 items: vec![path.clone()],
                 recycle: true,
             },
@@ -78,6 +83,11 @@ impl Action {
             Action::Rename { renamed } => Op::Renames {
                 pairs: renamed.clone(),
             },
+            Action::NewFile { path, template } => Op::NewFile {
+                parent: path.parent().map(Path::to_path_buf).unwrap_or_default(),
+                name: path.file_name().map(ToOwned::to_owned).unwrap_or_default(),
+                template: template.clone(),
+            },
             Action::NewFolder { path } => Op::NewFolder {
                 parent: path.parent().map(Path::to_path_buf).unwrap_or_default(),
                 name: path.file_name().map(ToOwned::to_owned).unwrap_or_default(),
@@ -96,6 +106,7 @@ impl Action {
             Action::Move { .. } => "move",
             Action::Rename { .. } => "rename",
             Action::NewFolder { .. } => "new folder",
+            Action::NewFile { .. } => "new file",
             Action::Recycle { .. } => "delete",
         }
     }
@@ -107,7 +118,7 @@ impl Action {
             Action::Move { moved: pairs } | Action::Rename { renamed: pairs } => {
                 pairs.iter().map(|(from, _)| from.as_path()).collect()
             }
-            Action::NewFolder { path } => vec![path.as_path()],
+            Action::NewFolder { path } | Action::NewFile { path, .. } => vec![path.as_path()],
             Action::Recycle { items } => items.iter().map(|(was, _)| was.as_path()).collect(),
         };
         match names.as_slice() {
@@ -132,10 +143,12 @@ enum Kind {
     Move,
     Rename,
     NewFolder,
+    NewFile,
     Recycle,
 }
 
-/// What an operation's step is, and where its copies go.
+/// What an operation's step is, and where its copies go (for a new file,
+/// the template it is made from, or empty).
 #[derive(Debug, Clone)]
 pub struct Plan {
     kind: Kind,
@@ -150,6 +163,7 @@ impl Plan {
             Op::Move { .. } | Op::MoveTo { .. } => (Kind::Move, PathBuf::new()),
             Op::Rename { .. } | Op::Renames { .. } => (Kind::Rename, PathBuf::new()),
             Op::NewFolder { .. } => (Kind::NewFolder, PathBuf::new()),
+            Op::NewFile { template, .. } => (Kind::NewFile, template.clone().unwrap_or_default()),
             Op::Delete { recycle: true, .. } => (Kind::Recycle, PathBuf::new()),
             Op::Delete { recycle: false, .. }
             | Op::Open { .. }
@@ -336,6 +350,10 @@ fn action(plan: &Plan, changes: Vec<Change>) -> Option<Action> {
             .into_iter()
             .next()
             .map(|path| Action::NewFolder { path }),
+        Kind::NewFile => made.into_iter().next().map(|path| Action::NewFile {
+            path,
+            template: (!plan.dest.as_os_str().is_empty()).then(|| plan.dest.clone()),
+        }),
         Kind::Recycle => (!recycled.is_empty()).then_some(Action::Recycle { items: recycled }),
     }
 }
@@ -459,6 +477,30 @@ mod tests {
                 name: "New folder (2)".into()
             }
         );
+    }
+
+    #[test]
+    fn a_new_file_goes_to_the_bin_and_comes_back_from_its_template() {
+        for template in [None, Some(p("C:/t/letter.odt"))] {
+            let mut h = History::default();
+            let op = Op::NewFile {
+                parent: p("C:/dst"),
+                name: "letter.odt".into(),
+                template,
+            };
+            h.track(Track::Op(1), Origin::New(Plan::of(&op).unwrap()));
+            h.made(Track::Op(1), None, p("C:/dst/letter.odt"));
+            h.finished(Track::Op(1), true);
+            let step = h.next_undo().unwrap();
+            assert_eq!(step.redo_op(), op);
+            assert_eq!(
+                step.undo_op(),
+                Op::Delete {
+                    items: vec![p("C:/dst/letter.odt")],
+                    recycle: true
+                }
+            );
+        }
     }
 
     #[test]

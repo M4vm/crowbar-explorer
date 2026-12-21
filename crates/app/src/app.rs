@@ -135,6 +135,9 @@ pub struct CrowbarApp {
     menu_apps: Vec<crowbar_fs_engine::apps::App>,
     /// Those programs, still being looked up.
     apps_found: Option<crossbeam_channel::Receiver<Vec<crowbar_fs_engine::apps::App>>>,
+    /// The template files that menu offers, and the look for them.
+    menu_templates: Vec<PathBuf>,
+    templates_found: Option<crossbeam_channel::Receiver<Vec<PathBuf>>>,
     /// A paste waiting for the clipboard to be read (Linux), and the
     /// folder it goes into.
     paste_wait: Option<(
@@ -434,6 +437,8 @@ impl CrowbarApp {
             app_menu: None,
             menu_apps: Vec::new(),
             apps_found: None,
+            menu_templates: Vec::new(),
+            templates_found: None,
             paste_wait: None,
             properties: None,
             trash_question: None,

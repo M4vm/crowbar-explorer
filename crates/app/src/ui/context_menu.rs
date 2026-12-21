@@ -2,8 +2,8 @@
 //! show (everywhere but Windows, whose shell menu is in
 //! [`crate::shell::context_menu`]).
 //!
-//! It lists the app's own file commands, with an "Open with" submenu that
-//! opens when the pointer rests on it. It stays open across frames until an
+//! It lists the app's own file commands, with "Open with" and "New file"
+//! submenus that open when the pointer rests on them. It stays open across frames until an
 //! item is picked, Escape is pressed or the mouse is pressed outside it.
 
 use egui::{Area, Context, Frame, Id, Order, Pos2, Rect, RichText, Ui};
@@ -19,6 +19,29 @@ pub enum OpenWith {
     /// Each program's name, and whether it is the default.
     Ready(Vec<(String, bool)>),
 }
+
+/// The submenus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sub {
+    OpenWith,
+    NewFile,
+}
+
+impl Sub {
+    fn name(self) -> &'static str {
+        match self {
+            Sub::OpenWith => "Open with",
+            Sub::NewFile => "New file",
+        }
+    }
+}
+
+/// The files "New file" makes by itself: what the menu says, and the name.
+pub const NEW_FILES: [(&str, &str); 3] = [
+    ("Text document", "New text document.txt"),
+    ("Markdown document", "New document.md"),
+    ("Empty file", "New file"),
+];
 
 /// A menu to show, and what it is for.
 #[derive(Debug, Clone, PartialEq)]
@@ -47,8 +70,10 @@ pub struct Menu {
     /// "Who's using it": items on the disk, not in an archive.
     pub who_uses: bool,
     pub open_with: OpenWith,
-    /// The "Open with" submenu is showing.
-    pub submenu: bool,
+    /// The user's templates, by name: more kinds of new file.
+    pub templates: Vec<String>,
+    /// The submenu showing.
+    pub submenu: Option<Sub>,
     /// For a trash, or a folder in one: what can be done there.
     pub trash: bool,
     /// The items are directly in the trash: "Restore".
@@ -71,7 +96,8 @@ impl Menu {
             archives: false,
             who_uses: false,
             open_with: OpenWith::None,
-            submenu: false,
+            templates: Vec::new(),
+            submenu: None,
             trash: false,
             put_back: false,
         }
@@ -102,6 +128,10 @@ pub enum Pick {
         moving: bool,
     },
     NewFolder,
+    /// The one at this place in [`NEW_FILES`].
+    NewFile(usize),
+    /// From the template at this place in the menu's list.
+    FromTemplate(usize),
     Refresh,
     Pin,
     Unpin,
@@ -121,8 +151,8 @@ pub enum Row {
         keys: &'static str,
         enabled: bool,
     },
-    /// "Open with", which opens the submenu.
-    OpenWith,
+    /// Opens a submenu.
+    Sub(Sub),
     Line,
 }
 
@@ -154,7 +184,7 @@ pub fn rows(menu: &Menu) -> Vec<Row> {
     if menu.items {
         rows.push(item(Pick::Open, "Open", "Enter"));
         if menu.open_with != OpenWith::None {
-            rows.push(Row::OpenWith);
+            rows.push(Row::Sub(Sub::OpenWith));
         }
         if menu.new_tab {
             rows.push(item(Pick::OpenInNewTab, "Open in new tab", "Ctrl+Enter"));
@@ -205,6 +235,7 @@ pub fn rows(menu: &Menu) -> Vec<Row> {
         });
         rows.push(Row::Line);
         rows.push(item(Pick::NewFolder, "New folder", "Ctrl+Shift+N"));
+        rows.push(Row::Sub(Sub::NewFile));
         rows.push(item(Pick::Refresh, "Refresh", "F5"));
         rows.push(Row::Line);
         if menu.terminal {
@@ -263,21 +294,34 @@ pub fn show(ctx: &Context, menu: &mut Menu) -> Shown {
         .fixed_pos(menu.at)
         .constrain(true)
         .show(ctx, |ui| {
-            Frame::menu(ui.style()).show(ui, |ui| draw_rows(ui, &rows, &mut drawn));
+            Frame::menu(ui.style()).show(ui, |ui| {
+                // Rows as wide as the menu: a submenu opens beside it.
+                ui.with_layout(wide(), |ui| draw_rows(ui, &rows, &mut drawn));
+            });
         });
-    if let Some(hovered) = drawn.submenu_hovered {
-        menu.submenu = hovered || (menu.submenu && !drawn.other_hovered);
+    if drawn.sub_hovered.is_some() {
+        menu.submenu = drawn.sub_hovered;
+    } else if drawn.other_hovered {
+        menu.submenu = None;
     }
     let mut rects = vec![area.response.rect];
     let mut picked = drawn.picked;
-    if let (true, Some(row)) = (menu.submenu, drawn.submenu_row) {
-        let sub = Area::new(Id::unique("crowbar open with menu"))
+    let open = menu.submenu;
+    let row = drawn.sub_rows.iter().find(|(sub, _)| Some(*sub) == open);
+    if let Some(&(which, row)) = row {
+        let sub = Area::new(Id::unique(("crowbar submenu", which.name())))
             .order(Order::Foreground)
             .fixed_pos(row.right_top() + egui::vec2(4.0, -6.0))
             .constrain(true)
             .show(ctx, |ui| {
                 Frame::menu(ui.style())
-                    .show(ui, |ui| draw_apps(ui, &menu.open_with))
+                    .show(ui, |ui| {
+                        ui.with_layout(wide(), |ui| match which {
+                            Sub::OpenWith => draw_apps(ui, &menu.open_with),
+                            Sub::NewFile => draw_new_files(ui, &menu.templates),
+                        })
+                        .inner
+                    })
                     .inner
             });
         rects.push(sub.response.rect);
@@ -306,12 +350,17 @@ pub fn show(ctx: &Context, menu: &mut Menu) -> Shown {
 #[derive(Default)]
 struct Drawn {
     picked: Option<Pick>,
-    /// Where "Open with" is.
-    submenu_row: Option<Rect>,
-    /// Whether the pointer is on "Open with" (None: no such row).
-    submenu_hovered: Option<bool>,
+    /// The rows that open a submenu, and where they are.
+    sub_rows: Vec<(Sub, Rect)>,
+    /// The one of them the pointer is on.
+    sub_hovered: Option<Sub>,
     /// The pointer is on another row.
     other_hovered: bool,
+}
+
+/// Every row over the menu's whole width.
+fn wide() -> egui::Layout {
+    egui::Layout::top_down_justified(egui::Align::LEFT)
 }
 
 fn menu_spacing(ui: &mut Ui) {
@@ -332,11 +381,13 @@ fn draw_rows(ui: &mut Ui, rows: &[Row], drawn: &mut Drawn) {
             Row::Line => {
                 ui.add(egui::Separator::default().spacing(10.0));
             }
-            Row::OpenWith => {
-                let button = egui::Button::new("Open with").shortcut_text(keys_text("\u{25B8}"));
+            Row::Sub(sub) => {
+                let button = egui::Button::new(sub.name()).shortcut_text(keys_text("\u{25B8}"));
                 let response = ui.add(button);
-                drawn.submenu_row = Some(response.rect);
-                drawn.submenu_hovered = Some(response.hovered() || response.clicked());
+                drawn.sub_rows.push((*sub, response.rect));
+                if response.hovered() || response.clicked() {
+                    drawn.sub_hovered = Some(*sub);
+                }
             }
             Row::Item {
                 pick,
@@ -393,6 +444,30 @@ fn draw_apps(ui: &mut Ui, open_with: &OpenWith) -> Option<Pick> {
     }
 }
 
+fn draw_new_files(ui: &mut Ui, templates: &[String]) -> Option<Pick> {
+    menu_spacing(ui);
+    ui.set_min_width(200.0);
+    let mut picked = None;
+    for (i, (name, _)) in NEW_FILES.iter().enumerate() {
+        if ui.button(*name).clicked() {
+            picked = Some(Pick::NewFile(i));
+        }
+    }
+    if !templates.is_empty() {
+        ui.add(egui::Separator::default().spacing(10.0));
+        egui::ScrollArea::vertical()
+            .max_height(420.0)
+            .show(ui, |ui| {
+                for (i, name) in templates.iter().enumerate() {
+                    if ui.button(name.as_str()).clicked() {
+                        picked = Some(Pick::FromTemplate(i));
+                    }
+                }
+            });
+    }
+    picked
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,7 +481,7 @@ mod tests {
             .into_iter()
             .filter_map(|row| match row {
                 Row::Item { pick, .. } => Some(pick),
-                Row::OpenWith | Row::Line => None,
+                Row::Sub(_) | Row::Line => None,
             })
             .collect()
     }
@@ -526,9 +601,18 @@ mod tests {
         ] {
             assert!(picks.contains(&p), "{p:?}");
         }
-        assert!(rows(&m).contains(&Row::OpenWith));
+        assert!(rows(&m).contains(&Row::Sub(Sub::OpenWith)));
         assert!(!super::tests::picks(&menu(true)).contains(&Pick::WhoUses));
-        assert!(!rows(&menu(true)).contains(&Row::OpenWith));
+        assert!(!rows(&menu(true)).contains(&Row::Sub(Sub::OpenWith)));
+        // New files are made in a folder, not in the trash.
+        let new = Row::Sub(Sub::NewFile);
+        assert!(rows(&menu(false)).contains(&new));
+        assert!(!rows(&menu(true)).contains(&new));
+        let trash = Menu {
+            trash: true,
+            ..menu(false)
+        };
+        assert!(!rows(&trash).contains(&new));
         let background = Menu {
             terminal: true,
             ..menu(false)
@@ -536,6 +620,70 @@ mod tests {
         let background = super::tests::picks(&background);
         assert!(background.contains(&Pick::Terminal));
         assert!(background.contains(&Pick::Properties));
+    }
+
+    /// The pointer rests on "New file", goes over to the submenu and clicks
+    /// each row, the user's template last.
+    #[test]
+    fn the_new_file_submenu_opens_and_is_picked_from() {
+        for (row, want) in [(0, Pick::NewFile(0)), (3, Pick::FromTemplate(0))] {
+            let ctx = Context::default();
+            let mut m = Menu {
+                templates: vec!["letter.odt".into()],
+                ..menu(false)
+            };
+            let frame = |events: Vec<egui::Event>, m: &mut Menu| {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0))),
+                    events,
+                    ..Default::default()
+                };
+                let mut shown = Shown::Open;
+                let mut out = ctx.run_ui(input, |ui| shown = show(ui.ctx(), m));
+                out.textures_delta.clear();
+                shown
+            };
+            for _ in 0..3 {
+                frame(Vec::new(), &mut m);
+            }
+            // Down the menu until the submenu opens.
+            let mut y = 0.0;
+            while m.submenu.is_none() && y < 400.0 {
+                y += 4.0;
+                frame(vec![egui::Event::PointerMoved(Pos2::new(40.0, y))], &mut m);
+            }
+            assert_eq!(m.submenu, Some(Sub::NewFile));
+            for _ in 0..3 {
+                frame(Vec::new(), &mut m);
+            }
+            let sub = Id::unique(("crowbar submenu", Sub::NewFile.name()));
+            let area = ctx.memory(|mem| mem.area_rect(sub)).expect("drawn");
+            let main = Id::unique("crowbar context menu");
+            let main = ctx.memory(|mem| mem.area_rect(main)).expect("drawn");
+            assert!(
+                area.left() >= main.right() - 8.0,
+                "{area:?} beside {main:?}"
+            );
+            // Its first row, or its last.
+            let y = if row == 0 {
+                area.top() + 20.0
+            } else {
+                area.bottom() - 20.0
+            };
+            let at = Pos2::new(area.center().x, y);
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            assert_eq!(
+                frame(vec![egui::Event::PointerMoved(at)], &mut m),
+                Shown::Open
+            );
+            assert_eq!(frame(vec![button(true)], &mut m), Shown::Open);
+            assert_eq!(frame(vec![button(false)], &mut m), Shown::Picked(want));
+        }
     }
 
     #[test]

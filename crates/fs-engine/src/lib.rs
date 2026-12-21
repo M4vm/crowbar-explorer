@@ -68,6 +68,7 @@ mod ops;
 mod queue;
 pub mod rename;
 mod stream;
+pub mod templates;
 #[cfg(target_os = "linux")]
 pub mod trash;
 pub mod uri;

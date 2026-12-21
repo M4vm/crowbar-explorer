@@ -444,25 +444,25 @@ mod tests {
     fn search_results_sort_by_file_name_folder_or_rank() {
         let results = || {
             vec![
-                entry(r"C:\zz\b.txt", false, 1, 1),
-                entry(r"C:\aa\c.txt", false, 1, 1),
-                entry(r"D:\a.txt", false, 1, 1),
-                entry(r"C:\aa\Folder", true, 0, 1),
+                entry("C:/zz/b.txt", false, 1, 1),
+                entry("C:/aa/c.txt", false, 1, 1),
+                entry("D:/a.txt", false, 1, 1),
+                entry("C:/aa/Folder", true, 0, 1),
             ]
         };
         // Rank order is arrival order, folders not first.
         assert_eq!(
             sorted(results(), key(Column::Relevance, true)),
-            [r"C:\zz\b.txt", r"C:\aa\c.txt", r"D:\a.txt", r"C:\aa\Folder"]
+            ["C:/zz/b.txt", "C:/aa/c.txt", "D:/a.txt", "C:/aa/Folder"]
         );
         // By file name, not by full path.
         assert_eq!(
             sorted(results(), key(Column::Name, true)),
-            [r"C:\aa\Folder", r"D:\a.txt", r"C:\zz\b.txt", r"C:\aa\c.txt"]
+            ["C:/aa/Folder", "D:/a.txt", "C:/zz/b.txt", "C:/aa/c.txt"]
         );
         assert_eq!(
             sorted(results(), key(Column::Folder, true)),
-            [r"C:\aa\Folder", r"C:\aa\c.txt", r"C:\zz\b.txt", r"D:\a.txt"]
+            ["C:/aa/Folder", "C:/aa/c.txt", "C:/zz/b.txt", "D:/a.txt"]
         );
     }
 

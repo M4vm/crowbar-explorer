@@ -57,6 +57,8 @@ mod disk;
 mod find_first;
 #[cfg(unix)]
 pub mod icon_theme;
+#[cfg(target_os = "linux")]
+mod index_mounts;
 pub mod locks;
 #[cfg(target_os = "linux")]
 mod mounts;
@@ -81,6 +83,8 @@ pub use disk::disk_space;
 pub use disk::is_spinning_root;
 #[cfg(windows)]
 pub use find_first::FindFirstLister;
+#[cfg(target_os = "linux")]
+pub use index_mounts::IndexMounts;
 #[cfg(target_os = "linux")]
 pub use mounts::{disks, mount, mounts_stamp, shares, unmounted, Disk, Mounts, Share, Unmounted};
 #[cfg(windows)]

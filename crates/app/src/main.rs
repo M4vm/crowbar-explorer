@@ -179,6 +179,8 @@ fn main() -> anyhow::Result<()> {
             if !bench && !crowbar_fs_engine::is_root() {
                 app.check_updates(&cc.egui_ctx);
                 app.read_explorer_switch(&cc.egui_ctx);
+                #[cfg(target_os = "linux")]
+                app.start_index();
             }
             Ok(Box::new(app))
         }),

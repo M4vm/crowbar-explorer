@@ -222,6 +222,20 @@ impl CrowbarApp {
                 Action::Updates(!self.updates.enabled),
             ),
         ];
+        // Not as root: there is none.
+        #[cfg(target_os = "linux")]
+        if !crowbar_fs_engine::is_root() {
+            e.push(Entry::command(
+                if self.search_index {
+                    "Search index: Turn off and delete it"
+                } else {
+                    "Search index: Turn on (instant search on all drives)"
+                },
+                "",
+                true,
+                Action::SearchIndex(!self.search_index),
+            ));
+        }
         let places = self.places.get();
         let place = |title: String, path: &Path| Entry {
             title,
@@ -362,6 +376,11 @@ impl CrowbarApp {
                 if on {
                     self.updates.start_if_due(ctx);
                 }
+                None
+            }
+            #[cfg(target_os = "linux")]
+            Action::SearchIndex(on) => {
+                self.set_search_index(on);
                 None
             }
             Action::CheckUpdates => {

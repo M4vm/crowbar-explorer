@@ -96,6 +96,8 @@ mod stream;
 #[cfg(target_os = "linux")]
 pub mod trash;
 pub mod uri;
+#[cfg(target_os = "linux")]
+mod volumes;
 mod walk;
 mod watch;
 #[cfg(windows)]
@@ -117,6 +119,8 @@ pub use queue::{
     CopyQueue, JobId, JobView, Kind as CopyKind, Phase as CopyPhase, Problem as CopyProblem,
 };
 pub use stream::{list_in_background, ListEvent, Listing};
+#[cfg(target_os = "linux")]
+pub use volumes::Volumes;
 pub use walk::{child_sizes, folder_size, ChildSizes, FolderSize};
 pub use watch::{watch_folder, WatchEvent, Watcher};
 

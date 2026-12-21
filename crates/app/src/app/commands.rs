@@ -969,6 +969,11 @@ impl CrowbarApp {
             ctx.request_repaint();
             return;
         }
+        self.start_drag(ctx);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn start_drag(&mut self, ctx: &egui::Context) {
         // Let go already (a quick flick): nothing to drag.
         if !dragdrop::left_button_down() {
             return;
@@ -991,9 +996,13 @@ impl CrowbarApp {
     /// Carries out drops onto the window (sent by the drop target).
     pub(super) fn poll_drops(&mut self) {
         while let Ok(dropped) = self.drops.try_recv() {
-            let here = same_path(&dropped.into, self.pane.folder.path());
-            self.copy_or_submit(dropped.op, here, None, false);
+            self.take_drop(dropped);
         }
+    }
+
+    pub(super) fn take_drop(&mut self, dropped: dragdrop::Dropped) {
+        let here = same_path(&dropped.into, self.pane.folder.path());
+        self.copy_or_submit(dropped.op, here, None, false);
     }
 
     /// Tells the drop target where things are, as drawn this frame.
@@ -1203,7 +1212,7 @@ impl CrowbarApp {
     }
 
     /// The selected items' full paths.
-    fn selected_paths(&self) -> Vec<PathBuf> {
+    pub(super) fn selected_paths(&self) -> Vec<PathBuf> {
         self.pane
             .selection
             .flats()

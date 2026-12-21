@@ -14,6 +14,8 @@
 //! with its selection when the search ends (Esc, Back, or any navigation).
 
 mod commands;
+#[cfg(target_os = "linux")]
+mod drag;
 mod palette;
 mod pane;
 
@@ -149,6 +151,9 @@ pub struct CrowbarApp {
     menu_warmed: bool,
     /// A drag out of the window to start next frame.
     drag: Option<commands::DragAsk>,
+    /// The files being dragged (Linux, where a drag spans many frames).
+    #[cfg(target_os = "linux")]
+    carry: Option<drag::Carry>,
     /// A drag just ended: egui must hear the left button's release it took.
     release_left: bool,
     /// The logo in the title row.
@@ -397,6 +402,8 @@ impl CrowbarApp {
             menu_build: None,
             menu_warmed: false,
             drag: None,
+            #[cfg(target_os = "linux")]
+            carry: None,
             release_left: false,
             logo: ui::title_bar::Logo::default(),
             zone,
@@ -1063,6 +1070,8 @@ impl eframe::App for CrowbarApp {
         self.show_menu(ctx, now);
         self.poll_paste();
         self.drag_out(ctx);
+        #[cfg(target_os = "linux")]
+        self.carry_on(ctx);
         self.poll_drops();
         self.warm_up_menu();
         self.poll_ops(now);
@@ -1472,6 +1481,8 @@ impl eframe::App for CrowbarApp {
         if self.overlay {
             self.show_overlay(&ctx);
         }
+        #[cfg(target_os = "linux")]
+        self.show_drag_label(&ctx);
         if ui::title_bar::resize_edges(&ctx) {
             self.release_left = true;
         }

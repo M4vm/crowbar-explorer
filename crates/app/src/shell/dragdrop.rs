@@ -13,8 +13,11 @@
 //! The drop target runs on the UI thread between frames (OLE calls it from
 //! the message loop). It only reads `Zone`, which the app rewrites each
 //! frame, and sends `Dropped` over a channel: it never touches app state.
+//!
+//! The above is Windows. Linux has the same rules and zone, with drags of
+//! its own (`dragdrop/linux.rs`).
 
-// The rules below serve the Windows drop target; the portable build has none.
+// Not every rule below has a use on every system.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use crowbar_fs_engine::Op;
@@ -66,13 +69,19 @@ pub fn choose(keys: Keys, allowed: Allowed, same_volume: bool) -> Option<Kind> {
 
 /// The path without a `\\?\` prefix and in lower case, for comparing.
 /// String work only: no disk access.
+#[cfg(windows)]
 fn plain(p: &Path) -> PathBuf {
-    #[cfg(windows)]
     let p = crowbar_fs_engine::shell_path(p);
     PathBuf::from(p.as_os_str().to_ascii_lowercase())
 }
 
-/// The same folder, ignoring case and a `\\?\` prefix.
+/// Elsewhere `Photos` and `photos` are two folders: the path as it is.
+#[cfg(not(windows))]
+fn plain(p: &Path) -> &Path {
+    p
+}
+
+/// The same folder (on Windows ignoring case and a `\\?\` prefix).
 pub fn same_path(a: &Path, b: &Path) -> bool {
     plain(a) == plain(b)
 }
@@ -142,6 +151,9 @@ pub struct Zone {
     /// Set by the drop target: the folder row a drop would go into (its
     /// pane, and the row), to highlight it. `None` when no drag is over one.
     pub hover: Option<(u64, usize)>,
+    /// The drag over the window, for the label under the pointer.
+    #[cfg(target_os = "linux")]
+    pub says: Option<linux::Says>,
 }
 
 impl Zone {
@@ -168,10 +180,15 @@ pub struct Dropped {
 #[cfg(windows)]
 pub use imp::{drag_out, left_button_down, register, Registration};
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{register, Registration};
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub use portable::{drag_out, left_button_down, register, Registration};
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 mod portable {
     use super::{Dropped, Zone};
     use std::ffi::OsString;
@@ -703,7 +720,7 @@ mod tests {
                 rect: egui::Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(500.0, 60.0)),
                 path: PathBuf::from(r"C:\top\sub"),
             }],
-            hover: None,
+            ..Zone::default()
         };
         assert_eq!(
             zone.target_at(egui::pos2(10.0, 50.0)),
@@ -732,7 +749,7 @@ mod tests {
                 rect: egui::Rect::from_min_max(egui::pos2(400.0, 40.0), egui::pos2(800.0, 60.0)),
                 path: PathBuf::from(r"D:\right\sub"),
             }],
-            hover: None,
+            ..Zone::default()
         };
         assert_eq!(
             zone.target_at(egui::pos2(500.0, 50.0)),

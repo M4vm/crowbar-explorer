@@ -888,7 +888,10 @@ mod imp {
 mod bookmarks {
     use std::path::{Path, PathBuf};
 
-    pub use crowbar_fs_engine::uri::{file_uri, path_of};
+    // Only Linux writes bookmarks.
+    #[cfg(any(not(windows), test))]
+    pub use crowbar_fs_engine::uri::file_uri;
+    pub use crowbar_fs_engine::uri::path_of;
 
     /// Each local folder's path and label, in order.
     pub fn parse(text: &str) -> Vec<(PathBuf, Option<String>)> {

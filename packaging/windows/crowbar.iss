@@ -1,7 +1,7 @@
 ; Crowbar Explorer: the Windows installer and uninstaller (Inno Setup 6).
 ;
 ; Build (after cargo build --release -p crowbar-app -p crowbar-helper):
-;   ISCC.exe /DAppVersion=1.10.0 packaging\windows\crowbar.iss
+;   ISCC.exe /DAppVersion=1.11.0 packaging\windows\crowbar.iss
 ; Output: target\installer\CrowbarExplorer-<version>-setup-x64.exe
 ;
 ; Two ways to install, picked in the first dialog (or /ALLUSERS, /CURRENTUSER):

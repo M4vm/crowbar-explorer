@@ -2,7 +2,7 @@
 
 Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
-## Unreleased
+## 1.11.0: instant search, drag and drop, RAR and more on Linux
 
 - **Instant search on Linux**: Crowbar keeps an index of the files on your built-in disks, for you only and without admin rights; Recent changes, project badges and folder sizes use it too. Turn it off, and delete it, in the command palette: "Search index"
 - **Who's using it on Linux**: the programs that have a file or folder open, with Close and End task; in the right-click menu too. System programs, which only an administrator may look into, are mentioned
@@ -15,6 +15,7 @@ Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and 
 - **Accent: As the desktop** follows KDE's or GNOME's accent colour
 - **Dates on Linux** are in your time zone, not UTC, and written as your language writes them; dates in ZIP archives too
 - **README, Makefile** and other files known by name have the desktop's own icons (Material icons off)
+- **Submenus** of the Linux right-click menu open beside it; they covered it, so some rows could not be clicked
 - Windows' Share is gone from the Linux menus
 
 ## 1.10.0: trash, folder sizes, drives and Open as root on Linux

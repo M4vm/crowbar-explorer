@@ -486,6 +486,7 @@ impl FolderModel {
     }
 
     /// Whether the folder could not be listed for want of permission.
+    #[cfg(any(target_os = "linux", test))] // Open as root.
     pub fn denied(&self) -> bool {
         self.denied
     }

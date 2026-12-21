@@ -253,7 +253,7 @@ After v1, in order:
      may not list; it starts no programs
   5. Mounted disks and USB sticks in the nav pane, with their space. Later:
      drives not mounted yet, network shares
-- **Unreleased** (Linux, the gaps to Windows)
+- **v1.11** (Linux, the gaps to Windows)
   1. Who's using it, from `/proc`; signals through a pidfd after comparing
      the process's start time
   2. RAR: UnRAR unpacks into memory only and the app writes the files
@@ -265,6 +265,7 @@ After v1, in order:
      (docs/BENCHMARKS.md, "The index on Linux")
   6. Disks to mount and network folders in the nav pane; the desktop's
      accent, dates and icons by name; the window's size
+  7. New file in the right-click menu, with the Templates folder
 - **Next**: not decided. Open ideas: undo for operations chosen in Windows'
   right-click menu; search from the last keystroke's matches in the service
   (below 16 ms); compare the two panes

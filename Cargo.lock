@@ -842,6 +842,7 @@ dependencies = [
  "windows-core 0.101.0",
  "winresource",
  "wl-clipboard-rs",
+ "x11rb",
  "zip",
 ]
 

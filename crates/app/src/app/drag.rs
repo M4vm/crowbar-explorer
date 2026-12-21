@@ -41,6 +41,14 @@ impl CrowbarApp {
     /// The drag under way: follows the pointer, drops, or stops on Esc.
     /// Before the list handles its keys: Esc must not clear the selection.
     pub(super) fn carry_on(&mut self, ctx: &egui::Context) {
+        let (over, dropped) = ctx.input(|i| {
+            let files = &i.raw;
+            (
+                !files.hovered_files.is_empty(),
+                !files.dropped_files.is_empty(),
+            )
+        });
+        self.desktop.files(over, dropped);
         let Some(mut carry) = self.carry.take() else {
             return;
         };
@@ -67,9 +75,9 @@ impl CrowbarApp {
                 return;
             }
             Stage::Over => {
-                // The desktop took the button's release: egui still thinks
-                // it is down.
-                self.release_left = true;
+                // The desktop may have taken the button's release: egui then
+                // still thinks it is down.
+                self.release_left = down;
                 ctx.request_repaint();
                 return;
             }
@@ -105,6 +113,10 @@ impl CrowbarApp {
     /// The label under the pointer: what a drop here would do.
     pub(super) fn show_drag_label(&self, ctx: &egui::Context) {
         let Some(says) = lock(&self.zone).says.clone() else {
+            // Over another program, which has its own say.
+            if self.carry.is_some() {
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
             return;
         };
         ctx.set_cursor_icon(match says.does {

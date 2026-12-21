@@ -3,13 +3,15 @@
 //! A drag starts inside the app: the pointer is egui's, the rules and the
 //! highlight are the ones Windows' drop target uses, and the drop goes the
 //! same way (a `Dropped` for the file-operation queue). Where the desktop
-//! takes drags (`wayland.rs`) it is handed over at once, so the files can go
+//! takes drags (`wayland.rs`, `x11.rs`) it is handed over at once, so the files can go
 //! to other programs too, and comes back to us as a drag from outside does.
 //! Where it does not, the drag goes on inside the app.
 
-// Next to this file: `dragdrop/wayland.rs`.
+// Next to this file, not in a folder of its name.
 #[path = "wayland.rs"]
 mod wayland;
+#[path = "x11.rs"]
+mod x11;
 
 use super::{choose, drop_op, Allowed, Dropped, Keys, Kind, Zone};
 use crowbar_fs_engine::Volumes;
@@ -292,10 +294,15 @@ impl Flight {
 }
 
 /// Drags to and from other programs, where the desktop can.
-pub struct Desktop(Option<wayland::Desktop>);
+pub enum Desktop {
+    Wayland(wayland::Desktop),
+    X11(x11::Desktop),
+    /// Drags stay in the app, silently.
+    None,
+}
 
 impl Desktop {
-    /// For the app's window. Without it drags stay in the app, silently.
+    /// For the app's window.
     pub fn start(
         cc: &eframe::CreationContext<'_>,
         zone: &Arc<Mutex<Zone>>,
@@ -306,40 +313,54 @@ impl Desktop {
         };
         let display = cc.display_handle().map(|h| h.as_raw());
         let window = cc.window_handle().map(|h| h.as_raw());
-        Desktop(match (display, window) {
+        let (zone, drops, ctx) = (Arc::clone(zone), drops.clone(), cc.egui_ctx.clone());
+        let started = match (display, window) {
             (Ok(RawDisplayHandle::Wayland(display)), Ok(RawWindowHandle::Wayland(window))) => {
+                let (display, surface) = (display.display.as_ptr(), window.surface.as_ptr());
                 // SAFETY: both come from the live window. eframe drops the
                 // app, and this with it, before its window and event loop,
                 // and dropping it waits for the thread that uses them.
-                unsafe {
-                    wayland::Desktop::start(
-                        display.display.as_ptr(),
-                        window.surface.as_ptr(),
-                        Arc::clone(zone),
-                        drops.clone(),
-                        cc.egui_ctx.clone(),
-                    )
-                }
-                .ok()
+                unsafe { wayland::Desktop::start(display, surface, zone, drops, ctx) }
+                    .map(Desktop::Wayland)
             }
-            _ => None,
-        })
+            (_, Ok(RawWindowHandle::Xlib(window))) => {
+                // Window numbers have 29 bits.
+                x11::Desktop::start(window.window as u32, zone, drops, ctx).map(Desktop::X11)
+            }
+            (_, Ok(RawWindowHandle::Xcb(window))) => {
+                x11::Desktop::start(window.window.get(), zone, drops, ctx).map(Desktop::X11)
+            }
+            _ => return Desktop::None,
+        };
+        started.unwrap_or(Desktop::None)
     }
 
     /// Hands a drag of `load` to the desktop. The `Flight` stays `Here` if
     /// it does not take it.
     pub fn drag(&self, load: &Arc<Load>) -> Arc<Flight> {
         let flight = Arc::new(Flight::default());
-        if let Some(desktop) = &self.0 {
-            desktop.drag(load, &flight);
+        match self {
+            Desktop::Wayland(desktop) => desktop.drag(load, &flight),
+            Desktop::X11(desktop) => desktop.drag(load, &flight),
+            Desktop::None => {}
         }
         flight
     }
 
+    /// What winit says of files from other programs, each frame: some are
+    /// over the window, or were just dropped on it. On X11 only.
+    pub fn files(&self, over: bool, dropped: bool) {
+        if let Desktop::X11(desktop) = self {
+            desktop.files(over, dropped);
+        }
+    }
+
     /// Ends our drag without a drop.
     pub fn cancel(&self) {
-        if let Some(desktop) = &self.0 {
-            desktop.cancel();
+        match self {
+            Desktop::Wayland(desktop) => desktop.cancel(),
+            Desktop::X11(desktop) => desktop.cancel(),
+            Desktop::None => {}
         }
     }
 }

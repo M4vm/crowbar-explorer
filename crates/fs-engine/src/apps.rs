@@ -103,19 +103,32 @@ pub fn file_type(items: &[PathBuf]) -> FileType {
         })
         .collect();
     others.sort_by_key(|a| a.name.to_lowercase());
-    let lang = language();
-    let name = dirs
-        .data
-        .iter()
-        .filter_map(|d| std::fs::read_to_string(d.join("mime").join(format!("{kind}.xml"))).ok())
-        .find_map(|xml| type_comment(&xml, &lang))
-        .unwrap_or_else(|| kind.clone());
+    let name = name_of_type(&dirs, &kind);
     FileType {
         mime: kind,
         name,
         apps,
         others,
     }
+}
+
+/// What the desktop calls `item`'s type. Reads the disk, as [`file_type`].
+#[cfg(target_os = "linux")]
+pub(crate) fn type_name(item: &Path) -> String {
+    let dirs = Dirs::from_env();
+    let kind = MimeDb::load(&dirs.data).type_of(item);
+    name_of_type(&dirs, &kind)
+}
+
+/// The name of the MIME type `kind`; itself when it has none.
+#[cfg(target_os = "linux")]
+fn name_of_type(dirs: &Dirs, kind: &str) -> String {
+    let lang = language();
+    dirs.data
+        .iter()
+        .filter_map(|d| std::fs::read_to_string(d.join("mime").join(format!("{kind}.xml"))).ok())
+        .find_map(|xml| type_comment(&xml, &lang))
+        .unwrap_or_else(|| kind.to_owned())
 }
 
 /// The user's language for messages ("en_GB.UTF-8"), or "".

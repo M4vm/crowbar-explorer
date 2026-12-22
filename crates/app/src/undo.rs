@@ -172,7 +172,7 @@ impl Plan {
             | Op::EmptyTrash { .. }
             | Op::OpenWith { .. }
             | Op::Terminal { .. }
-            | Op::Script { .. } => return None,
+            | Op::Run { .. } => return None,
         };
         Some(Plan { kind, dest })
     }

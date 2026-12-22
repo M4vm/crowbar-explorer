@@ -102,7 +102,7 @@ impl CrowbarApp {
             || self.app_menu.is_some()
             || self.properties_open()
             || self.trash_question.is_some()
-            || !self.scripts.is_empty()
+            || !self.launches.is_empty()
     }
 
     /// The selection as the shell takes it: a folder and names in it. Search
@@ -353,17 +353,21 @@ impl CrowbarApp {
         }
     }
 
-    /// Asks whether to run or open a script that was opened, if one was.
-    pub(super) fn show_script_question(&mut self, ctx: &egui::Context) {
-        use crate::ui::script::Answer;
-        let Some(item) = self.scripts.front() else {
+    /// Asks whether to run a program or script that was opened, if one was.
+    pub(super) fn show_launch_question(&mut self, ctx: &egui::Context) {
+        use crate::ui::launch::Answer;
+        let Some(question) = self.launches.front() else {
             return;
         };
-        let Some(answer) = crate::ui::script::show(ctx, item) else {
+        let size = crate::icons::Size::for_px(48.0 * ctx.pixels_per_point());
+        let name = question.item.file_name().unwrap_or_default();
+        let icon = self.icons.of_name(name, size);
+        let Some(answer) = crate::ui::launch::show(ctx, question, icon) else {
             return;
         };
-        if let (Some(item), Answer::Do(how)) = (self.scripts.pop_front(), answer) {
-            self.submit(Op::Script { item, how });
+        if let (Some(question), Answer::Do(how)) = (self.launches.pop_front(), answer) {
+            let item = question.item;
+            self.submit(Op::Run { item, how });
         }
     }
 
@@ -1755,7 +1759,9 @@ impl CrowbarApp {
         for event in events {
             match event {
                 OpEvent::Started(_) => {}
-                OpEvent::AskScript { item } => self.scripts.push_back(item),
+                OpEvent::AskRun { item, program } => self
+                    .launches
+                    .push_back(crate::ui::launch::Question { item, program }),
                 // Only items directly in the destination are reported.
                 OpEvent::Created { id, from, path } => {
                     if let (Some(want), Some(name)) = (&mut self.pane.want, path.file_name()) {
@@ -2003,7 +2009,7 @@ fn describe(op: &Op) -> &'static str {
         Op::EmptyTrash { .. } => EMPTY_TRASH,
         Op::OpenWith { .. } => "Open with",
         Op::Terminal { .. } => "Open terminal",
-        Op::Script { .. } => "Open",
+        Op::Run { .. } => "Open",
     }
 }
 

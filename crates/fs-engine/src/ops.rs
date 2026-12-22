@@ -69,13 +69,13 @@ pub enum Op {
     },
     /// Open the user's terminal in `folder` (Linux).
     Terminal { folder: PathBuf },
-    /// What was answered to [`OpEvent::AskScript`] (Linux).
-    Script { item: PathBuf, how: Script },
+    /// What was answered to [`OpEvent::AskRun`] (Linux).
+    Run { item: PathBuf, how: How },
 }
 
-/// What to do with a script that may be executed.
+/// What to do with a program or a script that may be executed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Script {
+pub enum How {
     /// Open it in its default program, as a text.
     Open,
     Run,
@@ -108,9 +108,14 @@ pub enum OpEvent {
         from: PathBuf,
         bin: BinItem,
     },
-    /// [`Op::Open`] met a script that may be executed (Linux) and did
-    /// nothing: ask whether to run or open it, then send [`Op::Script`].
-    AskScript { item: PathBuf },
+    /// [`Op::Open`] met a program or a script that may be executed (Linux)
+    /// and did nothing: ask whether to run it, then send [`Op::Run`].
+    AskRun {
+        item: PathBuf,
+        /// What the desktop calls this kind of program ("Executable"); none
+        /// for a script, which can be opened as a text too.
+        program: Option<String>,
+    },
     /// The operation ended. A user who cancels gets `ErrorKind::Interrupted`.
     Finished { id: OpId, result: io::Result<()> },
 }
@@ -308,7 +313,7 @@ mod shell {
             Op::NewFile { .. }
                 | Op::OpenWith { .. }
                 | Op::Terminal { .. }
-                | Op::Script { .. }
+                | Op::Run { .. }
                 | Op::PutBack { .. }
                 | Op::EmptyTrash { .. }
         ) {
@@ -471,7 +476,7 @@ mod shell {
                 | Op::NewFile { .. }
                 | Op::OpenWith { .. }
                 | Op::Terminal { .. }
-                | Op::Script { .. } => {}
+                | Op::Run { .. } => {}
             }
         }
         Ok(added)
@@ -827,7 +832,7 @@ mod shell {
 #[cfg(not(windows))]
 mod portable {
     #[cfg(target_os = "linux")]
-    use super::{BinItem, Script};
+    use super::{BinItem, How};
     use super::{Op, OpEvent, OpId, OpsOptions};
     use std::fs;
     use std::io;
@@ -956,21 +961,32 @@ mod portable {
             // Run by the worker itself.
             Op::Renames { .. } => {}
             #[cfg(target_os = "linux")]
-            Op::Open { item } if is_script(item) => send(OpEvent::AskScript { item: item.clone() }),
+            Op::Open { item } if is_script(item) => send(OpEvent::AskRun {
+                item: item.clone(),
+                program: None,
+            }),
+            #[cfg(target_os = "linux")]
+            Op::Open { item } if is_program(item) => {
+                may_execute(item)?;
+                send(OpEvent::AskRun {
+                    item: item.clone(),
+                    program: Some(crate::apps::type_name(item)),
+                });
+            }
             #[cfg(target_os = "linux")]
             Op::Open { item } => open(item)?,
             #[cfg(target_os = "linux")]
-            Op::Script { item, how } => match how {
-                Script::Open => open(item)?,
-                Script::Run => crate::apps::spawn(&[item.into()], item.parent())?,
-                Script::Terminal => crate::apps::run_in_terminal(item)?,
+            Op::Run { item, how } => match how {
+                How::Open => open(item)?,
+                How::Run => crate::apps::spawn(&[item.into()], item.parent())?,
+                How::Terminal => crate::apps::run_in_terminal(item)?,
             },
             #[cfg(target_os = "linux")]
             Op::OpenWith { app, items } => crate::apps::launch(app, items)?,
             #[cfg(target_os = "linux")]
             Op::Terminal { folder } => crate::apps::open_terminal(folder)?,
             #[cfg(not(target_os = "linux"))]
-            Op::OpenWith { .. } | Op::Terminal { .. } | Op::Script { .. } => {
+            Op::OpenWith { .. } | Op::Terminal { .. } | Op::Run { .. } => {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "needs the Linux desktop",
@@ -1028,7 +1044,7 @@ mod portable {
     fn may_run(op: &Op, root: bool) -> io::Result<()> {
         let starts = matches!(
             op,
-            Op::Open { .. } | Op::OpenWith { .. } | Op::Terminal { .. } | Op::Script { .. }
+            Op::Open { .. } | Op::OpenWith { .. } | Op::Terminal { .. } | Op::Run { .. }
         );
         if root && starts {
             return Err(io::Error::new(
@@ -1067,26 +1083,30 @@ mod portable {
         let asked = std::cell::Cell::new(false);
         let go = |op: Op| {
             run(1, &op, OpsOptions::default(), &|e| {
-                asked.set(matches!(e, OpEvent::AskScript { .. }));
+                asked.set(matches!(e, OpEvent::AskRun { .. }));
             })
         };
         go(Op::Open { item: text.clone() }).unwrap();
         assert!(asked.get());
-        let how = Script::Run;
-        go(Op::Script { item: text, how }).unwrap();
+        let how = How::Run;
+        go(Op::Run { item: text, how }).unwrap();
         let start = std::time::Instant::now();
         while !dir.join("made-here").exists() {
             assert!(start.elapsed().as_secs() < 10, "the script did not run");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        // Without the permission it is refused, not handed on.
+        // A program: refused without the permission, else asked about too.
         let tool = dir.join("true");
         fs::copy("/usr/bin/true", &tool).unwrap();
         fs::set_permissions(&tool, fs::Permissions::from_mode(0o644)).unwrap();
-        let refused = open(&tool).unwrap_err();
+        let refused = go(Op::Open { item: tool.clone() }).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
         fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
-        open(&tool).unwrap();
+        asked.set(false);
+        go(Op::Open { item: tool.clone() }).unwrap();
+        assert!(asked.get());
+        let how = How::Run;
+        go(Op::Run { item: tool, how }).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1161,25 +1181,27 @@ mod portable {
             && head == *b"#!"
     }
 
-    /// Opens `item`: a program that may be executed is started, in its own
-    /// folder; the rest opens in its default program through `xdg-open`,
-    /// which the desktop provides. Not waited for: a thread reaps it.
+    /// Why the program `item` cannot run, if nobody may execute it.
+    #[cfg(target_os = "linux")]
+    fn may_execute(item: &Path) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::metadata(item)?.permissions().mode() & 0o111 != 0 {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "this program is not allowed to run; to allow it, tick Execute in \
+             Properties, Permissions",
+        ))
+    }
+
+    /// Opens `item` in its default program through `xdg-open`, which the
+    /// desktop provides. Not waited for: a thread reaps it.
     ///
-    /// KDE's `xdg-open` refuses to start programs, so they are started here.
+    /// Not for programs: KDE's `xdg-open` refuses to start them.
     #[cfg(target_os = "linux")]
     fn open(item: &Path) -> io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
         use std::process::{Command, Stdio};
-        if is_program(item) {
-            if fs::metadata(item)?.permissions().mode() & 0o111 == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "this program is not allowed to run; to allow it, tick Execute in \
-                     Properties, Permissions",
-                ));
-            }
-            return crate::apps::spawn(&[item.into()], item.parent());
-        }
         let mut child = Command::new("xdg-open")
             .arg(item)
             .stdin(Stdio::null())
@@ -1265,7 +1287,7 @@ mod tests {
                 .expect("operation timed out")
             {
                 OpEvent::Started(started) => assert_eq!(started, id),
-                OpEvent::AskScript { item } => panic!("asked about {item:?}"),
+                OpEvent::AskRun { item, .. } => panic!("asked about {item:?}"),
                 OpEvent::Created { id: of, path, .. } => {
                     assert_eq!(of, id);
                     created.push(path);

@@ -5,7 +5,7 @@ Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and 
 ## Unreleased
 
 - **Properties on Linux** has the tabs of KDE's Dolphin, and changes things: the name, the default program, permissions (simple, or every bit under Advanced), the group, and for folders everything inside; MD5, SHA1, SHA256 and SHA512 checksums, checked against one you paste; tags, rating and comment, shared with Dolphin
-- **Programs start on Linux** when opened, if they are allowed to be executed; KDE refused them ("launching executables is not allowed in this context"); a script asks whether to run it, run it in a terminal, or open it
+- **Programs start on Linux** when opened, after asking, if they are allowed to be executed; KDE refused them ("launching executables is not allowed in this context"); a script asks whether to run it, run it in a terminal, or open it
 
 ## 1.11.0: instant search, drag and drop, RAR and more on Linux
 

@@ -149,8 +149,8 @@ pub struct CrowbarApp {
     properties: Option<crate::properties::Properties>,
     /// Asked before deleting from the trash for good.
     trash_question: Option<ui::trash::Question>,
-    /// Scripts being opened: whether to run each is asked, one by one.
-    scripts: std::collections::VecDeque<PathBuf>,
+    /// Programs and scripts being opened: each is asked about, one by one.
+    launches: std::collections::VecDeque<ui::launch::Question>,
     /// How long the last menu took to build (F12 overlay).
     menu_build: Option<std::time::Duration>,
     /// The shell extensions were loaded in the background.
@@ -446,7 +446,7 @@ impl CrowbarApp {
             #[cfg(target_os = "linux")]
             properties: None,
             trash_question: None,
-            scripts: Default::default(),
+            launches: Default::default(),
             menu_build: None,
             menu_warmed: false,
             drag: None,
@@ -928,7 +928,7 @@ impl CrowbarApp {
             || self.batch_rename.is_some()
             || self.explorer_switch.asking
             || self.trash_question.is_some()
-            || !self.scripts.is_empty()
+            || !self.launches.is_empty()
         {
             return None;
         }
@@ -1178,7 +1178,7 @@ impl eframe::App for CrowbarApp {
             || self.app_menu.is_some()
             || self.properties_open()
             || self.trash_question.is_some()
-            || !self.scripts.is_empty()
+            || !self.launches.is_empty()
             || self.pane.rename.is_some();
         if !busy {
             if let Some(key) = pane::tab_key(ui) {
@@ -1486,7 +1486,7 @@ impl eframe::App for CrowbarApp {
         #[cfg(target_os = "linux")]
         self.show_properties(&ctx);
         self.show_trash_question(&ctx);
-        self.show_script_question(&ctx);
+        self.show_launch_question(&ctx);
         match self.explorer_switch.poll() {
             Some(crate::explorer_switch::Note::Done(text)) => {
                 self.notice = Some(ui::status::Notice::new(text, Instant::now()));

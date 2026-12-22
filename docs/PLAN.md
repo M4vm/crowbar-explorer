@@ -266,8 +266,11 @@ After v1, in order:
   6. Disks to mount and network folders in the nav pane; the desktop's
      accent, dates and icons by name; the window's size
   7. New file in the right-click menu, with the Templates folder
-- **After v1.11** (Linux): Properties with Dolphin's four tabs, edits written on
-  OK; permissions change through a descriptor (`O_PATH`), never following links
+- **v1.12** (Linux, steps as asked)
+  1. Properties with Dolphin's four tabs, edits written on OK; permissions
+     change through a descriptor (`O_PATH`), never following links
+  2. Programs that may be executed start from the app after a question, as
+     KDE's `xdg-open` refuses them; scripts ask whether to run or open
 - **Next**: not decided. Open ideas: undo for operations chosen in Windows'
   right-click menu; search from the last keystroke's matches in the service
   (below 16 ms); compare the two panes

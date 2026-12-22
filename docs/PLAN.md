@@ -271,6 +271,8 @@ After v1, in order:
      change through a descriptor (`O_PATH`), never following links
   2. Programs that may be executed start from the app after a question, as
      KDE's `xdg-open` refuses them; scripts ask whether to run or open
+- **v1.12.1**: the selection box in details fixed (the list's visible part
+  measured from the table's body; the scroll offset kept when the columns change)
 - **Next**: not decided. Open ideas: undo for operations chosen in Windows'
   right-click menu; search from the last keystroke's matches in the service
   (below 16 ms); compare the two panes

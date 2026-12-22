@@ -43,7 +43,7 @@ Every performance claim needs a number from `crowbar-bench`; they are collected 
 ```powershell
 # the Windows installer by hand (Inno Setup 6)
 cargo build --release -p crowbar-app -p crowbar-helper
-& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=1.12.0 packaging\windows\crowbar.iss
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=1.12.1 packaging\windows\crowbar.iss
 ```
 
 ## Where things are

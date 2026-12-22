@@ -2,6 +2,11 @@
 
 Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
+## 1.12.1: the selection box in the details view
+
+- **The selection box** appears again when you drag from empty space in the details view; the list scrolled and jumped to another place instead
+- **The list keeps its place** when selecting something changes which columns fit beside the preview pane
+
 ## 1.12.0: Properties like Dolphin's, and starting programs on Linux
 
 - **Properties on Linux** has the tabs of KDE's Dolphin, and changes things: the name, the default program, permissions (simple, or every bit under Advanced), the group, and for folders everything inside; MD5, SHA1, SHA256 and SHA512 checksums, checked against one you paste; tags, rating and comment, shared with Dolphin

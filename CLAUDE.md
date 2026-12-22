@@ -13,41 +13,16 @@ Never block the UI thread on disk I/O. Every layer talks to the UI through chann
 
 ## Architecture
 
-```
-crates/
-  app/        GPU UI (wgpu + egui to prototype). Reads snapshots only, never touches disk.
-  fs-engine/  Directory listing, change watching, file operations. Streams results.
-  bench/      CLI benchmarks. Every performance claim must be backed by a number from here.
-  index/      MFT index + USN journal + search, and the pipe protocol to the helper.
-              Linux: `local/`, walked and run in the app, kept current by inotify.
-  helper/     Elevated Windows service that owns the index; talks to app over a named pipe.
-  thumbs/     Thumbnails: WIC decode on worker threads, newest request generation only;
-              BC7 pack-file disk cache; Media Foundation video frames; shell
-              providers on STA threads with timeouts; network files capped.
-```
+What each crate holds: docs/BUILDING.md, "Where things are"; the design: docs/PLAN.md.
+`app` reads snapshots only and never touches disk.
 
 Data flow: `fs-engine` / `index` / `thumbs` → channels (crossbeam or flume) → `app`.
 
-## Phase roadmap (see docs/PLAN.md for detail)
+## Where the project is
 
-1. **Listing benchmark** — compare `std::fs::read_dir`, `FindFirstFileExW`
-   (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`) and `NtQueryDirectoryFile`
-   (64 KB+ buffers) on a folder with 100k files. Pick the fastest.
-2. **Minimal GPU UI** — window, virtualized list, streamed loading, sorting.
-3. **File operations** — copy/move/delete (Recycle Bin via `IFileOperation`), rename,
-   drag and drop, shell context menus (`IContextMenu`, COM: budget extra time).
-4. **Index + search** — MFT reader (`FSCTL_ENUM_USN_DATA`), USN journal watcher,
-   elevated helper service, "Run as administrator" fallback, rkyv-saved index.
-5. **GPU thumbnails** — CPU decode (WIC, measured faster in 5a), video frames via Media Foundation, BC7 cache, grid view, preview pane.
-
-After v1: v1.1 instant folder sizes, look (nav pane, command bar, light/dark + accent),
-command palette, fuzzy search (CPU vs GPU measured first), saved searches ·
-v1.2 copy queue, "who's locking this file?" (Restart Manager), batch rename, archives as
-folders · v1.3 tabs + split panes (semantic search dropped) · v1.4 dark menus, selection
-box, the mockup's look, settings and window remembered, network timeout · v1.5 a new look,
-Quick access pins, narrow windows, undo/redo, faster search drop-down.
-
-**Current phase: next not decided (open ideas in docs/PLAN.md). v1.12.1 released (the selection box in details no longer scrolls the list or loses its place); v1.12.0 released (Linux: Properties with Dolphin's four tabs, edits written on OK: rename, default program, permissions, checksums, tags, rating and comment; programs and scripts started after asking); v1.11.0 released (Linux: an index in the app's own process for instant search, Recent changes and folder sizes; who's using it from /proc; drag and drop on Wayland and X11; RAR; video, PDF and document thumbnails by sandboxed programs; New file with Templates; disks mounted by a click, network folders; the desktop's dates and accent, the window's size); v1.10.0 released (Linux: the trash in the app; folder sizes by walking; the desktop's icon theme when Material icons are off; Open as root through pkexec; mounted disks and USB sticks with their space in the nav pane); v1.9.0 released (Linux: a right-click menu of the app's own with Open with, terminal, compress and extract; files on the desktop clipboard both ways; Quick access pins as GTK bookmarks; a Properties window; details columns resize under the pointer); v1.8.0 released (open folders in Crowbar: opt-in HKCU keys for Win+E and folder and drive opens, View menu switch, --set-explorer / --unset-explorer, stale-key offer, removed by the uninstaller; Open in File Explorer; text preview of a file's first 64 KB; large picture previews fixed); v1.7.1 released (a new app icon; fixes from a code review: large-photo decodes on Linux two at a time, one read thread per hung network drive, long names in the Linux trash, unique thumbnail temp names); v1.7.0 released (Linux thumbnails: pictures via the image crate, the freedesktop shared thumbnail cache read and written; a once-a-day new-version check against GitHub, shown in the status bar); v1.6.0 released (Linux: live updates via inotify, the freedesktop trash with undo, xdg-open, bundled Fluent icon font; Fedora .rpm; MIT license); v1.5 done (a new look: graphite and one signal-orange accent, gauges, mono figures, preview spec sheet; Quick access shows Windows' pins; narrow windows fold the command bar into ⋯ and hide list columns; Ctrl+Z / Ctrl+Y undo and redo of file operations, deletes back from the Recycle Bin; the search drop-down twice as fast; a quiet status line for notices); v1.4 done (Windows' menus and dialogs dark in dark mode, selection box; the mockup's look: menus, search drop-down, folded copy line; settings and the window's place remembered between runs; network folders give up after 15 s); v1.3 done (tabs + split panes, then tabs remembered, dragged, middle-click and copy/move to the other pane; GPU semantic search dropped); v1.2 done (copy queue, "who's locking this file?", batch rename, archives as folders); v1.1 done.** Update this line when a phase is done. (Phase 1–5 results: docs/BENCHMARKS.md.)
+**Current phase: next not decided (open ideas and the roadmap in docs/PLAN.md). Latest
+release: v1.12.1; what each version holds is in docs/CHANGELOG.md.** Update this line when
+a phase is done or a version is released. (Phase 1–5 results: docs/BENCHMARKS.md.)
 
 ## Commands
 

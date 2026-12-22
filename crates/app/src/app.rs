@@ -1897,7 +1897,11 @@ impl CrowbarApp {
     /// let go, and scrolls the list when the pointer goes past its edges.
     fn marquee(&mut self, ui: &egui::Ui, start: bool, space: Option<ui::marquee::Space>) {
         let Some(space) = space else {
-            self.pane.marquee = None;
+            // No rows measured this frame (the table is laid out anew): the
+            // box goes on with the next one, while the button is held.
+            if !ui.input(|i| i.pointer.primary_down()) {
+                self.pane.marquee = None;
+            }
             return;
         };
         let (down, pressed_at, pointer, modifiers) = ui.input(|i| {

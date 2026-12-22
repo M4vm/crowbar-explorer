@@ -177,6 +177,9 @@ pub struct Viewport {
     pub stride: f32,
     /// Items per row (1 in the table).
     pub columns: usize,
+    /// Which table was drawn: of search results or not, and how many columns
+    /// it showed. `None` in the grid.
+    pub table: Option<(bool, usize)>,
 }
 
 impl Viewport {
@@ -285,6 +288,15 @@ pub fn show(
     let limits = column_limits(&kinds, budget, last_widths.as_deref());
     let ctx = ui.ctx().clone();
     let mut table = TableBuilder::new(ui);
+    // Each set of columns is a table of its own to egui, with its own scroll
+    // position. When the width changes the set (the preview pane narrows when
+    // something is selected), the new one goes on where the old one was.
+    let shown = (results, columns.len());
+    if let Some(v) = last {
+        if v.table.is_some_and(|t| t.0 == results && t != shown) {
+            table = table.vertical_scroll_offset(v.offset);
+        }
+    }
     match scroll {
         Scroll::Keep => {}
         Scroll::Top => table = table.vertical_scroll_offset(0.0),
@@ -343,7 +355,9 @@ pub fn show(
                 }
             }
         })
-        .body(|body| {
+        .body(|mut body| {
+            // The rows' visible part. Not a cell's clip: each is its own.
+            let body_clip = body.ui_mut().clip_rect();
             let widths = body.widths().to_vec();
             ctx.data_mut(|d| d.insert_temp(width_id, widths));
             body.rows(row_height, folder.len(), |mut row| {
@@ -419,10 +433,7 @@ pub fn show(
                         ui.add(egui::Label::new(kind).truncate());
                     });
                 }
-                // The last column is not clipped to its cell: its clip is the body's.
-                let mut body_clip = Rect::NOTHING;
                 row.col(|ui| {
-                    body_clip = ui.clip_rect();
                     edges(ui, false, true);
                     let figure = |text: String| {
                         egui::RichText::new(text)
@@ -479,6 +490,7 @@ pub fn show(
                         height: clip.height(),
                         stride: rect.height(),
                         columns: 1,
+                        table: Some(shown),
                     });
                 }
                 // The rename field takes its own clicks.

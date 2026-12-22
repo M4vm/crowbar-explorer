@@ -254,6 +254,7 @@ pub fn show(
         height: shown.inner_rect.height(),
         stride,
         columns: layout.columns,
+        table: None,
     });
     out.visible = shown.inner;
     out.thumb_edge = size;

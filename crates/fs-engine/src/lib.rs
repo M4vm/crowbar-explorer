@@ -96,7 +96,7 @@ pub use mounts::{disks, mount, mounts_stamp, shares, unmounted, Disk, Mounts, Sh
 pub use ntquery::NtQueryLister;
 #[cfg(windows)]
 pub use ops::shell_path;
-pub use ops::{BinItem, FileOps, Op, OpEvent, OpId, OpsOptions};
+pub use ops::{BinItem, FileOps, Op, OpEvent, OpId, OpsOptions, Script};
 pub use queue::{
     CopyQueue, JobId, JobView, Kind as CopyKind, Phase as CopyPhase, Problem as CopyProblem,
 };

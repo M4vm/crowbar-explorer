@@ -283,6 +283,24 @@ pub fn open_terminal(folder: &Path) -> io::Result<()> {
     spawn(&term.command(Some(folder), &[]), Some(folder))
 }
 
+/// Runs the script at `item` in the user's terminal, in its own folder. The
+/// terminal waits for Enter at the end, so that what it wrote can be read.
+#[cfg(target_os = "linux")]
+pub(crate) fn run_in_terminal(item: &Path) -> io::Result<()> {
+    // The path is an argument, never part of the command's text.
+    const RUN: &str =
+        r#""$1"; printf '\nFinished (exit code %s). Press Enter to close. ' "$?"; read -r _"#;
+    let term = find_terminal().ok_or_else(no_terminal)?;
+    let run: [OsString; 5] = [
+        "sh".into(),
+        "-c".into(),
+        RUN.into(),
+        "sh".into(),
+        item.into(),
+    ];
+    spawn(&term.command(item.parent(), &run), item.parent())
+}
+
 fn no_terminal() -> io::Error {
     io::Error::new(
         io::ErrorKind::NotFound,

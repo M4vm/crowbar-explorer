@@ -15,6 +15,7 @@ pub mod preview;
 pub mod properties;
 pub mod queue;
 pub mod rename;
+pub mod script;
 pub mod search_box;
 pub mod status;
 pub mod suggest;

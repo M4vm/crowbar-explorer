@@ -102,6 +102,7 @@ impl CrowbarApp {
             || self.app_menu.is_some()
             || self.properties_open()
             || self.trash_question.is_some()
+            || !self.scripts.is_empty()
     }
 
     /// The selection as the shell takes it: a folder and names in it. Search
@@ -349,6 +350,20 @@ impl CrowbarApp {
                 });
             }
             _ => {}
+        }
+    }
+
+    /// Asks whether to run or open a script that was opened, if one was.
+    pub(super) fn show_script_question(&mut self, ctx: &egui::Context) {
+        use crate::ui::script::Answer;
+        let Some(item) = self.scripts.front() else {
+            return;
+        };
+        let Some(answer) = crate::ui::script::show(ctx, item) else {
+            return;
+        };
+        if let (Some(item), Answer::Do(how)) = (self.scripts.pop_front(), answer) {
+            self.submit(Op::Script { item, how });
         }
     }
 
@@ -1740,6 +1755,7 @@ impl CrowbarApp {
         for event in events {
             match event {
                 OpEvent::Started(_) => {}
+                OpEvent::AskScript { item } => self.scripts.push_back(item),
                 // Only items directly in the destination are reported.
                 OpEvent::Created { id, from, path } => {
                     if let (Some(want), Some(name)) = (&mut self.pane.want, path.file_name()) {
@@ -1987,6 +2003,7 @@ fn describe(op: &Op) -> &'static str {
         Op::EmptyTrash { .. } => EMPTY_TRASH,
         Op::OpenWith { .. } => "Open with",
         Op::Terminal { .. } => "Open terminal",
+        Op::Script { .. } => "Open",
     }
 }
 

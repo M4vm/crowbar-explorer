@@ -69,6 +69,18 @@ pub enum Op {
     },
     /// Open the user's terminal in `folder` (Linux).
     Terminal { folder: PathBuf },
+    /// What was answered to [`OpEvent::AskScript`] (Linux).
+    Script { item: PathBuf, how: Script },
+}
+
+/// What to do with a script that may be executed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Script {
+    /// Open it in its default program, as a text.
+    Open,
+    Run,
+    /// Run it in the user's terminal, which stays until Enter.
+    Terminal,
 }
 
 /// An item in the Recycle Bin: the file that holds it there (`$R…` in
@@ -96,6 +108,9 @@ pub enum OpEvent {
         from: PathBuf,
         bin: BinItem,
     },
+    /// [`Op::Open`] met a script that may be executed (Linux) and did
+    /// nothing: ask whether to run or open it, then send [`Op::Script`].
+    AskScript { item: PathBuf },
     /// The operation ended. A user who cancels gets `ErrorKind::Interrupted`.
     Finished { id: OpId, result: io::Result<()> },
 }
@@ -293,6 +308,7 @@ mod shell {
             Op::NewFile { .. }
                 | Op::OpenWith { .. }
                 | Op::Terminal { .. }
+                | Op::Script { .. }
                 | Op::PutBack { .. }
                 | Op::EmptyTrash { .. }
         ) {
@@ -454,7 +470,8 @@ mod shell {
                 | Op::Renames { .. }
                 | Op::NewFile { .. }
                 | Op::OpenWith { .. }
-                | Op::Terminal { .. } => {}
+                | Op::Terminal { .. }
+                | Op::Script { .. } => {}
             }
         }
         Ok(added)
@@ -810,7 +827,7 @@ mod shell {
 #[cfg(not(windows))]
 mod portable {
     #[cfg(target_os = "linux")]
-    use super::BinItem;
+    use super::{BinItem, Script};
     use super::{Op, OpEvent, OpId, OpsOptions};
     use std::fs;
     use std::io;
@@ -939,13 +956,21 @@ mod portable {
             // Run by the worker itself.
             Op::Renames { .. } => {}
             #[cfg(target_os = "linux")]
+            Op::Open { item } if is_script(item) => send(OpEvent::AskScript { item: item.clone() }),
+            #[cfg(target_os = "linux")]
             Op::Open { item } => open(item)?,
+            #[cfg(target_os = "linux")]
+            Op::Script { item, how } => match how {
+                Script::Open => open(item)?,
+                Script::Run => crate::apps::spawn(&[item.into()], item.parent())?,
+                Script::Terminal => crate::apps::run_in_terminal(item)?,
+            },
             #[cfg(target_os = "linux")]
             Op::OpenWith { app, items } => crate::apps::launch(app, items)?,
             #[cfg(target_os = "linux")]
             Op::Terminal { folder } => crate::apps::open_terminal(folder)?,
             #[cfg(not(target_os = "linux"))]
-            Op::OpenWith { .. } | Op::Terminal { .. } => {
+            Op::OpenWith { .. } | Op::Terminal { .. } | Op::Script { .. } => {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "needs the Linux desktop",
@@ -1003,7 +1028,7 @@ mod portable {
     fn may_run(op: &Op, root: bool) -> io::Result<()> {
         let starts = matches!(
             op,
-            Op::Open { .. } | Op::OpenWith { .. } | Op::Terminal { .. }
+            Op::Open { .. } | Op::OpenWith { .. } | Op::Terminal { .. } | Op::Script { .. }
         );
         if root && starts {
             return Err(io::Error::new(
@@ -1035,7 +1060,25 @@ mod portable {
         assert!(!is_program(&dir));
         let text = dir.join("run.sh");
         fs::write(&text, "#!/bin/sh\necho a longer script\n").unwrap();
-        assert!(!is_program(&text));
+        assert!(!is_program(&text) && !is_script(&text));
+        fs::set_permissions(&text, fs::Permissions::from_mode(0o755)).unwrap();
+        // It is asked about, and run only once that is answered.
+        fs::write(&text, "#!/bin/sh\necho ran > made-here\n").unwrap();
+        let asked = std::cell::Cell::new(false);
+        let go = |op: Op| {
+            run(1, &op, OpsOptions::default(), &|e| {
+                asked.set(matches!(e, OpEvent::AskScript { .. }));
+            })
+        };
+        go(Op::Open { item: text.clone() }).unwrap();
+        assert!(asked.get());
+        let how = Script::Run;
+        go(Op::Script { item: text, how }).unwrap();
+        let start = std::time::Instant::now();
+        while !dir.join("made-here").exists() {
+            assert!(start.elapsed().as_secs() < 10, "the script did not run");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         // Without the permission it is refused, not handed on.
         let tool = dir.join("true");
         fs::copy("/usr/bin/true", &tool).unwrap();
@@ -1103,6 +1146,19 @@ mod portable {
         };
         // ET_EXEC, ET_DYN; not object files or core dumps.
         matches!(kind, 2 | 3)
+    }
+
+    /// Whether `item` is a script (`#!`) that may be executed.
+    #[cfg(target_os = "linux")]
+    fn is_script(item: &Path) -> bool {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        // A regular file only, as in `is_program`.
+        let runs =
+            fs::metadata(item).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+        let mut head = [0u8; 2];
+        runs && fs::File::open(item).is_ok_and(|mut f| f.read_exact(&mut head).is_ok())
+            && head == *b"#!"
     }
 
     /// Opens `item`: a program that may be executed is started, in its own
@@ -1209,6 +1265,7 @@ mod tests {
                 .expect("operation timed out")
             {
                 OpEvent::Started(started) => assert_eq!(started, id),
+                OpEvent::AskScript { item } => panic!("asked about {item:?}"),
                 OpEvent::Created { id: of, path, .. } => {
                     assert_eq!(of, id);
                     created.push(path);

@@ -38,6 +38,7 @@ mod nav;
 mod palette;
 mod perf;
 mod places;
+#[cfg(target_os = "linux")]
 mod properties;
 mod recent;
 mod refresh;

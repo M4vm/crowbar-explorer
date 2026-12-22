@@ -171,7 +171,8 @@ impl Plan {
             | Op::PutBack { .. }
             | Op::EmptyTrash { .. }
             | Op::OpenWith { .. }
-            | Op::Terminal { .. } => return None,
+            | Op::Terminal { .. }
+            | Op::Run { .. } => return None,
         };
         Some(Plan { kind, dest })
     }

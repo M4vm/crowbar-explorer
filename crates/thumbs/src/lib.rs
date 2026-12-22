@@ -1053,6 +1053,14 @@ fn finish(
     alive
 }
 
+/// The width and height of the picture at `path`, from its first bytes.
+/// Reads the disk: call it from a background thread.
+#[cfg(not(windows))]
+pub fn picture_size(path: &Path) -> Option<(u32, u32)> {
+    let reader = image::ImageReader::open(path).ok()?;
+    reader.with_guessed_format().ok()?.into_dimensions().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

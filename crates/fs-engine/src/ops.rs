@@ -69,6 +69,18 @@ pub enum Op {
     },
     /// Open the user's terminal in `folder` (Linux).
     Terminal { folder: PathBuf },
+    /// What was answered to [`OpEvent::AskRun`] (Linux).
+    Run { item: PathBuf, how: How },
+}
+
+/// What to do with a program or a script that may be executed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum How {
+    /// Open it in its default program, as a text.
+    Open,
+    Run,
+    /// Run it in the user's terminal, which stays until Enter.
+    Terminal,
 }
 
 /// An item in the Recycle Bin: the file that holds it there (`$R…` in
@@ -95,6 +107,14 @@ pub enum OpEvent {
         id: OpId,
         from: PathBuf,
         bin: BinItem,
+    },
+    /// [`Op::Open`] met a program or a script that may be executed (Linux)
+    /// and did nothing: ask whether to run it, then send [`Op::Run`].
+    AskRun {
+        item: PathBuf,
+        /// What the desktop calls this kind of program ("Executable"); none
+        /// for a script, which can be opened as a text too.
+        program: Option<String>,
     },
     /// The operation ended. A user who cancels gets `ErrorKind::Interrupted`.
     Finished { id: OpId, result: io::Result<()> },
@@ -293,6 +313,7 @@ mod shell {
             Op::NewFile { .. }
                 | Op::OpenWith { .. }
                 | Op::Terminal { .. }
+                | Op::Run { .. }
                 | Op::PutBack { .. }
                 | Op::EmptyTrash { .. }
         ) {
@@ -454,7 +475,8 @@ mod shell {
                 | Op::Renames { .. }
                 | Op::NewFile { .. }
                 | Op::OpenWith { .. }
-                | Op::Terminal { .. } => {}
+                | Op::Terminal { .. }
+                | Op::Run { .. } => {}
             }
         }
         Ok(added)
@@ -810,7 +832,7 @@ mod shell {
 #[cfg(not(windows))]
 mod portable {
     #[cfg(target_os = "linux")]
-    use super::BinItem;
+    use super::{BinItem, How};
     use super::{Op, OpEvent, OpId, OpsOptions};
     use std::fs;
     use std::io;
@@ -939,13 +961,32 @@ mod portable {
             // Run by the worker itself.
             Op::Renames { .. } => {}
             #[cfg(target_os = "linux")]
+            Op::Open { item } if is_script(item) => send(OpEvent::AskRun {
+                item: item.clone(),
+                program: None,
+            }),
+            #[cfg(target_os = "linux")]
+            Op::Open { item } if is_program(item) => {
+                may_execute(item)?;
+                send(OpEvent::AskRun {
+                    item: item.clone(),
+                    program: Some(crate::apps::type_name(item)),
+                });
+            }
+            #[cfg(target_os = "linux")]
             Op::Open { item } => open(item)?,
+            #[cfg(target_os = "linux")]
+            Op::Run { item, how } => match how {
+                How::Open => open(item)?,
+                How::Run => crate::apps::spawn(&[item.into()], item.parent())?,
+                How::Terminal => crate::apps::run_in_terminal(item)?,
+            },
             #[cfg(target_os = "linux")]
             Op::OpenWith { app, items } => crate::apps::launch(app, items)?,
             #[cfg(target_os = "linux")]
             Op::Terminal { folder } => crate::apps::open_terminal(folder)?,
             #[cfg(not(target_os = "linux"))]
-            Op::OpenWith { .. } | Op::Terminal { .. } => {
+            Op::OpenWith { .. } | Op::Terminal { .. } | Op::Run { .. } => {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "needs the Linux desktop",
@@ -1003,7 +1044,7 @@ mod portable {
     fn may_run(op: &Op, root: bool) -> io::Result<()> {
         let starts = matches!(
             op,
-            Op::Open { .. } | Op::OpenWith { .. } | Op::Terminal { .. }
+            Op::Open { .. } | Op::OpenWith { .. } | Op::Terminal { .. } | Op::Run { .. }
         );
         if root && starts {
             return Err(io::Error::new(
@@ -1012,6 +1053,61 @@ mod portable {
             ));
         }
         Ok(())
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    #[test]
+    fn programs_run_only_when_allowed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("crowbar-run-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let elf = |name: &str, kind: u8| {
+            let mut head = b"\x7fELF\x02\x01\x01".to_vec();
+            head.resize(16, 0);
+            head.extend([kind, 0]);
+            let path = dir.join(name);
+            fs::write(&path, head).unwrap();
+            path
+        };
+        assert!(is_program(&elf("tool.x86_64", 2)) && is_program(&elf("pie", 3)));
+        assert!(!is_program(&elf("a.o", 1)));
+        assert!(!is_program(&elf("liba.so", 3)) && !is_program(&elf("liba.so.1.2", 3)));
+        assert!(!is_program(&dir));
+        let text = dir.join("run.sh");
+        fs::write(&text, "#!/bin/sh\necho a longer script\n").unwrap();
+        assert!(!is_program(&text) && !is_script(&text));
+        fs::set_permissions(&text, fs::Permissions::from_mode(0o755)).unwrap();
+        // It is asked about, and run only once that is answered.
+        fs::write(&text, "#!/bin/sh\necho ran > made-here\n").unwrap();
+        let asked = std::cell::Cell::new(false);
+        let go = |op: Op| {
+            run(1, &op, OpsOptions::default(), &|e| {
+                asked.set(matches!(e, OpEvent::AskRun { .. }));
+            })
+        };
+        go(Op::Open { item: text.clone() }).unwrap();
+        assert!(asked.get());
+        let how = How::Run;
+        go(Op::Run { item: text, how }).unwrap();
+        let start = std::time::Instant::now();
+        while !dir.join("made-here").exists() {
+            assert!(start.elapsed().as_secs() < 10, "the script did not run");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // A program: refused without the permission, else asked about too.
+        let tool = dir.join("true");
+        fs::copy("/usr/bin/true", &tool).unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o644)).unwrap();
+        let refused = go(Op::Open { item: tool.clone() }).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        asked.set(false);
+        go(Op::Open { item: tool.clone() }).unwrap();
+        assert!(asked.get());
+        let how = How::Run;
+        go(Op::Run { item: tool, how }).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(test)]
@@ -1045,8 +1141,64 @@ mod portable {
         }
     }
 
+    /// Whether `item` is a compiled program (an ELF file, AppImages too).
+    /// Libraries are of the same kind, so their names tell them apart.
+    #[cfg(target_os = "linux")]
+    fn is_program(item: &Path) -> bool {
+        use std::io::Read;
+        let name = item.file_name().unwrap_or_default().to_string_lossy();
+        if name.ends_with(".so") || name.contains(".so.") {
+            return false;
+        }
+        // A regular file only: opening a pipe would wait for a writer.
+        if !fs::metadata(item).is_ok_and(|m| m.is_file()) {
+            return false;
+        }
+        let mut head = [0u8; 18];
+        let read = fs::File::open(item).and_then(|mut f| f.read_exact(&mut head));
+        if read.is_err() || !head.starts_with(b"\x7fELF") {
+            return false;
+        }
+        let kind = [head[16], head[17]];
+        let kind = match head[5] {
+            2 => u16::from_be_bytes(kind),
+            _ => u16::from_le_bytes(kind),
+        };
+        // ET_EXEC, ET_DYN; not object files or core dumps.
+        matches!(kind, 2 | 3)
+    }
+
+    /// Whether `item` is a script (`#!`) that may be executed.
+    #[cfg(target_os = "linux")]
+    fn is_script(item: &Path) -> bool {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        // A regular file only, as in `is_program`.
+        let runs =
+            fs::metadata(item).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+        let mut head = [0u8; 2];
+        runs && fs::File::open(item).is_ok_and(|mut f| f.read_exact(&mut head).is_ok())
+            && head == *b"#!"
+    }
+
+    /// Why the program `item` cannot run, if nobody may execute it.
+    #[cfg(target_os = "linux")]
+    fn may_execute(item: &Path) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::metadata(item)?.permissions().mode() & 0o111 != 0 {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "this program is not allowed to run; to allow it, tick Execute in \
+             Properties, Permissions",
+        ))
+    }
+
     /// Opens `item` in its default program through `xdg-open`, which the
     /// desktop provides. Not waited for: a thread reaps it.
+    ///
+    /// Not for programs: KDE's `xdg-open` refuses to start them.
     #[cfg(target_os = "linux")]
     fn open(item: &Path) -> io::Result<()> {
         use std::process::{Command, Stdio};
@@ -1135,6 +1287,7 @@ mod tests {
                 .expect("operation timed out")
             {
                 OpEvent::Started(started) => assert_eq!(started, id),
+                OpEvent::AskRun { item, .. } => panic!("asked about {item:?}"),
                 OpEvent::Created { id: of, path, .. } => {
                     assert_eq!(of, id);
                     created.push(path);

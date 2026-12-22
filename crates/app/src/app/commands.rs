@@ -100,8 +100,9 @@ impl CrowbarApp {
             || self.batch_rename.is_some()
             // The app's own right-click menu is open.
             || self.app_menu.is_some()
-            || self.properties.is_some()
+            || self.properties_open()
             || self.trash_question.is_some()
+            || !self.launches.is_empty()
     }
 
     /// The selection as the shell takes it: a folder and names in it. Search
@@ -349,6 +350,24 @@ impl CrowbarApp {
                 });
             }
             _ => {}
+        }
+    }
+
+    /// Asks whether to run a program or script that was opened, if one was.
+    pub(super) fn show_launch_question(&mut self, ctx: &egui::Context) {
+        use crate::ui::launch::Answer;
+        let Some(question) = self.launches.front() else {
+            return;
+        };
+        let size = crate::icons::Size::for_px(48.0 * ctx.pixels_per_point());
+        let name = question.item.file_name().unwrap_or_default();
+        let icon = self.icons.of_name(name, size);
+        let Some(answer) = crate::ui::launch::show(ctx, question, icon) else {
+            return;
+        };
+        if let (Some(question), Answer::Do(how)) = (self.launches.pop_front(), answer) {
+            let item = question.item;
+            self.submit(Op::Run { item, how });
         }
     }
 
@@ -888,21 +907,72 @@ impl CrowbarApp {
         }
     }
 
+    /// Whether the app's Properties window has the keys.
+    pub(super) fn properties_open(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.properties.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// Only Linux has the app's own menu and window (Windows shows its own).
+    #[cfg(not(target_os = "linux"))]
+    fn open_properties(&mut self, _ctx: &egui::Context, _items: bool) {
+        self.message = Some("Properties: not on this system".to_owned());
+    }
+
     /// The app's Properties window for the selection, or for the folder.
+    #[cfg(target_os = "linux")]
     fn open_properties(&mut self, ctx: &egui::Context, items: bool) {
-        let paths = if items {
-            self.selected_paths()
-        } else if self.pane.folder.is_results() || self.in_archive() {
-            Vec::new()
-        } else {
-            vec![self.pane.folder.path().to_path_buf()]
-        };
         if self.in_archive() {
             self.message = Some("Properties: not for items inside an archive".to_owned());
             return;
         }
+        let paths = if items {
+            self.selected_paths()
+        } else if self.pane.folder.is_results() {
+            Vec::new()
+        } else {
+            vec![self.pane.folder.path().to_path_buf()]
+        };
         if !paths.is_empty() {
-            self.properties = Some(crate::properties::Properties::open(paths, ctx));
+            // Not the folder shown (it would vanish under the list), nor in
+            // the trash, whose records name the items.
+            let can_rename = items && !self.in_trash();
+            self.properties = Some(crate::properties::Properties::open(paths, can_rename, ctx));
+        }
+    }
+
+    /// Draws the Properties window, and does what it asks.
+    #[cfg(target_os = "linux")]
+    pub(super) fn show_properties(&mut self, ctx: &egui::Context) {
+        use crate::ui::properties::Answer;
+        let Some(props) = &mut self.properties else {
+            return;
+        };
+        let written = props.poll();
+        let rename = written.then(|| props.rename()).flatten();
+        if written {
+            self.properties = None;
+            if let Some((item, new_name)) = rename {
+                let op = self.submit(Op::Rename { item, new_name });
+                self.want_select(op, false);
+            }
+            return;
+        }
+        let px = crate::icons::Size::for_px(48.0 * ctx.pixels_per_point());
+        let icon = props
+            .item()
+            .and_then(|item| self.icons.of_item(item, props.is_dir, px));
+        match crate::ui::properties::show(ctx, props, icon) {
+            Some(Answer::Ok) => props.apply(),
+            Some(Answer::Cancel) if props.applying() => props.stop(),
+            Some(Answer::Cancel) => self.properties = None,
+            None => {}
         }
     }
 
@@ -1689,6 +1759,9 @@ impl CrowbarApp {
         for event in events {
             match event {
                 OpEvent::Started(_) => {}
+                OpEvent::AskRun { item, program } => self
+                    .launches
+                    .push_back(crate::ui::launch::Question { item, program }),
                 // Only items directly in the destination are reported.
                 OpEvent::Created { id, from, path } => {
                     if let (Some(want), Some(name)) = (&mut self.pane.want, path.file_name()) {
@@ -1936,6 +2009,7 @@ fn describe(op: &Op) -> &'static str {
         Op::EmptyTrash { .. } => EMPTY_TRASH,
         Op::OpenWith { .. } => "Open with",
         Op::Terminal { .. } => "Open terminal",
+        Op::Run { .. } => "Open",
     }
 }
 

@@ -43,8 +43,40 @@ fn local(t: SystemTime) -> Option<libc::tm> {
 /// "12/21/2026 07:58 AM" in the United States, `2026-12-21 07:58` where no
 /// language is set.
 pub fn local_date_time(t: SystemTime) -> Option<String> {
+    let f = users();
+    f.write(&f.pattern, &local(t)?)
+}
+
+/// `t`'s day in full: "Tuesday, 22 December 2026", or "Tuesday, December 22,
+/// 2026" where the month comes first.
+pub fn long_date(t: SystemTime) -> Option<String> {
+    let f = users();
+    f.write(
+        if f.month_first {
+            c"%A, %B %-d, %Y"
+        } else {
+            c"%A, %-d %B %Y"
+        },
+        &local(t)?,
+    )
+}
+
+/// `t`'s time of day: "15:47", "03:47 PM", with the seconds if asked.
+pub fn time_of_day(t: SystemTime, seconds: bool) -> Option<String> {
+    let f = users();
+    let pattern = match (f.twelve, seconds) {
+        (true, true) => c"%I:%M:%S %p",
+        (true, false) => c"%I:%M %p",
+        (false, true) => c"%H:%M:%S",
+        (false, false) => c"%H:%M",
+    };
+    f.write(pattern, &local(t)?)
+}
+
+/// The user's language's.
+fn users() -> &'static Format {
     static USERS: OnceLock<Format> = OnceLock::new();
-    USERS.get_or_init(|| Format::of(c"")).write(&local(t)?)
+    USERS.get_or_init(|| Format::of(c""))
 }
 
 /// How a language writes a date and a time.
@@ -52,6 +84,10 @@ struct Format {
     /// Null: plain ISO dates.
     locale: libc::locale_t,
     pattern: CString,
+    /// December 22, not 22 December.
+    month_first: bool,
+    /// A 12-hour clock.
+    twelve: bool,
 }
 
 // SAFETY: the locale is never changed or freed once made, and libc's `_l`
@@ -66,6 +102,8 @@ impl Format {
         let iso = || Format {
             locale: std::ptr::null_mut(),
             pattern: c"%Y-%m-%d %H:%M".to_owned(),
+            month_first: false,
+            twelve: false,
         };
         // SAFETY: a NUL-terminated name and no base; null when unknown.
         let locale =
@@ -81,7 +119,12 @@ impl Format {
         let (date, time) = (ask(libc::D_FMT), ask(libc::T_FMT));
         match CString::new(pattern(&date, &time)) {
             // Month first with a short year is what "no language" (C) says.
-            Ok(pattern) if !date.is_empty() && !is_plain(name) => Format { locale, pattern },
+            Ok(pattern) if !date.is_empty() && !is_plain(name) => Format {
+                locale,
+                pattern,
+                month_first: month_first(&date),
+                twelve: is_twelve(&time),
+            },
             _ => {
                 // SAFETY: made above and not used after this.
                 unsafe { libc::freelocale(locale) };
@@ -90,16 +133,16 @@ impl Format {
         }
     }
 
-    fn write(&self, tm: &libc::tm) -> Option<String> {
+    fn write(&self, pattern: &CStr, tm: &libc::tm) -> Option<String> {
         let mut out = [0u8; 128];
         let (at, max) = (out.as_mut_ptr().cast(), out.len());
         // SAFETY: room for `max` bytes, a NUL-terminated pattern, a filled
         // time, and a locale that lives as long as `self`.
         let n = unsafe {
             if self.locale.is_null() {
-                libc::strftime(at, max, self.pattern.as_ptr(), tm)
+                libc::strftime(at, max, pattern.as_ptr(), tm)
             } else {
-                libc::strftime_l(at, max, self.pattern.as_ptr(), tm, self.locale)
+                libc::strftime_l(at, max, pattern.as_ptr(), tm, self.locale)
             }
         };
         let text = std::str::from_utf8(out.get(..n)?).ok()?.trim();
@@ -116,10 +159,23 @@ extern "C" {
 /// where the language uses one.
 fn pattern(date: &str, time: &str) -> String {
     let date = date.replace("%y", "%Y").replace("%D", "%m/%d/%Y");
-    let twelve = ["%p", "%P", "%r", "%I", "%l"]
+    let time = if is_twelve(time) { "%I:%M %p" } else { "%H:%M" };
+    format!("{date} {time}")
+}
+
+/// Whether a language's time is on a 12-hour clock.
+fn is_twelve(time: &str) -> bool {
+    ["%p", "%P", "%r", "%I", "%l"]
         .iter()
-        .any(|c| time.contains(c));
-    format!("{date} {}", if twelve { "%I:%M %p" } else { "%H:%M" })
+        .any(|c| time.contains(c))
+}
+
+/// Whether a language's date has the month, then the day, then the year.
+fn month_first(date: &str) -> bool {
+    let date = date.replace("%D", "%m/%d/%y").replace("%-", "%");
+    let at = |codes: [&str; 2]| codes.iter().find_map(|c| date.find(c));
+    matches!((at(["%m", "%b"]), at(["%d", "%e"]), at(["%y", "%Y"])),
+        (Some(m), Some(d), Some(y)) if m < d && d < y)
 }
 
 /// Whether `name` ("" for the environment's) is no language at all.
@@ -142,6 +198,23 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    fn written(name: &CStr, t: SystemTime) -> Option<String> {
+        let f = Format::of(name);
+        f.write(&f.pattern, &local(t).unwrap())
+    }
+
+    #[test]
+    fn long_dates_put_the_month_where_the_language_does() {
+        assert!(month_first("%m/%d/%Y") && month_first("%D"));
+        assert!(!month_first("%d/%m/%y") && !month_first("%Y-%m-%d"));
+        assert!(is_twelve("%r") && !is_twelve("%T"));
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_998_980);
+        assert!(long_date(t).unwrap().contains("2026"));
+        let time = |seconds| time_of_day(t, seconds).unwrap();
+        assert_eq!(time(true).matches(':').count(), 2);
+        assert_eq!(time(false).matches(':').count(), 1);
+    }
+
     #[test]
     fn dates_have_whole_years_and_no_seconds() {
         assert_eq!(pattern("%d/%m/%y", "%T"), "%d/%m/%Y %H:%M");
@@ -155,12 +228,12 @@ mod tests {
         let [y, m, d, hour, minute] = local_time(t).unwrap();
         let iso = format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02}");
         for name in [c"C", c"POSIX", c"C.UTF-8", c"xx_NOWHERE.UTF-8"] {
-            let written = Format::of(name).write(&local(t).unwrap());
+            let written = written(name, t);
             assert_eq!(written.as_deref(), Some(iso.as_str()), "{name:?}");
         }
         // The languages this computer has.
         for name in [c"en_GB.UTF-8", c"en_US.UTF-8", c"de_DE.UTF-8"] {
-            let written = Format::of(name).write(&local(t).unwrap()).unwrap();
+            let written = written(name, t).unwrap();
             assert!(written.contains("2026"), "{name:?}: {written}");
         }
     }

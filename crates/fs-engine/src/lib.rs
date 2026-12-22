@@ -65,6 +65,8 @@ mod mounts;
 #[cfg(windows)]
 mod ntquery;
 mod ops;
+#[cfg(target_os = "linux")]
+pub mod properties;
 mod queue;
 pub mod rename;
 mod stream;
@@ -80,7 +82,7 @@ mod watch;
 mod win;
 
 #[cfg(target_os = "linux")]
-pub use clock::{local_date_time, local_time};
+pub use clock::{local_date_time, local_time, long_date, time_of_day};
 #[cfg(target_os = "linux")]
 pub use disk::disk_space;
 pub use disk::is_spinning_root;
@@ -94,7 +96,7 @@ pub use mounts::{disks, mount, mounts_stamp, shares, unmounted, Disk, Mounts, Sh
 pub use ntquery::NtQueryLister;
 #[cfg(windows)]
 pub use ops::shell_path;
-pub use ops::{BinItem, FileOps, Op, OpEvent, OpId, OpsOptions};
+pub use ops::{BinItem, FileOps, How, Op, OpEvent, OpId, OpsOptions};
 pub use queue::{
     CopyQueue, JobId, JobView, Kind as CopyKind, Phase as CopyPhase, Problem as CopyProblem,
 };

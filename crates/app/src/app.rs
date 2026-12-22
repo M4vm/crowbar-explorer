@@ -144,7 +144,8 @@ pub struct CrowbarApp {
         crossbeam_channel::Receiver<Option<crate::shell::clipboard::Files>>,
         PathBuf,
     )>,
-    /// The Properties window (where the system has none).
+    /// The Properties window (Linux: the system has none).
+    #[cfg(target_os = "linux")]
     properties: Option<crate::properties::Properties>,
     /// Asked before deleting from the trash for good.
     trash_question: Option<ui::trash::Question>,
@@ -440,6 +441,7 @@ impl CrowbarApp {
             menu_templates: Vec::new(),
             templates_found: None,
             paste_wait: None,
+            #[cfg(target_os = "linux")]
             properties: None,
             trash_question: None,
             menu_build: None,
@@ -1170,7 +1172,7 @@ impl eframe::App for CrowbarApp {
             || self.batch_rename.is_some()
             || self.explorer_switch.asking
             || self.app_menu.is_some()
-            || self.properties.is_some()
+            || self.properties_open()
             || self.trash_question.is_some()
             || self.pane.rename.is_some();
         if !busy {
@@ -1476,12 +1478,8 @@ impl eframe::App for CrowbarApp {
                 }
             }
         }
-        if let Some(props) = &mut self.properties {
-            props.poll();
-            if ui::properties::show(&ctx, props) {
-                self.properties = None;
-            }
-        }
+        #[cfg(target_os = "linux")]
+        self.show_properties(&ctx);
         self.show_trash_question(&ctx);
         match self.explorer_switch.poll() {
             Some(crate::explorer_switch::Note::Done(text)) => {

@@ -2,6 +2,10 @@
 
 Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
+## Unreleased
+
+- **Properties on Linux** has the tabs of KDE's Dolphin, and changes things: the name, the default program, permissions (simple, or every bit under Advanced), the group, and for folders everything inside; MD5, SHA1, SHA256 and SHA512 checksums, checked against one you paste; tags, rating and comment, shared with Dolphin
+
 ## 1.11.0: instant search, drag and drop, RAR and more on Linux
 
 - **Instant search on Linux**: Crowbar keeps an index of the files on your built-in disks, for you only and without admin rights; Recent changes, project badges and folder sizes use it too. Turn it off, and delete it, in the command palette: "Search index"

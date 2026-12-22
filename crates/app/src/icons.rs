@@ -224,6 +224,17 @@ impl Icons {
         self.lookup(Kind::Extension(ext), size)
     }
 
+    /// The icon for the file or folder at `path`, by its name.
+    #[cfg(target_os = "linux")]
+    pub fn of_item(&mut self, path: &Path, is_dir: bool, size: Size) -> Option<TextureId> {
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        if !is_dir {
+            return self.of_name(name, size);
+        }
+        self.material(name, true, None, size)
+            .or_else(|| self.lookup(Kind::Folder, size))
+    }
+
     fn lookup(&mut self, kind: Kind, size: Size) -> Option<TextureId> {
         let key = (kind, size, BY_MODE && self.light);
         match self.known.get(&key) {

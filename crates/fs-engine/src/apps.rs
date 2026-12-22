@@ -60,6 +60,199 @@ pub fn apps_for(items: &[PathBuf]) -> Vec<App> {
     choose(&types, &mime, &entries, &lists)
 }
 
+/// What some files are, and what opens them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileType {
+    /// The MIME type; "" when the files differ in it.
+    pub mime: String,
+    /// As the desktop calls it, in the user's language: "PDF document".
+    pub name: String,
+    /// The programs that open it, the default one first.
+    pub apps: Vec<App>,
+    /// Every other program that can be given a file, by name.
+    pub others: Vec<App>,
+}
+
+/// The type `items` share. Reads the disk, and may start `xdg-mime`: call it
+/// from a background thread.
+#[cfg(target_os = "linux")]
+pub fn file_type(items: &[PathBuf]) -> FileType {
+    /// Items without a name pattern cost a process each.
+    const MOST: usize = 64;
+    let dirs = Dirs::from_env();
+    let mime = MimeDb::load(&dirs.data);
+    let mut types = items.iter().take(MOST).map(|i| mime.type_of(i));
+    let Some(kind) = types.next() else {
+        return FileType::default();
+    };
+    if items.len() > MOST || types.any(|t| t != kind) {
+        return FileType::default();
+    }
+    let apps = apps_for(&items[..1]);
+    let mut names: HashSet<String> = apps.iter().map(|a| a.name.clone()).collect();
+    let mut others: Vec<App> = desktop_entries(&dirs.data)
+        .into_iter()
+        .filter(|e| ["%f", "%F", "%u", "%U"].iter().any(|c| e.exec.contains(c)))
+        .filter(|e| names.insert(e.name.clone()))
+        .map(|e| App {
+            id: e.id,
+            name: e.name,
+            exec: e.exec,
+            terminal: e.terminal,
+            default: false,
+        })
+        .collect();
+    others.sort_by_key(|a| a.name.to_lowercase());
+    let lang = language();
+    let name = dirs
+        .data
+        .iter()
+        .filter_map(|d| std::fs::read_to_string(d.join("mime").join(format!("{kind}.xml"))).ok())
+        .find_map(|xml| type_comment(&xml, &lang))
+        .unwrap_or_else(|| kind.clone());
+    FileType {
+        mime: kind,
+        name,
+        apps,
+        others,
+    }
+}
+
+/// The user's language for messages ("en_GB.UTF-8"), or "".
+fn language() -> String {
+    std::env::var("LC_ALL")
+        .or_else(|_| std::env::var("LC_MESSAGES"))
+        .or_else(|_| std::env::var("LANG"))
+        .unwrap_or_default()
+}
+
+/// The name in a type's shared-mime-info file (`<comment>`), in `lang` if it
+/// has it. update-mime-database writes each on a line of its own.
+#[cfg(target_os = "linux")]
+fn type_comment(xml: &str, lang: &str) -> Option<String> {
+    let lang = lang.split(['.', '@']).next().unwrap_or("");
+    let short = lang.split('_').next().unwrap_or("");
+    let mut best: Option<(u8, &str)> = None;
+    for line in xml.lines() {
+        let Some(rest) = line.trim().strip_prefix("<comment") else {
+            continue;
+        };
+        let Some((attributes, text)) = rest.split_once('>') else {
+            continue;
+        };
+        let text = text.strip_suffix("</comment>").unwrap_or(text);
+        let of = attributes
+            .split_once("xml:lang=\"")
+            .and_then(|(_, l)| l.split('"').next())
+            .map(|l| l.replace('-', "_"));
+        let rank = match of.as_deref() {
+            None => 1,
+            Some(l) if !l.is_empty() && l == lang => 3,
+            Some(l) if !l.is_empty() && l == short => 2,
+            Some(_) => continue,
+        };
+        if best.is_none_or(|(r, _)| rank > r) {
+            best = Some((rank, text));
+        }
+    }
+    let text = best?.1;
+    let text = text
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
+    (!text.is_empty()).then_some(text)
+}
+
+/// Makes the program with desktop file `id` the default for `mime`, in the
+/// user's `mimeapps.list`, where the desktop's own settings keep it.
+#[cfg(target_os = "linux")]
+pub fn set_default(mime: &str, id: &str) -> io::Result<()> {
+    let dirs = Dirs::from_env();
+    let dir = dirs
+        .config
+        .first()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no settings folder known"))?;
+    std::fs::create_dir_all(dir)?;
+    let file = dir.join("mimeapps.list");
+    // A link (settings kept elsewhere) stays one.
+    let file = std::fs::canonicalize(&file).unwrap_or(file);
+    let old = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    // Through a temporary file: a crash leaves the old one or the new.
+    let new = file.with_extension(format!("crowbar-{}", std::process::id()));
+    std::fs::write(&new, with_default(&old, mime, id))
+        .and_then(|()| match std::fs::metadata(&file) {
+            Ok(m) => std::fs::set_permissions(&new, m.permissions()),
+            Err(_) => Ok(()),
+        })
+        .and_then(|()| std::fs::rename(&new, &file))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&new);
+        })
+}
+
+/// `text` (a `mimeapps.list`) with `id` first among `mime`'s defaults and
+/// added programs, and not among those removed. The rest stays as it is.
+#[cfg(target_os = "linux")]
+fn with_default(text: &str, mime: &str, id: &str) -> String {
+    const GROUPS: [(&str, bool); 3] = [
+        ("[Added Associations]", true),
+        ("[Removed Associations]", false),
+        ("[Default Applications]", true),
+    ];
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    for (group, wanted) in GROUPS {
+        let start = lines.iter().position(|l| l.trim() == group);
+        let Some(start) = start else {
+            if wanted {
+                if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                    lines.push(String::new());
+                }
+                lines.push(group.to_owned());
+                lines.push(format!("{mime}={id};"));
+            }
+            continue;
+        };
+        let end = lines[start + 1..]
+            .iter()
+            .position(|l| l.trim_start().starts_with('['))
+            .map_or(lines.len(), |n| start + 1 + n);
+        let at = (start + 1..end).find(|&i| {
+            lines[i]
+                .split_once('=')
+                .is_some_and(|(key, _)| key.trim() == mime)
+        });
+        let mut ids: Vec<String> = at
+            .and_then(|i| lines[i].split_once('='))
+            .map(|(_, v)| v.split(';').map(str::trim))
+            .into_iter()
+            .flatten()
+            .filter(|x| !x.is_empty() && *x != id)
+            .map(str::to_owned)
+            .collect();
+        if wanted {
+            ids.insert(0, id.to_owned());
+        }
+        let line = format!("{mime}={};", ids.join(";"));
+        match at {
+            Some(i) if ids.is_empty() => {
+                lines.remove(i);
+            }
+            Some(i) => lines[i] = line,
+            None if wanted => lines.insert(start + 1, line),
+            None => {}
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
 /// Starts `app` for `items`: once with all of them (`%F`, `%U`), or once per
 /// item (`%f`, `%u`). Not waited for.
 pub fn launch(app: &App, items: &[PathBuf]) -> io::Result<()> {
@@ -280,8 +473,26 @@ impl MimeDb {
     }
 
     fn type_of(&self, path: &Path) -> String {
-        if std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
-            return "inode/directory".to_owned();
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.is_dir() {
+                return "inode/directory".to_owned();
+            }
+            // Never opened to see what is in them: a pipe would wait.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                let kind = meta.file_type();
+                for (is, name) in [
+                    (kind.is_fifo(), "inode/fifo"),
+                    (kind.is_socket(), "inode/socket"),
+                    (kind.is_char_device(), "inode/chardevice"),
+                    (kind.is_block_device(), "inode/blockdevice"),
+                ] {
+                    if is {
+                        return name.to_owned();
+                    }
+                }
+            }
         }
         let name = path
             .file_name()
@@ -354,10 +565,7 @@ struct Entry {
 /// Every application in `data`'s `applications` folders that can be shown;
 /// an id found in an earlier folder hides the later ones.
 fn desktop_entries(data: &[PathBuf]) -> Vec<Entry> {
-    let lang = std::env::var("LC_ALL")
-        .or_else(|_| std::env::var("LC_MESSAGES"))
-        .or_else(|_| std::env::var("LANG"))
-        .unwrap_or_default();
+    let lang = language();
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for dir in data {
@@ -969,6 +1177,36 @@ mod tests {
 
     fn o(v: &[&str]) -> Vec<OsString> {
         v.iter().map(OsString::from).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_type_is_named_in_the_users_language() {
+        let xml = "<mime-type>\n  <comment>C &amp; C++</comment>\n  \
+                   <comment xml:lang=\"sr-Cyrl\">x</comment>\n  \
+                   <comment xml:lang=\"de\">C-Datei</comment>\n</mime-type>";
+        assert_eq!(type_comment(xml, "de_AT.UTF-8").unwrap(), "C-Datei");
+        assert_eq!(type_comment(xml, "en_GB.UTF-8").unwrap(), "C & C++");
+        assert_eq!(type_comment(xml, "").unwrap(), "C & C++");
+        assert_eq!(type_comment("<a/>", "de"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_default_leaves_the_rest_of_the_file() {
+        let old = "# mine\n[Added Associations]\ntext/plain=a.desktop;b.desktop;\n\n\
+                   [Removed Associations]\ntext/plain=b.desktop;\nimage/png=b.desktop;\n\n\
+                   [Default Applications]\nimage/png=c.desktop\n";
+        assert_eq!(
+            with_default(old, "text/plain", "b.desktop"),
+            "# mine\n[Added Associations]\ntext/plain=b.desktop;a.desktop;\n\n\
+             [Removed Associations]\nimage/png=b.desktop;\n\n\
+             [Default Applications]\ntext/plain=b.desktop;\nimage/png=c.desktop\n"
+        );
+        assert_eq!(
+            with_default("", "a/b", "x.desktop"),
+            "[Added Associations]\na/b=x.desktop;\n\n[Default Applications]\na/b=x.desktop;\n"
+        );
     }
 
     #[test]

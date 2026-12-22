@@ -11,6 +11,7 @@ pub mod marquee;
 pub mod nav_pane;
 pub mod palette;
 pub mod preview;
+#[cfg(target_os = "linux")]
 pub mod properties;
 pub mod queue;
 pub mod rename;

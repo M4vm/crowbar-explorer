@@ -29,6 +29,11 @@ unrar-ng = "0.7.7"
 # inotify (folder watching), the trash's file moves.
 [target."cfg(target_os = \"linux\")".dependencies]
 libc = "0.2.191"
+# The Properties window: owners and extended attributes, checksums.
+md5 = "0.8.1"
+rustix = { version = "1.1.6", features = ["fs", "process"] }
+sha1 = "0.11.0"
+sha2 = "0.11.3"
 # The same UnRAR, called directly (built with g++; the program then needs
 # libstdc++): it only unpacks into memory, and the app writes the files.
 unrar-ng-sys = "0.7.7"

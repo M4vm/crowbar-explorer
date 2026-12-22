@@ -870,9 +870,13 @@ dependencies = [
  "crossbeam-channel",
  "flate2",
  "libc",
+ "md5",
  "rayon",
  "regex",
+ "rustix 1.1.6",
  "sevenz-rust2",
+ "sha1",
+ "sha2",
  "tar",
  "unrar-ng",
  "unrar-ng-sys",
@@ -3561,6 +3565,17 @@ dependencies = [
  "lzma-rust2 0.26.1",
  "ppmd-rust",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
 ]
 
 [[package]]

@@ -79,7 +79,7 @@ You need Rust and the Visual Studio C++ build tools. [BUILDING.md](docs/BUILDING
 
 ## Credits
 
-File and folder icons come from [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme) (MIT); where Windows' icon font is missing, the interface icons come from [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) (MIT). The idea of marking project folders by what they hold comes from [Iconizer](https://github.com/NexusOnePlus/Iconizer).
+File and folder icons come from [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme) (MIT); where Windows' icon font is missing, the interface icons come from [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) (MIT).
 
 ## License
 

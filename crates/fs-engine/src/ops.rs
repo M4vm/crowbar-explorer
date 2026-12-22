@@ -1014,6 +1014,39 @@ mod portable {
         Ok(())
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    #[test]
+    fn programs_run_only_when_allowed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("crowbar-run-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let elf = |name: &str, kind: u8| {
+            let mut head = b"\x7fELF\x02\x01\x01".to_vec();
+            head.resize(16, 0);
+            head.extend([kind, 0]);
+            let path = dir.join(name);
+            fs::write(&path, head).unwrap();
+            path
+        };
+        assert!(is_program(&elf("tool.x86_64", 2)) && is_program(&elf("pie", 3)));
+        assert!(!is_program(&elf("a.o", 1)));
+        assert!(!is_program(&elf("liba.so", 3)) && !is_program(&elf("liba.so.1.2", 3)));
+        assert!(!is_program(&dir));
+        let text = dir.join("run.sh");
+        fs::write(&text, "#!/bin/sh\necho a longer script\n").unwrap();
+        assert!(!is_program(&text));
+        // Without the permission it is refused, not handed on.
+        let tool = dir.join("true");
+        fs::copy("/usr/bin/true", &tool).unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o644)).unwrap();
+        let refused = open(&tool).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        open(&tool).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[cfg(test)]
     #[test]
     fn root_starts_no_programs() {
@@ -1045,11 +1078,52 @@ mod portable {
         }
     }
 
-    /// Opens `item` in its default program through `xdg-open`, which the
-    /// desktop provides. Not waited for: a thread reaps it.
+    /// Whether `item` is a compiled program (an ELF file, AppImages too).
+    /// Libraries are of the same kind, so their names tell them apart.
+    #[cfg(target_os = "linux")]
+    fn is_program(item: &Path) -> bool {
+        use std::io::Read;
+        let name = item.file_name().unwrap_or_default().to_string_lossy();
+        if name.ends_with(".so") || name.contains(".so.") {
+            return false;
+        }
+        // A regular file only: opening a pipe would wait for a writer.
+        if !fs::metadata(item).is_ok_and(|m| m.is_file()) {
+            return false;
+        }
+        let mut head = [0u8; 18];
+        let read = fs::File::open(item).and_then(|mut f| f.read_exact(&mut head));
+        if read.is_err() || !head.starts_with(b"\x7fELF") {
+            return false;
+        }
+        let kind = [head[16], head[17]];
+        let kind = match head[5] {
+            2 => u16::from_be_bytes(kind),
+            _ => u16::from_le_bytes(kind),
+        };
+        // ET_EXEC, ET_DYN; not object files or core dumps.
+        matches!(kind, 2 | 3)
+    }
+
+    /// Opens `item`: a program that may be executed is started, in its own
+    /// folder; the rest opens in its default program through `xdg-open`,
+    /// which the desktop provides. Not waited for: a thread reaps it.
+    ///
+    /// KDE's `xdg-open` refuses to start programs, so they are started here.
     #[cfg(target_os = "linux")]
     fn open(item: &Path) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
         use std::process::{Command, Stdio};
+        if is_program(item) {
+            if fs::metadata(item)?.permissions().mode() & 0o111 == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "this program is not allowed to run; to allow it, tick Execute in \
+                     Properties, Permissions",
+                ));
+            }
+            return crate::apps::spawn(&[item.into()], item.parent());
+        }
         let mut child = Command::new("xdg-open")
             .arg(item)
             .stdin(Stdio::null())

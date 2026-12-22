@@ -1142,7 +1142,7 @@ pub fn find_program(program: &str) -> Option<PathBuf> {
 
 /// Starts `command` in `dir`, in a process group of its own so it outlives
 /// the app; a thread reaps it.
-fn spawn(command: &[OsString], dir: Option<&Path>) -> io::Result<()> {
+pub(crate) fn spawn(command: &[OsString], dir: Option<&Path>) -> io::Result<()> {
     let (program, args) = command
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no command"))?;

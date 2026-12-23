@@ -42,6 +42,8 @@ pub enum Action {
     /// The index of this computer's disks, on or off (Linux).
     #[cfg(target_os = "linux")]
     SearchIndex(bool),
+    /// Folders opened from other programs: as tabs here, or a window each.
+    OneWindow(bool),
     /// Ask GitHub now, and say the answer.
     CheckUpdates,
 }
@@ -49,6 +51,7 @@ pub enum Action {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabAction {
     New,
+    NewWindow,
     Close,
     Next,
     Split,

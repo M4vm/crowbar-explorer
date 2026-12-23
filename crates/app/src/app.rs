@@ -211,6 +211,10 @@ pub struct CrowbarApp {
     /// The tabs, kept for the next run as they change (only in a window
     /// started without a folder: see `keep_tabs`).
     session: crate::session::SessionSaver,
+    /// Folders other Crowbars were started on (one_window.rs), and whether
+    /// they come here as tabs.
+    listener: Option<crate::one_window::Listener>,
+    one_window: bool,
     /// The settings, kept for the next run as they change.
     settings: crate::settings::SettingsSaver,
     /// The nav and preview panes' widths, as last drawn.
@@ -266,6 +270,7 @@ impl CrowbarApp {
             updates_latest: self.updates.latest,
             updates_dismissed: self.updates.dismissed,
             search_index: self.search_index,
+            one_window: self.one_window,
         }
     }
 
@@ -287,6 +292,7 @@ impl CrowbarApp {
         self.updates.dismissed = s.updates_dismissed;
         self.window_was = s.window;
         self.search_index = s.search_index;
+        self.one_window = s.one_window;
         // The window is still hidden: placed now, it opens where it was.
         if let Some(window) = &s.window {
             crate::shell::placement::set(self.hwnd, ctx, window);
@@ -491,6 +497,8 @@ impl CrowbarApp {
                 move || notify.request_repaint()
             }),
             session: crate::session::SessionSaver::start(None),
+            listener: None,
+            one_window: true,
             settings: crate::settings::SettingsSaver::start(None),
             nav_width: crate::settings::NAV_WIDTH,
             preview_width: crate::settings::PREVIEW_WIDTH,
@@ -1239,6 +1247,7 @@ impl eframe::App for CrowbarApp {
             if let Some(key) = pane::tab_key(ui) {
                 self.tab_command(&ctx, key);
             }
+            self.open_handed(&ctx);
         }
         // First, so its Escape and clicks are taken before the list's.
         let mut command = self.show_app_menu(&ctx);

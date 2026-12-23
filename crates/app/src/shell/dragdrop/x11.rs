@@ -53,6 +53,7 @@ x11rb::atom_manager! {
         XdndStatus,
         XdndLeave,
         XdndDrop,
+        _NET_ACTIVE_WINDOW,
         TARGETS,
         UriList: b"text/uri-list",
     }
@@ -72,6 +73,8 @@ enum Command {
     Over,
     Left,
     Dropped,
+    /// The window comes to the front.
+    Raise,
     Quit,
 }
 
@@ -119,6 +122,14 @@ impl Desktop {
     fn send(&self, command: Command) {
         let _ = self.commands.send(command);
         nudge(&self.wake);
+    }
+
+    pub fn raiser(&self) -> impl Fn(Option<&std::ffi::OsStr>) + Send + 'static {
+        let (commands, wake) = (self.commands.clone(), Arc::clone(&self.wake));
+        move |_| {
+            let _ = commands.send(Command::Raise);
+            nudge(&wake);
+        }
     }
 
     /// Hands a drag of `load` to the thread; `flight` tells how it goes.
@@ -308,6 +319,20 @@ fn run(app: App, asked: &Receiver<Command>, woken: &UnixStream) -> Result<(), Fa
 }
 
 impl State {
+    /// Asks the window manager to show the window, minimized or not. As a
+    /// pager does (2): the user opened a folder, in another program.
+    fn raise(&mut self) -> Result<(), Failed> {
+        let event = ClientMessageEvent::new(
+            32,
+            self.app.window,
+            self.atoms._NET_ACTIVE_WINDOW,
+            [2, CURRENT_TIME, 0, 0, 0],
+        );
+        let to = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+        self.conn.send_event(false, self.root, to, event)?;
+        Ok(())
+    }
+
     fn serve(&mut self, asked: &Receiver<Command>, woken: &UnixStream) -> Result<(), Failed> {
         loop {
             for command in asked.try_iter() {
@@ -320,6 +345,7 @@ impl State {
                         self.app.clear();
                     }
                     Command::Dropped => self.dropped()?,
+                    Command::Raise => self.raise()?,
                     Command::Quit => return Ok(()),
                 }
             }

@@ -1,11 +1,15 @@
 //! Crowbar Explorer: a GPU-rendered file explorer.
 //!
 //! Usage: `crowbar [folder] [--no-vsync] [--scroll-bench] [--grid] [--wait-sizes]
-//! [--split] [--theme light|dark] [--windows-icons]`
+//! [--split] [--theme light|dark] [--windows-icons] [--new-window]`
 //!
 //! Without a folder, the tabs open when the app last closed come back
 //! (session.rs), and are kept again; with one, just that folder opens, and
 //! the tabs kept are left alone.
+//!
+//! With a Crowbar already running, the folder opens there, as a tab, and no
+//! second window opens (one_window.rs). `--new-window` opens one anyway, as
+//! do the flags for how the window looks.
 //!
 //! `--split` opens with two panes on the folder (F3); with `--scroll-bench`,
 //! the left one scrolls while the right one is drawn too.
@@ -36,6 +40,7 @@ mod keep;
 mod locks;
 mod material;
 mod nav;
+mod one_window;
 mod palette;
 mod perf;
 mod places;
@@ -85,6 +90,8 @@ struct Args {
     windows_icons: bool,
     /// Two panes from the start (`--split`).
     split: bool,
+    /// A window of its own, though one is running (`--new-window`).
+    new_window: bool,
     /// What only File Explorer can show (`::{CLSID}`, `shell:Downloads`,
     /// `/select,...`): handed to it, and Crowbar exits. Empty normally.
     explorer: Vec<OsString>,
@@ -115,6 +122,22 @@ fn main() -> anyhow::Result<()> {
     }
     if let Some(on) = args.set_explorer {
         return explorer_default::run_flag(on);
+    }
+    let mut listener = None;
+    if !args.scroll_bench && !crowbar_fs_engine::is_root() && !search::is_elevated() {
+        if let Some(place) = one_window::place() {
+            let knock = args.can_join().then(|| one_window::Knock {
+                folder: (!args.restore).then(|| args.start.clone()),
+                token: std::env::var_os("XDG_ACTIVATION_TOKEN"),
+            });
+            if knock.is_some() {
+                one_window::let_others_in_front();
+            }
+            match one_window::start(knock.as_ref(), place, one_window::Rules::kept()) {
+                one_window::Start::HandedOver => return Ok(()),
+                one_window::Start::Open(l) => listener = Some(l),
+            }
+        }
     }
     let keep_tabs = args.restore;
     // The settings: read unless benchmarking (runs stay comparable), kept
@@ -176,6 +199,9 @@ fn main() -> anyhow::Result<()> {
             if split {
                 app.start_split(&cc.egui_ctx);
             }
+            if let Some(listener) = listener {
+                app.listen(&cc.egui_ctx, listener);
+            }
             // After the settings: they say whether, and when it last ran.
             // Not as root: nothing goes online or starts programs there.
             if !bench && !crowbar_fs_engine::is_root() {
@@ -199,6 +225,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
     let mut theme = None;
     let mut windows_icons = false;
     let mut split = false;
+    let mut new_window = false;
     let mut set_explorer = None;
     #[cfg(target_os = "linux")]
     let mut root_env = Vec::new();
@@ -224,6 +251,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
             Some("--wait-sizes") => wait_sizes = true,
             Some("--windows-icons") => windows_icons = true,
             Some("--split") => split = true,
+            Some("--new-window") => new_window = true,
             Some("--set-explorer") => set_explorer = Some(true),
             Some("--unset-explorer") => set_explorer = Some(false),
             Some("--version" | "-V") => {
@@ -233,7 +261,8 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
             Some("--help" | "-h") => {
                 bail!(
                     "usage: crowbar [folder] [--no-vsync] [--scroll-bench] [--grid] \
-                     [--wait-sizes] [--split] [--theme light|dark] [--windows-icons]\n       \
+                     [--wait-sizes] [--split] [--theme light|dark] [--windows-icons] \
+                     [--new-window]\n       \
                      crowbar --set-explorer | --unset-explorer   (open folders, drives \
                      and Win+E in Crowbar, or in File Explorer again)"
                 )
@@ -263,7 +292,8 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
         bail!("only one folder can be given");
     }
     let start = given.pop().map(|a| PathBuf::from(repair_quote(a)));
-    let restore = start.is_none() && !scroll_bench;
+    // A second window leaves the kept tabs to the first.
+    let restore = start.is_none() && !scroll_bench && !new_window;
     let start = match start {
         Some(path) => path,
         None => std::env::var_os("USERPROFILE")
@@ -284,6 +314,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
         theme,
         windows_icons,
         split,
+        new_window,
         explorer: Vec::new(),
         set_explorer: None,
         #[cfg(target_os = "linux")]
@@ -292,6 +323,18 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
 }
 
 impl Args {
+    /// Nothing asks for a window of its own: the one running may take it.
+    fn can_join(&self) -> bool {
+        !(self.new_window
+            || self.no_vsync
+            || self.scroll_bench
+            || self.grid
+            || self.wait_sizes
+            || self.windows_icons
+            || self.split
+            || self.theme.is_some())
+    }
+
     /// Nothing set: the base for a run that hands over to Explorer.
     fn empty() -> Self {
         Self {
@@ -304,6 +347,7 @@ impl Args {
             theme: None,
             windows_icons: false,
             split: false,
+            new_window: false,
             explorer: Vec::new(),
             set_explorer: None,
             #[cfg(target_os = "linux")]
@@ -570,6 +614,17 @@ mod tests {
         assert!(a.start.ends_with("some/dir") || a.start.ends_with(r"some\dir"));
         assert!(parse(&["--bogus"]).is_err());
         assert!(parse(&["a", "b"]).is_err());
+    }
+
+    #[test]
+    fn flags_for_the_window_open_one() {
+        assert!(parse(&["some/dir"]).unwrap().can_join());
+        assert!(parse(&[]).unwrap().can_join());
+        for flags in [&["--new-window"][..], &["--split"], &["--theme", "dark"]] {
+            assert!(!parse(flags).unwrap().can_join(), "{flags:?}");
+        }
+        // The first window's tabs are not opened a second time.
+        assert!(!parse(&["--new-window"]).unwrap().restore);
     }
 
     /// What Windows passes for opened folders and drives, and what goes

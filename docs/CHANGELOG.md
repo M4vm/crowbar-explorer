@@ -4,6 +4,8 @@ Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and 
 
 ## Not released yet
 
+- **One window for many folders**: a folder opened from another program, or from the desktop with "Open folders in Crowbar" on, comes to the Crowbar already open as a tab, and that window comes to the front; one already open in a tab is shown. The command palette switches back to a window for each
+- **New window**: Ctrl+N, or `crowbar --new-window`
 - **Shortcut labels** (Ctrl+P, F3 and others) have their text in the middle; on Windows it sat too high
 
 ## 1.13.0: search filters, and what's eating my disk

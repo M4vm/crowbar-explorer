@@ -98,6 +98,12 @@ impl CrowbarApp {
             nav("Refresh", "F5", true, NavCommand::Refresh),
             Entry::command("Edit the address", "Ctrl+L", true, Action::EditAddress),
             Entry::command("New tab", "Ctrl+T", true, Action::Tab(TabAction::New)),
+            Entry::command(
+                "New window",
+                "Ctrl+N",
+                !crowbar_fs_engine::is_root(),
+                Action::Tab(TabAction::NewWindow),
+            ),
             Entry::command("Close tab", "Ctrl+W", true, Action::Tab(TabAction::Close)),
             Entry::command(
                 "Next tab",
@@ -221,6 +227,16 @@ impl CrowbarApp {
                 Ask::ExplorerDefault,
             ),
             ask("Open in File Explorer", "", Ask::OpenInExplorer),
+            Entry::command(
+                if self.one_window {
+                    "Folders from other programs: Open a window for each"
+                } else {
+                    "Folders from other programs: Open as tabs in one window"
+                },
+                "",
+                true,
+                Action::OneWindow(!self.one_window),
+            ),
             Entry::command(
                 "Updates: Check for a new version now",
                 "",
@@ -436,6 +452,18 @@ impl CrowbarApp {
                 self.set_search_index(on);
                 None
             }
+            Action::OneWindow(on) => {
+                self.one_window = on;
+                self.notice = Some(crate::ui::status::Notice::new(
+                    if on {
+                        "Folders opened from other programs come here as tabs"
+                    } else {
+                        "Folders opened from other programs get a window each"
+                    },
+                    std::time::Instant::now(),
+                ));
+                None
+            }
             Action::CheckUpdates => {
                 self.updates.check_now(ctx);
                 None
@@ -451,6 +479,7 @@ impl CrowbarApp {
             Action::Tab(action) => {
                 let key = match action {
                     TabAction::New => TabKey::New,
+                    TabAction::NewWindow => TabKey::NewWindow,
                     TabAction::Close => TabKey::Close,
                     TabAction::Next => TabKey::Next,
                     TabAction::Split => TabKey::Split,

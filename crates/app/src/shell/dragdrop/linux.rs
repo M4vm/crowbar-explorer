@@ -355,6 +355,16 @@ impl Desktop {
         }
     }
 
+    /// What brings the window to the front, from any thread, given the
+    /// desktop's leave (Wayland's activation token).
+    pub fn raiser(&self) -> crate::one_window::Raise {
+        match self {
+            Desktop::Wayland(desktop) => Box::new(desktop.raiser()),
+            Desktop::X11(desktop) => Box::new(desktop.raiser()),
+            Desktop::None => Box::new(|_| {}),
+        }
+    }
+
     /// Ends our drag without a drop.
     pub fn cancel(&self) {
         match self {

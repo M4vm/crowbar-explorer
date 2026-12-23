@@ -5,6 +5,7 @@ pub mod batch_rename;
 pub mod command_bar;
 pub mod context_menu;
 pub mod explorer_switch;
+mod filter_deck;
 mod filter_hints;
 pub mod grid;
 pub mod launch;
@@ -16,6 +17,7 @@ pub mod preview;
 #[cfg(target_os = "linux")]
 pub mod properties;
 pub mod queue;
+pub mod quick_filter;
 pub mod rename;
 pub mod search_box;
 pub mod status;
@@ -168,6 +170,19 @@ pub fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Res
 /// A field in the dialog style: framed, 32 tall.
 pub fn field<'t>(text: &'t mut String) -> egui::TextEdit<'t> {
     egui::TextEdit::singleline(text).margin(egui::vec2(10.0, 7.0))
+}
+
+/// The sign for filters: three lines, each shorter, like a funnel. Drawn, as
+/// not every system has an icon font.
+pub fn filter_mark(painter: &egui::Painter, center: egui::Pos2, color: egui::Color32) {
+    for (i, half) in [6.0, 4.0, 1.5].into_iter().enumerate() {
+        let y = center.y + (i as f32 - 1.0) * 4.0;
+        painter.hline(
+            center.x - half..=center.x + half,
+            y,
+            egui::Stroke::new(1.5, color),
+        );
+    }
 }
 
 /// The 3 px mark beside a chosen row, in the accent.

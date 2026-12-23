@@ -99,6 +99,12 @@ pub fn hints(text: &str) -> Vec<Hint> {
         .collect()
 }
 
+/// Whether any word is a filter with a value.
+pub fn has_filter(text: &str) -> bool {
+    text.split_whitespace()
+        .any(|word| in_filter(word) && !word.ends_with(':'))
+}
+
 /// Whether the last word is a filter: then its hints matter more than names.
 pub fn in_filter(text: &str) -> bool {
     let word = text.rsplit(char::is_whitespace).next().unwrap_or_default();

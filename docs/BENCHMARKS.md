@@ -1392,3 +1392,17 @@ cargo run --release -p crowbar-app --example empty_window -- --wgpu-defaults
 
 In the app, F12 shows the same two numbers for the last 300 frames drawn, and
 the last right-click menu's build time.
+
+## Quick filter
+
+One keystroke in a folder of 500,000 files (names in memory, 8 threads, Linux, release build),
+matching and making the rows, one run each:
+`cargo test --release -p crowbar-app keystroke -- --ignored --nocapture`
+
+| Typed | rows left | a buffer per name | one per thread |
+|---|---|---|---|
+| `r` | 500,000 | 26.5 ms | 9.5 ms |
+| `49` | 24,700 | 24.8 ms | 9.8 ms |
+| `report 499` | 1,499 | 24.8 ms | 12.2 ms |
+| `*.txt` | 500,000 | 25.5 ms | 17.9 ms |
+| `ext:txt` | 500,000 | 5.3 ms | 9.0 ms |

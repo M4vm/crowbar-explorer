@@ -152,7 +152,9 @@ Ctrl+F or Ctrl+E, then type: a drop-down shows the best matches in this folder, 
 
 ### Search filters
 
-Type them in the search box, alone or with words: `report type:document modified:<30d`. The drop-down offers them while you type (`si` offers `size:`), and says why when one cannot be read.
+Click the search box, or the three lines inside it: a panel offers filters by kind, size, date and ending. A click on one writes it into the box, another takes it out; the line below says in words what the search finds, or what to type for the filter under the pointer. Enter (or Show all) shows the results.
+
+Or type them, alone or with words: `report type:document modified:<30d`. The drop-down offers them while you type (`si` offers `size:`), and says why when one cannot be read.
 
 | Filter | Examples | |
 |---|---|---|
@@ -162,6 +164,10 @@ Type them in the search box, alone or with words: `report type:document modified
 | `ext:` | `jpg,png` | |
 
 Different filters must all match. `size:` and `modified:` find files only; add `type:folder` to find folders by their total size (this needs the index). Without a word, the largest come first with `size:`, else the newest. Ctrl+P has a few ready-made: "Search: large files" and others. A search kept with Ctrl+S stays relative: `modified:<7d` always means the last 7 days.
+
+### Quick filter
+
+`/` opens a bar over the list, and the list shows only what fits as you type, in the same order and view; subfolders are not searched. Also from the search box's panel and the palette ("Filter this list"). Every word must be in the name; `*` and `?` match whole names, and the search filters work too (`type:image`). Enter or Down goes on in the list with the filter kept; `/` goes back to it; Esc or ✕ closes it. Items it hides are never selected, so no command touches them. It ends when you go to another folder, and when something hidden is to be shown, such as a new folder or a pasted file
 
 ### Saved searches
 

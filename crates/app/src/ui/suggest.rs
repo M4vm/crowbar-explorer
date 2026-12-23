@@ -6,6 +6,9 @@
 //! Search filters are offered too (`ui::filter_hints`), and one that cannot be
 //! read says why. Matches pass the filters typed so far.
 //!
+//! A click in the box offers the filters themselves (`ui::filter_deck`), for
+//! those who do not know them yet.
+//!
 //! The folder's names are in memory: matching them is a byte scan, about
 //! 1 ms for 100,000 names, done once per keystroke. All drives is a search
 //! of its own, read until it has a few results and then dropped (which
@@ -18,6 +21,7 @@ use std::time::{Duration, Instant};
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{Align2, Color32, FontId, Id, Rect, Sense, TextStyle, Ui, Vec2};
 
+use super::filter_deck::{self, DeckAsk};
 use super::filter_hints::{self, Hint};
 use crate::folder::FolderModel;
 use crate::saved::SavedSearch;
@@ -40,6 +44,10 @@ pub enum Item {
     Saved(usize),
     /// A filter: the search text with it completed.
     Filter(String),
+    /// Every result, in the list (as Enter).
+    Results,
+    /// The quick filter over the list instead.
+    QuickFilter,
 }
 
 /// The drop-down's state: the matches for the text typed, and the one picked
@@ -47,6 +55,8 @@ pub enum Item {
 #[derive(Default)]
 pub struct Suggest {
     open: bool,
+    /// The filters to click are shown, over any matches.
+    deck: bool,
     /// The words typed, without filters: what is bold in the matches.
     words: String,
     /// Why a filter typed cannot be read.
@@ -69,13 +79,33 @@ pub struct Suggest {
 
 impl Suggest {
     pub fn is_open(&self) -> bool {
-        self.open && (self.problem.is_some() || !self.items().is_empty())
+        self.deck || (self.open && (self.problem.is_some() || !self.items().is_empty()))
+    }
+
+    /// Whether there is anything to pick with the keys.
+    pub fn has_items(&self) -> bool {
+        self.open && !self.items().is_empty()
+    }
+
+    pub fn deck_open(&self) -> bool {
+        self.deck
+    }
+
+    /// Shows the filters to click, or puts them away.
+    pub fn set_deck(&mut self, on: bool) {
+        self.deck = on;
     }
 
     pub fn close(&mut self) {
         self.open = false;
+        self.deck = false;
         self.run = None;
         self.pick = None;
+        self.problem = None;
+        self.filters.clear();
+        self.here.clear();
+        self.everywhere.clear();
+        self.saved.clear();
     }
 
     /// The text changed: match it again. `folder` is the listing to look in
@@ -116,8 +146,8 @@ impl Suggest {
         self.here = match folder {
             Some(f) if !idle => {
                 self.here_path = f.path().to_path_buf();
-                let names = (0..f.len())
-                    .filter_map(|row| f.row(row))
+                let names = f
+                    .every()
                     .filter(|(_, e)| {
                         parsed.filter.matches(
                             e.name.as_encoded_bytes(),
@@ -301,15 +331,25 @@ pub fn found_at(name: &str, text: &str) -> Option<std::ops::Range<usize>> {
 }
 
 /// Draws the drop-down under `under` (the search box); the item clicked,
-/// and where the drop-down is (to tell a click outside it).
-pub fn show(ui: &Ui, under: Rect, suggest: &mut Suggest) -> (Option<Item>, Option<Rect>) {
+/// and where the drop-down is (to tell a click outside it). `typed`: the
+/// box's text.
+pub fn show(
+    ui: &Ui,
+    under: Rect,
+    suggest: &mut Suggest,
+    typed: &str,
+) -> (Option<Item>, Option<Rect>) {
     if !suggest.is_open() {
         return (None, None);
     }
     let ctx = ui.ctx().clone();
     let width = under
         .width()
-        .max(WIDTH)
+        .max(if suggest.deck {
+            filter_deck::WIDTH
+        } else {
+            WIDTH
+        })
         .min(ctx.content_rect().width() - 16.0);
     let at = egui::pos2(under.right() - width, under.bottom() + 6.0);
     let mut clicked = None;
@@ -325,6 +365,14 @@ pub fn show(ui: &Ui, under: Rect, suggest: &mut Suggest) -> (Option<Item>, Optio
                 .show(ui, |ui| {
                     ui.set_width(width - 14.0);
                     ui.spacing_mut().item_spacing.y = 0.0;
+                    if suggest.deck {
+                        match filter_deck::show(ui, typed) {
+                            Some(DeckAsk::Text(text)) => clicked = Some(Item::Filter(text)),
+                            Some(DeckAsk::Results) => clicked = Some(Item::Results),
+                            Some(DeckAsk::QuickFilter) => clicked = Some(Item::QuickFilter),
+                            None => {}
+                        }
+                    }
                     let mut index = 0;
                     let mut row = |ui: &mut Ui, item: Item, job: LayoutJob| {
                         if item_row(ui, job, picked == Some(index)) {
@@ -614,7 +662,7 @@ mod tests {
             let ctx = egui::Context::default();
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let under = Rect::from_min_size(egui::pos2(300.0, 10.0), Vec2::new(300.0, 32.0));
-                drawn = show(ui, under, &mut s).1;
+                drawn = show(ui, under, &mut s, text).1;
             });
             out.textures_delta.clear();
             (here, s.filters.len(), s.problem.is_some(), drawn.is_some())

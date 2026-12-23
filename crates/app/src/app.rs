@@ -18,6 +18,7 @@ mod commands;
 mod drag;
 mod palette;
 mod pane;
+mod quick_filter;
 
 use pane::Pane;
 
@@ -541,6 +542,7 @@ impl CrowbarApp {
         self.pane.type_ahead.reset();
         self.pane.scroll = Scroll::Top;
         self.pane.suggest.close();
+        self.pane.filter.close();
         self.reset_commands();
     }
 
@@ -640,6 +642,7 @@ impl CrowbarApp {
             return false;
         };
         self.pane.folder = folder;
+        self.pane.filter.close(); // it was over the results
         self.pane.selection = selection;
         self.reset_commands();
         self.pane.type_ahead.reset();
@@ -756,10 +759,11 @@ impl CrowbarApp {
         // A folder that could not be listed at all is listed again in
         // place, so the wait shows (a refresh would list it out of sight).
         let failed = matches!(self.pane.folder.state(), LoadState::Failed(_));
-        if failed && self.pane.folder.len() == 0 && self.pane.query.is_none() {
+        if failed && self.pane.folder.count() == 0 && self.pane.query.is_none() {
             let path = self.pane.folder.path().to_path_buf();
             self.pane.folder = open_folder(ctx, &self.lister, path, self.pane.folder.sort_key());
             self.pane.pending = None;
+            self.pane.folder.set_narrow(self.pane.filter.text());
         } else {
             self.pane.refresh.now(Instant::now());
         }
@@ -834,9 +838,11 @@ impl CrowbarApp {
         }
         let ready = |p: &FolderModel| p.is_settled() || p.results_ready();
         if self.pane.pending.as_ref().is_some_and(ready) {
-            if let Some(new) = self.pane.pending.take() {
+            if let Some(mut new) = self.pane.pending.take() {
                 if new.is_results() && !self.pane.folder.is_results() {
-                    // The first results: the folder is put aside.
+                    // The first results: the folder is put aside, whole.
+                    self.pane.filter.close();
+                    self.pane.folder.set_narrow("");
                     let folder = std::mem::replace(&mut self.pane.folder, new);
                     let selection = std::mem::take(&mut self.pane.selection);
                     self.pane.saved = Some((folder, selection));
@@ -844,12 +850,17 @@ impl CrowbarApp {
                     self.pane.type_ahead.reset();
                     self.pane.scroll = Scroll::Top;
                 } else {
+                    if let Some(text) = self.pane.folder.narrowed_by() {
+                        new.set_narrow(text);
+                        new.renew_rows();
+                    }
                     if let Some(offset) = self.anchored_offset(&new) {
                         self.pane.scroll = Scroll::Offset(offset);
                     }
                     self.pane.selection = self.pane.selection.carry_over(&self.pane.folder, &new);
                     self.carry_marks(&new);
                     self.pane.folder = new;
+                    self.pane.selection.keep_shown(&self.pane.folder);
                     self.pane.type_ahead.reset();
                     self.try_select(now);
                 }
@@ -910,6 +921,7 @@ impl CrowbarApp {
         self.pane
             .sizes
             .step(&mut self.pane.folder, &self.searcher, shown, ctx, now);
+        self.renew_rows();
         self.select_waiting(now);
     }
 
@@ -1041,6 +1053,22 @@ impl CrowbarApp {
         let events = ui.input(|i| i.events.clone());
         let now = Instant::now();
         for event in events {
+            match &event {
+                // No name has a slash, so it is free of type-to-select.
+                egui::Event::Text(text) if text == "/" => {
+                    self.open_filter();
+                    return;
+                }
+                egui::Event::Key {
+                    key: Key::Escape,
+                    pressed: true,
+                    ..
+                } if self.pane.filter.is_open() => {
+                    self.close_filter();
+                    continue;
+                }
+                _ => {}
+            }
             let rows = &self.pane.folder;
             let n = rows.len();
             let focus = self.pane.selection.focus_row(rows);
@@ -1068,7 +1096,7 @@ impl CrowbarApp {
                         Key::Home => Some(0),
                         Key::End => Some(n.saturating_sub(1)),
                         Key::A if mods.ctrl => {
-                            self.pane.selection.select_all(n);
+                            self.pane.selection.select_rows(rows);
                             None
                         }
                         Key::Space if mods.ctrl => {
@@ -1589,13 +1617,14 @@ impl CrowbarApp {
         let place = folder_name(current);
         let mut search = None;
         let search_box = &mut self.pane.search_box;
-        let dropdown = self.pane.suggest.is_open();
+        let dropdown = self.pane.suggest.has_items();
+        let deck = self.pane.suggest.deck_open();
         let nav = self
             .pane
             .address
             .show(ui, current, &state, search_width, |ui| {
                 let width = ui.available_width().min(search_width);
-                search = search_box.show(ui, &place, width, dropdown);
+                search = search_box.show(ui, &place, width, dropdown, deck);
             });
         let mut command = nav;
         match search {
@@ -1606,10 +1635,15 @@ impl CrowbarApp {
                     if self.pane.query.is_some() {
                         self.end_search(ctx);
                     }
+                    // Blank again: the filters are offered again.
+                    self.pane.suggest.set_deck(true);
                 } else {
+                    self.pane.suggest.set_deck(false);
                     self.update_suggest(ctx, &text);
                 }
             }
+            Some(SearchAsk::Entered) => self.pane.suggest.set_deck(true),
+            Some(SearchAsk::Filters) => self.pane.suggest.set_deck(!deck),
             Some(SearchAsk::Scope) => {
                 if self.pane.query.is_some() {
                     self.search_changed(ctx, Instant::now());
@@ -1636,13 +1670,19 @@ impl CrowbarApp {
                     }
                 }
             },
-            Some(SearchAsk::Down) => self.focus_results(),
+            Some(SearchAsk::Down) => {
+                self.pane.suggest.close();
+                self.focus_results();
+            }
             None => {}
         }
         // The drop-down, under the box; a press anywhere else closes it.
         self.pane.suggest.poll();
         if let Some(under) = self.pane.search_box.rect() {
-            let (clicked, area) = ui::suggest::show(ui, under, &mut self.pane.suggest);
+            let (clicked, area) = {
+                let text = self.pane.search_box.text();
+                ui::suggest::show(ui, under, &mut self.pane.suggest, text)
+            };
             if let Some(item) = clicked {
                 command = self.open_suggested(ctx, item).or(command);
             } else if let Some(area) = area {
@@ -1714,7 +1754,8 @@ impl CrowbarApp {
     /// list too, while the list shows the folder.
     fn show_picked(&mut self, picked: Option<ui::suggest::Item>) {
         if let Some(ui::suggest::Item::Here(flat)) = picked {
-            if !self.pane.folder.is_results() && flat < self.pane.folder.len() {
+            if !self.pane.folder.is_results() && self.pane.folder.get(flat).is_some() {
+                self.uncover(&[flat]);
                 self.pane.selection.select_only([flat], flat);
                 self.pane.scroll = Scroll::Row(self.pane.folder.row_of(flat));
             }
@@ -1730,17 +1771,28 @@ impl CrowbarApp {
         if let ui::suggest::Item::Filter(text) = item {
             // Typed for the user, who goes on from there.
             self.pane.search_box.complete(&text);
+            let deck = self.pane.suggest.deck_open();
             self.update_suggest(ctx, &text);
+            self.pane.suggest.set_deck(deck);
             return None;
         }
         self.pane.suggest.close();
         match item {
             ui::suggest::Item::Filter(_) => None,
+            ui::suggest::Item::Results => {
+                self.search_changed(ctx, Instant::now());
+                None
+            }
+            ui::suggest::Item::QuickFilter => {
+                self.open_filter();
+                None
+            }
             ui::suggest::Item::Here(flat) => {
                 // Back to the folder (if results were shown), the item selected.
                 self.end_search(ctx);
                 self.pane.search_box.clear();
-                if flat < self.pane.folder.len() {
+                if self.pane.folder.get(flat).is_some() {
+                    self.uncover(&[flat]);
                     self.pane.selection.select_only([flat], flat);
                     self.pane.scroll = Scroll::Row(self.pane.folder.row_of(flat));
                 }
@@ -1763,9 +1815,20 @@ impl CrowbarApp {
     /// The pane's list (details or tiles), filling `ui`; what a
     /// double-click asks to go to.
     fn pane_list(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> Option<NavCommand> {
+        self.filter_bar(ui);
+        // The list under it, under the same id whether the bar is there.
+        let list = ui.available_rect_before_wrap();
+        let list = egui::UiBuilder::new()
+            .id_salt("list")
+            .max_rect(list)
+            .layout(egui::Layout::top_down(egui::Align::Min));
+        self.list(&mut ui.new_child(list), ctx)
+    }
+
+    fn list(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> Option<NavCommand> {
         let area = ui.max_rect();
         // Nothing listed at all: say why in the list area, not just the status bar.
-        if let (LoadState::Failed(err), 0) = (self.pane.folder.state(), self.pane.folder.len()) {
+        if let (LoadState::Failed(err), 0) = (self.pane.folder.state(), self.pane.folder.count()) {
             let err = err.clone();
             let mut again = false;
             #[cfg(target_os = "linux")]
@@ -1814,7 +1877,7 @@ impl CrowbarApp {
             });
             return None;
         }
-        let no_results = self.pane.folder.is_results() && self.pane.folder.len() == 0;
+        let no_results = self.pane.folder.is_results() && self.pane.folder.count() == 0;
         if no_results && *self.pane.folder.state() == LoadState::Done {
             ui.centered_and_justified(|ui| ui.weak("No items match your search."));
             return None;
@@ -1859,6 +1922,16 @@ impl CrowbarApp {
                 edge,
             ),
         };
+        // All of it hidden by the quick filter: say so, under the headers.
+        if self.pane.folder.len() == 0 && self.pane.folder.count() > 0 {
+            let line = egui::Rect::from_center_size(
+                egui::pos2(area.center().x, area.top() + area.height() * 0.4),
+                egui::vec2(area.width() - 32.0, 24.0),
+            );
+            let text = format!("Nothing here fits \"{}\"", self.pane.filter.text().trim());
+            let label = egui::RichText::new(text).weak();
+            ui.put(line, egui::Label::new(label).truncate());
+        }
         self.want_thumbnails(&out);
         self.pane.columns = out.columns;
         if let Some(end) = out.rename_end {

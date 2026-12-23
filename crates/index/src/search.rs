@@ -121,6 +121,20 @@ impl Query {
         Some(rank_key(class, depth, name.len()))
     }
 
+    /// Whether a WTF-8 name holds every word as typed (and fits every
+    /// pattern): no letters-in-order matches. No words match every name. For
+    /// narrowing a list on screen, where a loose match looks like a mistake.
+    /// `folded` is room to work in, kept between names.
+    pub fn holds(&self, name: &[u8], folded: &mut Vec<u8>) -> bool {
+        if !self.has_names() {
+            return true;
+        }
+        folded.clear();
+        fold_wtf8(name, folded);
+        self.patterns.iter().all(|p| wildcard(p, folded))
+            && self.words.iter().all(|w| w.find(folded).is_some())
+    }
+
     /// Whether a case-folded name matches, and how well (lower is better).
     fn rank(&self, folded: &[u8]) -> Option<Class> {
         if self.patterns.iter().any(|p| !wildcard(p, folded)) {

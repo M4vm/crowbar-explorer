@@ -11,9 +11,18 @@ use std::time::{Duration, Instant};
 pub trait Rows {
     /// Number of display rows.
     fn len(&self) -> usize;
+    /// Number of flat indices: more than `len()` while some are hidden.
+    fn count(&self) -> usize {
+        self.len()
+    }
+    /// Whether flat index `flat` (`flat < count()`) has a display row.
+    fn shows(&self, flat: usize) -> bool {
+        flat < self.count()
+    }
     /// The flat index shown at display row `row` (`row < len()`).
     fn flat(&self, row: usize) -> usize;
-    /// The display row of flat index `flat` (`flat < len()`).
+    /// The display row of flat index `flat` (`flat < count()`); for a hidden
+    /// one, the row it would be at.
     fn row_of(&self, flat: usize) -> usize;
     /// The name shown at display row `row`, for type-to-select.
     fn name(&self, row: usize) -> Option<&OsStr>;
@@ -61,8 +70,30 @@ impl Selection {
         self.count = 0;
     }
 
+    /// Selects every row shown.
+    pub fn select_rows(&mut self, rows: &dyn Rows) {
+        if rows.len() == rows.count() {
+            return self.select_all(rows.len());
+        }
+        self.clear();
+        for row in 0..rows.len() {
+            self.set(rows.flat(row), true);
+        }
+    }
+
+    /// Lets go of what `rows` no longer shows, the focus too: a command must
+    /// never act on items out of sight.
+    pub fn keep_shown(&mut self, rows: &dyn Rows) {
+        let hidden: Vec<usize> = self.flats().filter(|&f| !rows.shows(f)).collect();
+        for flat in hidden {
+            self.set(flat, false);
+        }
+        self.focus = self.focus.filter(|&f| rows.shows(f));
+        self.anchor = self.anchor.filter(|&f| rows.shows(f));
+    }
+
     /// Selects every entry that has arrived so far.
-    pub fn select_all(&mut self, len: usize) {
+    fn select_all(&mut self, len: usize) {
         self.bits = vec![u64::MAX; len.div_ceil(64)];
         if !len.is_multiple_of(64) {
             if let Some(last) = self.bits.last_mut() {
@@ -108,7 +139,7 @@ impl Selection {
     /// The display row of the focus, if there is one and it has arrived.
     pub fn focus_row(&self, rows: &dyn Rows) -> Option<usize> {
         self.focus
-            .filter(|&flat| flat < rows.len())
+            .filter(|&flat| rows.shows(flat))
             .map(|flat| rows.row_of(flat))
     }
 
@@ -191,7 +222,7 @@ impl Selection {
     pub fn find_names(rows: &dyn Rows, names: &[std::ffi::OsString]) -> Vec<usize> {
         let wanted: std::collections::HashSet<&OsStr> =
             names.iter().map(|n| n.as_os_str()).collect();
-        (0..rows.len())
+        (0..rows.count())
             .filter(|&i| rows.flat_name(i).is_some_and(|name| wanted.contains(name)))
             .collect()
     }
@@ -250,7 +281,7 @@ impl Selection {
     fn extend(&mut self, rows: &dyn Rows, row: usize, add: bool) {
         let anchor_row = self
             .anchor
-            .filter(|&flat| flat < rows.len())
+            .filter(|&flat| rows.shows(flat))
             .map_or(0, |flat| rows.row_of(flat));
         if !add {
             self.clear();
@@ -287,7 +318,7 @@ const NEAR: isize = 32;
 
 /// The flat index of `name` in `rows` within [`NEAR`] of `guess`, closest first.
 fn find_near(rows: &dyn Rows, name: &OsStr, guess: isize) -> Option<usize> {
-    let len = rows.len() as isize;
+    let len = rows.count() as isize;
     (0..=NEAR)
         .flat_map(|d| [guess + d, guess - d])
         .filter(|&i| (0..len).contains(&i))
@@ -298,7 +329,7 @@ fn find_near(rows: &dyn Rows, name: &OsStr, guess: isize) -> Option<usize> {
 /// The flat index of `name` in `rows`, looked for near `guess` first.
 pub fn find_flat(rows: &dyn Rows, name: &OsStr, guess: usize) -> Option<usize> {
     find_near(rows, name, guess as isize)
-        .or_else(|| (0..rows.len()).find(|&i| rows.flat_name(i) == Some(name)))
+        .or_else(|| (0..rows.count()).find(|&i| rows.flat_name(i) == Some(name)))
 }
 
 /// Finds each `(old flat, name)` anywhere in `rows`: a scan per name when there
@@ -308,7 +339,7 @@ fn find_everywhere(rows: &dyn Rows, missing: &[(usize, &OsStr)]) -> Vec<(usize, 
         return missing
             .iter()
             .filter_map(|&(flat, name)| {
-                (0..rows.len())
+                (0..rows.count())
                     .find(|&i| rows.flat_name(i) == Some(name))
                     .map(|at| (flat, at))
             })
@@ -316,7 +347,7 @@ fn find_everywhere(rows: &dyn Rows, missing: &[(usize, &OsStr)]) -> Vec<(usize, 
     }
     let by_name: std::collections::HashMap<&OsStr, usize> =
         missing.iter().map(|&(flat, name)| (name, flat)).collect();
-    (0..rows.len())
+    (0..rows.count())
         .filter_map(|i| {
             let flat = *by_name.get(rows.flat_name(i)?)?;
             Some((flat, i))

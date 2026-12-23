@@ -64,6 +64,8 @@ pub(super) struct Pane {
     pub(super) search_box: SearchBox,
     /// The search box's drop-down of quick matches.
     pub(super) suggest: ui::suggest::Suggest,
+    /// The quick filter's bar over the list.
+    pub(super) filter: ui::quick_filter::QuickFilter,
     /// The search shown, or about to be: its text and scope.
     pub(super) query: Option<(String, Scope)>,
     /// The folder put aside while results are shown, and its selection.
@@ -115,6 +117,7 @@ impl Pane {
             list_origin: None,
             search_box: SearchBox::default(),
             suggest: ui::suggest::Suggest::default(),
+            filter: ui::quick_filter::QuickFilter::default(),
             query: None,
             saved: None,
             view,

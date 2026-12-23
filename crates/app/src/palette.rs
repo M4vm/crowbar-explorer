@@ -21,6 +21,8 @@ pub enum Action {
     Reveal(PathBuf),
     /// Focus the search box.
     Search,
+    /// Open the quick filter's bar over the list.
+    QuickFilter,
     /// Edit the address (Ctrl+L).
     EditAddress,
     /// Light, dark, or as Windows (`None`).

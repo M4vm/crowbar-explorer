@@ -36,7 +36,8 @@ Every number comes from `crowbar-bench` and is written down, with how it was mea
 - **Tabs and two panes**, remembered between runs. <kbd>F3</kbd> splits, <kbd>Shift</kbd>+<kbd>F5</kbd> copies across.
 - **Folder sizes** right in the list, kept current while you work.
 - **Search as you type** on every drive. Fuzzy, so `crwexp` finds crowbar-explorer; save a search to the sidebar.
-- **Search filters**: `size:>1gb`, `modified:<7d`, `type:image`, with or without words.
+- **Search filters**: `size:>1gb`, `modified:<7d`, `type:image`, with or without words; click the search box to pick them.
+- **Quick filter**: <kbd>/</kbd> narrows the open folder as you type.
 - **Undo** for renames, moves, copies and deletes, which come back from the Recycle Bin.
 - **A copy queue** with pause, resume and verify. Nothing is ever overwritten.
 - **Archives as folders**: ZIP, 7z, RAR and TAR open in place.
@@ -62,6 +63,7 @@ To uninstall, use Settings → Apps on Windows. On Linux, run `sudo apt remove c
 |---|---|
 | <kbd>Ctrl</kbd>+<kbd>P</kbd> | every command, place and recent file |
 | <kbd>Ctrl</kbd>+<kbd>F</kbd> | search |
+| <kbd>/</kbd> | filter the open folder's list |
 | <kbd>Ctrl</kbd>+<kbd>T</kbd> · <kbd>F3</kbd> | new tab · second pane |
 | <kbd>Ctrl</kbd>+<kbd>Z</kbd> · <kbd>Ctrl</kbd>+<kbd>Y</kbd> | undo · redo |
 | <kbd>F2</kbd> | rename; with several selected, batch rename |

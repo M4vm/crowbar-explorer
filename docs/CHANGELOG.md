@@ -4,6 +4,8 @@ Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and 
 
 ## Not released yet: search filters
 
+- **Filters to click**: a click in the search box offers filters by kind, size, date and ending, says in words what they find and shows what to type for each; the button with three lines in the box opens them any time
+- **Quick filter**: `/` narrows the open folder's list as you type, keeping its order and view; Esc shows everything again. What it hides is never selected
 - **Search filters**: `size:>1gb`, `modified:<7d`, `type:image`, `ext:jpg,png` in the search box, alone or with words, in this folder and on every drive; the drop-down offers them while you type, and the command palette has a few ready-made (large files, files changed today)
 - **The index knows when files were changed**, for `modified:`. Drives are read again once after the update, and on Windows the index service must be updated with the app (the installer does)
 - **The text in the search box and the address bar is centred**: it sat a little too high

@@ -66,6 +66,11 @@ pub fn show(
     let n = folder.len();
     let count = match folder.search_total() {
         Some(total) => results_count(n as u64, total),
+        None if folder.count() > n => format!(
+            "{} of {} items",
+            thousands(n as u64),
+            thousands(folder.count() as u64)
+        ),
         None => format!(
             "{} {}",
             thousands(n as u64),

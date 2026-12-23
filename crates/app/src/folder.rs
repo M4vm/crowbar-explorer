@@ -21,12 +21,18 @@
 //! Folder sizes come from the index ([`FolderModel::set_folder_sizes`]): each
 //! folder entry's `size` becomes its total, so sorting by Size needs nothing
 //! new. Until then (and without an index) folders have no size.
+//!
+//! The quick filter ([`FolderModel::set_narrow`]) hides rows, not entries: flat
+//! indices stay, `len()` counts the rows shown and `count()` every entry.
 
 use crate::search::{leaf, SearchEvent, SearchRun};
 use crate::selection::Rows;
 use crate::sizes::FolderSizes;
 use crate::sort::{Column, SortKey, SortRequest, SortResult};
 use crowbar_fs_engine::{list_in_background, Entry, ListEvent, Lister, Listing};
+use crowbar_index::filter::Filter;
+use crowbar_index::Query;
+use rayon::prelude::*;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -92,6 +98,23 @@ pub struct FolderModel {
     badges: Arc<std::collections::HashMap<OsString, crowbar_index::Badge>>,
     /// Subfolders whose size could not be found out.
     unsized_folders: std::collections::HashSet<OsString>,
+    /// Only some rows are shown (the quick filter).
+    narrow: Option<Narrow>,
+}
+
+/// The quick filter: what is shown, and the rows that leaves.
+struct Narrow {
+    text: String,
+    query: Query,
+    filter: Filter,
+    /// Whether each flat index passes, as far as looked at.
+    passes: Vec<bool>,
+    /// Flat indices shown, in display order.
+    order: Vec<u32>,
+    /// For each flat index, how many rows are shown before it.
+    rows: Vec<u32>,
+    /// The display order changed since `order` was made.
+    stale: bool,
 }
 
 /// What the folder sizes add up to.
@@ -195,7 +218,91 @@ impl FolderModel {
             sizes: None,
             badges: Arc::default(),
             unsized_folders: Default::default(),
+            narrow: None,
         }
+    }
+
+    /// Shows only what `text` lets through (words and search filters); all of
+    /// it again when there is nothing to go by. Takes effect with the next
+    /// [`renew_rows`](Self::renew_rows).
+    pub fn set_narrow(&mut self, text: &str) {
+        let parsed = crate::search::parse(text);
+        if parsed.words.is_empty() && parsed.filter.is_empty() {
+            self.narrow = None;
+            return;
+        }
+        self.narrow = Some(Narrow {
+            text: text.to_owned(),
+            query: Query::parse(&parsed.words),
+            filter: parsed.filter,
+            passes: Vec::new(),
+            order: Vec::new(),
+            rows: Vec::new(),
+            stale: true,
+        });
+    }
+
+    /// The text the rows shown are narrowed by.
+    pub fn narrowed_by(&self) -> Option<&str> {
+        self.narrow.as_ref().map(|n| n.text.as_str())
+    }
+
+    /// Brings the narrowed rows up to date with new entries and a new order;
+    /// true if they were not. Only new entries are matched, so a folder
+    /// streaming in costs each of them one look.
+    pub fn renew_rows(&mut self) -> bool {
+        let Some(mut narrow) = self.narrow.take() else {
+            return false;
+        };
+        let from = narrow.passes.len();
+        let renew = narrow.stale || from != self.len;
+        if renew {
+            let first = self.starts.partition_point(|&s| s < from);
+            debug_assert!(self.starts.get(first).is_none_or(|&s| s == from));
+            let new: Vec<bool> = self.chunks[first..]
+                .par_iter()
+                .flat_map(|chunk| chunk.par_iter().with_min_len(4096))
+                .map_init(Vec::new, |folded, e| {
+                    let name = leaf(&e.name).as_encoded_bytes();
+                    let size = self.size_known(e).then_some(e.size);
+                    let modified = e.modified.map(crate::search::seconds);
+                    narrow.filter.matches(name, e.is_dir, size, modified)
+                        && narrow.query.holds(name, folded)
+                })
+                .collect();
+            narrow.passes.extend(new);
+            narrow.order.clear();
+            narrow.rows.clear();
+            narrow.rows.resize(self.len, 0);
+            for row in 0..self.len {
+                let flat = self.sort.order.get(row).map_or(row, |&i| i as usize);
+                narrow.rows[flat] = narrow.order.len() as u32;
+                if narrow.passes[flat] {
+                    narrow.order.push(flat as u32);
+                }
+            }
+            narrow.stale = false;
+        }
+        self.narrow = Some(narrow);
+        renew
+    }
+
+    /// Sizes or dates changed: what passes is worked out again.
+    fn look_again(&mut self) {
+        if let Some(narrow) = &mut self.narrow {
+            narrow.stale = true;
+            if !narrow.filter.is_empty() {
+                narrow.passes.clear();
+            }
+        }
+    }
+
+    /// Every entry in display order, hidden ones too, with its flat index.
+    pub fn every(&self) -> impl Iterator<Item = (usize, &Entry)> {
+        (0..self.len).filter_map(|row| {
+            let flat = self.sort.order.get(row).map_or(row, |&i| i as usize);
+            Some((flat, self.get(flat)?))
+        })
     }
 
     /// Search results, streamed from `run`. Shown in rank order
@@ -364,6 +471,7 @@ impl FolderModel {
                     .is_some_and(|c| c.len() == entries.len());
                 if same {
                     self.chunks[chunk] = entries.into();
+                    self.look_again();
                     // Only these columns read what was filled in.
                     if matches!(self.sort.key.column, Column::Size | Column::Modified) {
                         self.sort.dirty = true;
@@ -451,6 +559,9 @@ impl FolderModel {
         s.rows = result.rows;
         s.in_flight = false;
         s.took = Some(result.took);
+        if let Some(narrow) = &mut self.narrow {
+            narrow.stale = true;
+        }
     }
 
     /// True once every entry that has arrived is in the sorted order.
@@ -464,6 +575,10 @@ impl FolderModel {
 
     /// The flat index and entry shown at display row `row`.
     pub fn row(&self, row: usize) -> Option<(usize, &Entry)> {
+        if let Some(narrow) = &self.narrow {
+            let flat = *narrow.order.get(row)? as usize;
+            return Some((flat, self.get(flat)?));
+        }
         let order = &self.sort.order;
         // Entries after the sorted prefix are shown in arrival order, and their
         // flat indices are exactly order.len()..len.
@@ -490,7 +605,13 @@ impl FolderModel {
         self.state != LoadState::Loading && self.fully_sorted()
     }
 
+    /// Rows shown.
     pub fn len(&self) -> usize {
+        self.narrow.as_ref().map_or(self.len, |n| n.order.len())
+    }
+
+    /// Entries that have arrived, shown or not.
+    pub fn count(&self) -> usize {
         self.len
     }
 
@@ -567,6 +688,9 @@ impl FolderModel {
             self.badges = Arc::new(sizes.badges.clone());
             changed = true;
         }
+        if changed {
+            self.look_again();
+        }
         if changed && self.sort.key.column == Column::Size {
             self.sort.dirty = true;
             self.sort.last_request = None;
@@ -586,14 +710,32 @@ impl FolderModel {
 
 impl Rows for FolderModel {
     fn len(&self) -> usize {
+        FolderModel::len(self)
+    }
+
+    fn count(&self) -> usize {
         self.len
     }
 
+    fn shows(&self, flat: usize) -> bool {
+        match &self.narrow {
+            Some(narrow) => narrow.passes.get(flat) == Some(&true),
+            None => flat < self.len,
+        }
+    }
+
     fn flat(&self, row: usize) -> usize {
+        if let Some(narrow) = &self.narrow {
+            return narrow.order.get(row).map_or(row, |&i| i as usize);
+        }
         self.sort.order.get(row).map_or(row, |&i| i as usize)
     }
 
     fn row_of(&self, flat: usize) -> usize {
+        if let Some(narrow) = &self.narrow {
+            let end = narrow.order.len();
+            return narrow.rows.get(flat).map_or(end, |&r| r as usize);
+        }
         // The unsorted tail is shown in arrival order: row == flat.
         self.sort.rows.get(flat).map_or(flat, |&r| r as usize)
     }
@@ -950,6 +1092,91 @@ mod tests {
         tx.send(SearchEvent::Done(Err("gone".into()))).unwrap();
         m.poll();
         assert_eq!(m.state(), &LoadState::Failed("gone".into()));
+    }
+
+    #[test]
+    fn narrowing_hides_rows_and_keeps_flat_indices() {
+        let mut m = model();
+        let names = ["b report.txt", "Notes.md", "a REPORT.pdf"];
+        m.apply(ListEvent::Batch(names.map(entry).into()));
+        let r = m.take_sort_request(Instant::now()).unwrap();
+        m.apply_sort(result(&m, r.generation, &[2, 0, 1]));
+        m.set_narrow("report");
+        assert!(m.renew_rows() && !m.renew_rows());
+        assert_eq!(shown(&m), ["a REPORT.pdf", "b report.txt"]);
+        assert_eq!((m.len(), m.count()), (2, 3));
+        assert_eq!((m.flat(0), m.row_of(2), m.row_of(0)), (2, 0, 1));
+        assert!(m.shows(0) && !m.shows(1));
+        assert_eq!(m.row_of(1), 2, "hidden: where it would be");
+        assert_eq!(m.every().count(), 3);
+        // What arrives is narrowed too, and a new order is followed.
+        m.apply(ListEvent::Batch(vec![entry("x"), entry("c report")]));
+        assert!(m.renew_rows());
+        assert_eq!(shown(&m), ["a REPORT.pdf", "b report.txt", "c report"]);
+        let later = Instant::now() + RESORT_EVERY;
+        let r = m.take_sort_request(later).unwrap();
+        m.apply_sort(result(&m, r.generation, &[4, 3, 1, 0, 2]));
+        assert!(m.renew_rows());
+        assert_eq!(shown(&m), ["c report", "b report.txt", "a REPORT.pdf"]);
+        // Whole patterns and search filters work; letters in order do not.
+        for (text, rows) in [("*.md", 1), ("rprt", 0), ("ext:pdf,md", 2), ("", 5)] {
+            m.set_narrow(text);
+            m.renew_rows();
+            assert_eq!(m.len(), rows, "{text}");
+        }
+        assert_eq!(m.narrowed_by(), None);
+    }
+
+    #[test]
+    fn narrowing_by_size_follows_folder_totals() {
+        let mut m = model();
+        m.apply(ListEvent::Batch(vec![folder("big"), folder("small")]));
+        m.set_narrow("type:folder size:>1kb");
+        m.renew_rows();
+        assert_eq!(m.len(), 0, "no total known yet");
+        m.set_folder_sizes(&FolderSizes {
+            total: 9_010,
+            folders: [("big".into(), 9_000), ("small".into(), 10)].into(),
+            ..Default::default()
+        });
+        assert!(m.renew_rows());
+        assert_eq!(shown(&m), ["big"]);
+    }
+
+    #[test]
+    fn what_is_hidden_is_not_selected() {
+        use crate::selection::Selection;
+        let mut m = model();
+        m.apply(ListEvent::Batch(["a1", "b1", "a2"].map(entry).into()));
+        let mut s = Selection::default();
+        s.select_rows(&m);
+        assert_eq!(s.count(), 3);
+        s.select_only([0, 1], 1);
+        m.set_narrow("a");
+        m.renew_rows();
+        s.keep_shown(&m);
+        assert_eq!(s.flats().collect::<Vec<_>>(), [0]);
+        assert_eq!(s.focus(), None);
+        s.select_rows(&m);
+        assert_eq!(s.flats().collect::<Vec<_>>(), [0, 2]);
+    }
+
+    /// Times one keystroke in a folder of 500,000 files. Run by hand:
+    /// `cargo test --release -p crowbar-app keystroke -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement"]
+    fn keystroke_in_a_huge_folder() {
+        let mut m = model();
+        for chunk in 0..500 {
+            let names = (0..1_000).map(|i| entry(&format!("Report {chunk:03}-{i:04}.txt")));
+            m.apply(ListEvent::Batch(names.collect()));
+        }
+        for text in ["r", "49", "report 499", "*.txt", "ext:txt"] {
+            let at = Instant::now();
+            m.set_narrow(text);
+            m.renew_rows();
+            println!("{text:12} {:>7} rows  {:?}", m.len(), at.elapsed());
+        }
     }
 
     #[test]

@@ -276,6 +276,10 @@ After v1, in order:
 - **Search filters** (not released): `size:`, `modified:`, `type:`, `ext:`; dates in the
   index, pipe protocol 5 (docs/SEARCH_FILTERS.md; numbers in BENCHMARKS, "Search
   filters"). To do: test and measure on Windows
+- **Quick filter and filters to click** (not released): `/` narrows the list on the UI thread
+  from the names in memory (BENCHMARKS, "Quick filter"); rows are hidden, flat indices stay,
+  so sorting, refreshes and the selection work unchanged (`folder.rs`, `Narrow`). A click in
+  the search box offers the search filters as buttons (`ui/filter_deck.rs`)
 - **Next**: not decided. Open ideas:
   - **"What's eating my disk?"**: a treemap or ranked list of the largest folders
     and files on a drive, straight from the index's sizes, without a scan
@@ -284,8 +288,6 @@ After v1, in order:
     files (hashing would download them)
   - **Compare and sync the two panes**: mark what is missing, newer or different on
     each side, then send the chosen files to the copy queue
-  - **Quick filter in the current folder**: a key that narrows the visible list
-    while typing, keeping its sort and columns (the smallest of these)
   - Undo for operations chosen in Windows' right-click menu
   - Search from the last keystroke's matches in the service (below 16 ms)
 

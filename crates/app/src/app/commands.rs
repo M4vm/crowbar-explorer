@@ -47,6 +47,8 @@ pub(super) struct WantSelect {
     names: Vec<OsString>,
     /// Rename the item once it is selected (a new folder).
     rename: bool,
+    /// The quick filter stays, even if it hides them: items the user renamed.
+    keep_filter: bool,
     /// Set when the operation ends: stop waiting after this.
     until: Option<Instant>,
 }
@@ -94,6 +96,7 @@ impl CrowbarApp {
         self.pane.address.is_editing()
             || self.pane.rename.is_some()
             || self.pane.search_box.has_focus()
+            || self.pane.filter.has_focus()
             || self.palette.is_open()
             // A window over the list has the keys.
             || self.locks.is_some()
@@ -146,7 +149,7 @@ impl CrowbarApp {
             Ask::Rename => self.start_rename(ctx),
             Ask::Delete => self.delete(true),
             Ask::Properties => self.properties(ctx),
-            Ask::SelectAll => self.pane.selection.select_all(self.pane.folder.len()),
+            Ask::SelectAll => self.pane.selection.select_rows(&self.pane.folder),
             Ask::Share => self.shell_verb("Windows.ModernShare", "Share"),
             Ask::CopyPath => self.copy_paths(ctx),
             Ask::View(view) => self.set_view(view),
@@ -961,6 +964,7 @@ impl CrowbarApp {
             if let Some((item, new_name)) = rename {
                 let op = self.submit(Op::Rename { item, new_name });
                 self.want_select(op, false);
+                self.want_keeps_filter();
             }
             return;
         }
@@ -1400,6 +1404,7 @@ impl CrowbarApp {
                 let item = self.pane.folder.path().join(&rename.key);
                 let op = self.submit(Op::Rename { item, new_name });
                 self.want_select(op, false);
+                self.want_keeps_filter();
             }
             Err(why) => {
                 self.message = Some(why);
@@ -1630,6 +1635,7 @@ impl CrowbarApp {
                 folder,
                 names,
                 rename: false,
+                keep_filter: false,
                 until: Some(now + SELECT_WAIT),
             });
             self.try_select(now);
@@ -1739,6 +1745,13 @@ impl CrowbarApp {
         )
     }
 
+    /// The items waited for were renamed by the user: the quick filter stays.
+    fn want_keeps_filter(&mut self) {
+        if let Some(want) = &mut self.pane.want {
+            want.keep_filter = true;
+        }
+    }
+
     fn want_select(&mut self, op: OpId, rename: bool) {
         // Search results re-run instead; what changed may not match any more.
         if self.pane.folder.is_results() {
@@ -1749,6 +1762,7 @@ impl CrowbarApp {
             folder: self.pane.folder.path().to_path_buf(),
             names: Vec::new(),
             rename,
+            keep_filter: false,
             until: None,
         });
     }
@@ -1856,6 +1870,7 @@ impl CrowbarApp {
             return; // not all listed yet
         }
         self.pane.select_after = None;
+        self.uncover(&found);
         let Some(focus) = found
             .iter()
             .copied()
@@ -1898,12 +1913,17 @@ impl CrowbarApp {
             self.pane.want = None;
             return;
         }
-        let found = Selection::find_names(&self.pane.folder, &want.names);
+        let mut found = Selection::find_names(&self.pane.folder, &want.names);
         if found.len() < want.names.len() && now < until {
             return; // the next refresh should have the rest
         }
-        let rename = want.rename;
+        let (rename, keep_filter) = (want.rename, want.keep_filter);
         self.pane.want = None;
+        if keep_filter {
+            found.retain(|&flat| self.pane.folder.shows(flat));
+        } else {
+            self.uncover(&found);
+        }
         let folder = &self.pane.folder;
         let Some(focus) = found
             .iter()
@@ -1944,7 +1964,7 @@ impl CrowbarApp {
         }
         self.menu_warmed = true;
         let first = |dirs: bool| {
-            (0..self.pane.folder.len())
+            (0..self.pane.folder.count())
                 .filter_map(|flat| self.pane.folder.get(flat))
                 .find(|entry| entry.is_dir == dirs)
                 .map(|entry| entry.name.clone())

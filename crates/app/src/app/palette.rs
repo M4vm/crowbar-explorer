@@ -128,6 +128,7 @@ impl CrowbarApp {
                 Action::Tab(TabAction::OtherPane),
             ),
             Entry::command("Search", "Ctrl+F", true, Action::Search),
+            Entry::command("Filter this list", "/", true, Action::QuickFilter),
             ask(
                 "View: Extra large icons",
                 "Ctrl+Shift+1",
@@ -372,6 +373,10 @@ impl CrowbarApp {
             Action::Reveal(path) => self.reveal(&path),
             Action::Search => {
                 self.pane.search_box.focus();
+                None
+            }
+            Action::QuickFilter => {
+                self.open_filter();
                 None
             }
             Action::EditAddress => {

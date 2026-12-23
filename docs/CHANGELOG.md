@@ -2,6 +2,12 @@
 
 Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
+## Not released yet: search filters
+
+- **Search filters**: `size:>1gb`, `modified:<7d`, `type:image`, `ext:jpg,png` in the search box, alone or with words, in this folder and on every drive; the drop-down offers them while you type, and the command palette has a few ready-made (large files, files changed today)
+- **The index knows when files were changed**, for `modified:`. Drives are read again once after the update, and on Windows the index service must be updated with the app (the installer does)
+- **The text in the search box and the address bar is centred**: it sat a little too high
+
 ## 1.12.1: the selection box in the details view
 
 - **The selection box** appears again when you drag from empty space in the details view; the list scrolled and jumped to another place instead

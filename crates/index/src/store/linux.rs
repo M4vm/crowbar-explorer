@@ -57,6 +57,8 @@ impl VolumeIndex {
             name,
             size,
         });
+        make_room(&mut self.dates, 1, self.settled);
+        self.dates.push(0);
         self.live += 1;
         Ok(slot)
     }
@@ -80,6 +82,12 @@ impl VolumeIndex {
         old != size
     }
 
+    /// Sets when a file was last changed (as a `FILETIME`; 0: not known).
+    /// False if it was that already.
+    pub(crate) fn date_local(&mut self, slot: Slot, modified: i64) -> bool {
+        self.set_date(slot, modified)
+    }
+
     pub(crate) fn set_attributes_local(&mut self, slot: Slot, attributes: u32) {
         if let Some(node) = self.nodes.get_mut(slot as usize) {
             node.attributes = attributes;
@@ -92,6 +100,7 @@ impl VolumeIndex {
         self.sized = true;
         self.add_up_folders();
         self.nodes.shrink_to_fit();
+        self.dates.shrink_to_fit();
         self.names.shrink_to_fit();
         self.settled = true;
     }

@@ -359,7 +359,7 @@ pub fn index(
 }
 
 /// What the Linux index is, under its line.
-const LOCAL_TIP: &str = "The names and sizes of the files on this computer's disks, for \
+const LOCAL_TIP: &str = "The names, sizes and dates of the files on this computer's disks, for \
      instant search. It is kept in your own data folder, for you only. Changes in your home \
      folder show within a second, elsewhere within about 20 minutes. Folders on USB disks and \
      on the network are searched without it. Turn it off in the command palette \

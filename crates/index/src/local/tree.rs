@@ -15,9 +15,7 @@ pub const DIRECTORY: u32 = 0x10;
 pub const HIDDEN: u32 = 0x2;
 /// A symbolic link (Windows calls it a reparse point).
 pub const LINK: u32 = 0x400;
-/// A folder whose files are not in the index: not allowed to read it, or on
-/// something that is not indexed. No Windows attribute.
-pub const UNREAD: u32 = 0x8000_0000;
+pub(super) use crate::store::UNREAD;
 /// How many changed files are remembered.
 const RECENT: usize = 256;
 
@@ -270,7 +268,8 @@ impl Tree {
                 Some(slot) if self.same_kind(slot, &found) => {
                     kept.insert(slot);
                     let resized = !self.is_folder(slot) && self.ix.resize_local(slot, found.size);
-                    applied.changes += usize::from(resized);
+                    let dated = self.ix.date_local(slot, found.modified);
+                    applied.changes += usize::from(resized || dated);
                     (Some(resized), slot)
                 }
                 _ => match self.add(folder, &found, &mut applied) {
@@ -326,9 +325,9 @@ impl Tree {
             let Some(found) = found else { continue };
             let slot = match kept {
                 Some(slot) => {
-                    if !self.is_folder(slot) && self.ix.resize_local(slot, found.size) {
-                        applied.changes += 1;
-                    }
+                    let resized = !self.is_folder(slot) && self.ix.resize_local(slot, found.size);
+                    let dated = self.ix.date_local(slot, found.modified);
+                    applied.changes += usize::from(resized || dated);
                     slot
                 }
                 None => {
@@ -366,6 +365,7 @@ impl Tree {
             .ix
             .push_local(folder, found.attributes, found.name, found.size)
             .ok()?;
+        self.ix.date_local(slot, found.modified);
         self.next.resize(slot as usize + 1, NONE);
         if found.attributes & DIRECTORY != 0 {
             let dir = Dir {

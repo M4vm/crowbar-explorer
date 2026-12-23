@@ -261,12 +261,11 @@ impl LocalEngine {
     /// the best `limit`. `Ok(None)` if `cancel` was set meanwhile.
     pub fn search(
         &self,
-        text: &str,
+        query: &Query,
         scope: Option<&Path>,
         limit: usize,
         cancel: &AtomicBool,
     ) -> Result<Option<(u64, Vec<Item>)>, Miss> {
-        let query = Query::parse(text);
         let (tree, slot, real) = match scope {
             Some(folder) => {
                 let (tree, slot, real) = self.resolve(folder)?;
@@ -274,7 +273,7 @@ impl LocalEngine {
             }
             None => (self.shared.ready()?, None, None),
         };
-        let Some(hits) = crate::search(&tree.ix, &query, slot, limit, cancel) else {
+        let Some(hits) = crate::search(&tree.ix, query, slot, limit, cancel) else {
             return Ok(None);
         };
         let mut items: Vec<Item> = hits

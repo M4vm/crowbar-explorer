@@ -3,10 +3,20 @@
 use super::pane::TabKey;
 use super::{CrowbarApp, View};
 use crate::palette::{Action, Entry, Group, TabAction};
+use crate::saved::SavedSearch;
+use crate::search::Scope;
 use crate::ui::address::NavCommand;
 use crate::ui::command_bar::{self, Ask};
 use crate::ui::grid;
 use std::path::Path;
+
+/// Searches worth a command of their own, and a way to learn the filters.
+const FILTER_SEARCHES: [(&str, &str); 4] = [
+    ("large files (over 100 MB)", "size:>100mb"),
+    ("files changed today", "modified:today"),
+    ("pictures from the last 7 days", "type:image modified:<7d"),
+    ("videos", "type:video"),
+];
 
 impl CrowbarApp {
     /// Every entry, enabled as the command bar's buttons are.
@@ -267,6 +277,26 @@ impl CrowbarApp {
         }
         for d in &places.drives {
             e.push(place(format!("Go to {}", d.title()), &d.root));
+        }
+        // Every drive where that is instant, else the open folder.
+        let scope = if self.searcher.is_instant() {
+            Scope::AllDrives
+        } else {
+            Scope::Folder(self.pane.history.current().to_path_buf())
+        };
+        for (what, text) in FILTER_SEARCHES {
+            let search = SavedSearch {
+                text: text.to_owned(),
+                scope: scope.clone(),
+            };
+            e.push(Entry {
+                title: format!("Search: {what}"),
+                detail: search.describe(),
+                keys: "",
+                group: Group::Command,
+                enabled: true,
+                action: Action::Saved(search),
+            });
         }
         for s in self.saved_searches.list() {
             e.push(Entry {

@@ -188,6 +188,7 @@ mod imp {
         client.send(&Request::Search {
             id: 1,
             text,
+            filter: Default::default(),
             scope,
             limit,
         })?;

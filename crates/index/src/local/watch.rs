@@ -18,6 +18,9 @@ const MASK: u32 = libc::IN_CREATE
     | libc::IN_MOVED_FROM
     | libc::IN_MOVED_TO
     | libc::IN_CLOSE_WRITE
+    // Dates set afterwards, as some programs do when they copy. (Only the
+    // modified one, as `touch -m` does, is IN_MODIFY: one event a write.)
+    | libc::IN_ATTRIB
     | libc::IN_ONLYDIR
     | libc::IN_DONT_FOLLOW
     | libc::IN_EXCL_UNLINK;

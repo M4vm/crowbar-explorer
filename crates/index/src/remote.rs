@@ -58,7 +58,7 @@ pub fn serve(engine: Arc<Engine>, server: Arc<Server>) -> io::Result<()> {
 
 struct Job {
     id: u32,
-    text: String,
+    query: crate::Query,
     scope: Option<Scope>,
     limit: u32,
     cancel: Arc<AtomicBool>,
@@ -117,6 +117,7 @@ fn session(engine: &Engine, pipe: &Pipe, allowed: &str) -> io::Result<()> {
                 Request::Search {
                     id,
                     text,
+                    filter,
                     scope,
                     limit,
                 } => {
@@ -125,7 +126,7 @@ fn session(engine: &Engine, pipe: &Pipe, allowed: &str) -> io::Result<()> {
                     old.1.store(true, Ordering::Relaxed);
                     let job = Job {
                         id,
-                        text,
+                        query: crate::Query::parse(&text).with_filter(filter),
                         scope,
                         limit,
                         cancel,
@@ -169,7 +170,7 @@ fn session(engine: &Engine, pipe: &Pipe, allowed: &str) -> io::Result<()> {
 fn run_search(engine: &Engine, pipe: &Pipe, out: &Mutex<()>, job: &Job) {
     let limit = job.limit.min(MAX_LIMIT) as usize;
     let cancelled = || job.cancel.load(Ordering::Relaxed);
-    let (total, items) = match engine.search(&job.text, job.scope, limit, &job.cancel) {
+    let (total, items) = match engine.search(&job.query, job.scope, limit, &job.cancel) {
         Ok(Some(found)) => found,
         Ok(None) => return,
         Err(message) => {
@@ -395,6 +396,7 @@ mod tests {
         c.send(&Request::Search {
             id,
             text: text.into(),
+            filter: Default::default(),
             scope,
             limit,
         })
@@ -541,6 +543,7 @@ mod tests {
         c.send(&Request::Search {
             id: 7,
             text: "bulk".into(),
+            filter: Default::default(),
             scope: None,
             limit: u32::MAX,
         })
@@ -578,6 +581,7 @@ mod tests {
             c.send(&Request::Search {
                 id,
                 text: "bulk".into(),
+                filter: Default::default(),
                 scope: None,
                 limit: 20_000,
             })
@@ -590,6 +594,7 @@ mod tests {
         c.send(&Request::Search {
             id: 22,
             text: "bulk".into(),
+            filter: Default::default(),
             scope: None,
             limit: 1,
         })

@@ -142,6 +142,7 @@ impl AddressBar {
     fn edit_field(&mut self, ui: &mut Ui, current: &Path) -> Option<NavCommand> {
         let mut output = TextEdit::singleline(&mut self.text)
             .frame(egui::Frame::NONE)
+            .align(egui::Align2::LEFT_CENTER)
             .desired_width(f32::INFINITY)
             .show(ui);
         if std::mem::take(&mut self.focus_next) {

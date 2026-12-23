@@ -5,6 +5,7 @@ pub mod batch_rename;
 pub mod command_bar;
 pub mod context_menu;
 pub mod explorer_switch;
+mod filter_hints;
 pub mod grid;
 pub mod launch;
 pub mod locks;

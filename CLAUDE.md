@@ -20,7 +20,8 @@ Data flow: `fs-engine` / `index` / `thumbs` → channels (crossbeam or flume) �
 
 ## Where the project is
 
-**Current phase: next not decided (open ideas and the roadmap in docs/PLAN.md). Latest
+**Current phase: search filters, built but not tested on Windows or released
+(docs/SEARCH_FILTERS.md); next not decided (open ideas and the roadmap in docs/PLAN.md). Latest
 release: v1.12.1; what each version holds is in docs/CHANGELOG.md.** Update this line when
 a phase is done or a version is released. (Phase 1–5 results: docs/BENCHMARKS.md.)
 

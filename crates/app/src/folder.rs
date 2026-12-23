@@ -154,6 +154,15 @@ impl FolderModel {
         model
     }
 
+    /// A folder already listed, for tests of what shows one.
+    #[cfg(test)]
+    pub fn for_test(path: &Path, entries: Vec<Entry>) -> Self {
+        let mut folder = Self::empty(path.to_path_buf(), SortKey::default());
+        folder.apply(ListEvent::Batch(entries));
+        folder.apply(ListEvent::Done(Ok(())));
+        folder
+    }
+
     fn empty(path: PathBuf, key: SortKey) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         Self {

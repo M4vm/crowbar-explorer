@@ -64,6 +64,40 @@ pub fn modified(entry: &Entry) -> String {
     entry.modified.map(local_date_time).unwrap_or_default()
 }
 
+/// How far the user's clocks are ahead of UTC at a time, both in seconds
+/// (since 1970); 0 if that cannot be told.
+pub fn local_offset(at: i64) -> i64 {
+    let far = std::time::Duration::from_secs(at.unsigned_abs());
+    let t = if at < 0 {
+        SystemTime::UNIX_EPOCH.checked_sub(far)
+    } else {
+        SystemTime::UNIX_EPOCH.checked_add(far)
+    };
+    let Some([year, month, day, hour, minute]) = t.and_then(local_time) else {
+        return 0;
+    };
+    let days = crowbar_index::filter::days_to(year.into(), month.into(), day.into());
+    let local = days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60;
+    local - at.div_euclid(60) * 60
+}
+
+/// Year, month, day, hour, minute in the user's time zone.
+#[cfg(windows)]
+fn local_time(t: SystemTime) -> Option<[i32; 5]> {
+    let t = win::local_time(t)?;
+    Some([t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute].map(i32::from))
+}
+
+#[cfg(target_os = "linux")]
+fn local_time(t: SystemTime) -> Option<[i32; 5]> {
+    crowbar_fs_engine::local_time(t)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn local_time(_: SystemTime) -> Option<[i32; 5]> {
+    None
+}
+
 #[cfg(windows)]
 fn local_date_time(t: SystemTime) -> String {
     win::local_date_time(t).unwrap_or_else(|| utc_date_time(t))
@@ -122,7 +156,7 @@ mod win {
     /// Ticks from 1601-01-01 to 1970-01-01, in 100 ns units.
     const UNIX_EPOCH_TICKS: i128 = 116_444_736_000_000_000;
 
-    pub fn local_date_time(t: SystemTime) -> Option<String> {
+    pub fn local_time(t: SystemTime) -> Option<SYSTEMTIME> {
         let nanos = match t.duration_since(SystemTime::UNIX_EPOCH) {
             Ok(d) => d.as_nanos() as i128,
             Err(e) => -(e.duration().as_nanos() as i128),
@@ -140,6 +174,11 @@ mod win {
             FileTimeToSystemTime(&ft, &mut utc).ok()?;
             SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
         }
+        Some(local)
+    }
+
+    pub fn local_date_time(t: SystemTime) -> Option<String> {
+        let local = local_time(t)?;
         let mut date = [0u16; 64];
         let mut time = [0u16; 64];
         // SAFETY: `local` is a valid SYSTEMTIME; the output slices are writable
@@ -180,6 +219,16 @@ mod win {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn local_offsets_are_whole_quarters_of_an_hour() {
+        for at in [0, 59, 1_781_100_000, 1_796_998_981, -86_401] {
+            let offset = local_offset(at);
+            assert!(offset % 900 == 0 && offset.abs() <= 14 * 3600, "{offset}");
+        }
+        assert_eq!(local_offset(i64::MIN), 0);
+        assert_eq!(local_offset(i64::MAX), 0);
+    }
 
     fn file(name: &str, size: u64) -> Entry {
         Entry {

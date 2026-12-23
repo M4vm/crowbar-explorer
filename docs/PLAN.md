@@ -273,9 +273,21 @@ After v1, in order:
      KDE's `xdg-open` refuses them; scripts ask whether to run or open
 - **v1.12.1**: the selection box in details fixed (the list's visible part
   measured from the table's body; the scroll offset kept when the columns change)
-- **Next**: not decided. Open ideas: undo for operations chosen in Windows'
-  right-click menu; search from the last keystroke's matches in the service
-  (below 16 ms); compare the two panes
+- **Search filters** (not released): `size:`, `modified:`, `type:`, `ext:`; dates in the
+  index, pipe protocol 5 (docs/SEARCH_FILTERS.md; numbers in BENCHMARKS, "Search
+  filters"). To do: test and measure on Windows
+- **Next**: not decided. Open ideas:
+  - **"What's eating my disk?"**: a treemap or ranked list of the largest folders
+    and files on a drive, straight from the index's sizes, without a scan
+  - **Duplicate finder**: files grouped by size from the index, then only those
+    hashed; deletes go to the Recycle Bin, so undo works. Must skip cloud-only
+    files (hashing would download them)
+  - **Compare and sync the two panes**: mark what is missing, newer or different on
+    each side, then send the chosen files to the copy queue
+  - **Quick filter in the current folder**: a key that narrows the visible list
+    while typing, keeping its sort and columns (the smallest of these)
+  - Undo for operations chosen in Windows' right-click menu
+  - Search from the last keystroke's matches in the service (below 16 ms)
 
 ## UI
 

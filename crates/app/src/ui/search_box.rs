@@ -32,6 +32,8 @@ pub struct SearchBox {
     text: String,
     all_drives: bool,
     focus_next: bool,
+    /// With the focus: the cursor goes to the end, nothing is selected.
+    at_end: bool,
     focused: bool,
     rect: Option<Rect>,
 }
@@ -65,6 +67,13 @@ impl SearchBox {
     pub fn set(&mut self, text: &str, all_drives: bool) {
         self.text = text.to_owned();
         self.all_drives = all_drives;
+    }
+
+    /// Puts `text` in the box, to be typed on from its end.
+    pub fn complete(&mut self, text: &str) {
+        self.text = text.to_owned();
+        self.focus_next = true;
+        self.at_end = true;
     }
 
     /// Empties the box (leaving search).
@@ -191,13 +200,17 @@ impl SearchBox {
             .hint_text(hint)
             .frame(egui::Frame::NONE)
             .desired_width(field.width())
+            // Without this the text sits at the top of the field.
+            .align(egui::Align2::LEFT_CENTER)
             .show(&mut child);
         let response = &output.response.response;
         if std::mem::take(&mut self.focus_next) {
-            let all = egui::text::CCursorRange::two(
-                egui::text::CCursor::new(0),
-                egui::text::CCursor::new(self.text.chars().count()),
-            );
+            let end = egui::text::CCursor::new(self.text.chars().count());
+            let all = if std::mem::take(&mut self.at_end) {
+                egui::text::CCursorRange::one(end)
+            } else {
+                egui::text::CCursorRange::two(egui::text::CCursor::new(0), end)
+            };
             let mut state = output.state.clone();
             state.cursor.set_char_range(Some(all));
             state.store(ui.ctx(), response.id);

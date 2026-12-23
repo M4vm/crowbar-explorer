@@ -553,6 +553,15 @@ impl CrowbarApp {
             self.end_search(ctx);
             return;
         }
+        // Only a filter still being typed ("size:"): the folder stays, and
+        // so does the text.
+        if crate::search::parse(&text).is_blank() {
+            let typed = self.pane.search_box.text().to_owned();
+            let all_drives = self.pane.search_box.all_drives();
+            self.end_search(ctx);
+            self.pane.search_box.set(&typed, all_drives);
+            return;
+        }
         let scope = if self.pane.search_box.all_drives() {
             Scope::AllDrives
         } else {
@@ -1718,8 +1727,15 @@ impl CrowbarApp {
         ctx: &egui::Context,
         item: ui::suggest::Item,
     ) -> Option<NavCommand> {
+        if let ui::suggest::Item::Filter(text) = item {
+            // Typed for the user, who goes on from there.
+            self.pane.search_box.complete(&text);
+            self.update_suggest(ctx, &text);
+            return None;
+        }
         self.pane.suggest.close();
         match item {
+            ui::suggest::Item::Filter(_) => None,
             ui::suggest::Item::Here(flat) => {
                 // Back to the folder (if results were shown), the item selected.
                 self.end_search(ctx);

@@ -14,6 +14,7 @@
 //! with its selection when the search ends (Esc, Back, or any navigation).
 
 mod commands;
+mod disk_map;
 #[cfg(target_os = "linux")]
 mod drag;
 mod palette;
@@ -53,6 +54,8 @@ pub enum View {
     Details,
     /// Thumbnail tiles, the picture this many points square.
     Grid(f32),
+    /// The largest files and folders below, as a map.
+    Map,
 }
 
 impl View {
@@ -61,6 +64,7 @@ impl View {
     pub fn zoomed(self, zoom_in: bool) -> View {
         let edges = grid::EDGES;
         match (self, zoom_in) {
+            (View::Map, _) => View::Map,
             (View::Details, true) => View::Grid(edges[0]),
             (View::Details, false) => View::Details,
             (View::Grid(edge), true) => {
@@ -104,6 +108,8 @@ pub struct CrowbarApp {
     history: crate::undo::History,
     /// A paste that moves cut files, and the clipboard it read them from.
     paste_move: Option<(OpId, u32)>,
+    /// Deletes asked for on a map, to take off it once done.
+    map_deletes: Vec<(OpId, PathBuf)>,
     /// Copies and moves (paste, drop): none if its thread could not start,
     /// and then Windows' own copy does them.
     copy_queue: Option<crowbar_fs_engine::CopyQueue>,
@@ -421,6 +427,7 @@ impl CrowbarApp {
             running: Vec::new(),
             history: crate::undo::History::default(),
             paste_move: None,
+            map_deletes: Vec::new(),
             copy_queue: crowbar_fs_engine::CopyQueue::start({
                 let notify = cc.egui_ctx.clone();
                 move || notify.request_repaint()
@@ -756,6 +763,9 @@ impl CrowbarApp {
             (self.pane.watcher, self.pane.watch) = start_watch(ctx, self.pane.folder.path());
         }
         self.pane.gap_checked = true;
+        if self.on_map() {
+            self.pane.map.again(Instant::now());
+        }
         // A folder that could not be listed at all is listed again in
         // place, so the wait shows (a refresh would list it out of sight).
         let failed = matches!(self.pane.folder.state(), LoadState::Failed(_));
@@ -918,9 +928,12 @@ impl CrowbarApp {
         }
         self.poll_watcher(now);
         self.step_refresh(ctx, now);
+        self.step_map(ctx, now, shown);
+        // Not on the map: a walk would go over the same folders twice.
+        let listed = shown && !self.on_map();
         self.pane
             .sizes
-            .step(&mut self.pane.folder, &self.searcher, shown, ctx, now);
+            .step(&mut self.pane.folder, &self.searcher, listed, ctx, now);
         self.renew_rows();
         self.select_waiting(now);
     }
@@ -1017,6 +1030,11 @@ impl CrowbarApp {
             .focus_row(&self.pane.folder)
             .or(first_shown)
             .unwrap_or(0);
+        if view == View::Map {
+            self.pane.before_map = self.pane.view;
+            self.close_filter();
+            self.begin_map();
+        }
         self.pane.view = view;
         // The new layout puts it on another row: measured afresh.
         self.pane.viewport = None;
@@ -1047,7 +1065,7 @@ impl CrowbarApp {
     /// Arrows, PgUp/PgDn, Home/End (with Shift and Ctrl), Ctrl+A, Ctrl+Space,
     /// Esc, and type-to-select.
     fn selection_keys(&mut self, ui: &egui::Ui) {
-        if self.typing() {
+        if self.typing() || self.on_map() {
             return;
         }
         let events = ui.input(|i| i.events.clone());
@@ -1383,7 +1401,7 @@ impl eframe::App for CrowbarApp {
         self.pinned();
         let places = self.places.get();
         let (mut open_saved, mut unsave, mut new_tab, mut unpin) = (None, None, None, None);
-        let mut empty_trash = None;
+        let (mut empty_trash, mut open_map) = (None, None);
         if self.nav_pane {
             let pane = egui::Frame::side_top_panel(ui.style())
                 .fill(ui.visuals().panel_fill)
@@ -1407,7 +1425,10 @@ impl eframe::App for CrowbarApp {
                             open_saved = saved.get(i).cloned();
                         }
                         Some(ui::nav_pane::Pick::Unsave(i)) => unsave = Some(i),
+                        Some(ui::nav_pane::Pick::DiskMap(root)) => open_map = Some(root),
                         Some(ui::nav_pane::Pick::Folder(path)) => {
+                            // From here a folder's files are wanted.
+                            self.leave_map();
                             command = Some(NavCommand::Go(path));
                         }
                         Some(ui::nav_pane::Pick::NewTab(path)) => new_tab = Some(path),
@@ -1439,7 +1460,8 @@ impl eframe::App for CrowbarApp {
             self.ask_empty_trash(Some(path));
         }
         self.preview_want = None;
-        if self.preview {
+        // The map needs the room, and has nothing selected to show.
+        if self.preview && !self.on_map() {
             let side = egui::Frame::side_top_panel(ui.style())
                 .fill(crate::theme::side_fill(ui.visuals()))
                 .inner_margin(egui::Margin::symmetric(16, 12));
@@ -1571,6 +1593,9 @@ impl eframe::App for CrowbarApp {
         }
         if let Some(path) = new_tab {
             self.open_behind(&ctx, path);
+        }
+        if let Some(root) = open_map {
+            self.open_map(&ctx, root);
         }
         if let Some(i) = unsave {
             self.saved_searches.remove(i);
@@ -1788,6 +1813,7 @@ impl CrowbarApp {
                 None
             }
             ui::suggest::Item::Here(flat) => {
+                self.leave_map();
                 // Back to the folder (if results were shown), the item selected.
                 self.end_search(ctx);
                 self.pane.search_box.clear();
@@ -1866,6 +1892,11 @@ impl CrowbarApp {
             }
             return again.then_some(NavCommand::Refresh);
         }
+        if self.on_map() {
+            // Files dropped here go into the folder, as on the list.
+            self.update_zone(area, &[]);
+            return self.map(ui);
+        }
         // Nothing yet, for a while: say what it waits for.
         if let Some(waited) = self.pane.folder.waiting_for(Instant::now()) {
             let root = self.pane.folder.root_name();
@@ -1902,7 +1933,8 @@ impl CrowbarApp {
             icons: &mut self.icons,
         };
         let out = match self.pane.view {
-            View::Details => ui::table::show(
+            // Results and archives have no map.
+            View::Details | View::Map => ui::table::show(
                 ui,
                 folder,
                 selection,
@@ -2241,7 +2273,7 @@ impl CrowbarApp {
 }
 
 /// Explorer's view keys, Ctrl+Shift+1/2/3/6: extra large, large and medium
-/// icons, details. Matched by the key's place: with Shift held, the key
+/// icons, details; and 7 for the map. Matched by the key's place: with Shift held, the key
 /// itself reads "!" or "@" (and something else on other layouts).
 fn view_key(ui: &egui::Ui) -> Option<View> {
     ui.input_mut(|i| {
@@ -2259,6 +2291,7 @@ fn view_key(ui: &egui::Ui) -> Option<View> {
                     Key::Num2 => View::Grid(grid::LARGE),
                     Key::Num3 => View::Grid(grid::MEDIUM),
                     Key::Num6 => View::Details,
+                    Key::Num7 => View::Map,
                     _ => return true,
                 };
                 found = Some(view);

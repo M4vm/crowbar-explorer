@@ -26,6 +26,7 @@ mod app;
 mod archives;
 mod atlas;
 mod batch_rename;
+mod disk_map;
 mod explorer_default;
 mod explorer_switch;
 mod folder;

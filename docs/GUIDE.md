@@ -92,7 +92,7 @@ Ctrl+P (or Ctrl+Shift+P): type a few letters of any command, place or recent fil
 
 ### Nav pane
 
-Quick access (Windows' own pins: right-click a folder → Pin to Quick access; right-click a pin → Unpin), drives with usage bars and their free space (red past 90%), Saved searches, and under Activity, Recent changes: a click unfolds the last 8 files you changed, from the index; a click on one opens the folder with the file selected. View ▾ → Navigation pane hides it
+Quick access (Windows' own pins: right-click a folder → Pin to Quick access; right-click a pin → Unpin), drives with usage bars and their free space (red past 90%), Saved searches, and under Activity, Recent changes: a click unfolds the last 8 files you changed, from the index; a click on one opens the folder with the file selected. Right-click a drive for [What's eating my disk?](#whats-eating-my-disk). View ▾ → Navigation pane hides it
 
 ### Window
 
@@ -177,7 +177,7 @@ While results are shown, Ctrl+S (or Home → Save search) keeps the search in th
 
 ### Views
 
-View ▾ on the command bar; Ctrl+Shift+1 / 2 / 3 for extra large, large and medium icons, Ctrl+Shift+6 for details; Ctrl+scroll to zoom
+View ▾ on the command bar; Ctrl+Shift+1 / 2 / 3 for extra large, large and medium icons, Ctrl+Shift+6 for details, Ctrl+Shift+7 for the size map; Ctrl+scroll to zoom
 
 ### Preview
 
@@ -186,6 +186,17 @@ On at the start; Alt+P or View ▾ → Preview pane: a large picture, the name, 
 ### Folder sizes
 
 The Size column shows each folder's total and a bar, from the index (helper installed, or run as administrator); sort by Size to find what takes the space. On Linux the app keeps an index of its own: see [Linux](#linux)
+
+### What's eating my disk?
+
+Right-click a drive in the navigation pane → What's eating my disk?: a map of the drive, in a tab of its own. Every file is a tile as large as its share, inside the frames of its folders. The colour says what it is (video and music, programs, archives and disk images, pictures, documents and code), and the five largest files are numbered. For any folder: View ▾ → Size map, or Ctrl+Shift+7
+
+- **Go in and out**: double-click a folder, or scroll up over it; scroll down, Alt+Up or Zoom out to go back out. Back, Forward and the address bar work too
+- **The list beside it** has the 40 largest files; the arrow keys go through them. Point at a kind of file to see only that in colour, click it to keep it so
+- **Click a tile** for its path, then Show in the list, or Delete (Del; right-click has the same and Copy path). Delete always goes to the Recycle Bin or Trash, so Ctrl+Z works; the room is free once that is emptied
+- **Esc** takes you back to the list
+
+With the index the map is there at once and follows changes every few seconds. A drive without one (a USB stick, a network drive) is read once, and F5 reads it again. Files too small to see are drawn together as "smaller files"; going into the folder shows more of them. Sizes are the files' lengths: an online-only OneDrive file counts in full, though it takes no room here
 
 ### Icons
 

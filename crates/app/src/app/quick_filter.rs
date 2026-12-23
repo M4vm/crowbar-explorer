@@ -10,6 +10,7 @@ use crate::ui::table::Scroll;
 impl CrowbarApp {
     /// Opens the bar over the list, or goes back into it.
     pub(super) fn open_filter(&mut self) {
+        self.leave_map();
         self.pane.suggest.close();
         self.pane.filter.open();
     }

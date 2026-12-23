@@ -27,6 +27,7 @@ mod scan;
 mod tree;
 mod watch;
 
+use crate::map::MapItem;
 use crate::proto::{Item, RecentChange, VolumeState, VolumeStatus};
 use crate::store::Slot;
 use crate::{Badge, Query};
@@ -337,6 +338,12 @@ impl LocalEngine {
             .unwrap_or_else(PoisonError::into_inner) = path;
         self.shared.wake.wake();
         Ok(sizes)
+    }
+
+    /// The largest files and folders below `folder` ([`crate::map`]).
+    pub fn size_map(&self, folder: &Path, limit: usize) -> Result<Vec<MapItem>, Miss> {
+        let (tree, slot, _) = self.resolve(folder)?;
+        Ok(tree.ix.size_map(slot, limit))
     }
 
     /// The user's files changed lately, newest first, at most `limit`.

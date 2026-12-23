@@ -4,6 +4,7 @@ pub mod address;
 pub mod batch_rename;
 pub mod command_bar;
 pub mod context_menu;
+pub mod disk_map;
 pub mod explorer_switch;
 mod filter_deck;
 mod filter_hints;

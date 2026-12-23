@@ -6,6 +6,7 @@
 //! [`SAVE_EVERY`] when something changed, and saves once more on shutdown.
 
 use crate::journal::{read, Shared};
+use crate::map::MapItem;
 use crate::proto::{FolderSize, Item, RecentChange, Scope, VolumeState, VolumeStatus};
 use crate::{follow, load, read_volume_sized, search, FollowEvent, Query, VolumeIndex};
 use std::path::{Path, PathBuf};
@@ -197,10 +198,9 @@ impl Engine {
         Ok(Some((total, items)))
     }
 
-    /// The total size of `folder` and of each folder in it, or a message for
-    /// the user saying why there is none. At most [`MAX_SIZE_BYTES`] of names.
-    pub fn folder_sizes(&self, folder: Scope) -> Result<(u64, Vec<FolderSize>), String> {
-        let drive = folder.drive.to_ascii_uppercase();
+    /// Drive `drive`'s index once it knows sizes, or a message for the user.
+    fn sized_index(&self, drive: u8) -> Result<Shared, String> {
+        let drive = drive.to_ascii_uppercase();
         let volume = self
             .volumes
             .iter()
@@ -209,10 +209,28 @@ impl Engine {
         let index = volume
             .index()
             .ok_or_else(|| format!("Drive {}: is still being read.", drive as char))?;
-        let ix = read(&index);
-        if !ix.has_sizes() {
+        if !read(&index).has_sizes() {
             return Err(format!("Drive {}: has no sizes yet.", drive as char));
         }
+        Ok(index)
+    }
+
+    /// The largest files and folders below `folder` ([`crate::map`]), or a
+    /// message for the user saying why there is no map.
+    pub fn size_map(&self, folder: Scope, limit: usize) -> Result<Vec<MapItem>, String> {
+        let index = self.sized_index(folder.drive)?;
+        let ix = read(&index);
+        let slot = ix
+            .slot_of(folder.frn)
+            .ok_or("That folder is not in the index (yet).")?;
+        Ok(ix.size_map(slot, limit))
+    }
+
+    /// The total size of `folder` and of each folder in it, or a message for
+    /// the user saying why there is none. At most [`MAX_SIZE_BYTES`] of names.
+    pub fn folder_sizes(&self, folder: Scope) -> Result<(u64, Vec<FolderSize>), String> {
+        let index = self.sized_index(folder.drive)?;
+        let ix = read(&index);
         let slot = ix
             .slot_of(folder.frn)
             .ok_or("That folder is not in the index (yet).")?;

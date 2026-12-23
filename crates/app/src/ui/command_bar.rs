@@ -169,6 +169,8 @@ pub fn enabled(ask: &Ask, state: &State) -> bool {
         Ask::ExplorerDefault => state.explorer_default.is_some() && !state.explorer_busy,
         // An archive's insides are Crowbar's own: Explorer shows its file.
         Ask::OpenInExplorer => state.explorer_default.is_some() && state.in_folder,
+        // There is one of folders on a disk only.
+        Ask::View(View::Map) => state.in_folder && writable,
         Ask::SelectAll
         | Ask::View(_)
         | Ask::NavPane
@@ -635,12 +637,16 @@ fn view_menu(ui: &mut Ui, state: &State) -> Option<Ask> {
         (View::Grid(grid::LARGE), "Large icons", "Ctrl+Shift+2"),
         (View::Grid(grid::MEDIUM), "Medium icons", "Ctrl+Shift+3"),
         (View::Details, "Details", "Ctrl+Shift+6"),
+        (View::Map, "Size map", "Ctrl+Shift+7"),
     ];
     for (view, name, keys) in views {
         let b = egui::Button::new(name)
             .shortcut_text(shortcut(keys))
             .selected(state.view == view);
-        if ui.add(b).clicked() {
+        if ui
+            .add_enabled(enabled(&Ask::View(view), state), b)
+            .clicked()
+        {
             ask = Some(Ask::View(view));
             ui.close();
         }

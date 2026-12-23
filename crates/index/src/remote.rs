@@ -151,6 +151,16 @@ fn session(engine: &Engine, pipe: &Pipe, allowed: &str) -> io::Result<()> {
                         break Err(e);
                     }
                 }
+                // Also one pass; the engine caps the limit.
+                Request::Map { id, folder, limit } => {
+                    let response = match engine.size_map(folder, limit as usize) {
+                        Ok(items) => Response::Map { id, items },
+                        Err(message) => Response::Error { id, message },
+                    };
+                    if let Err(e) = send(pipe, &out, &response) {
+                        break Err(e);
+                    }
+                }
                 Request::Recent { id, limit } => {
                     let items = engine.recent_changes(limit as usize);
                     if let Err(e) = send(pipe, &out, &Response::Recent { id, items }) {
@@ -512,6 +522,28 @@ mod tests {
         let unsized_helper = Helper::start(engine(0));
         let c = unsized_helper.client();
         assert_eq!(sizes(&c, 1, root), Err("Drive C: has no sizes yet.".into()));
+    }
+
+    #[test]
+    fn a_size_map_over_the_pipe() {
+        let helper = Helper::start(sized_engine());
+        let c = helper.client();
+        let ask = |id, frn| {
+            let folder = Scope { drive: b'C', frn };
+            let limit = 100;
+            c.send(&Request::Map { id, folder, limit }).unwrap();
+            loop {
+                match c.recv().unwrap() {
+                    Response::Map { id: got, items } if got == id => return Ok(items),
+                    Response::Error { id: got, message } if got == id => return Err(message),
+                    _ => {}
+                }
+            }
+        };
+        let map = ask(1, ROOT).unwrap();
+        assert_eq!((map[0].size, map[0].is_dir), (305, true));
+        assert_eq!((map[1].name.as_slice(), map[1].size), (&b"Docs"[..], 300));
+        assert!(ask(2, frn(99)).is_err());
     }
 
     #[test]

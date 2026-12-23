@@ -8,11 +8,12 @@
 //! errors. Responses come from the helper and get a larger cap.
 
 use crate::filter::{Files, Filter};
+use crate::map::MapItem;
 use std::io::{self, Read, Write};
 
 /// Bumped when a message changes; the app offers to update the helper when
 /// the versions differ. 2: folder sizes. 3: recent changes. 4: project
-/// badges with folder sizes. 5: search filters.
+/// badges with folder sizes. 5: search filters, size maps.
 pub const PROTOCOL_VERSION: u32 = 5;
 /// The largest request the helper reads.
 pub const MAX_REQUEST: usize = 64 * 1024;
@@ -50,6 +51,13 @@ pub enum Request {
     /// `Recent`).
     Recent {
         id: u32,
+        limit: u32,
+    },
+    /// The largest files and folders below a folder (answered with `Map` or
+    /// `Error`).
+    Map {
+        id: u32,
+        folder: Scope,
         limit: u32,
     },
 }
@@ -90,6 +98,11 @@ pub enum Response {
     Recent {
         id: u32,
         items: Vec<RecentChange>,
+    },
+    /// Answers `Map`: see [`crate::map`].
+    Map {
+        id: u32,
+        items: Vec<MapItem>,
     },
 }
 
@@ -188,6 +201,13 @@ impl Request {
                 put_u32(&mut w, *id);
                 put_u32(&mut w, *limit);
             }
+            Request::Map { id, folder, limit } => {
+                w.push(7);
+                put_u32(&mut w, *id);
+                w.push(folder.drive);
+                put_u64(&mut w, folder.frn);
+                put_u32(&mut w, *limit);
+            }
         }
         w
     }
@@ -215,6 +235,11 @@ impl Request {
             },
             6 => Request::Recent {
                 id: r.u32()?,
+                limit: r.u32()?,
+            },
+            7 => Request::Map {
+                id: r.u32()?,
+                folder: r.scope()?,
                 limit: r.u32()?,
             },
             t => return Err(bad(format!("request tag {t}"))),
@@ -288,6 +313,17 @@ impl Response {
                 for item in items {
                     put_bytes(&mut w, &item.path);
                     put_u64(&mut w, item.time as u64);
+                }
+            }
+            Response::Map { id, items } => {
+                w.push(7);
+                put_u32(&mut w, *id);
+                put_u32(&mut w, items.len() as u32);
+                for item in items {
+                    put_u32(&mut w, item.parent);
+                    w.push(u8::from(item.is_dir));
+                    put_u64(&mut w, item.size);
+                    put_bytes(&mut w, &item.name);
                 }
             }
         }
@@ -374,6 +410,25 @@ impl Response {
                     });
                 }
                 Response::Recent { id, items }
+            }
+            7 => {
+                let id = r.u32()?;
+                // Each item takes at least 17 bytes.
+                let n = r.count(17)?;
+                let mut items = Vec::with_capacity(n);
+                for at in 0..n {
+                    let parent = r.u32()?;
+                    if parent as usize >= at.max(1) {
+                        return Err(bad(format!("item {at} in {parent}, after it")));
+                    }
+                    items.push(MapItem {
+                        parent,
+                        is_dir: r.u8()? != 0,
+                        size: r.u64()?,
+                        name: r.bytes()?.to_vec(),
+                    });
+                }
+                Response::Map { id, items }
             }
             t => return Err(bad(format!("response tag {t}"))),
         };
@@ -594,6 +649,14 @@ mod tests {
                 },
             },
             Request::Recent { id: 6, limit: 8 },
+            Request::Map {
+                id: 7,
+                folder: Scope {
+                    drive: b'C',
+                    frn: 5,
+                },
+                limit: 6_000,
+            },
         ]
     }
 
@@ -668,7 +731,40 @@ mod tests {
                 id: 8,
                 items: Vec::new(),
             },
+            Response::Map {
+                id: 9,
+                items: vec![
+                    MapItem {
+                        parent: 0,
+                        is_dir: true,
+                        size: u64::MAX,
+                        name: Vec::new(),
+                    },
+                    MapItem {
+                        parent: 0,
+                        is_dir: false,
+                        size: 5,
+                        name: "Ünï.mkv".as_bytes().to_vec(),
+                    },
+                ],
+            },
         ]
+    }
+
+    /// An item's folder must come before it: whoever draws the map relies on
+    /// that.
+    #[test]
+    fn a_map_item_after_itself_is_refused() {
+        let item = |parent| MapItem {
+            parent,
+            is_dir: true,
+            size: 1,
+            name: Vec::new(),
+        };
+        let decode = |items| Response::decode(&Response::Map { id: 1, items }.encode());
+        assert!(decode(vec![item(0), item(0), item(1)]).is_ok());
+        assert!(decode(vec![item(0), item(1)]).is_err());
+        assert!(decode(vec![item(7)]).is_err());
     }
 
     #[test]

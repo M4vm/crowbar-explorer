@@ -31,6 +31,7 @@ pub mod fuzzy;
 mod journal;
 #[cfg(target_os = "linux")]
 pub mod local;
+pub mod map;
 mod mft;
 mod persist;
 #[cfg(windows)]

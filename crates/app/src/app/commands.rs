@@ -139,6 +139,10 @@ impl CrowbarApp {
 
     /// A command bar button.
     pub(super) fn command_bar(&mut self, ctx: &egui::Context, ask: Ask) -> Option<NavCommand> {
+        // These end in the list: it has to be on screen.
+        if matches!(ask, Ask::NewFolder | Ask::Paste | Ask::SelectAll) {
+            self.leave_map();
+        }
         match ask {
             Ask::Undo => self.undo(),
             Ask::Redo => self.redo(),
@@ -259,7 +263,10 @@ impl CrowbarApp {
     /// Ctrl+Shift+C: the selected items' paths, quoted, one per line (as
     /// Explorer's "Copy as path").
     fn copy_paths(&mut self, ctx: &egui::Context) {
-        let paths = self.selected_paths();
+        self.copy_these_paths(ctx, &self.selected_paths());
+    }
+
+    pub(super) fn copy_these_paths(&mut self, ctx: &egui::Context, paths: &[PathBuf]) {
         if paths.is_empty() {
             return;
         }
@@ -486,6 +493,9 @@ impl CrowbarApp {
     pub(super) fn file_keys(&mut self, ui: &mut egui::Ui) -> Option<NavCommand> {
         if self.typing() {
             return None;
+        }
+        if self.on_map() {
+            return self.map_keys(ui);
         }
         let pressed = |mods: Modifiers, key: Key| ui.input_mut(|i| i.consume_key(mods, key));
         // Shift+Del before Del: a pattern without Shift also matches with it.
@@ -1342,15 +1352,18 @@ impl CrowbarApp {
             return;
         }
         let items = self.selected_paths();
+        self.delete_these(items, recycle);
+    }
+
+    /// Deletes `items`; the operation, if one started.
+    pub(super) fn delete_these(&mut self, items: Vec<PathBuf>, recycle: bool) -> Option<OpId> {
         // In the trash there is only deleting for good, and it asks first.
         let trashed = items.iter().filter(|i| bin_of(i).is_some()).count();
         if trashed > 0 && trashed == items.len() {
             self.trash_question = Some(Question::Erase(items));
-            return;
+            return None;
         }
-        if !items.is_empty() {
-            self.submit(Op::Delete { items, recycle });
-        }
+        (!items.is_empty()).then(|| self.submit(Op::Delete { items, recycle }))
     }
 
     /// F2: edit the focused item's name in place.
@@ -1818,6 +1831,7 @@ impl CrowbarApp {
             .iter()
             .position(|&(op, _)| op == id)
             .map(|at| self.running.remove(at).1);
+        self.deleted_on_map(id, result.is_ok());
         match result {
             // The user cancelled in a shell dialog: nothing to report.
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}

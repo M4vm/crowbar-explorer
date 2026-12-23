@@ -146,6 +146,11 @@ impl CrowbarApp {
             ),
             ask("View: Details", "Ctrl+Shift+6", Ask::View(View::Details)),
             ask(
+                "View: Size map (what's eating this folder?)",
+                "Ctrl+Shift+7",
+                Ask::View(View::Map),
+            ),
+            ask(
                 &format!("{} the navigation pane", toggle(state.nav_pane)),
                 "",
                 Ask::NavPane,
@@ -256,6 +261,14 @@ impl CrowbarApp {
             enabled: true,
             action: Action::Nav(NavCommand::Go(path.to_path_buf())),
         };
+        for drive in &places.drives {
+            e.push(Entry::command(
+                &format!("What's eating {}?", drive.title()),
+                "",
+                true,
+                Action::DiskMap(drive.root.clone()),
+            ));
+        }
         for p in &places.quick {
             e.push(place(format!("Go to {}", p.name), &p.path));
         }
@@ -356,6 +369,7 @@ impl CrowbarApp {
     /// Opens `path`'s folder and selects it once listed.
     pub(super) fn reveal(&mut self, path: &Path) -> Option<NavCommand> {
         let (folder, name) = (path.parent()?, path.file_name()?);
+        self.leave_map();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         self.pane.select_after = Some((folder.to_path_buf(), vec![name.to_owned()], until));
         Some(NavCommand::Go(folder.to_path_buf()))
@@ -371,6 +385,10 @@ impl CrowbarApp {
             Action::Ask(ask) => self.command_bar(ctx, ask),
             Action::Nav(command) => Some(command),
             Action::Reveal(path) => self.reveal(&path),
+            Action::DiskMap(root) => {
+                self.open_map(ctx, root);
+                None
+            }
             Action::Search => {
                 self.pane.search_box.focus();
                 None

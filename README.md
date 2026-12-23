@@ -38,6 +38,7 @@ Every number comes from `crowbar-bench` and is written down, with how it was mea
 - **Search as you type** on every drive. Fuzzy, so `crwexp` finds crowbar-explorer; save a search to the sidebar.
 - **Search filters**: `size:>1gb`, `modified:<7d`, `type:image`, with or without words; click the search box to pick them.
 - **Quick filter**: <kbd>/</kbd> narrows the open folder as you type.
+- **"What's eating my disk?"**: right-click a drive for a map of its largest files and folders, coloured by kind.
 - **Undo** for renames, moves, copies and deletes, which come back from the Recycle Bin.
 - **A copy queue** with pause, resume and verify. Nothing is ever overwritten.
 - **Archives as folders**: ZIP, 7z, RAR and TAR open in place.

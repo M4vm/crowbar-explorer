@@ -1406,3 +1406,18 @@ matching and making the rows, one run each:
 | `report 499` | 1,499 | 24.8 ms | 12.2 ms |
 | `*.txt` | 500,000 | 25.5 ms | 17.9 ms |
 | `ext:txt` | 500,000 | 5.3 ms | 9.0 ms |
+
+## What's eating my disk?
+
+Linux, release build. The index's part: the largest items of a made-up drive of 2,400,000 names
+(3,705 were large enough), five runs:
+`cargo test --release -p crowbar-index map_timing -- --ignored --nocapture`
+
+| Step | time |
+|---|---|
+| Picking the items from the index | 1.9–2.5 ms |
+| Laying out and labelling up to 756 tiles, on the UI thread, once per map or size | 0.2–2.9 ms |
+| No index: walking a disk of 1,242,092 names (folders in the disk cache), one run | 3.1 s |
+| Another folder's map from a walk already done | 7 ms |
+
+Not measured on Windows yet, nor with a cold disk cache.

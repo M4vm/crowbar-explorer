@@ -280,9 +280,14 @@ After v1, in order:
   from the names in memory (BENCHMARKS, "Quick filter"); rows are hidden, flat indices stay,
   so sorting, refreshes and the selection work unchanged (`folder.rs`, `Narrow`). A click in
   the search box offers the search filters as buttons (`ui/filter_deck.rs`)
+- **"What's eating my disk?"** (not released): a treemap as a third view of a folder
+  (`View::Map`), so going into a folder is ordinary navigation. The index picks the
+  6,000 largest items below it in one pass (`index/src/map.rs`; pipe message 7, still
+  protocol 5); without an index the folder is walked once and the walk kept
+  (`fs_engine::size_tree`, `app/src/disk_map.rs`). Drawn as one mesh
+  (`ui/disk_map.rs`). While it shows, nothing in the list is selected, so no key acts
+  on what cannot be seen. To do: test and measure on Windows
 - **Next**: not decided. Open ideas:
-  - **"What's eating my disk?"**: a treemap or ranked list of the largest folders
-    and files on a drive, straight from the index's sizes, without a scan
   - **Duplicate finder**: files grouped by size from the index, then only those
     hashed; deletes go to the Recycle Bin, so undo works. Must skip cloud-only
     files (hashing would download them)

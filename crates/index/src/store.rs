@@ -450,6 +450,18 @@ impl VolumeIndex {
         frns
     }
 
+    /// Every live file and folder of `least` bytes or more: its slot, its
+    /// folder's, and its size.
+    pub(crate) fn at_least(&self, least: u64) -> Vec<crate::map::Candidate> {
+        use rayon::prelude::*;
+        self.nodes
+            .par_iter()
+            .enumerate()
+            .filter(|(_, n)| n.frn != 0 && n.size >= least)
+            .map(|(i, n)| (i as Slot, n.parent, n.size))
+            .collect()
+    }
+
     /// The live children of folder `slot` that are folders themselves.
     pub fn child_folders(&self, slot: Slot) -> Vec<Slot> {
         use rayon::prelude::*;

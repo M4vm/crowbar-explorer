@@ -358,6 +358,20 @@ fn parse_types(value: &str) -> Result<Types, Bad> {
     }
 }
 
+/// The type (`image`, `video`...) a file's name says it has, if any. `name`
+/// is WTF-8 in any case.
+pub fn kind_of(name: &[u8]) -> Option<&'static str> {
+    let dot = name.iter().rposition(|&b| b == b'.')?;
+    let extension = name.get(dot + 1..)?;
+    KINDS
+        .iter()
+        .find(|(_, list)| {
+            list.iter()
+                .any(|e| e.as_bytes().eq_ignore_ascii_case(extension))
+        })
+        .map(|(kind, _)| *kind)
+}
+
 /// Every name `type:` takes.
 pub fn type_names() -> impl Iterator<Item = &'static str> {
     KINDS

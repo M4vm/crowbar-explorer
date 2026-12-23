@@ -25,6 +25,10 @@ pub enum SearchAsk {
     Down,
     /// Up: pick the match before.
     Up,
+    /// The box was clicked, or got the keyboard by Ctrl+F.
+    Entered,
+    /// The filter button: show the filters, or put them away.
+    Filters,
 }
 
 #[derive(Default)]
@@ -32,6 +36,8 @@ pub struct SearchBox {
     text: String,
     all_drives: bool,
     focus_next: bool,
+    /// With the focus: the cursor goes to the end, nothing is selected.
+    at_end: bool,
     focused: bool,
     rect: Option<Rect>,
 }
@@ -67,6 +73,13 @@ impl SearchBox {
         self.all_drives = all_drives;
     }
 
+    /// Puts `text` in the box, to be typed on from its end.
+    pub fn complete(&mut self, text: &str) {
+        self.text = text.to_owned();
+        self.focus_next = true;
+        self.at_end = true;
+    }
+
     /// Empties the box (leaving search).
     pub fn clear(&mut self) {
         self.text.clear();
@@ -74,13 +87,15 @@ impl SearchBox {
 
     /// Draws the box, `width` points wide. `place` names what the folder
     /// scope searches ("Downloads"); `dropdown`: the drop-down is open, so
-    /// Up and Down stay in the box to pick in it.
+    /// Up and Down stay in the box to pick in it; `deck`: the filters are
+    /// shown.
     pub fn show(
         &mut self,
         ui: &mut Ui,
         place: &str,
         width: f32,
         dropdown: bool,
+        deck: bool,
     ) -> Option<SearchAsk> {
         let mut ask = None;
         let height = 32.0;
@@ -173,9 +188,39 @@ impl SearchBox {
                 ask = Some(SearchAsk::Scope);
             }
         }
+        // The filters, always in reach: lit while the text holds one.
+        let filters_rect = Rect::from_min_max(
+            egui::pos2(scope_rect.left() - 28.0, rect.top() + 4.0),
+            egui::pos2(scope_rect.left() - 2.0, rect.bottom() - 4.0),
+        );
+        let filters = ui
+            .interact(
+                filters_rect,
+                ui.scope_id().with("search filters"),
+                Sense::click(),
+            )
+            .on_hover_text("Filters: by kind, size, date or extension");
+        if filters.hovered() || deck {
+            ui.painter()
+                .rect_filled(filters_rect, 3.0, visuals.widgets.hovered.weak_bg_fill);
+        }
+        let lit = deck || crate::ui::filter_hints::has_filter(&self.text);
+        let mark = if lit {
+            crate::theme::accent(&visuals)
+        } else {
+            visuals.weak_text_color()
+        };
+        crate::ui::filter_mark(ui.painter(), filters_rect.center(), mark);
+        if filters.clicked() {
+            if !deck {
+                self.focus_next = true;
+                self.at_end = true;
+            }
+            ask = Some(SearchAsk::Filters);
+        }
         let field = Rect::from_min_max(
             egui::pos2(rect.left() + 30.0, rect.top() + 2.0),
-            egui::pos2(scope_rect.left() - 4.0, rect.bottom() - 2.0),
+            egui::pos2(filters_rect.left() - 4.0, rect.bottom() - 2.0),
         );
         let hint = if self.all_drives {
             "Search all drives".to_owned()
@@ -191,19 +236,30 @@ impl SearchBox {
             .hint_text(hint)
             .frame(egui::Frame::NONE)
             .desired_width(field.width())
+            // Without this the text sits at the top of the field.
+            .align(egui::Align2::LEFT_CENTER)
             .show(&mut child);
         let response = &output.response.response;
         if std::mem::take(&mut self.focus_next) {
-            let all = egui::text::CCursorRange::two(
-                egui::text::CCursor::new(0),
-                egui::text::CCursor::new(self.text.chars().count()),
-            );
+            let end = egui::text::CCursor::new(self.text.chars().count());
+            let at_end = std::mem::take(&mut self.at_end);
+            if !at_end {
+                ask = ask.or(Some(SearchAsk::Entered));
+            }
+            let all = if at_end {
+                egui::text::CCursorRange::one(end)
+            } else {
+                egui::text::CCursorRange::two(egui::text::CCursor::new(0), end)
+            };
             let mut state = output.state.clone();
             state.cursor.set_char_range(Some(all));
             state.store(ui.ctx(), response.id);
             response.request_focus();
         }
         self.focused = response.has_focus();
+        if response.clicked() {
+            ask = Some(SearchAsk::Entered);
+        }
         if response.changed() {
             ask = Some(SearchAsk::Text(self.text.clone()));
         }

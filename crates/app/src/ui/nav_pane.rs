@@ -37,6 +37,8 @@ pub enum Pick {
     Unpin(PathBuf),
     /// A disk not mounted yet, by its device: mount it, then open it.
     Mount(PathBuf),
+    /// "What's eating my disk?", by the drive's root (its context menu).
+    DiskMap(PathBuf),
     /// Empty a trash, by its folder (its context menu).
     EmptyTrash(PathBuf),
 }
@@ -118,7 +120,7 @@ pub fn show(
             }
             heading(ui, "This PC", false);
             for drive in &places.drives {
-                let tip = match drive.space {
+                let about = match drive.space {
                     Some(s) => format!(
                         "{} free of {}",
                         format::total(s.free),
@@ -126,6 +128,7 @@ pub fn show(
                     ),
                     None => drive.root.display().to_string(),
                 };
+                let tip = format!("{about}\nRight-click to see what's eating it");
                 let row = Row {
                     name: &drive.title(),
                     tip,
@@ -135,9 +138,26 @@ pub fn show(
                     glyph: Some(drive_glyph(drive.kind)),
                     side: None,
                 };
-                if let Some(p) = folder_click(ui, row, &drive.root) {
+                let response = row_response(ui, row);
+                if let Some(p) = folder_pick(&response, &drive.root) {
                     pick = Some(p);
                 }
+                response.context_menu(|ui| {
+                    ui.set_min_width(200.0);
+                    if ui.button("What's eating my disk?").clicked() {
+                        pick = Some(Pick::DiskMap(drive.root.clone()));
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Open").clicked() {
+                        pick = Some(Pick::Folder(drive.root.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Open in new tab").clicked() {
+                        pick = Some(Pick::NewTab(drive.root.clone()));
+                        ui.close();
+                    }
+                });
             }
             for disk in &places.unmounted {
                 let row = Row {
@@ -304,12 +324,7 @@ fn item(ui: &mut Ui, row: Row<'_>) -> bool {
     row_response(ui, row).clicked()
 }
 
-/// Draws a folder's `row`: a click opens it, a middle click opens it in a
-/// new tab.
-fn folder_click(ui: &mut Ui, row: Row<'_>, path: &std::path::Path) -> Option<Pick> {
-    folder_pick(&row_response(ui, row), path)
-}
-
+/// A click on a folder's row opens it, a middle click opens it in a new tab.
 fn folder_pick(response: &egui::Response, path: &std::path::Path) -> Option<Pick> {
     if response.middle_clicked() {
         Some(Pick::NewTab(path.to_path_buf()))

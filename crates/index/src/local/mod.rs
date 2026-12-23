@@ -27,6 +27,7 @@ mod scan;
 mod tree;
 mod watch;
 
+use crate::map::MapItem;
 use crate::proto::{Item, RecentChange, VolumeState, VolumeStatus};
 use crate::store::Slot;
 use crate::{Badge, Query};
@@ -261,12 +262,11 @@ impl LocalEngine {
     /// the best `limit`. `Ok(None)` if `cancel` was set meanwhile.
     pub fn search(
         &self,
-        text: &str,
+        query: &Query,
         scope: Option<&Path>,
         limit: usize,
         cancel: &AtomicBool,
     ) -> Result<Option<(u64, Vec<Item>)>, Miss> {
-        let query = Query::parse(text);
         let (tree, slot, real) = match scope {
             Some(folder) => {
                 let (tree, slot, real) = self.resolve(folder)?;
@@ -274,7 +274,7 @@ impl LocalEngine {
             }
             None => (self.shared.ready()?, None, None),
         };
-        let Some(hits) = crate::search(&tree.ix, &query, slot, limit, cancel) else {
+        let Some(hits) = crate::search(&tree.ix, query, slot, limit, cancel) else {
             return Ok(None);
         };
         let mut items: Vec<Item> = hits
@@ -338,6 +338,12 @@ impl LocalEngine {
             .unwrap_or_else(PoisonError::into_inner) = path;
         self.shared.wake.wake();
         Ok(sizes)
+    }
+
+    /// The largest files and folders below `folder` ([`crate::map`]).
+    pub fn size_map(&self, folder: &Path, limit: usize) -> Result<Vec<MapItem>, Miss> {
+        let (tree, slot, _) = self.resolve(folder)?;
+        Ok(tree.ix.size_map(slot, limit))
     }
 
     /// The user's files changed lately, newest first, at most `limit`.

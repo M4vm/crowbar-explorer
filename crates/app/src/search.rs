@@ -12,10 +12,15 @@
 //! for every command. Index results carry no size or date: those are filled
 //! in chunk by chunk afterwards, top results first, from the file system's
 //! metadata (which never downloads a cloud-only file).
+//!
+//! Filters in the text (`size:>1gb`; [`crowbar_index::filter`]) are taken out
+//! here, where the user's time zone is known.
 
+use crate::disk_map::{self, Group, Node, SizeMap, Walked};
 use crate::sizes::FolderSizes;
 use crossbeam_channel::{Receiver, Sender};
 use crowbar_fs_engine::{ControlFlow, Entry, Lister};
+use crowbar_index::filter::Parsed;
 #[cfg(target_os = "linux")]
 use crowbar_index::local::{LocalEngine, Miss};
 use crowbar_index::proto::VolumeStatus;
@@ -101,6 +106,16 @@ impl Source {
 }
 
 type Notify = Arc<dyn Fn() + Send + Sync>;
+
+/// Takes what is in the search box apart: words and filters, with days as
+/// the user's clocks count them now.
+pub fn parse(text: &str) -> Parsed {
+    let clock = crowbar_index::filter::Clock {
+        now: seconds(SystemTime::now()),
+        offset: &crate::format::local_offset,
+    };
+    crowbar_index::filter::parse(text, &clock)
+}
 
 /// The search sources, started in the background. Cheap to call from the UI.
 pub struct Searcher {
@@ -388,6 +403,29 @@ impl Searcher {
         answer
     }
 
+    /// The largest files and folders below a folder, for its map: from the
+    /// index, else from the last walk, else by walking until `ask.stop` is
+    /// set. On a thread of its own; `notify` runs once the answer is there.
+    pub fn size_map(
+        &self,
+        ask: disk_map::Ask,
+        notify: impl Fn() + Send + 'static,
+    ) -> Receiver<disk_map::Answer> {
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        let inner = Arc::clone(&self.inner);
+        let source = self.source();
+        let spawned = std::thread::Builder::new()
+            .name("crowbar-map".into())
+            .spawn(move || {
+                let _ = reply.send(map_of(&inner, source, ask));
+                notify();
+            });
+        if spawned.is_err() {
+            return crossbeam_channel::never();
+        }
+        answer
+    }
+
     /// Asks the index for files changed lately on every drive, newest first,
     /// with their change time (100 ns since 1601), on a thread of its own.
     pub fn recent_changes(
@@ -438,7 +476,7 @@ impl Searcher {
         let cancel = Arc::new(AtomicBool::new(false));
         let notify: Notify = Arc::new(notify);
         let job = Job {
-            text: text.to_owned(),
+            parsed: parse(text),
             scope: scope.clone(),
             limit,
             fill,
@@ -508,7 +546,7 @@ impl Drop for SearchRun {
 }
 
 struct Job {
-    text: String,
+    parsed: Parsed,
     scope: Scope,
     /// Results asked for.
     limit: u32,
@@ -520,6 +558,10 @@ struct Job {
 }
 
 impl Job {
+    fn query(&self) -> Query {
+        Query::parse(&self.parsed.words).with_filter(self.parsed.filter.clone())
+    }
+
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
     }
@@ -541,6 +583,11 @@ enum Found {
 /// Runs one search on its own thread: asks the source, streams batches, then
 /// fills in sizes and dates when the source did not have them.
 fn run_job(inner: &Arc<Inner>, source: Source, job: Job) {
+    if let Some(problem) = job.parsed.problems.first() {
+        let message = format!("{}: {}", problem.word, problem.message);
+        job.send(SearchEvent::Done(Err(message)));
+        return;
+    }
     let (found, results) = crossbeam_channel::unbounded::<Found>();
     let needs_fill = match source {
         #[cfg(windows)]
@@ -559,10 +606,10 @@ fn run_job(inner: &Arc<Inner>, source: Source, job: Job) {
         Source::InProcess => match inner.local.engine() {
             Some(engine) => {
                 let lister = Arc::clone(&inner.lister);
-                let (text, scope, limit) = (job.text.clone(), job.scope.clone(), job.limit);
+                let (query, scope, limit) = (job.query(), job.scope.clone(), job.limit);
                 let cancel = Arc::clone(&job.cancel);
                 std::thread::spawn(move || {
-                    local_search(&engine, &*lister, &text, &scope, limit, &cancel, &found)
+                    local_search(&engine, &*lister, &query, &scope, limit, &cancel, &found)
                 });
                 true
             }
@@ -572,10 +619,10 @@ fn run_job(inner: &Arc<Inner>, source: Source, job: Job) {
         Source::InProcess => match inner.engine.get() {
             Some(engine) => {
                 let engine = Arc::clone(engine);
-                let (text, scope, limit) = (job.text.clone(), job.scope.clone(), job.limit);
+                let (query, scope, limit) = (job.query(), job.scope.clone(), job.limit);
                 let cancel = Arc::clone(&job.cancel);
                 std::thread::spawn(move || {
-                    engine_search(&engine, &text, &scope, limit, &cancel, &found)
+                    engine_search(&engine, &query, &scope, limit, &cancel, &found)
                 });
                 true
             }
@@ -659,7 +706,7 @@ fn walk_or_refuse(inner: &Arc<Inner>, job: &Job, found: Sender<Found>) -> bool {
         Scope::Folder(root) => {
             let lister = Arc::clone(&inner.lister);
             let (root, cancel) = (root.clone(), Arc::clone(&job.cancel));
-            let query = Query::parse(&job.text);
+            let query = job.query();
             std::thread::spawn(move || walk(&*lister, &root, &query, &cancel, &found));
         }
     }
@@ -672,7 +719,7 @@ fn walk_or_refuse(inner: &Arc<Inner>, job: &Job, found: Sender<Found>) -> bool {
 fn local_search(
     engine: &LocalEngine,
     lister: &dyn Lister,
-    text: &str,
+    query: &Query,
     scope: &Scope,
     limit: u32,
     cancel: &AtomicBool,
@@ -682,7 +729,7 @@ fn local_search(
         Scope::AllDrives => None,
         Scope::Folder(path) => Some(path.as_path()),
     };
-    match (engine.search(text, folder, limit as usize, cancel), folder) {
+    match (engine.search(query, folder, limit as usize, cancel), folder) {
         (Ok(Some((total, items))), _) => {
             let entries = items
                 .into_iter()
@@ -693,7 +740,7 @@ fn local_search(
         }
         (Ok(None), _) => {}
         (Err(Miss::NotReady | Miss::NotCovered), Some(folder)) => {
-            walk(lister, folder, &Query::parse(text), cancel, found);
+            walk(lister, folder, query, cancel, found);
         }
         (Err(_), None) => {
             let _ = found.send(Found::Done(Err(
@@ -707,7 +754,7 @@ fn local_search(
 #[cfg(not(target_os = "linux"))]
 fn engine_search(
     engine: &Engine,
-    text: &str,
+    query: &Query,
     scope: &Scope,
     limit: u32,
     cancel: &AtomicBool,
@@ -723,7 +770,7 @@ fn engine_search(
             }
         },
     };
-    match engine.search(text, scope, limit as usize, cancel) {
+    match engine.search(query, scope, limit as usize, cancel) {
         Ok(Some((total, items))) => {
             let entries = items
                 .into_iter()
@@ -844,6 +891,130 @@ fn walked_sizes(
         }
     }
     Ok(sizes)
+}
+
+/// Asks the source for a folder's map (see [`Searcher::size_map`]).
+fn map_of(inner: &Arc<Inner>, source: Source, ask: disk_map::Ask) -> disk_map::Answer {
+    if let Some(walked) = ask.known {
+        if let Some(map) = walked.map(&ask.folder) {
+            return Ok((map, Some(walked)));
+        }
+    }
+    if source == Source::Starting {
+        return Err("The search index is starting".into());
+    }
+    if !source.only_walks() {
+        match indexed_map(inner, source, &ask.folder) {
+            Ok(items) => {
+                let nodes = items
+                    .into_iter()
+                    .map(|item| {
+                        let name = os_string(&item.name);
+                        Node {
+                            parent: item.parent,
+                            is_dir: item.is_dir,
+                            size: item.size,
+                            group: Group::of(&name),
+                            name,
+                        }
+                    })
+                    .collect();
+                return Ok((SizeMap::new(ask.folder, nodes, 0), None));
+            }
+            // Seconds away: much sooner than a walk of the drive.
+            Err(why) if is_being_read(inner, &ask.folder) => return Err(why),
+            // Not a drive the index has: a stick, a network drive.
+            Err(_) => {}
+        }
+    }
+    let tree =
+        crowbar_fs_engine::size_tree(inner.lister.as_ref(), &ask.folder, &ask.seen, &ask.stop)
+            .map_err(|e| format!("Cannot measure {}: {e}", ask.folder.display()))?;
+    let walked = Walked {
+        root: ask.folder.clone(),
+        tree: Arc::new(tree),
+        gone: Vec::new(),
+    };
+    let map = walked
+        .map(&ask.folder)
+        .ok_or("the folder is not there any more")?;
+    Ok((map, Some(walked)))
+}
+
+/// Whether the index is still reading the drive `folder` is on.
+fn is_being_read(inner: &Inner, folder: &Path) -> bool {
+    use crowbar_index::proto::VolumeState;
+    #[cfg(target_os = "linux")]
+    let volumes = match inner.local.engine() {
+        Some(engine) => engine.status(),
+        None => return false,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let volumes = match inner.engine.get() {
+        Some(engine) => engine.status(),
+        None => inner
+            .volumes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone(),
+    };
+    volumes.iter().any(|v| {
+        v.state == VolumeState::Loading && (folder.starts_with(&v.root) || same_drive(folder, v))
+    })
+}
+
+/// `\\?\C:\x` and `c:\x` are on `C:\` too.
+fn same_drive(folder: &Path, volume: &VolumeStatus) -> bool {
+    let bytes = folder.as_os_str().as_encoded_bytes();
+    let bytes = bytes.strip_prefix(br"\\?\").unwrap_or(bytes);
+    match (bytes, volume.root.as_bytes()) {
+        ([d, b':', ..], [v, b':', ..]) => d.eq_ignore_ascii_case(v),
+        _ => false,
+    }
+}
+
+/// The map's items from the Linux index.
+#[cfg(target_os = "linux")]
+fn indexed_map(
+    inner: &Arc<Inner>,
+    _source: Source,
+    folder: &Path,
+) -> Result<Vec<crowbar_index::map::MapItem>, String> {
+    let engine = inner.local.engine().ok_or("the index is not started")?;
+    engine
+        .size_map(folder, disk_map::LIMIT)
+        .map_err(|miss| match miss {
+            Miss::NotReady => "The search index is still being read".into(),
+            Miss::NotCovered => "That folder is not in the index".into(),
+        })
+}
+
+/// The map's items from the helper, or the index in this process.
+#[cfg(not(target_os = "linux"))]
+fn indexed_map(
+    inner: &Arc<Inner>,
+    source: Source,
+    folder: &Path,
+) -> Result<Vec<crowbar_index::map::MapItem>, String> {
+    let scope = index_scope(folder)?;
+    match source {
+        #[cfg(windows)]
+        Source::Helper => {
+            let hub = inner
+                .hub
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+                .ok_or("the index helper is not connected")?;
+            hub::map(&hub, scope, disk_map::LIMIT as u32)
+        }
+        Source::InProcess => inner
+            .engine
+            .get()
+            .ok_or("the index is not started")?
+            .size_map(scope, disk_map::LIMIT),
+        _ => Err("no index".into()),
+    }
 }
 
 /// Asks the source for recent changes (see [`Searcher::recent_changes`]).
@@ -1046,6 +1217,18 @@ fn metadata(path: &OsStr) -> Option<Meta> {
     })
 }
 
+/// Seconds since 1970, rounded down.
+pub fn seconds(t: SystemTime) -> i64 {
+    match t.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+        Err(e) => {
+            let d = e.duration();
+            let whole = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
+            -whole - i64::from(d.subsec_nanos() > 0)
+        }
+    }
+}
+
 /// What every folder visit of one walk shares.
 struct Walk<'a> {
     lister: &'a dyn Lister,
@@ -1065,6 +1248,11 @@ fn walk(
     cancel: &AtomicBool,
     found: &Sender<Found>,
 ) {
+    if query.filter().folders && query.filter().size.is_some() {
+        let why = "Finding folders by size needs the search index";
+        let _ = found.send(Found::Done(Err(why.into())));
+        return;
+    }
     let w = Walk {
         lister,
         query,
@@ -1094,10 +1282,13 @@ fn visit<'s>(scope: &rayon::Scope<'s>, w: &'s Walk<'s>, dir: PathBuf) -> std::io
                 // A subfolder that cannot be listed is skipped.
                 scope.spawn(move |s| drop(visit(s, w, sub)));
             }
-            if w.query
-                .rank_name(entry.name.as_encoded_bytes(), 0)
-                .is_some()
-            {
+            let name = entry.name.as_encoded_bytes();
+            let modified = entry.modified.map(seconds);
+            let passes = w
+                .query
+                .filter()
+                .matches(name, entry.is_dir, Some(entry.size), modified);
+            if passes && w.query.rank_name(name, 0).is_some() {
                 w.total.fetch_add(1, Ordering::Relaxed);
                 if w.sent.fetch_add(1, Ordering::Relaxed) < LIMIT {
                     let name = dir.join(&entry.name).into_os_string();
@@ -1160,6 +1351,7 @@ pub fn is_elevated() -> bool {
 mod hub {
     use super::{entry_of, index_scope, Found, Inner, Job, NoIndex, Scope, Source};
     use crossbeam_channel::{RecvTimeoutError, Sender};
+    use crowbar_index::map::MapItem;
     use crowbar_index::proto::{FolderSize, Request, Response};
     use crowbar_index::remote::{Client, ConnectError};
     use std::collections::HashMap;
@@ -1173,6 +1365,7 @@ mod hub {
     const SIZES_TIMEOUT: Duration = Duration::from_secs(5);
 
     type SizesAnswer = Result<(u64, Vec<FolderSize>), String>;
+    type MapAnswer = Result<Vec<MapItem>, String>;
     type RecentAnswer = Result<Vec<crowbar_index::proto::RecentChange>, String>;
 
     pub struct Hub {
@@ -1180,6 +1373,7 @@ mod hub {
         requests: Sender<Request>,
         sinks: Mutex<HashMap<u32, Sender<Found>>>,
         sizes: Mutex<HashMap<u32, Sender<SizesAnswer>>>,
+        maps: Mutex<HashMap<u32, Sender<MapAnswer>>>,
         recent: Mutex<HashMap<u32, Sender<RecentAnswer>>>,
         next_id: AtomicU32,
     }
@@ -1195,6 +1389,10 @@ mod hub {
 
         fn sizes(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Sender<SizesAnswer>>> {
             self.sizes.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        fn maps(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Sender<MapAnswer>>> {
+            self.maps.lock().unwrap_or_else(PoisonError::into_inner)
         }
 
         fn recent(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Sender<RecentAnswer>>> {
@@ -1224,6 +1422,17 @@ mod hub {
         result.unwrap_or_else(|_| Err("the index helper did not answer".into()))
     }
 
+    /// Asks the helper for a folder's map and waits for the answer.
+    pub fn map(hub: &Hub, folder: crowbar_index::proto::Scope, limit: u32) -> MapAnswer {
+        let id = hub.next_id.fetch_add(1, Ordering::Relaxed);
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        hub.maps().insert(id, reply);
+        let _ = hub.requests.send(Request::Map { id, folder, limit });
+        let result = answer.recv_timeout(SIZES_TIMEOUT);
+        hub.maps().remove(&id);
+        result.unwrap_or_else(|_| Err("the index helper did not answer".into()))
+    }
+
     /// Connects (on a background thread) and starts the hub, or records why not.
     pub fn connect(inner: &Arc<Inner>) {
         let client = match Client::connect(Duration::from_secs(2)) {
@@ -1240,6 +1449,7 @@ mod hub {
             requests,
             sinks: Mutex::new(HashMap::new()),
             sizes: Mutex::new(HashMap::new()),
+            maps: Mutex::new(HashMap::new()),
             recent: Mutex::new(HashMap::new()),
             next_id: AtomicU32::new(1),
         });
@@ -1301,8 +1511,15 @@ mod hub {
                         let _ = sink.send(Found::Done(Err(message)));
                     } else if let Some(sink) = hub.sizes().remove(&id) {
                         let _ = sink.send(Err(message));
+                    } else if let Some(sink) = hub.maps().remove(&id) {
+                        let _ = sink.send(Err(message));
                     } else if let Some(sink) = hub.recent().remove(&id) {
                         let _ = sink.send(Err(message));
+                    }
+                }
+                Ok(Response::Map { id, items }) => {
+                    if let Some(sink) = hub.maps().remove(&id) {
+                        let _ = sink.send(Ok(items));
                     }
                 }
                 Ok(Response::Recent { id, items }) => {
@@ -1322,6 +1539,9 @@ mod hub {
                         let _ = sink.send(Found::Done(Err(lost.clone())));
                     }
                     for (_, sink) in hub.sizes().drain() {
+                        let _ = sink.send(Err(lost.clone()));
+                    }
+                    for (_, sink) in hub.maps().drain() {
                         let _ = sink.send(Err(lost.clone()));
                     }
                     for (_, sink) in hub.recent().drain() {
@@ -1353,7 +1573,8 @@ mod hub {
         hub.sinks().insert(id, found);
         let request = Request::Search {
             id,
-            text: job.text.clone(),
+            text: job.parsed.words.clone(),
+            filter: job.parsed.filter.clone(),
             scope,
             limit: job.limit,
         };
@@ -1466,6 +1687,28 @@ mod tests {
             .unwrap();
         assert_eq!(pdf.size, 2);
         assert!(pdf.modified.is_some());
+        // Filters, alone and with a word.
+        let found = |text: &str| {
+            let run = searcher.search(text, &Scope::Folder(root.clone()), || {});
+            let (entries, total, result) = collect(&run);
+            assert_eq!((result, total), (Ok(()), entries.len() as u64), "{text}");
+            let mut names: Vec<_> = entries
+                .iter()
+                .map(|e| leaf(&e.name).to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(found("size:>0"), ["Report.txt", "old-report.pdf"]);
+        assert_eq!(found("report size:2"), ["old-report.pdf"]);
+        assert_eq!(found("type:folder"), ["deeper", "sub"]);
+        assert_eq!(found("ext:txt modified:<1h"), ["Report.txt", "other.txt"]);
+        assert_eq!(found("modified:>1h"), [""; 0]);
+        for wrong in ["report size:abc", "type:folder size:>1"] {
+            let run = searcher.search(wrong, &Scope::Folder(root.clone()), || {});
+            let (entries, _, result) = collect(&run);
+            assert!(entries.is_empty() && result.is_err(), "{wrong}");
+        }
         // All drives cannot be walked.
         let (_, _, result) = collect(&searcher.search("report", &Scope::AllDrives, || {}));
         assert!(result.unwrap_err().contains("index"));
@@ -1512,6 +1755,38 @@ mod tests {
         assert_eq!(e.name, odd.as_os_str());
         assert_eq!(leaf(&e.name).as_bytes(), b"re\\port \xff.txt");
         assert_eq!(parent(&e.name), disk.join("sub").as_os_str());
+        // Filters: the index and walking the same folder find the same.
+        let names = |entries: Vec<Entry>| {
+            let mut names: Vec<_> = entries.into_iter().map(|e| e.name).collect();
+            names.sort();
+            names
+        };
+        let walker = Searcher {
+            inner: Arc::new(Inner::new(
+                Source::Walk(NoIndex::Off),
+                Arc::from(crowbar_fs_engine::default_lister()),
+                Arc::new(|| {}),
+            )),
+        };
+        let scope = Scope::Folder(disk.clone());
+        for (text, count) in [
+            ("size:>1", 1),
+            ("size:1..3", 2),
+            ("port ext:txt", 1),
+            ("type:folder", 1),
+            ("type:file", 2),
+            ("modified:<1h", 2),
+            ("size:>1gb", 0),
+        ] {
+            let (indexed, total, result) = collect(&searcher.search(text, &scope, || {}));
+            assert_eq!((total, result), (count, Ok(())), "{text}");
+            let (walked, _, _) = collect(&walker.search(text, &scope, || {}));
+            assert_eq!(names(indexed), names(walked), "{text}");
+        }
+        let everywhere = |text| collect(&searcher.search(text, &Scope::AllDrives, || {}));
+        assert_eq!(everywhere("type:folder size:4").1, 1);
+        assert_eq!(everywhere("modified:<1h").1, 2);
+        assert_eq!(everywhere("modified:>1h").1, 0);
         // Not indexed: walked.
         let scope = Scope::Folder(usb.clone());
         let (entries, _, _) = collect(&searcher.search("report", &scope, || {}));
@@ -1524,6 +1799,24 @@ mod tests {
         let known = sizes(&disk);
         assert_eq!((known.total, known.walked), (4, false));
         assert_eq!(known.of(OsStr::new("sub")), 4);
+        // The map: the disk's from the index, the stick's walked for.
+        let map = |path: &Path| {
+            let ask = disk_map::Ask {
+                folder: path.to_path_buf(),
+                known: None,
+                seen: Arc::default(),
+                stop: Arc::default(),
+            };
+            searcher.size_map(ask, || {}).recv().unwrap().unwrap()
+        };
+        let (known, walk) = map(&disk);
+        assert_eq!((known.total(), walk.is_none()), (4, true));
+        assert_eq!(
+            known.path(known.nodes.len() - 1).parent(),
+            Some(&*disk.join("sub"))
+        );
+        let (found, walk) = map(&usb);
+        assert_eq!((found.total(), walk.is_some()), (5, true));
         let walked = sizes(&usb);
         assert_eq!((walked.total, walked.walked), (5, true));
         // Off: the saved index goes, and searching everything says why not.

@@ -58,7 +58,7 @@ pub fn serve(engine: Arc<Engine>, server: Arc<Server>) -> io::Result<()> {
 
 struct Job {
     id: u32,
-    text: String,
+    query: crate::Query,
     scope: Option<Scope>,
     limit: u32,
     cancel: Arc<AtomicBool>,
@@ -117,6 +117,7 @@ fn session(engine: &Engine, pipe: &Pipe, allowed: &str) -> io::Result<()> {
                 Request::Search {
                     id,
                     text,
+                    filter,
                     scope,
                     limit,
                 } => {
@@ -125,7 +126,7 @@ fn session(engine: &Engine, pipe: &Pipe, allowed: &str) -> io::Result<()> {
                     old.1.store(true, Ordering::Relaxed);
                     let job = Job {
                         id,
-                        text,
+                        query: crate::Query::parse(&text).with_filter(filter),
                         scope,
                         limit,
                         cancel,
@@ -144,6 +145,16 @@ fn session(engine: &Engine, pipe: &Pipe, allowed: &str) -> io::Result<()> {
                 Request::Sizes { id, folder } => {
                     let response = match engine.folder_sizes(folder) {
                         Ok((total, folders)) => Response::Sizes { id, total, folders },
+                        Err(message) => Response::Error { id, message },
+                    };
+                    if let Err(e) = send(pipe, &out, &response) {
+                        break Err(e);
+                    }
+                }
+                // Also one pass; the engine caps the limit.
+                Request::Map { id, folder, limit } => {
+                    let response = match engine.size_map(folder, limit as usize) {
+                        Ok(items) => Response::Map { id, items },
                         Err(message) => Response::Error { id, message },
                     };
                     if let Err(e) = send(pipe, &out, &response) {
@@ -169,7 +180,7 @@ fn session(engine: &Engine, pipe: &Pipe, allowed: &str) -> io::Result<()> {
 fn run_search(engine: &Engine, pipe: &Pipe, out: &Mutex<()>, job: &Job) {
     let limit = job.limit.min(MAX_LIMIT) as usize;
     let cancelled = || job.cancel.load(Ordering::Relaxed);
-    let (total, items) = match engine.search(&job.text, job.scope, limit, &job.cancel) {
+    let (total, items) = match engine.search(&job.query, job.scope, limit, &job.cancel) {
         Ok(Some(found)) => found,
         Ok(None) => return,
         Err(message) => {
@@ -395,6 +406,7 @@ mod tests {
         c.send(&Request::Search {
             id,
             text: text.into(),
+            filter: Default::default(),
             scope,
             limit,
         })
@@ -513,6 +525,28 @@ mod tests {
     }
 
     #[test]
+    fn a_size_map_over_the_pipe() {
+        let helper = Helper::start(sized_engine());
+        let c = helper.client();
+        let ask = |id, frn| {
+            let folder = Scope { drive: b'C', frn };
+            let limit = 100;
+            c.send(&Request::Map { id, folder, limit }).unwrap();
+            loop {
+                match c.recv().unwrap() {
+                    Response::Map { id: got, items } if got == id => return Ok(items),
+                    Response::Error { id: got, message } if got == id => return Err(message),
+                    _ => {}
+                }
+            }
+        };
+        let map = ask(1, ROOT).unwrap();
+        assert_eq!((map[0].size, map[0].is_dir), (305, true));
+        assert_eq!((map[1].name.as_slice(), map[1].size), (&b"Docs"[..], 300));
+        assert!(ask(2, frn(99)).is_err());
+    }
+
+    #[test]
     fn recent_changes_over_the_pipe() {
         let mut b = Builder::new(r"C:\");
         b.add(frn(20), ROOT, 0x10, "Docs".encode_utf16()).unwrap();
@@ -541,6 +575,7 @@ mod tests {
         c.send(&Request::Search {
             id: 7,
             text: "bulk".into(),
+            filter: Default::default(),
             scope: None,
             limit: u32::MAX,
         })
@@ -578,6 +613,7 @@ mod tests {
             c.send(&Request::Search {
                 id,
                 text: "bulk".into(),
+                filter: Default::default(),
                 scope: None,
                 limit: 20_000,
             })
@@ -590,6 +626,7 @@ mod tests {
         c.send(&Request::Search {
             id: 22,
             text: "bulk".into(),
+            filter: Default::default(),
             scope: None,
             limit: 1,
         })

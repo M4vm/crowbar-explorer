@@ -31,6 +31,9 @@ const FIRST_USER_RECORD: u64 = 16;
 /// (it would take 4 bytes per possible record). 268M files on one volume.
 const MAX_RECORD: u64 = 1 << 28;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+/// A folder whose files are not in the index: not allowed to read it, or on
+/// something that is not indexed (Linux only). No Windows attribute.
+pub(crate) const UNREAD: u32 = 0x8000_0000;
 /// The unnamed stream was overwritten, extended or truncated.
 const USN_REASON_DATA: u32 = 0x1 | 0x2 | 0x4;
 const USN_REASON_FILE_DELETE: u32 = 0x200;
@@ -39,6 +42,8 @@ const USN_REASON_RENAME_NEW_NAME: u32 = 0x2000;
 const USN_REASON_HARD_LINK_CHANGE: u32 = 0x1_0000;
 const USN_REASON_FILE_CREATE: u32 = 0x100;
 const USN_REASON_CLOSE: u32 = 0x8000_0000;
+/// Its dates or attributes were set: how a copy gets the original's date.
+const USN_REASON_BASIC_INFO_CHANGE: u32 = 0x8000;
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
 const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
@@ -72,6 +77,17 @@ struct Node {
     size: u64,
 }
 
+/// A `FILETIME` (100 ns since 1601) as the index keeps it: seconds since
+/// 1970, 0 for none. Earlier ones count as 1970.
+pub(crate) fn date(filetime: i64) -> u32 {
+    const UNIX_EPOCH: i64 = 11_644_473_600;
+    if filetime == 0 {
+        return 0;
+    }
+    let seconds = filetime.div_euclid(10_000_000) - UNIX_EPOCH;
+    seconds.clamp(1, u32::MAX.into()) as u32
+}
+
 /// Where the volume's change journal stood when the index was read: changes
 /// from `next_usn` on are not in it yet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -98,6 +114,9 @@ pub struct VolumeIndex {
     /// The volume's root as a path, `C:\`.
     root: String,
     nodes: Vec<Node>,
+    /// When each node was last changed (see [`date`]); 0 for folders. Beside
+    /// the nodes: inside, alignment would double its size.
+    dates: Vec<u32>,
     /// Slot of each MFT record number, or `NONE`.
     by_record: Vec<Slot>,
     /// Names as WTF-8, back to back.
@@ -113,8 +132,8 @@ pub struct VolumeIndex {
     settled: bool,
     /// Sizes are filled in and kept current.
     sized: bool,
-    /// Files whose data changed since [`Self::take_resized`]: their new size
-    /// has to be asked of the file system (journal records carry none).
+    /// Files new or changed since [`Self::take_resized`]: their size and date
+    /// have to be asked of the file system (journal records carry none).
     resized: Vec<u64>,
     /// Files written, made or renamed lately, as (reference number, time),
     /// newest last; at most [`RECENT_CAP`]. Not saved.
@@ -126,6 +145,7 @@ impl VolumeIndex {
         Self {
             root,
             nodes: Vec::new(),
+            dates: Vec::new(),
             by_record: Vec::new(),
             names: Vec::new(),
             root_slot: NONE,
@@ -281,7 +301,8 @@ impl VolumeIndex {
             return Ok(Change::None);
         }
         if self.sized
-            && r.reason & USN_REASON_DATA != 0
+            && r.reason & (USN_REASON_DATA | USN_REASON_FILE_CREATE | USN_REASON_BASIC_INFO_CHANGE)
+                != 0
             && r.attributes & FILE_ATTRIBUTE_DIRECTORY == 0
         {
             self.resized.push(r.frn);
@@ -339,6 +360,12 @@ impl VolumeIndex {
         self.node(slot).filter(|_| self.sized).map(|n| n.size)
     }
 
+    /// When a file was last changed, in seconds since 1970, if known.
+    pub fn modified(&self, slot: Slot) -> Option<i64> {
+        let date = *self.dates.get(slot as usize)?;
+        (date != 0 && self.node(slot).is_some()).then(|| date.into())
+    }
+
     /// The reference numbers of every live file (not folder), in record order.
     pub fn file_references(&self) -> Vec<u64> {
         let mut frns: Vec<u64> = self
@@ -355,12 +382,21 @@ impl VolumeIndex {
     /// counts as 0), adds up every folder's total, and from now on keeps them
     /// current.
     pub fn set_file_sizes(&mut self, mut size_of: impl FnMut(u64) -> Option<u64>) {
-        for node in self.nodes.iter_mut().filter(|n| n.frn != 0) {
-            node.size = if node.attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
-                size_of(node.frn).unwrap_or(0)
+        self.set_file_facts(|frn| Some((size_of(frn)?, 0)));
+    }
+
+    /// [`Self::set_file_sizes`] with each file's date (a `FILETIME`, 0 for
+    /// none) too.
+    pub fn set_file_facts(&mut self, mut facts_of: impl FnMut(u64) -> Option<(u64, i64)>) {
+        let live = |(n, _): &(&mut Node, &mut u32)| n.frn != 0;
+        for (node, day) in self.nodes.iter_mut().zip(&mut self.dates).filter(live) {
+            let facts = if node.attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+                facts_of(node.frn)
             } else {
-                0
+                None
             };
+            let (size, modified) = facts.unwrap_or_default();
+            (node.size, *day) = (size, date(modified));
         }
         self.sized = true;
         self.add_up_folders();
@@ -390,12 +426,40 @@ impl VolumeIndex {
         true
     }
 
-    /// Files whose data changed since the last call, each once.
+    /// Sets when the file `frn` was last changed (a `FILETIME`). False if
+    /// nothing changed, as for [`Self::set_size`].
+    pub fn set_modified(&mut self, frn: u64, modified: i64) -> bool {
+        let Some(slot) = self.slot_of(frn).filter(|&s| !self.is_dir(s)) else {
+            return false;
+        };
+        self.sized && self.set_date(slot, modified)
+    }
+
+    fn set_date(&mut self, slot: Slot, modified: i64) -> bool {
+        let new = date(modified);
+        self.dates
+            .get_mut(slot as usize)
+            .is_some_and(|old| std::mem::replace(old, new) != new)
+    }
+
+    /// Files new or changed since the last call, each once.
     pub fn take_resized(&mut self) -> Vec<u64> {
         let mut frns = std::mem::take(&mut self.resized);
         frns.sort_unstable();
         frns.dedup();
         frns
+    }
+
+    /// Every live file and folder of `least` bytes or more: its slot, its
+    /// folder's, and its size.
+    pub(crate) fn at_least(&self, least: u64) -> Vec<crate::map::Candidate> {
+        use rayon::prelude::*;
+        self.nodes
+            .par_iter()
+            .enumerate()
+            .filter(|(_, n)| n.frn != 0 && n.size >= least)
+            .map(|(i, n)| (i as Slot, n.parent, n.size))
+            .collect()
     }
 
     /// The live children of folder `slot` that are folders themselves.
@@ -517,7 +581,10 @@ impl VolumeIndex {
             names: Vec::with_capacity(self.names.len().saturating_sub(self.garbage)),
         };
         let len16 = |n: u32| u16::try_from(n).map_err(|_| too_big("a name over 64 KB".into()));
-        for node in self.nodes.iter().filter(|n| n.frn != 0) {
+        for (node, &modified) in self.nodes.iter().zip(&self.dates) {
+            if node.frn == 0 {
+                continue;
+            }
             saved
                 .names
                 .extend_from_slice(self.bytes(&self.names, node.name));
@@ -532,6 +599,7 @@ impl VolumeIndex {
                 } else {
                     0
                 },
+                modified,
             });
         }
         Ok(saved)
@@ -547,6 +615,7 @@ impl VolumeIndex {
         }
         let mut ix = Self::empty(saved.root);
         ix.nodes.reserve_exact(count);
+        ix.dates.reserve_exact(count);
         let mut name_off = 0usize;
         for (slot, s) in saved.nodes.iter().enumerate() {
             let record = s.frn & RECORD_MASK;
@@ -575,6 +644,7 @@ impl VolumeIndex {
                 },
                 size: s.size,
             });
+            ix.dates.push(s.modified);
             name_off += usize::from(s.name_len);
         }
         if name_off != saved.names.len() {
@@ -632,6 +702,8 @@ impl VolumeIndex {
             name,
             size: 0,
         });
+        make_room(&mut self.dates, 1, self.settled);
+        self.dates.push(0);
         self.by_record[record] = slot;
         self.live += 1;
         Ok(slot)
@@ -738,8 +810,8 @@ impl VolumeIndex {
         self.memory().iter().map(|(_, bytes)| bytes).sum()
     }
 
-    /// [`Self::memory_bytes`] by part: nodes, the record-number table, names.
-    pub fn memory(&self) -> [(&'static str, usize); 3] {
+    /// [`Self::memory_bytes`] by part.
+    pub fn memory(&self) -> [(&'static str, usize); 4] {
         [
             ("nodes", self.nodes.capacity() * size_of::<Node>()),
             (
@@ -747,6 +819,7 @@ impl VolumeIndex {
                 self.by_record.capacity() * size_of::<Slot>(),
             ),
             ("names", self.names.capacity()),
+            ("dates", self.dates.capacity() * size_of::<u32>()),
         ]
     }
 
@@ -820,6 +893,7 @@ impl Builder {
         self.index.root_slot = root_slot;
         self.index.journal = journal;
         self.index.nodes.shrink_to_fit();
+        self.index.dates.shrink_to_fit();
         self.index.names.shrink_to_fit();
         self.index.by_record.shrink_to_fit();
         self.index.settled = true;
@@ -1212,6 +1286,37 @@ mod tests {
         assert_eq!(total(&ix, "Elsewhere"), 15);
         assert_eq!(total(&ix, "Users"), 50);
         assert_eq!(ix.size(ix.root_slot()), Some(65));
+    }
+
+    #[test]
+    fn dates_follow_changes_and_survive_saving() {
+        /// 2026-12-22 as a `FILETIME`.
+        const DAY: i64 = (1_797_897_600 + 11_644_473_600) * 10_000_000;
+        let mut ix = sized();
+        let at = |ix: &VolumeIndex, name| ix.modified(slot_named(ix, name));
+        assert_eq!(at(&ix, "a.txt"), None);
+        ix.set_file_facts(|_| Some((7, DAY + 9_999_999)));
+        assert_eq!(at(&ix, "a.txt"), Some(1_797_897_600));
+        assert_eq!(at(&ix, "Docs"), None, "no folder has one");
+        // Only its date set, as a copy does last: asked for again.
+        apply(&mut ix, frn(40, 1), frn(30, 1), 0x8000, 0, "a.txt");
+        apply(&mut ix, frn(50, 1), frn(30, 1), CREATE, 0, "new.dat");
+        apply(&mut ix, frn(30, 1), frn(20, 1), 0x8000, DIR, "Docs");
+        assert_eq!(ix.take_resized(), [frn(40, 1), frn(50, 1)]);
+        assert_eq!(at(&ix, "new.dat"), None);
+        assert!(ix.set_modified(frn(40, 1), DAY - 86_400 * 10_000_000));
+        assert!(!ix.set_modified(frn(40, 1), DAY - 86_400 * 10_000_000));
+        assert!(!ix.set_modified(frn(30, 1), DAY), "a folder");
+        // Dead nodes go when saving; the dates stay with their files.
+        apply(&mut ix, frn(41, 1), frn(30, 1), 0x200, 0, "b.bin");
+        let back = VolumeIndex::from_saved(ix.to_saved().unwrap()).unwrap();
+        for ix in [&ix, &back] {
+            assert_eq!(at(ix, "a.txt"), Some(1_797_897_600 - 86_400));
+            assert_eq!(at(ix, "top.log"), Some(1_797_897_600));
+            assert_eq!(at(ix, "new.dat"), None);
+        }
+        // None, before 1970, and past what fits.
+        assert_eq!((date(0), date(1), date(i64::MAX)), (0, 1, u32::MAX));
     }
 
     #[test]

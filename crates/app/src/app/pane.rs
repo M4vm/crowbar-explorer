@@ -64,11 +64,18 @@ pub(super) struct Pane {
     pub(super) search_box: SearchBox,
     /// The search box's drop-down of quick matches.
     pub(super) suggest: ui::suggest::Suggest,
+    /// The quick filter's bar over the list.
+    pub(super) filter: ui::quick_filter::QuickFilter,
     /// The search shown, or about to be: its text and scope.
     pub(super) query: Option<(String, Scope)>,
     /// The folder put aside while results are shown, and its selection.
     pub(super) saved: Option<(FolderModel, Selection)>,
     pub(super) view: View,
+    /// The view to go back to from the map.
+    pub(super) before_map: View,
+    /// What the map shows, and how the user left it.
+    pub(super) map: crate::disk_map::MapWatch,
+    pub(super) map_view: ui::disk_map::MapView,
     /// Items per row as last drawn (1 in details), for the arrow keys.
     pub(super) columns: usize,
     /// Ctrl+scroll zoom gathered until it makes one step.
@@ -115,9 +122,13 @@ impl Pane {
             list_origin: None,
             search_box: SearchBox::default(),
             suggest: ui::suggest::Suggest::default(),
+            filter: ui::quick_filter::QuickFilter::default(),
             query: None,
             saved: None,
             view,
+            before_map: View::Details,
+            map: Default::default(),
+            map_view: Default::default(),
             columns: 1,
             zoom: 1.0,
             sizes: crate::sizes::SizesWatch::default(),
@@ -135,8 +146,18 @@ impl Pane {
         };
         if self.query.is_some() && self.folder.is_results() {
             format!("Search results in {place}")
+        } else if self.view == View::Map {
+            format!("What's eating {place}")
         } else {
             place
+        }
+    }
+
+    /// How it shows a list: under the map, the view there was before.
+    fn list_view(&self) -> View {
+        match self.view {
+            View::Map => self.before_map,
+            view => view,
         }
     }
 
@@ -149,9 +170,10 @@ impl Pane {
         };
         PaneState {
             folder: self.history.current().to_path_buf(),
-            grid: match self.view {
+            // A map is not opened again by itself: it may take a walk.
+            grid: match self.list_view() {
                 View::Grid(edge) => Some(edge),
-                View::Details => None,
+                View::Details | View::Map => None,
             },
             sort,
         }
@@ -266,7 +288,7 @@ impl CrowbarApp {
 
     /// A tab on `path` right after the active one. False (and a message)
     /// if there are too many.
-    fn insert_tab(&mut self, ctx: &egui::Context, path: PathBuf) -> bool {
+    pub(super) fn insert_tab(&mut self, ctx: &egui::Context, path: PathBuf) -> bool {
         if self.tabs.len() >= MAX_TABS {
             self.message = Some(format!("{MAX_TABS} tabs are open: close one first"));
             return false;
@@ -276,7 +298,7 @@ impl CrowbarApp {
             &self.lister,
             path,
             self.pane.folder.sort_key(),
-            self.pane.view,
+            self.pane.list_view(),
         );
         let at = self.active + 1;
         self.tabs.insert(

@@ -273,9 +273,28 @@ After v1, in order:
      KDE's `xdg-open` refuses them; scripts ask whether to run or open
 - **v1.12.1**: the selection box in details fixed (the list's visible part
   measured from the table's body; the scroll offset kept when the columns change)
-- **Next**: not decided. Open ideas: undo for operations chosen in Windows'
-  right-click menu; search from the last keystroke's matches in the service
-  (below 16 ms); compare the two panes
+- **Search filters** (not released): `size:`, `modified:`, `type:`, `ext:`; dates in the
+  index, pipe protocol 5 (docs/SEARCH_FILTERS.md; numbers in BENCHMARKS, "Search
+  filters"). To do: test and measure on Windows
+- **Quick filter and filters to click** (not released): `/` narrows the list on the UI thread
+  from the names in memory (BENCHMARKS, "Quick filter"); rows are hidden, flat indices stay,
+  so sorting, refreshes and the selection work unchanged (`folder.rs`, `Narrow`). A click in
+  the search box offers the search filters as buttons (`ui/filter_deck.rs`)
+- **"What's eating my disk?"** (not released): a treemap as a third view of a folder
+  (`View::Map`), so going into a folder is ordinary navigation. The index picks the
+  6,000 largest items below it in one pass (`index/src/map.rs`; pipe message 7, still
+  protocol 5); without an index the folder is walked once and the walk kept
+  (`fs_engine::size_tree`, `app/src/disk_map.rs`). Drawn as one mesh
+  (`ui/disk_map.rs`). While it shows, nothing in the list is selected, so no key acts
+  on what cannot be seen. To do: test and measure on Windows
+- **Next**: not decided. Open ideas:
+  - **Duplicate finder**: files grouped by size from the index, then only those
+    hashed; deletes go to the Recycle Bin, so undo works. Must skip cloud-only
+    files (hashing would download them)
+  - **Compare and sync the two panes**: mark what is missing, newer or different on
+    each side, then send the chosen files to the copy queue
+  - Undo for operations chosen in Windows' right-click menu
+  - Search from the last keystroke's matches in the service (below 16 ms)
 
 ## UI
 

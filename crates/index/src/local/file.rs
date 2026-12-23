@@ -15,7 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 const MAGIC: [u8; 8] = *b"CRWBLNX\0";
 /// Bump when [`SavedTree`] or what it holds changes.
-const VERSION: u32 = 1;
+/// 2: when each file was last changed.
+const VERSION: u32 = 2;
 /// Magic, version, the archive's CRC-32. Keeps the archive aligned to 16.
 const HEADER: usize = 16;
 /// Written this much at a time, looking whether to stop between.

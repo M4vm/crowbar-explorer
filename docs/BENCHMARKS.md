@@ -274,8 +274,8 @@ search in 65–90 ms. After a restart the index is ready in under a second.**
 Reading a drive from scratch takes 5 s for C: and 2 s for E:, once.
 
 The index holds each file's name, folder and attributes, read from the MFT
-(`FSCTL_ENUM_USN_DATA`) and kept current from the USN journal. It holds no
-dates; results get those afterwards (see the app numbers). Sizes came in
+(`FSCTL_ENUM_USN_DATA`) and kept current from the USN journal. It held no
+dates then (see "Search filters"); results get those afterwards (see the app numbers). Sizes came in
 v1.1 ("Folder sizes from the index"). All
 runs: release build, elevated. C: has 2.37M records (349k folders), E: 1.07M.
 
@@ -1251,6 +1251,39 @@ Search over all disks, 100 runs a query:
 Thumbnails by other programs (machine busy): a video 0.26-0.43 s, 4K video
 0.58 s, a PDF 0.08-0.13 s, an odt 0.06 s.
 
+## Search filters
+
+`size:`, `modified:`, `type:` and `ext:`, answered by the index.
+`crowbar-bench --local-index <work folder>` on Linux: release build, 1.22 million
+items, 8 threads, 100 runs a query, the version before and the one with filters run
+in turn (before, with, with, before). Medians over all disks:
+
+| Search | p50 ms | matches |
+|---|---|---|
+| `size:>100mb` | 3.4-3.5 | 191 |
+| `type:folder size:>1gb` | 2.6-2.7 | 145 |
+| `modified:<7d` | 9.1-9.5 | 224,582 |
+| `*.rs modified:<7d` | 10 | 1,056 |
+| `readme size:<10kb` | 16 | 4,908 |
+| `type:image` | 19-20 | 120,833 |
+
+What it costs:
+
+| | before | with filters |
+|---|---|---|
+| Index in memory | 78 MB | 83 MB |
+| Saved file | 68.8 MB | 78.6 MB |
+| First read, warm | 0.95 s | 0.95 s |
+| `e`, `readme` in the home folder | 39.0-39.6, 17.6 ms | 40.7-40.8, 18.4-18.5 ms |
+| `zzqxj` (13 matches) in the home folder | 12.0-12.2 ms | 13.1-13.2 ms |
+| `*.rs` in the home folder | 35.9-36.1 ms | 33.9-34.3 ms |
+
+- **A search without a filter takes about 1 ms longer** (`*.rs` is 2 ms faster). The
+  cause was not found: keeping the filter check out of the loop over the names, and
+  forcing the name matching inline, changed nothing.
+- **Not measured on Windows yet**: searches there, the dates' cost while reading a
+  drive, and the extra files opened by ID when many change at once.
+
 ## Open questions
 
 - **First batch on big real folders.** `std` delivers its first 512 entries 2 ms
@@ -1312,6 +1345,9 @@ cargo run --release -p crowbar-helper -- run --drives C:,E:
 # then, from another terminal while the helper runs:
 cargo run --release -p crowbar-helper -- search explorer
 cargo test --release -p crowbar-app searches_a_running_helper -- --ignored --nocapture
+# Search filters: both now search with filters too (on Windows elevated; on Linux):
+cargo run --release -p crowbar-bench -- --search C:\Windows
+cargo run --release -p crowbar-bench -- --local-index <work folder> --runs 1
 # v1.1 folder sizes, elevated:
 cargo run --release -p crowbar-bench -- --sizes C: --runs 3
 cargo run --release -p crowbar-app -- C:\Windows\WinSxS --scroll-bench --no-vsync --wait-sizes
@@ -1356,3 +1392,32 @@ cargo run --release -p crowbar-app --example empty_window -- --wgpu-defaults
 
 In the app, F12 shows the same two numbers for the last 300 frames drawn, and
 the last right-click menu's build time.
+
+## Quick filter
+
+One keystroke in a folder of 500,000 files (names in memory, 8 threads, Linux, release build),
+matching and making the rows, one run each:
+`cargo test --release -p crowbar-app keystroke -- --ignored --nocapture`
+
+| Typed | rows left | a buffer per name | one per thread |
+|---|---|---|---|
+| `r` | 500,000 | 26.5 ms | 9.5 ms |
+| `49` | 24,700 | 24.8 ms | 9.8 ms |
+| `report 499` | 1,499 | 24.8 ms | 12.2 ms |
+| `*.txt` | 500,000 | 25.5 ms | 17.9 ms |
+| `ext:txt` | 500,000 | 5.3 ms | 9.0 ms |
+
+## What's eating my disk?
+
+Linux, release build. The index's part: the largest items of a made-up drive of 2,400,000 names
+(3,705 were large enough), five runs:
+`cargo test --release -p crowbar-index map_timing -- --ignored --nocapture`
+
+| Step | time |
+|---|---|
+| Picking the items from the index | 1.9–2.5 ms |
+| Laying out and labelling up to 756 tiles, on the UI thread, once per map or size | 0.2–2.9 ms |
+| No index: walking a disk of 1,242,092 names (folders in the disk cache), one run | 3.1 s |
+| Another folder's map from a walk already done | 7 ms |
+
+Not measured on Windows yet, nor with a cold disk cache.

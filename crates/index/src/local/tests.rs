@@ -62,7 +62,12 @@ fn wait(mut done: impl FnMut() -> bool) {
 
 fn find(engine: &LocalEngine, text: &str, scope: Option<&Path>) -> Vec<PathBuf> {
     let (total, items) = engine
-        .search(text, scope, 100, &AtomicBool::new(false))
+        .search(
+            &crate::Query::parse(text),
+            scope,
+            100,
+            &AtomicBool::new(false),
+        )
         .unwrap()
         .unwrap();
     assert_eq!(total, items.len() as u64);
@@ -164,7 +169,12 @@ fn a_scope_and_folder_sizes_follow_links_and_say_what_is_missing() {
     let outside = engine.folder_sizes(&t.0);
     assert_eq!(outside, Err(Miss::NotCovered));
     let cancel = AtomicBool::new(false);
-    let file = engine.search("x", Some(&a.join("one.txt")), 1, &cancel);
+    let file = engine.search(
+        &crate::Query::parse("x"),
+        Some(&a.join("one.txt")),
+        1,
+        &cancel,
+    );
     assert_eq!(file.unwrap_err(), Miss::NotCovered);
 }
 
@@ -203,6 +213,45 @@ fn changes_in_watched_folders_show_up_at_once() {
         1,
         "gone files are left out"
     );
+}
+
+#[test]
+fn dates_follow_the_disk_and_are_saved() {
+    let t = Temp::new("dates");
+    t.write("a/one.txt", 1);
+    let one = t.tree().join("a/one.txt");
+    // Both dates, as programs that copy set them (one alone counts as a
+    // write). The handle writes nothing, so closing it is no event.
+    let set = |path: &Path, seconds| {
+        let file = fs::File::open(path).unwrap();
+        let time = std::time::UNIX_EPOCH + Duration::from_secs(seconds);
+        let times = fs::FileTimes::new().set_accessed(time).set_modified(time);
+        file.set_times(times).unwrap();
+    };
+    set(&one, 1_000_000_000);
+    let engine = t.start(t.options());
+    let date = |engine: &LocalEngine, path: &Path| {
+        let tree = engine.shared.read();
+        tree.ix.modified(tree.slot_of(path)?)
+    };
+    assert_eq!(date(&engine, &one), Some(1_000_000_000));
+    assert_eq!(date(&engine, &t.tree().join("a")), None);
+    set(&one, 1_100_000_000);
+    wait(|| date(&engine, &one) == Some(1_100_000_000));
+    // A new file that gets an old date, as a copy does.
+    t.write("a/copy.txt", 5);
+    let copy = t.tree().join("a/copy.txt");
+    wait(|| date(&engine, &copy).is_some());
+    set(&copy, 900_000_000);
+    wait(|| date(&engine, &copy) == Some(900_000_000));
+    drop(engine);
+    let engine = t.start(Options {
+        watches: 0,
+        ..t.options()
+    });
+    assert!(engine.status()[0].detail.starts_with("loaded"));
+    assert_eq!(date(&engine, &one), Some(1_100_000_000));
+    assert_eq!(date(&engine, &copy), Some(900_000_000));
 }
 
 #[test]

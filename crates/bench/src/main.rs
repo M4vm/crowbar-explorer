@@ -967,9 +967,33 @@ fn drive_of(dir: &Path) -> Result<(PathBuf, String), String> {
 }
 
 /// What `--search` types: growing prefixes, a whole word, a pattern, two words.
-const SEARCHES: [&str; 8] = [
-    "e", "ex", "exp", "explorer", "notepad", "*.dll", "win 32", "zzqx",
+const SEARCHES: [&str; 12] = [
+    "e",
+    "ex",
+    "exp",
+    "explorer",
+    "notepad",
+    "*.dll",
+    "win 32",
+    "zzqx",
+    "size:>1gb",
+    "type:image",
+    "modified:<7d",
+    "*.dll size:>10mb",
 ];
+/// `text` as the app searches for it, filters taken out (days in UTC).
+fn query(text: &str) -> crowbar_index::Query {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let clock = crowbar_index::filter::Clock {
+        now,
+        offset: &|_| 0,
+    };
+    let parsed = crowbar_index::filter::parse(text, &clock);
+    crowbar_index::Query::parse(&parsed.words).with_filter(parsed.filter)
+}
+
 /// Results kept per search, as the app will ask for.
 const SEARCH_LIMIT: usize = 10_000;
 
@@ -982,8 +1006,7 @@ fn search(dir: &Path, runs: usize) -> Result<(), String> {
         return Err(format!("not a folder: {}", dir.display()));
     }
     let (abs, root) = drive_of(dir)?;
-    let ix = crowbar_index::read_volume(&root, crowbar_index::DEFAULT_BUFFER)
-        .map_err(|e| format!("{root}: {e}"))?;
+    let ix = crowbar_index::read_volume_sized(&root).map_err(|e| format!("{root}: {e}"))?;
     let scope = file_reference(&abs)
         .ok()
         .and_then(|frn| ix.slot_of(frn))
@@ -995,7 +1018,7 @@ fn search(dir: &Path, runs: usize) -> Result<(), String> {
         abs.display()
     );
     println!(
-        "{:<10} {:>14} {:>10}   {:>14} {:>10}",
+        "{:<16} {:>14} {:>10}   {:>14} {:>10}",
         "query", "drive matches", "time", "below matches", "time"
     );
     let never = AtomicBool::new(false);
@@ -1010,12 +1033,12 @@ fn search(dir: &Path, runs: usize) -> Result<(), String> {
         Ok((total, median(times).as_secs_f64() * 1e3))
     };
     for text in SEARCHES {
-        let q = Query::parse(text);
+        let q = query(text);
         let (ix, q, never) = (&ix, &q, &never);
         let run = |scope| move || search(ix, q, scope, SEARCH_LIMIT, never).map(|h| h.total);
         let (all, all_ms) = time(&run(None))?;
         let (below, below_ms) = time(&run(Some(scope)))?;
-        println!("{text:<10} {all:>14} {all_ms:>7.1} ms   {below:>14} {below_ms:>7.1} ms");
+        println!("{text:<16} {all:>14} {all_ms:>7.1} ms   {below:>14} {below_ms:>7.1} ms");
     }
     println!("\n(left: whole drive; right: below the scope folder; medians)");
     let q = Query::parse("explorer");

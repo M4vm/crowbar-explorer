@@ -6,6 +6,7 @@
 //! [`SAVE_EVERY`] when something changed, and saves once more on shutdown.
 
 use crate::journal::{read, Shared};
+use crate::map::MapItem;
 use crate::proto::{FolderSize, Item, RecentChange, Scope, VolumeState, VolumeStatus};
 use crate::{follow, load, read_volume_sized, search, FollowEvent, Query, VolumeIndex};
 use std::path::{Path, PathBuf};
@@ -145,15 +146,14 @@ impl Engine {
     /// user if the scope cannot be searched.
     pub fn search(
         &self,
-        text: &str,
+        query: &Query,
         scope: Option<Scope>,
         limit: usize,
         cancel: &AtomicBool,
     ) -> Result<Option<(u64, Vec<Item>)>, String> {
-        let query = Query::parse(text);
         let mut total = 0u64;
         let mut items = Vec::new();
-        let mut searched = false;
+        let (mut searched, mut sizeless) = (false, false);
         for volume in &self.volumes {
             let drive = volume.root.as_bytes().first().map(u8::to_ascii_uppercase);
             if scope.is_some_and(|s| Some(s.drive.to_ascii_uppercase()) != drive) {
@@ -163,6 +163,10 @@ impl Engine {
                 continue;
             };
             let ix = read(&index);
+            if query.filter().size.is_some() && !ix.has_sizes() {
+                sizeless = true;
+                continue;
+            }
             let slot = match scope {
                 None => None,
                 Some(s) => Some(
@@ -170,7 +174,7 @@ impl Engine {
                         .ok_or("That folder is not in the index (yet).")?,
                 ),
             };
-            let Some(hits) = search(&ix, &query, slot, limit, cancel) else {
+            let Some(hits) = search(&ix, query, slot, limit, cancel) else {
                 return Ok(None);
             };
             searched = true;
@@ -183,6 +187,9 @@ impl Engine {
                 })
             }));
         }
+        if sizeless && !searched {
+            return Err("There are no file sizes in the index yet.".into());
+        }
         if let (Some(s), false) = (scope, searched) {
             return Err(format!("Drive {}: is not indexed.", s.drive as char));
         }
@@ -191,10 +198,9 @@ impl Engine {
         Ok(Some((total, items)))
     }
 
-    /// The total size of `folder` and of each folder in it, or a message for
-    /// the user saying why there is none. At most [`MAX_SIZE_BYTES`] of names.
-    pub fn folder_sizes(&self, folder: Scope) -> Result<(u64, Vec<FolderSize>), String> {
-        let drive = folder.drive.to_ascii_uppercase();
+    /// Drive `drive`'s index once it knows sizes, or a message for the user.
+    fn sized_index(&self, drive: u8) -> Result<Shared, String> {
+        let drive = drive.to_ascii_uppercase();
         let volume = self
             .volumes
             .iter()
@@ -203,10 +209,28 @@ impl Engine {
         let index = volume
             .index()
             .ok_or_else(|| format!("Drive {}: is still being read.", drive as char))?;
-        let ix = read(&index);
-        if !ix.has_sizes() {
+        if !read(&index).has_sizes() {
             return Err(format!("Drive {}: has no sizes yet.", drive as char));
         }
+        Ok(index)
+    }
+
+    /// The largest files and folders below `folder` ([`crate::map`]), or a
+    /// message for the user saying why there is no map.
+    pub fn size_map(&self, folder: Scope, limit: usize) -> Result<Vec<MapItem>, String> {
+        let index = self.sized_index(folder.drive)?;
+        let ix = read(&index);
+        let slot = ix
+            .slot_of(folder.frn)
+            .ok_or("That folder is not in the index (yet).")?;
+        Ok(ix.size_map(slot, limit))
+    }
+
+    /// The total size of `folder` and of each folder in it, or a message for
+    /// the user saying why there is none. At most [`MAX_SIZE_BYTES`] of names.
+    pub fn folder_sizes(&self, folder: Scope) -> Result<(u64, Vec<FolderSize>), String> {
+        let index = self.sized_index(folder.drive)?;
+        let ix = read(&index);
         let slot = ix
             .slot_of(folder.frn)
             .ok_or("That folder is not in the index (yet).")?;
@@ -537,7 +561,7 @@ mod tests {
     fn all_drives_merge_by_rank() {
         let e = engine();
         let (total, items) = e
-            .search("note", None, 10, &AtomicBool::new(false))
+            .search(&Query::parse("note"), None, 10, &AtomicBool::new(false))
             .unwrap()
             .unwrap();
         assert_eq!(total, 3);
@@ -547,7 +571,7 @@ mod tests {
         );
         assert_eq!(items[1].attributes, 0x20);
         let (total, items) = e
-            .search("note", None, 2, &AtomicBool::new(false))
+            .search(&Query::parse("note"), None, 2, &AtomicBool::new(false))
             .unwrap()
             .unwrap();
         assert_eq!((total, items.len()), (3, 2));
@@ -561,7 +585,12 @@ mod tests {
             frn: 1 << 48 | 20,
         };
         let (total, items) = e
-            .search("note", Some(docs), 10, &AtomicBool::new(false))
+            .search(
+                &Query::parse("note"),
+                Some(docs),
+                10,
+                &AtomicBool::new(false),
+            )
             .unwrap()
             .unwrap();
         assert_eq!(total, 1);
@@ -571,14 +600,24 @@ mod tests {
             frn: 1 << 48 | 99,
         };
         assert!(e
-            .search("note", Some(missing), 10, &AtomicBool::new(false))
+            .search(
+                &Query::parse("note"),
+                Some(missing),
+                10,
+                &AtomicBool::new(false)
+            )
             .is_err());
         let other = Scope {
             drive: b'Q',
             frn: 1 << 48 | 20,
         };
         let err = e
-            .search("note", Some(other), 10, &AtomicBool::new(false))
+            .search(
+                &Query::parse("note"),
+                Some(other),
+                10,
+                &AtomicBool::new(false),
+            )
             .unwrap_err();
         assert!(err.contains("Q:"), "{err}");
     }
@@ -632,7 +671,10 @@ mod tests {
     #[test]
     fn cancel_and_status() {
         let e = engine();
-        assert_eq!(e.search("note", None, 10, &AtomicBool::new(true)), Ok(None));
+        assert_eq!(
+            e.search(&Query::parse("note"), None, 10, &AtomicBool::new(true)),
+            Ok(None)
+        );
         let status = e.status();
         assert_eq!(status.len(), 2);
         assert_eq!(status[0].root, r"C:\");

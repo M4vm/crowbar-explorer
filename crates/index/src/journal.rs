@@ -163,7 +163,7 @@ pub(crate) fn write(index: &Shared) -> RwLockWriteGuard<'_, VolumeIndex> {
 mod imp {
     use super::{apply_journal_buffer, read, write, FollowEvent, Shared};
     use crate::mft::read_volume_sized;
-    use crate::sizes::imp::size_by_id;
+    use crate::sizes::imp::facts_by_id;
     use crate::win::{as_bytes, open_volume, query_journal, win_err, Event, Owned};
     use std::ffi::c_void;
     use std::io;
@@ -278,12 +278,15 @@ mod imp {
             };
             if !resized.is_empty() {
                 // Asked of the file system outside the lock: searches go on.
-                let sizes: Vec<(u64, u64)> = resized
+                let facts: Vec<(u64, (u64, i64))> = resized
                     .into_iter()
-                    .filter_map(|frn| Some((frn, size_by_id(&volume, frn)?)))
+                    .filter_map(|frn| Some((frn, facts_by_id(&volume, frn)?)))
                     .collect();
                 let mut ix = write(index);
-                changes += sizes.iter().filter(|&&(f, s)| ix.set_size(f, s)).count();
+                for (frn, (size, modified)) in facts {
+                    let resized = ix.set_size(frn, size);
+                    changes += usize::from(ix.set_modified(frn, modified) || resized);
+                }
             }
             if changes > 0 && !send(FollowEvent::Applied { changes }) {
                 return Ok(Outcome::Stopped);

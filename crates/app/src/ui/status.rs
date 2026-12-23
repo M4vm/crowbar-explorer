@@ -66,6 +66,11 @@ pub fn show(
     let n = folder.len();
     let count = match folder.search_total() {
         Some(total) => results_count(n as u64, total),
+        None if folder.count() > n => format!(
+            "{} of {} items",
+            thousands(n as u64),
+            thousands(folder.count() as u64)
+        ),
         None => format!(
             "{} {}",
             thousands(n as u64),
@@ -359,7 +364,7 @@ pub fn index(
 }
 
 /// What the Linux index is, under its line.
-const LOCAL_TIP: &str = "The names and sizes of the files on this computer's disks, for \
+const LOCAL_TIP: &str = "The names, sizes and dates of the files on this computer's disks, for \
      instant search. It is kept in your own data folder, for you only. Changes in your home \
      folder show within a second, elsewhere within about 20 minutes. Folders on USB disks and \
      on the network are searched without it. Turn it off in the command palette \

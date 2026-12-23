@@ -11,8 +11,12 @@
 //!   the first plain word), fuzzy (by score); then fewer folders deep; then
 //!   shorter names.
 //! - At most `limit` results come back, with the total count.
+//! - A [`Filter`] narrows a search, or is one by itself. Without a plain word
+//!   names say nothing about which are best: the largest come first when
+//!   filtering by size, the newest otherwise (folders have no date: by name).
 
-use crate::store::{Slot, VolumeIndex};
+use crate::filter::Filter;
+use crate::store::{Slot, VolumeIndex, UNREAD};
 use crate::wtf8::{fold_str, fold_wtf8};
 use memchr::memmem::Finder;
 use rayon::prelude::*;
@@ -22,17 +26,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Slots per parallel task; cancellation is checked between tasks.
 const CHUNK: usize = 32 * 1024;
 
-/// A parsed search: each word folded once.
+/// A parsed search: each word folded once, and what else must be true.
 #[derive(Debug, Clone)]
 pub struct Query {
     words: Vec<Finder<'static>>,
     patterns: Vec<Vec<u8>>,
     /// The words again, for fuzzy matching when one is not in a name.
     fuzzy: Vec<Vec<u8>>,
+    /// Whether anything is filtered out: most searches need not ask.
+    filters: bool,
+    filter: Filter,
 }
 
 impl Query {
-    /// Splits `text` into words. Blank text matches nothing.
+    /// Splits `text` into words. Blank text matches nothing. Filters in it
+    /// are words too: [`crate::filter::parse`] takes them out.
     pub fn parse(text: &str) -> Self {
         let mut words = Vec::new();
         let mut patterns = Vec::new();
@@ -48,11 +56,56 @@ impl Query {
             words,
             patterns,
             fuzzy,
+            filters: false,
+            filter: Filter::default(),
         }
     }
 
+    /// The same search, of what `filter` lets through. A blank one then
+    /// matches everything that passes.
+    pub fn with_filter(self, filter: Filter) -> Self {
+        Self {
+            filters: !filter.is_empty(),
+            filter,
+            ..self
+        }
+    }
+
+    pub fn filter(&self) -> &Filter {
+        &self.filter
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.words.is_empty() && self.patterns.is_empty()
+        !self.filters && !self.has_names()
+    }
+
+    /// Whether names are looked at, not only the filter.
+    fn has_names(&self) -> bool {
+        !self.words.is_empty() || !self.patterns.is_empty()
+    }
+
+    fn order(&self) -> Order {
+        if !self.words.is_empty() || !self.filters {
+            Order::Name
+        } else if self.filter.size.is_some() {
+            Order::Largest
+        } else if self.filter.folders {
+            Order::Name
+        } else {
+            Order::Newest
+        }
+    }
+
+    /// Whether the item in `slot` passes the filter.
+    fn lets_through(&self, ix: &VolumeIndex, slot: Slot, name: &[u8]) -> bool {
+        // A folder that could not be read has a total that is not known.
+        let known = |attributes: u32| attributes & UNREAD == 0;
+        let size = || {
+            ix.size(slot)
+                .filter(|_| ix.attributes(slot).is_some_and(known))
+        };
+        self.filter
+            .matches(name, ix.is_dir(slot), size(), ix.modified(slot))
     }
 
     /// Ranks one WTF-8 name at `depth` folders below the volume root the way
@@ -66,6 +119,20 @@ impl Query {
         fold_wtf8(name, &mut folded);
         let class = self.rank(&folded)?;
         Some(rank_key(class, depth, name.len()))
+    }
+
+    /// Whether a WTF-8 name holds every word as typed (and fits every
+    /// pattern): no letters-in-order matches. No words match every name. For
+    /// narrowing a list on screen, where a loose match looks like a mistake.
+    /// `folded` is room to work in, kept between names.
+    pub fn holds(&self, name: &[u8], folded: &mut Vec<u8>) -> bool {
+        if !self.has_names() {
+            return true;
+        }
+        folded.clear();
+        fold_wtf8(name, folded);
+        self.patterns.iter().all(|p| wildcard(p, folded))
+            && self.words.iter().all(|w| w.find(folded).is_some())
     }
 
     /// Whether a case-folded name matches, and how well (lower is better).
@@ -95,6 +162,15 @@ impl Query {
         let score = crate::fuzzy::score_words(&self.fuzzy, folded)?;
         Some(Class::Fuzzy(score))
     }
+}
+
+/// Which matches come first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Order {
+    /// How well the name matches.
+    Name,
+    Largest,
+    Newest,
 }
 
 /// How a name matches the first plain word, or a fuzzy match's score.
@@ -220,6 +296,8 @@ pub struct Hits {
 /// The best `limit` are chosen by match class and name length first, then
 /// ordered by class, depth and name length: depth costs a walk up the parents,
 /// so it is computed only for the chosen ones.
+///
+/// By size or date (see the module docs), the rank is that, turned around.
 pub fn search(
     ix: &VolumeIndex,
     query: &Query,
@@ -230,6 +308,59 @@ pub fn search(
     if query.is_empty() {
         return Some(Hits::default());
     }
+    let order = query.order();
+    if order != Order::Name {
+        let key = |_, _, slot| {
+            let most = match order {
+                Order::Newest => ix.modified(slot).and_then(|m| u64::try_from(m).ok()),
+                _ => ix.size(slot),
+            };
+            (u64::MAX - most.unwrap_or(0), slot)
+        };
+        let (total, best) = scan(ix, query, scope, limit, cancel, key)?;
+        let mut hits: Vec<Hit> = best
+            .into_iter()
+            .map(|(rank, slot)| Hit { slot, rank })
+            .collect();
+        sort_hits(ix, &mut hits);
+        return Some(Hits { total, hits });
+    }
+    let (total, best) = scan(ix, query, scope, limit, cancel, pre_key)?;
+    let mut hits: Vec<Hit> = best
+        .into_iter()
+        .map(|key| {
+            let slot = key as Slot;
+            let depth = ix.depth(slot).min(MAX_DEPTH) as u64;
+            Hit {
+                slot,
+                rank: (key & !0xFFFF_FFFF) | depth << DEPTH_SHIFT,
+            }
+        })
+        .collect();
+    sort_hits(ix, &mut hits);
+    Some(Hits { total, hits })
+}
+
+fn sort_hits(ix: &VolumeIndex, hits: &mut [Hit]) {
+    hits.sort_by(|a, b| {
+        a.rank
+            .cmp(&b.rank)
+            .then_with(|| ix.name(a.slot).cmp(&ix.name(b.slot)))
+    });
+}
+
+/// Looks at every name, in parallel: how many match, and the `limit` with
+/// the smallest `key` (of class, name length and slot), unordered. `None` if
+/// `cancel` was set meanwhile.
+fn scan<K: Ord + Copy + Send>(
+    ix: &VolumeIndex,
+    query: &Query,
+    scope: Option<Slot>,
+    limit: usize,
+    cancel: &AtomicBool,
+    key: impl Fn(Class, usize, Slot) -> K + Sync,
+) -> Option<(usize, Vec<K>)> {
+    let names = query.has_names();
     let count = ix.slot_count();
     let chunks: Vec<_> = (0..count.div_ceil(CHUNK))
         .into_par_iter()
@@ -245,16 +376,23 @@ pub fn search(
                 let Some(name) = ix.name(slot) else {
                     continue;
                 };
-                buf.clear();
-                fold_wtf8(name, &mut buf);
-                let folded = buf.as_slice();
-                let Some(class) = query.rank(folded) else {
+                if query.filters && !query.lets_through(ix, slot, name) {
                     continue;
+                }
+                let class = if names {
+                    buf.clear();
+                    fold_wtf8(name, &mut buf);
+                    match query.rank(&buf) {
+                        Some(class) => class,
+                        None => continue,
+                    }
+                } else {
+                    Class::Anywhere
                 };
                 if slot == ix.root_slot() || !in_scope.contains(slot) {
                     continue;
                 }
-                found.push(pre_key(class, folded.len(), slot));
+                found.push(key(class, name.len(), slot));
             }
             let total = found.len();
             keep_best(&mut found, limit);
@@ -272,23 +410,7 @@ pub fn search(
         return None;
     }
     keep_best(&mut best, limit);
-    let mut hits: Vec<Hit> = best
-        .into_iter()
-        .map(|key| {
-            let slot = key as Slot;
-            let depth = ix.depth(slot).min(MAX_DEPTH) as u64;
-            Hit {
-                slot,
-                rank: (key & !0xFFFF_FFFF) | depth << DEPTH_SHIFT,
-            }
-        })
-        .collect();
-    hits.sort_by(|a, b| {
-        a.rank
-            .cmp(&b.rank)
-            .then_with(|| ix.name(a.slot).cmp(&ix.name(b.slot)))
-    });
-    Some(Hits { total, hits })
+    Some((total, best))
 }
 
 /// Class, name length and slot packed so that sorting keys sorts results;
@@ -298,7 +420,7 @@ fn pre_key(class: Class, name_len: usize, slot: Slot) -> u64 {
 }
 
 /// Keeps the `limit` smallest keys (unordered).
-fn keep_best(keys: &mut Vec<u64>, limit: usize) {
+fn keep_best<K: Ord>(keys: &mut Vec<K>, limit: usize) {
     if keys.len() > limit {
         if limit > 0 {
             keys.select_nth_unstable(limit - 1);
@@ -512,6 +634,64 @@ mod tests {
         // The scope folder itself is not a result of its own search.
         assert_eq!(run(&ix, "docs", Some(docs), 10).total, 0);
         assert_eq!(run(&ix, "docs", None, 10).total, 1);
+    }
+
+    #[test]
+    fn filters_narrow_a_search_or_are_one() {
+        let mut ix = index();
+        // Changed that many days after 1970 began.
+        let day = |n: i64| (11_644_473_600 + n * 86_400) * 10_000_000;
+        ix.set_file_facts(|frn| match frn & 0xFFFF {
+            22 => Some((10, day(40))),
+            23 => Some((3_000, day(10))),
+            24 => Some((2_000, day(20))),
+            26 => Some((5_000, day(30))),
+            _ => Some((0, 0)),
+        });
+        let run = |text: &str, limit| {
+            let clock = crate::filter::Clock {
+                now: 0,
+                offset: &|_| 0,
+            };
+            let parsed = crate::filter::parse(text, &clock);
+            assert_eq!(parsed.problems, []);
+            let query = Query::parse(&parsed.words).with_filter(parsed.filter);
+            let hits = search(&ix, &query, None, limit, &AtomicBool::new(false)).unwrap();
+            (hits.total, names(&ix, &hits))
+        };
+        let all = |names: &[&str]| {
+            let names: Vec<_> = names.iter().map(|n| n.to_string()).collect();
+            (names.len(), names)
+        };
+        // With a word, the ranking stays; without, the largest come first.
+        assert_eq!(
+            run("note size:>=2000", 9),
+            all(&["note", "Note.TXT", "my notes.txt"])
+        );
+        assert_eq!(
+            run("size:>1000", 9),
+            all(&["note", "my notes.txt", "Note.TXT"])
+        );
+        assert_eq!(run("size:>1000", 1), (3, vec!["note".to_owned()]));
+        assert_eq!(
+            run("*.txt size:>0", 9),
+            all(&["my notes.txt", "Note.TXT", "keynote.txt"])
+        );
+        assert_eq!(run("ext:txt", 9).0, 4);
+        // The root is no result; Docs' total is part of Users'.
+        assert_eq!(run("type:folder", 9).0, 3);
+        assert_eq!(run("type:folder size:>5000", 9), all(&["Docs", "Users"]));
+        assert_eq!(run("size:>1gb", 9), all(&[]));
+        // The newest first; a date that is not known matches none.
+        assert_eq!(
+            run("modified:1970", 9),
+            all(&["keynote.txt", "note", "Note.TXT", "my notes.txt"])
+        );
+        assert_eq!(run("modified:1970-01", 1), (3, vec!["note".to_owned()]));
+        assert_eq!(run("ext:txt", 1).1, ["keynote.txt"]);
+        assert_eq!(run("modified:<1970-01-15", 9), all(&["my notes.txt"]));
+        assert_eq!(run("note modified:1970", 1).1, ["note"]);
+        assert_eq!(run("", 9), all(&[]));
     }
 
     #[test]

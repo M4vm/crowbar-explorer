@@ -92,7 +92,7 @@ Ctrl+P (or Ctrl+Shift+P): type a few letters of any command, place or recent fil
 
 ### Nav pane
 
-Quick access (Windows' own pins: right-click a folder → Pin to Quick access; right-click a pin → Unpin), drives with usage bars and their free space (red past 90%), Saved searches, and under Activity, Recent changes: a click unfolds the last 8 files you changed, from the index; a click on one opens the folder with the file selected. View ▾ → Navigation pane hides it
+Quick access (Windows' own pins: right-click a folder → Pin to Quick access; right-click a pin → Unpin), drives with usage bars and their free space (red past 90%), Saved searches, and under Activity, Recent changes: a click unfolds the last 8 files you changed, from the index; a click on one opens the folder with the file selected. Right-click a drive for [What's eating my disk?](#whats-eating-my-disk). View ▾ → Navigation pane hides it
 
 ### Window
 
@@ -150,6 +150,25 @@ Automatic when the folder changes; F5 by hand
 
 Ctrl+F or Ctrl+E, then type: a drop-down shows the best matches in this folder, on all drives (from the index, with how long it took) and among saved searches; click one, or Up/Down then Enter, to open it. Every drive is searched from the second letter on. Enter alone shows every result in the list, searching the open folder and below or every drive ("this folder" / "everywhere" inside the box switches); Esc or Back returns to the folder. Names holding your words come first; then names holding their letters in order ("crwexp" finds crowbar-explorer). `*` and `?` match whole names (`*.dll`)
 
+### Search filters
+
+Click the search box, or the three lines inside it: a panel offers filters by kind, size, date and ending. A click on one writes it into the box, another takes it out; the line below says in words what the search finds, or what to type for the filter under the pointer. Enter (or Show all) shows the results.
+
+Or type them, alone or with words: `report type:document modified:<30d`. The drop-down offers them while you type (`si` offers `size:`), and says why when one cannot be read.
+
+| Filter | Examples | |
+|---|---|---|
+| `size:` | `>1gb`, `<10kb`, `1mb..50mb`, `0` | 1 KB is 1,024 bytes, as in the Size column. `size:1gb` is 1 GB up to 2 GB |
+| `modified:` | `today`, `yesterday`, `<7d`, `>1y`, `2026-11`, `>2026-01-01`, `2026-01..2026-03` | `<7d` is less than 7 days ago. Units: `min`, `h`, `d`, `w`, `m` (months), `y` |
+| `type:` | `image`, `video`, `audio`, `document`, `archive`, `code`, `folder`, `file` | by extension; `type:image,video` finds both |
+| `ext:` | `jpg,png` | |
+
+Different filters must all match. `size:` and `modified:` find files only; add `type:folder` to find folders by their total size (this needs the index). Without a word, the largest come first with `size:`, else the newest. Ctrl+P has a few ready-made: "Search: large files" and others. A search kept with Ctrl+S stays relative: `modified:<7d` always means the last 7 days.
+
+### Quick filter
+
+`/` opens a bar over the list, and the list shows only what fits as you type, in the same order and view; subfolders are not searched. Also from the search box's panel and the palette ("Filter this list"). Every word must be in the name; `*` and `?` match whole names, and the search filters work too (`type:image`). Enter or Down goes on in the list with the filter kept; `/` goes back to it; Esc or ✕ closes it. Items it hides are never selected, so no command touches them. It ends when you go to another folder, and when something hidden is to be shown, such as a new folder or a pasted file
+
 ### Saved searches
 
 While results are shown, Ctrl+S (or Home → Save search) keeps the search in the nav pane; a click opens it again, in its folder or on all drives, after a restart too. Right-click → Remove. Also in the command palette ("saved …"). Kept in `%LOCALAPPDATA%\Crowbar Explorer\saved-searches.txt`
@@ -158,7 +177,7 @@ While results are shown, Ctrl+S (or Home → Save search) keeps the search in th
 
 ### Views
 
-View ▾ on the command bar; Ctrl+Shift+1 / 2 / 3 for extra large, large and medium icons, Ctrl+Shift+6 for details; Ctrl+scroll to zoom
+View ▾ on the command bar; Ctrl+Shift+1 / 2 / 3 for extra large, large and medium icons, Ctrl+Shift+6 for details, Ctrl+Shift+7 for the size map; Ctrl+scroll to zoom
 
 ### Preview
 
@@ -167,6 +186,17 @@ On at the start; Alt+P or View ▾ → Preview pane: a large picture, the name, 
 ### Folder sizes
 
 The Size column shows each folder's total and a bar, from the index (helper installed, or run as administrator); sort by Size to find what takes the space. On Linux the app keeps an index of its own: see [Linux](#linux)
+
+### What's eating my disk?
+
+Right-click a drive in the navigation pane → What's eating my disk?: a map of the drive, in a tab of its own. Every file is a tile as large as its share, inside the frames of its folders. The colour says what it is (video and music, programs, archives and disk images, pictures, documents and code), and the five largest files are numbered. For any folder: View ▾ → Size map, or Ctrl+Shift+7
+
+- **Go in and out**: double-click a folder, or scroll up over it; scroll down, Alt+Up or Zoom out to go back out. Back, Forward and the address bar work too
+- **The list beside it** has the 40 largest files; the arrow keys go through them. Point at a kind of file to see only that in colour, click it to keep it so
+- **Click a tile** for its path, then Show in the list, or Delete (Del; right-click has the same and Copy path). Delete always goes to the Recycle Bin or Trash, so Ctrl+Z works; the room is free once that is emptied
+- **Esc** takes you back to the list
+
+With the index the map is there at once and follows changes every few seconds. A drive without one (a USB stick, a network drive) is read once, and F5 reads it again. Files too small to see are drawn together as "smaller files"; going into the folder shows more of them. Sizes are the files' lengths: an online-only OneDrive file counts in full, though it takes no room here
 
 ### Icons
 
@@ -202,9 +232,9 @@ Frame times and the last right-click menu's build time
 
 Search works without setup: it walks the open folder, which takes seconds on a
 big folder. For instant search everywhere, install the index helper once. It is
-a small Windows service (`CrowbarIndex`, runs as SYSTEM) that reads the file
-names of your fixed NTFS drives from the MFT and keeps them current. Only your
-Windows account can ask it anything, and only for names.
+a small Windows service (`CrowbarIndex`, runs as SYSTEM) that reads the
+names, sizes and dates of the files on your fixed NTFS drives from the MFT and keeps them current. Only your
+Windows account can ask it anything, and only for names, sizes and dates.
 
 - **From the app:** click "Index all drives (one admin prompt)" in the status
   bar and approve the prompt.
@@ -234,7 +264,7 @@ The Linux build lists, sorts, tabs, splits, copies, moves, renames and opens arc
 - **Live updates** through inotify: a folder changed by another program updates by itself.
 - **The trash** (Del): the desktop's own, by the freedesktop.org spec, so GNOME Files, Dolphin and the rest list and restore what Crowbar trashed, and Ctrl+Z brings it back. Files on another drive go to that drive's `.Trash-<uid>`.
 - **Trash in the navigation pane**: click it to see what is in it. Right-click an item (or use the command bar) for Restore, which puts it back where it was; Del there deletes for good, after asking. Empty Trash is on the row's right-click menu, in the command bar while the trash is shown, and in the command palette; it asks first. Another drive's trash has a row of its own while there is something in it, and is emptied on its own.
-- **Instant search**: Crowbar keeps an index of the names and sizes on this computer's built-in disks, made at the first start (seconds to minutes) and kept in `~/.local/share/crowbar-explorer/index`, readable only by you. It needs no admin rights, so folders you may not open are not in it. Not in it either: USB sticks, network and FUSE mounts, NTFS through ntfs-3g; those are searched by walking them when open. Changes in your home folder show within about a second; in system folders, caches, `.git`, `node_modules` and `target`, within about 20 minutes. A file rewritten in place there can show its old size for up to a day. Ctrl+P → "Search index: Turn off and delete it" turns it off.
+- **Instant search**: Crowbar keeps an index of the names, sizes and dates of the files on this computer's built-in disks, made at the first start (seconds to minutes) and kept in `~/.local/share/crowbar-explorer/index`, readable only by you. It needs no admin rights, so folders you may not open are not in it. Not in it either: USB sticks, network and FUSE mounts, NTFS through ntfs-3g; those are searched by walking them when open. Changes in your home folder show within about a second; in system folders, caches, `.git`, `node_modules` and `target`, within about 20 minutes. A file rewritten in place there can show its old size and date for up to a day. Ctrl+P → "Search index: Turn off and delete it" turns it off.
 - **Folder sizes** come from the index; folders outside it on a local disk are walked in the background. Network shares, FUSE mounts and `/proc` show no size, nor do folders you may not open.
 - **Who's using it** (right-click, Home, or the palette): the programs with the selection open, found without admin rights, so other users' and system programs cannot be checked; the window says so. Close asks a program to quit, and most quit without asking to save; End task stops it at once. The desktop's own parts cannot be closed.
 - **Opening files** in their default program, through `xdg-open`. Compiled programs and AppImages are started, after asking, once Properties → Permissions → Execute is ticked. A script that may be executed (it starts with `#!`) asks first: Run, Run in terminal, or Open in its default program.

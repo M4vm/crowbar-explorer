@@ -3,10 +3,20 @@
 use super::pane::TabKey;
 use super::{CrowbarApp, View};
 use crate::palette::{Action, Entry, Group, TabAction};
+use crate::saved::SavedSearch;
+use crate::search::Scope;
 use crate::ui::address::NavCommand;
 use crate::ui::command_bar::{self, Ask};
 use crate::ui::grid;
 use std::path::Path;
+
+/// Searches worth a command of their own, and a way to learn the filters.
+const FILTER_SEARCHES: [(&str, &str); 4] = [
+    ("large files (over 100 MB)", "size:>100mb"),
+    ("files changed today", "modified:today"),
+    ("pictures from the last 7 days", "type:image modified:<7d"),
+    ("videos", "type:video"),
+];
 
 impl CrowbarApp {
     /// Every entry, enabled as the command bar's buttons are.
@@ -118,6 +128,7 @@ impl CrowbarApp {
                 Action::Tab(TabAction::OtherPane),
             ),
             Entry::command("Search", "Ctrl+F", true, Action::Search),
+            Entry::command("Filter this list", "/", true, Action::QuickFilter),
             ask(
                 "View: Extra large icons",
                 "Ctrl+Shift+1",
@@ -134,6 +145,11 @@ impl CrowbarApp {
                 Ask::View(View::Grid(grid::MEDIUM)),
             ),
             ask("View: Details", "Ctrl+Shift+6", Ask::View(View::Details)),
+            ask(
+                "View: Size map (what's eating this folder?)",
+                "Ctrl+Shift+7",
+                Ask::View(View::Map),
+            ),
             ask(
                 &format!("{} the navigation pane", toggle(state.nav_pane)),
                 "",
@@ -245,6 +261,14 @@ impl CrowbarApp {
             enabled: true,
             action: Action::Nav(NavCommand::Go(path.to_path_buf())),
         };
+        for drive in &places.drives {
+            e.push(Entry::command(
+                &format!("What's eating {}?", drive.title()),
+                "",
+                true,
+                Action::DiskMap(drive.root.clone()),
+            ));
+        }
         for p in &places.quick {
             e.push(place(format!("Go to {}", p.name), &p.path));
         }
@@ -267,6 +291,26 @@ impl CrowbarApp {
         }
         for d in &places.drives {
             e.push(place(format!("Go to {}", d.title()), &d.root));
+        }
+        // Every drive where that is instant, else the open folder.
+        let scope = if self.searcher.is_instant() {
+            Scope::AllDrives
+        } else {
+            Scope::Folder(self.pane.history.current().to_path_buf())
+        };
+        for (what, text) in FILTER_SEARCHES {
+            let search = SavedSearch {
+                text: text.to_owned(),
+                scope: scope.clone(),
+            };
+            e.push(Entry {
+                title: format!("Search: {what}"),
+                detail: search.describe(),
+                keys: "",
+                group: Group::Command,
+                enabled: true,
+                action: Action::Saved(search),
+            });
         }
         for s in self.saved_searches.list() {
             e.push(Entry {
@@ -325,6 +369,7 @@ impl CrowbarApp {
     /// Opens `path`'s folder and selects it once listed.
     pub(super) fn reveal(&mut self, path: &Path) -> Option<NavCommand> {
         let (folder, name) = (path.parent()?, path.file_name()?);
+        self.leave_map();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         self.pane.select_after = Some((folder.to_path_buf(), vec![name.to_owned()], until));
         Some(NavCommand::Go(folder.to_path_buf()))
@@ -340,8 +385,16 @@ impl CrowbarApp {
             Action::Ask(ask) => self.command_bar(ctx, ask),
             Action::Nav(command) => Some(command),
             Action::Reveal(path) => self.reveal(&path),
+            Action::DiskMap(root) => {
+                self.open_map(ctx, root);
+                None
+            }
             Action::Search => {
                 self.pane.search_box.focus();
+                None
+            }
+            Action::QuickFilter => {
+                self.open_filter();
                 None
             }
             Action::EditAddress => {

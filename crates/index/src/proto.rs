@@ -7,12 +7,14 @@
 //! or lists longer than what is left, unknown tags and trailing bytes are all
 //! errors. Responses come from the helper and get a larger cap.
 
+use crate::filter::{Files, Filter};
+use crate::map::MapItem;
 use std::io::{self, Read, Write};
 
 /// Bumped when a message changes; the app offers to update the helper when
 /// the versions differ. 2: folder sizes. 3: recent changes. 4: project
-/// badges with folder sizes.
-pub const PROTOCOL_VERSION: u32 = 4;
+/// badges with folder sizes. 5: search filters, size maps.
+pub const PROTOCOL_VERSION: u32 = 5;
 /// The largest request the helper reads.
 pub const MAX_REQUEST: usize = 64 * 1024;
 /// The largest response the app reads.
@@ -30,7 +32,9 @@ pub enum Request {
     /// Starts search `id`, replacing (cancelling) any search before it.
     Search {
         id: u32,
+        /// Words only: the app has taken the filters out.
         text: String,
+        filter: Filter,
         scope: Option<Scope>,
         limit: u32,
     },
@@ -47,6 +51,13 @@ pub enum Request {
     /// `Recent`).
     Recent {
         id: u32,
+        limit: u32,
+    },
+    /// The largest files and folders below a folder (answered with `Map` or
+    /// `Error`).
+    Map {
+        id: u32,
+        folder: Scope,
         limit: u32,
     },
 }
@@ -87,6 +98,11 @@ pub enum Response {
     Recent {
         id: u32,
         items: Vec<RecentChange>,
+    },
+    /// Answers `Map`: see [`crate::map`].
+    Map {
+        id: u32,
+        items: Vec<MapItem>,
     },
 }
 
@@ -152,12 +168,14 @@ impl Request {
             Request::Search {
                 id,
                 text,
+                filter,
                 scope,
                 limit,
             } => {
                 w.push(3);
                 put_u32(&mut w, *id);
                 put_bytes(&mut w, text.as_bytes());
+                put_filter(&mut w, filter);
                 match scope {
                     None => w.push(0),
                     Some(s) => {
@@ -183,6 +201,13 @@ impl Request {
                 put_u32(&mut w, *id);
                 put_u32(&mut w, *limit);
             }
+            Request::Map { id, folder, limit } => {
+                w.push(7);
+                put_u32(&mut w, *id);
+                w.push(folder.drive);
+                put_u64(&mut w, folder.frn);
+                put_u32(&mut w, *limit);
+            }
         }
         w
     }
@@ -195,6 +220,7 @@ impl Request {
             3 => Request::Search {
                 id: r.u32()?,
                 text: r.string()?,
+                filter: r.filter()?,
                 scope: match r.u8()? {
                     0 => None,
                     1 => Some(r.scope()?),
@@ -209,6 +235,11 @@ impl Request {
             },
             6 => Request::Recent {
                 id: r.u32()?,
+                limit: r.u32()?,
+            },
+            7 => Request::Map {
+                id: r.u32()?,
+                folder: r.scope()?,
                 limit: r.u32()?,
             },
             t => return Err(bad(format!("request tag {t}"))),
@@ -282,6 +313,17 @@ impl Response {
                 for item in items {
                     put_bytes(&mut w, &item.path);
                     put_u64(&mut w, item.time as u64);
+                }
+            }
+            Response::Map { id, items } => {
+                w.push(7);
+                put_u32(&mut w, *id);
+                put_u32(&mut w, items.len() as u32);
+                for item in items {
+                    put_u32(&mut w, item.parent);
+                    w.push(u8::from(item.is_dir));
+                    put_u64(&mut w, item.size);
+                    put_bytes(&mut w, &item.name);
                 }
             }
         }
@@ -369,6 +411,25 @@ impl Response {
                 }
                 Response::Recent { id, items }
             }
+            7 => {
+                let id = r.u32()?;
+                // Each item takes at least 17 bytes.
+                let n = r.count(17)?;
+                let mut items = Vec::with_capacity(n);
+                for at in 0..n {
+                    let parent = r.u32()?;
+                    if parent as usize >= at.max(1) {
+                        return Err(bad(format!("item {at} in {parent}, after it")));
+                    }
+                    items.push(MapItem {
+                        parent,
+                        is_dir: r.u8()? != 0,
+                        size: r.u64()?,
+                        name: r.bytes()?.to_vec(),
+                    });
+                }
+                Response::Map { id, items }
+            }
             t => return Err(bad(format!("response tag {t}"))),
         };
         r.end()?;
@@ -412,6 +473,40 @@ fn put_bytes(w: &mut Vec<u8>, b: &[u8]) {
     w.extend_from_slice(b);
 }
 
+/// What a filter holds: bits of its first byte.
+const FOLDERS: u8 = 1;
+const EXTENSIONS: u8 = 2;
+const SIZE: u8 = 4;
+const MODIFIED: u8 = 8;
+
+fn put_filter(w: &mut Vec<u8>, f: &Filter) {
+    let bit = |on: bool, bit| if on { bit } else { 0 };
+    let extensions = match &f.files {
+        Files::All => None,
+        Files::Extensions(list) => Some(list),
+    };
+    w.push(
+        bit(f.folders, FOLDERS)
+            | bit(extensions.is_some(), EXTENSIONS)
+            | bit(f.size.is_some(), SIZE)
+            | bit(f.modified.is_some(), MODIFIED),
+    );
+    if let Some(list) = extensions {
+        put_u32(w, list.len() as u32);
+        for e in list {
+            put_bytes(w, e.as_bytes());
+        }
+    }
+    if let Some((min, max)) = f.size {
+        put_u64(w, min);
+        put_u64(w, max);
+    }
+    if let Some((from, until)) = f.modified {
+        put_u64(w, from as u64);
+        put_u64(w, until as u64);
+    }
+}
+
 fn bad(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
@@ -438,6 +533,37 @@ impl<'a> Cursor<'a> {
         Ok(Scope {
             drive,
             frn: self.u64()?,
+        })
+    }
+
+    fn filter(&mut self) -> io::Result<Filter> {
+        let holds = self.u8()?;
+        if holds & !(FOLDERS | EXTENSIONS | SIZE | MODIFIED) != 0 {
+            return Err(bad(format!("filter bits {holds:#x}")));
+        }
+        let files = if holds & EXTENSIONS != 0 {
+            let mut list = (0..self.count(4)?)
+                .map(|_| self.string())
+                .collect::<io::Result<Vec<_>>>()?;
+            // Matching looks them up as sorted.
+            list.sort_unstable();
+            Files::Extensions(list)
+        } else {
+            Files::All
+        };
+        let size = match holds & SIZE {
+            0 => None,
+            _ => Some((self.u64()?, self.u64()?)),
+        };
+        let modified = match holds & MODIFIED {
+            0 => None,
+            _ => Some((self.u64()? as i64, self.u64()? as i64)),
+        };
+        Ok(Filter {
+            folders: holds & FOLDERS != 0,
+            files,
+            size,
+            modified,
         })
     }
 
@@ -495,12 +621,19 @@ mod tests {
             Request::Search {
                 id: 3,
                 text: "report *.pdf".into(),
+                filter: Filter::default(),
                 scope: None,
                 limit: 10_000,
             },
             Request::Search {
                 id: 4,
                 text: "Ünïcode".into(),
+                filter: Filter {
+                    folders: false,
+                    files: Files::Extensions(vec!["jpg".into(), "tar.gz".into()]),
+                    size: Some((1, u64::MAX)),
+                    modified: Some((i64::MIN, 1_797_897_600)),
+                },
                 scope: Some(Scope {
                     drive: b'C',
                     frn: 0x0005_0000_0000_1234,
@@ -516,6 +649,14 @@ mod tests {
                 },
             },
             Request::Recent { id: 6, limit: 8 },
+            Request::Map {
+                id: 7,
+                folder: Scope {
+                    drive: b'C',
+                    frn: 5,
+                },
+                limit: 6_000,
+            },
         ]
     }
 
@@ -590,7 +731,40 @@ mod tests {
                 id: 8,
                 items: Vec::new(),
             },
+            Response::Map {
+                id: 9,
+                items: vec![
+                    MapItem {
+                        parent: 0,
+                        is_dir: true,
+                        size: u64::MAX,
+                        name: Vec::new(),
+                    },
+                    MapItem {
+                        parent: 0,
+                        is_dir: false,
+                        size: 5,
+                        name: "Ünï.mkv".as_bytes().to_vec(),
+                    },
+                ],
+            },
         ]
+    }
+
+    /// An item's folder must come before it: whoever draws the map relies on
+    /// that.
+    #[test]
+    fn a_map_item_after_itself_is_refused() {
+        let item = |parent| MapItem {
+            parent,
+            is_dir: true,
+            size: 1,
+            name: Vec::new(),
+        };
+        let decode = |items| Response::decode(&Response::Map { id: 1, items }.encode());
+        assert!(decode(vec![item(0), item(0), item(1)]).is_ok());
+        assert!(decode(vec![item(0), item(1)]).is_err());
+        assert!(decode(vec![item(7)]).is_err());
     }
 
     #[test]
@@ -692,13 +866,30 @@ mod tests {
         p.extend(1u32.to_le_bytes());
         p.extend(2u32.to_le_bytes());
         p.extend([0xFF, 0xFE]);
+        p.push(1);
         p.push(0);
         p.extend(10u32.to_le_bytes());
         assert!(Request::decode(&p).is_err());
+        // A filter with a bit no version has, and one with a billion
+        // extensions.
+        let search = |filter: &[u8]| {
+            let mut p = vec![3];
+            p.extend(1u32.to_le_bytes());
+            p.extend(0u32.to_le_bytes());
+            p.extend(filter);
+            p.push(0);
+            p.extend(10u32.to_le_bytes());
+            Request::decode(&p)
+        };
+        assert!(search(&[1]).is_ok());
+        assert!(search(&[0x11]).is_err());
+        assert!(search(&[2, 0, 0, 0, 0]).is_ok());
+        assert!(search(&[2, 0x00, 0xCA, 0x9A, 0x3B]).is_err());
         // A scope with a drive that is not a letter.
         let req = Request::Search {
             id: 1,
             text: "x".into(),
+            filter: Filter::default(),
             scope: Some(Scope {
                 drive: b'C',
                 frn: 1,

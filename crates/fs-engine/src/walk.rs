@@ -9,7 +9,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// Totals for a folder tree. The root folder itself is not counted in `dirs`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +112,175 @@ pub fn child_sizes(
     }
     #[cfg(not(target_os = "linux"))]
     child_sizes_skipping(lister, root, &|_| false, cancel)
+}
+
+/// A file or folder of a [`SizeTree`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeItem {
+    /// Its folder's place in the list: always before it (the first item is
+    /// the folder walked, and its own parent).
+    pub parent: u32,
+    pub name: OsString,
+    pub is_dir: bool,
+    /// A file's size, or everything below a folder.
+    pub size: u64,
+}
+
+/// Everything below a folder with its size, but for the smaller files of
+/// folders with very many: those only count in the folder's total.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SizeTree {
+    pub items: Vec<TreeItem>,
+    /// Folders that could not be listed.
+    pub unread: u64,
+}
+
+/// The files of one folder a [`SizeTree`] names: its largest.
+const NAMED_FILES: usize = 2_000;
+
+/// Walks everything below `root` for a map of its sizes, where no index has
+/// them. `seen` counts the files and folders met so far. Links are not
+/// followed, and other file systems mounted below `root` are not entered.
+/// Blocks until done, on the threads of [`child_sizes`].
+pub fn size_tree(
+    lister: &dyn Lister,
+    root: &Path,
+    seen: &AtomicU64,
+    cancel: &AtomicBool,
+) -> io::Result<SizeTree> {
+    #[cfg(target_os = "linux")]
+    {
+        let mounts = crate::mounts::Mounts::read();
+        let root = std::fs::canonicalize(root)?;
+        size_tree_skipping(
+            lister,
+            &root,
+            &|dir| mounts.is_foreign_mount(dir),
+            NAMED_FILES,
+            seen,
+            cancel,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    size_tree_skipping(lister, root, &|_| false, NAMED_FILES, seen, cancel)
+}
+
+/// What the tasks of a [`size_tree`] share.
+struct Growing<'s> {
+    lister: &'s dyn Lister,
+    skip: Skip<'s>,
+    /// The most files named in one folder.
+    named: usize,
+    seen: &'s AtomicU64,
+    cancel: &'s AtomicBool,
+    items: Mutex<Vec<TreeItem>>,
+    unread: AtomicU64,
+}
+
+fn size_tree_skipping(
+    lister: &dyn Lister,
+    root: &Path,
+    skip: Skip<'_>,
+    named: usize,
+    seen: &AtomicU64,
+    cancel: &AtomicBool,
+) -> io::Result<SizeTree> {
+    let top = TreeItem {
+        parent: 0,
+        name: OsString::new(),
+        is_dir: true,
+        size: 0,
+    };
+    let growing = Growing {
+        lister,
+        skip,
+        named,
+        seen,
+        cancel,
+        items: Mutex::new(vec![top]),
+        unread: AtomicU64::new(0),
+    };
+    size_pool()?.scope(|s| grow(s, &growing, root.to_path_buf(), 0))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "size map cancelled",
+        ));
+    }
+    let mut items = growing
+        .items
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner);
+    // Folders come before what is in them: from the end, each total is
+    // complete when it is added to the folder above.
+    for at in (1..items.len()).rev() {
+        if items[at].is_dir {
+            let (above, size) = (items[at].parent as usize, items[at].size);
+            items[above].size += size;
+        }
+    }
+    Ok(SizeTree {
+        items,
+        unread: growing.unread.into_inner(),
+    })
+}
+
+/// Lists the folder that is item `at`, adds what is in it, and spawns a task
+/// per subfolder. The folder's own size is that of its files, for now.
+fn grow<'s>(scope: &rayon::Scope<'s>, g: &'s Growing<'s>, dir: PathBuf, at: u32) -> io::Result<()> {
+    let (mut files, mut folders) = (Vec::new(), Vec::new());
+    let mut bytes = 0u64;
+    let listed = g.lister.list(&dir, &mut |batch| {
+        g.seen.fetch_add(batch.len() as u64, Ordering::Relaxed);
+        for entry in batch {
+            if !entry.is_dir {
+                bytes += entry.size;
+                files.push((entry.size, entry.name));
+            } else if !entry.link {
+                folders.push(entry.name);
+            }
+        }
+        if g.cancel.load(Ordering::Relaxed) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    if g.cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    files.sort_unstable_by_key(|&(size, _)| std::cmp::Reverse(size));
+    files.truncate(g.named);
+    let first = {
+        let mut items = g.items.lock().unwrap_or_else(PoisonError::into_inner);
+        items[at as usize].size = bytes;
+        let item = |name, is_dir, size| TreeItem {
+            parent: at,
+            name,
+            is_dir,
+            size,
+        };
+        items.extend(
+            files
+                .into_iter()
+                .map(|(size, name)| item(name, false, size)),
+        );
+        let first = items.len();
+        items.extend(folders.iter().map(|name| item(name.clone(), true, 0)));
+        first as u32
+    };
+    for (sub, name) in (first..).zip(folders) {
+        let dir = dir.join(name);
+        if (g.skip)(&dir) {
+            continue;
+        }
+        scope.spawn(move |s| {
+            if grow(s, g, dir, sub).is_err() {
+                g.unread.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+    }
+    listed
 }
 
 /// Threads for [`child_sizes`]: enough to keep an SSD busy, few enough to
@@ -288,6 +457,33 @@ mod tests {
         );
         let stopped = child_sizes(lister.as_ref(), &root, &AtomicBool::new(true));
         assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_size_tree_adds_up_and_names_the_largest() {
+        let root = tree("sizetree");
+        let (seen, no) = (AtomicU64::new(0), AtomicBool::new(false));
+        let lister = crate::default_lister();
+        let got = size_tree_skipping(lister.as_ref(), &root, &|_| false, 200, &seen, &no).unwrap();
+        assert_eq!((got.items[0].size, got.unread), (EXPECTED.bytes, 0));
+        assert_eq!(seen.into_inner(), EXPECTED.files + EXPECTED.dirs);
+        let find = |name: &str| {
+            let at = got.items.iter().position(|i| i.name == name).unwrap();
+            (at as u32, &got.items[at])
+        };
+        let (a, b, c) = (find("a"), find("b"), find("c"));
+        assert_eq!((a.1.size, b.1.size, c.1.size), (635, 605, 5));
+        assert_eq!((b.1.parent, c.1.parent), (a.0, b.0));
+        // 600 files of a byte in b: only some are named, all are counted.
+        let named = got.items.iter().filter(|i| i.parent == b.0 && !i.is_dir);
+        assert_eq!(named.count(), 200);
+        for (at, item) in got.items.iter().enumerate().skip(1) {
+            assert!((item.parent as usize) < at);
+        }
+        let stopped = AtomicBool::new(true);
+        let err = size_tree(lister.as_ref(), &root, &AtomicU64::new(0), &stopped).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
         fs::remove_dir_all(&root).unwrap();
     }
 

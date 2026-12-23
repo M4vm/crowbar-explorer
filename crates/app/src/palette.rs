@@ -19,8 +19,12 @@ pub enum Action {
     Nav(NavCommand),
     /// A file: open its folder and select it.
     Reveal(PathBuf),
+    /// "What's eating my disk?", by the drive's root.
+    DiskMap(PathBuf),
     /// Focus the search box.
     Search,
+    /// Open the quick filter's bar over the list.
+    QuickFilter,
     /// Edit the address (Ctrl+L).
     EditAddress,
     /// Light, dark, or as Windows (`None`).

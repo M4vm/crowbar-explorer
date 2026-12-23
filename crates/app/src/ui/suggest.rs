@@ -3,6 +3,12 @@
 //! click (or Up/Down then Enter) opens one; Enter alone shows every result
 //! in the list.
 //!
+//! Search filters are offered too (`ui::filter_hints`), and one that cannot be
+//! read says why. Matches pass the filters typed so far.
+//!
+//! A click in the box offers the filters themselves (`ui::filter_deck`), for
+//! those who do not know them yet.
+//!
 //! The folder's names are in memory: matching them is a byte scan, about
 //! 1 ms for 100,000 names, done once per keystroke. All drives is a search
 //! of its own, read until it has a few results and then dropped (which
@@ -15,6 +21,8 @@ use std::time::{Duration, Instant};
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{Align2, Color32, FontId, Id, Rect, Sense, TextStyle, Ui, Vec2};
 
+use super::filter_deck::{self, DeckAsk};
+use super::filter_hints::{self, Hint};
 use crate::folder::FolderModel;
 use crate::saved::SavedSearch;
 use crate::search::{SearchEvent, SearchRun, Searcher};
@@ -34,6 +42,12 @@ pub enum Item {
     Everywhere(PathBuf),
     /// A saved search, by its place in the list.
     Saved(usize),
+    /// A filter: the search text with it completed.
+    Filter(String),
+    /// Every result, in the list (as Enter).
+    Results,
+    /// The quick filter over the list instead.
+    QuickFilter,
 }
 
 /// The drop-down's state: the matches for the text typed, and the one picked
@@ -41,7 +55,15 @@ pub enum Item {
 #[derive(Default)]
 pub struct Suggest {
     open: bool,
-    text: String,
+    /// The filters to click are shown, over any matches.
+    deck: bool,
+    /// The words typed, without filters: what is bold in the matches.
+    words: String,
+    /// Why a filter typed cannot be read.
+    problem: Option<String>,
+    filters: Vec<Hint>,
+    /// A filter is being typed: its hints come before the matches.
+    filters_first: bool,
     /// Flat index and display name of the folder's matches.
     here: Vec<(usize, String)>,
     everywhere: Vec<PathBuf>,
@@ -57,13 +79,33 @@ pub struct Suggest {
 
 impl Suggest {
     pub fn is_open(&self) -> bool {
+        self.deck || (self.open && (self.problem.is_some() || !self.items().is_empty()))
+    }
+
+    /// Whether there is anything to pick with the keys.
+    pub fn has_items(&self) -> bool {
         self.open && !self.items().is_empty()
+    }
+
+    pub fn deck_open(&self) -> bool {
+        self.deck
+    }
+
+    /// Shows the filters to click, or puts them away.
+    pub fn set_deck(&mut self, on: bool) {
+        self.deck = on;
     }
 
     pub fn close(&mut self) {
         self.open = false;
+        self.deck = false;
         self.run = None;
         self.pick = None;
+        self.problem = None;
+        self.filters.clear();
+        self.here.clear();
+        self.everywhere.clear();
+        self.saved.clear();
     }
 
     /// The text changed: match it again. `folder` is the listing to look in
@@ -76,8 +118,22 @@ impl Suggest {
         searcher: &Searcher,
         notify: impl Fn() + Send + Sync + 'static,
     ) {
+        self.filters = filter_hints::hints(text);
+        self.filters_first = filter_hints::in_filter(text);
         let text = text.trim();
-        self.text = text.to_owned();
+        let parsed = crate::search::parse(text);
+        self.words = if parsed.words.split(' ').eq(text.split_whitespace()) {
+            text.to_owned() // no filters: spaces as typed
+        } else {
+            parsed.words.clone()
+        };
+        self.problem = parsed
+            .problems
+            .first()
+            .map(|p| format!("{}: {}", p.word, p.message));
+        let words = self.words.as_str();
+        // Nothing to look for yet, or nothing that would be right.
+        let idle = parsed.is_blank() || self.problem.is_some();
         self.pick = None;
         self.run = None;
         self.everywhere.clear();
@@ -88,15 +144,31 @@ impl Suggest {
         }
         self.open = true;
         self.here = match folder {
-            Some(f) => {
+            Some(f) if !idle => {
                 self.here_path = f.path().to_path_buf();
-                let names = (0..f.len()).filter_map(|row| f.row(row)).map(|(flat, e)| {
-                    let name: &OsStr = &e.name;
-                    (flat, name)
-                });
-                best_names(names, text, EACH)
+                let names = f
+                    .every()
+                    .filter(|(_, e)| {
+                        parsed.filter.matches(
+                            e.name.as_encoded_bytes(),
+                            e.is_dir,
+                            (!e.is_dir).then_some(e.size),
+                            e.modified.map(crate::search::seconds),
+                        )
+                    })
+                    .map(|(flat, e)| {
+                        let name: &OsStr = &e.name;
+                        (flat, name)
+                    });
+                if words.is_empty() {
+                    // Display only.
+                    let shown = |(flat, n): (usize, &OsStr)| (flat, n.to_string_lossy().into());
+                    names.take(EACH).map(shown).collect()
+                } else {
+                    best_names(names, words, EACH)
+                }
             }
-            None => Vec::new(),
+            _ => Vec::new(),
         };
         let needle = text.to_lowercase();
         self.saved = saved
@@ -108,8 +180,8 @@ impl Suggest {
             .collect();
         // One letter matches millions of names on every drive: the folder's
         // own matches are enough until the second.
-        let enough = text.chars().count() >= 2;
-        if enough && searcher.is_instant() {
+        let enough = words.chars().count() >= 2 || !parsed.filter.is_empty();
+        if enough && !idle && searcher.is_instant() {
             let run = searcher.suggest(text, notify);
             self.run = Some((run, Instant::now()));
         }
@@ -147,11 +219,15 @@ impl Suggest {
 
     /// Everything offered, in the order shown.
     pub fn items(&self) -> Vec<Item> {
-        self.here
-            .iter()
-            .map(|(flat, _)| Item::Here(*flat))
+        let filters = |shown: bool| {
+            let list = if shown { self.filters.as_slice() } else { &[] };
+            list.iter().map(|h| Item::Filter(h.text.clone()))
+        };
+        filters(self.filters_first)
+            .chain(self.here.iter().map(|(flat, _)| Item::Here(*flat)))
             .chain(self.everywhere.iter().cloned().map(Item::Everywhere))
             .chain(self.saved.iter().map(|(i, _)| Item::Saved(*i)))
+            .chain(filters(!self.filters_first))
             .collect()
     }
 
@@ -255,15 +331,25 @@ pub fn found_at(name: &str, text: &str) -> Option<std::ops::Range<usize>> {
 }
 
 /// Draws the drop-down under `under` (the search box); the item clicked,
-/// and where the drop-down is (to tell a click outside it).
-pub fn show(ui: &Ui, under: Rect, suggest: &mut Suggest) -> (Option<Item>, Option<Rect>) {
+/// and where the drop-down is (to tell a click outside it). `typed`: the
+/// box's text.
+pub fn show(
+    ui: &Ui,
+    under: Rect,
+    suggest: &mut Suggest,
+    typed: &str,
+) -> (Option<Item>, Option<Rect>) {
     if !suggest.is_open() {
         return (None, None);
     }
     let ctx = ui.ctx().clone();
     let width = under
         .width()
-        .max(WIDTH)
+        .max(if suggest.deck {
+            filter_deck::WIDTH
+        } else {
+            WIDTH
+        })
         .min(ctx.content_rect().width() - 16.0);
     let at = egui::pos2(under.right() - width, under.bottom() + 6.0);
     let mut clicked = None;
@@ -279,6 +365,14 @@ pub fn show(ui: &Ui, under: Rect, suggest: &mut Suggest) -> (Option<Item>, Optio
                 .show(ui, |ui| {
                     ui.set_width(width - 14.0);
                     ui.spacing_mut().item_spacing.y = 0.0;
+                    if suggest.deck {
+                        match filter_deck::show(ui, typed) {
+                            Some(DeckAsk::Text(text)) => clicked = Some(Item::Filter(text)),
+                            Some(DeckAsk::Results) => clicked = Some(Item::Results),
+                            Some(DeckAsk::QuickFilter) => clicked = Some(Item::QuickFilter),
+                            None => {}
+                        }
+                    }
                     let mut index = 0;
                     let mut row = |ui: &mut Ui, item: Item, job: LayoutJob| {
                         if item_row(ui, job, picked == Some(index)) {
@@ -286,7 +380,30 @@ pub fn show(ui: &Ui, under: Rect, suggest: &mut Suggest) -> (Option<Item>, Optio
                         }
                         index += 1;
                     };
-                    let text = suggest.text.clone();
+                    let text = suggest.words.clone();
+                    if let Some(problem) = &suggest.problem {
+                        let warn = visuals.warn_fg_color;
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(12.0);
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(problem).color(warn)).wrap(),
+                            );
+                        });
+                        ui.add_space(6.0);
+                    }
+                    let filters = |ui: &mut Ui, row: &mut dyn FnMut(&mut Ui, Item, LayoutJob)| {
+                        if !suggest.filters.is_empty() {
+                            heading(ui, "Filters".into(), None);
+                        }
+                        for hint in &suggest.filters {
+                            let job = matched(ui, &hint.filter, "", Some(hint.about));
+                            row(ui, Item::Filter(hint.text.clone()), job);
+                        }
+                    };
+                    if suggest.filters_first {
+                        filters(ui, &mut row);
+                    }
                     if !suggest.here.is_empty() {
                         heading(ui, "This folder".into(), None);
                         for (flat, name) in &suggest.here {
@@ -352,6 +469,9 @@ pub fn show(ui: &Ui, under: Rect, suggest: &mut Suggest) -> (Option<Item>, Optio
                             );
                             row(ui, Item::Saved(*i), job);
                         }
+                    }
+                    if !suggest.filters_first {
+                        filters(ui, &mut row);
                     }
                 });
         });
@@ -508,5 +628,72 @@ mod tests {
         assert_eq!(s.step(-5), None, "off the top: none picked");
         s.close();
         assert!(!s.is_open());
+    }
+
+    /// Types into the drop-down over a folder that is walked, and draws it.
+    #[test]
+    fn typing_filters_updates_and_draws() {
+        use crowbar_fs_engine::Lister;
+        let dir = std::env::temp_dir().join(format!("crowbar-suggest-{}", std::process::id()));
+        let lister: std::sync::Arc<dyn Lister> =
+            std::sync::Arc::from(crowbar_fs_engine::default_lister());
+        let searcher = Searcher::start(false, lister, || {});
+        let folder = FolderModel::for_test(
+            &dir,
+            [("a.txt", 10), ("big.txt", 5_000), ("big.png", 9_000)]
+                .map(|(name, size)| crowbar_fs_engine::Entry {
+                    name: name.into(),
+                    is_dir: false,
+                    size,
+                    modified: None,
+                    hidden: false,
+                    link: false,
+                    cloud: false,
+                })
+                .into(),
+        );
+        let mut s = Suggest::default();
+        let mut type_in = |text: &str| {
+            s.update(text, Some(&folder), &[], &searcher, || {});
+            // All drives: not this test's.
+            s.run = None;
+            let here: Vec<String> = s.here.iter().map(|(_, n)| n.clone()).collect();
+            let mut drawn = None;
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let under = Rect::from_min_size(egui::pos2(300.0, 10.0), Vec2::new(300.0, 32.0));
+                drawn = show(ui, under, &mut s, text).1;
+            });
+            out.textures_delta.clear();
+            (here, s.filters.len(), s.problem.is_some(), drawn.is_some())
+        };
+        let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(type_in("size:"), (vec![], 4, false, true));
+        let (here, _, _, drawn) = type_in("size:>4kb");
+        assert_eq!((here.len(), drawn), (2, true));
+        assert_eq!(type_in("big ext:png").0, names(&["big.png"]));
+        assert_eq!(type_in("size:abc"), (vec![], 0, true, true));
+        assert_eq!(type_in("big").0.len(), 2);
+    }
+
+    #[test]
+    fn filters_come_first_only_while_one_is_typed() {
+        let mut s = Suggest {
+            open: true,
+            here: vec![(4, "size.txt".into())],
+            filters: filter_hints::hints("si"),
+            ..Suggest::default()
+        };
+        let filter = Item::Filter("size:".into());
+        assert_eq!(s.items(), [Item::Here(4), filter.clone()]);
+        s.filters_first = true;
+        assert_eq!(s.items(), [filter, Item::Here(4)]);
+        // A filter that cannot be read is shown without any match.
+        let s = Suggest {
+            open: true,
+            problem: Some("size:abc: no".into()),
+            ..Suggest::default()
+        };
+        assert!(s.is_open() && s.items().is_empty());
     }
 }

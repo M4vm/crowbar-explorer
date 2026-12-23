@@ -1,11 +1,12 @@
-//! File sizes for a whole NTFS volume, from each file's MFT record.
+//! File sizes and dates for a whole NTFS volume, from each file's MFT record.
 //!
 //! `FSCTL_ENUM_USN_DATA` (what builds the index) carries no sizes, and
 //! opening every file for its size would take minutes for millions. So
 //! [`fill`] asks NTFS for each file's MFT record (`FSCTL_GET_NTFS_FILE_RECORD`)
 //! and takes the size from its unnamed `$DATA` attribute: the size Explorer
 //! shows (named streams are not counted, as in Explorer). Folders have none;
-//! their totals are added up in the index.
+//! their totals are added up in the index. When the file was last changed is
+//! in the same record's `$STANDARD_INFORMATION`.
 //!
 //! This runs right after the index is read, which has just brought the MFT
 //! into the file cache, so the records come from memory. Measured against
@@ -24,6 +25,7 @@ use std::io;
 
 const SIGNATURE: &[u8; 4] = b"FILE";
 const IN_USE: u16 = 0x01;
+const ATTR_STANDARD: u32 = 0x10;
 const ATTR_LIST: u32 = 0x20;
 const ATTR_DATA: u32 = 0x80;
 const ATTR_END: u32 = 0xFFFF_FFFF;
@@ -72,6 +74,21 @@ fn record_size(record: &[u8]) -> Option<(u64, u64)> {
     Some((base, size))
 }
 
+/// When the file of a base record was last changed (a `FILETIME`), from its
+/// `$STANDARD_INFORMATION`; 0 if it has none.
+fn record_modified(record: &[u8]) -> i64 {
+    let read = || {
+        let (_, attr) = attributes(record).find(|(kind, _)| *kind == ATTR_STANDARD)?;
+        if attr[8] != 0 {
+            return None; // Always resident.
+        }
+        let value = u16_at(attr, 0x14)? as usize;
+        // After the time it was created.
+        i64::try_from(u64_at(attr, value + 8)?).ok()
+    };
+    read().unwrap_or(0)
+}
+
 /// The record holding the first piece of the unnamed `$DATA` stream of a file
 /// whose attributes spread over several records, from its (resident)
 /// `$ATTRIBUTE_LIST`.
@@ -116,7 +133,7 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
     ))
 }
 
-/// Fills in the size of every file in `ix` (see the module docs) and says
+/// Fills in the size and date of every file in `ix` (see the module docs) and says
 /// how many it found. Needs administrator rights.
 pub fn fill(ix: &mut VolumeIndex) -> io::Result<usize> {
     #[cfg(windows)]
@@ -135,16 +152,16 @@ pub fn fill(ix: &mut VolumeIndex) -> io::Result<usize> {
 
 #[cfg(windows)]
 pub(crate) mod imp {
-    use super::{data_record, record_size, RECORD_MASK};
+    use super::{data_record, record_modified, record_size, RECORD_MASK};
     use crate::store::VolumeIndex;
     use crate::win::{as_bytes, open_volume, win_err, Owned};
     use std::ffi::c_void;
     use std::io;
     use windows::Win32::Storage::FileSystem::{
-        FileIdType, FileStandardInfo, GetFileInformationByHandleEx, OpenFileById,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_DESCRIPTOR,
-        FILE_ID_DESCRIPTOR_0, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FILE_STANDARD_INFO,
+        FileBasicInfo, FileIdType, FileStandardInfo, GetFileInformationByHandleEx, OpenFileById,
+        FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
     };
     use windows::Win32::System::Ioctl::{
         FSCTL_GET_NTFS_FILE_RECORD, FSCTL_GET_NTFS_VOLUME_DATA, NTFS_FILE_RECORD_INPUT_BUFFER,
@@ -166,20 +183,20 @@ pub(crate) mod imp {
         // Contiguous runs of record numbers per thread: each reads nearby
         // records, as the MFT lies on disk.
         let per = frns.len().div_ceil(threads).max(1);
-        let parts: Vec<io::Result<Vec<(u64, u64)>>> = std::thread::scope(|scope| {
+        let parts: Vec<io::Result<Vec<(u64, u64, i64)>>> = std::thread::scope(|scope| {
             let handles: Vec<_> = frns
                 .chunks(per)
                 .map(|part| {
                     let root = &root;
-                    scope.spawn(move || -> io::Result<Vec<(u64, u64)>> {
+                    scope.spawn(move || -> io::Result<Vec<(u64, u64, i64)>> {
                         let volume = open_volume(root, false)?;
                         let mut buf = vec![0u64; (record_bytes as usize + 16).div_ceil(8)];
                         Ok(part
                             .iter()
                             .filter_map(|&frn| {
-                                let size = size_from_record(&volume, frn, &mut buf)
-                                    .or_else(|| size_by_id(&volume, frn))?;
-                                Some((frn & RECORD_MASK, size))
+                                let (size, modified) = facts_from_record(&volume, frn, &mut buf)
+                                    .or_else(|| facts_by_id(&volume, frn))?;
+                                Some((frn & RECORD_MASK, size, modified))
                             })
                             .collect())
                     })
@@ -199,25 +216,27 @@ pub(crate) mod imp {
             table.extend(part?);
         }
         let found = table.len();
-        ix.set_file_sizes(|frn| {
+        ix.set_file_facts(|frn| {
             table
-                .binary_search_by_key(&(frn & RECORD_MASK), |&(record, _)| record)
+                .binary_search_by_key(&(frn & RECORD_MASK), |&(record, ..)| record)
                 .ok()
-                .map(|i| table[i].1)
+                .map(|i| (table[i].1, table[i].2))
         });
         Ok(found)
     }
 
-    /// The size of file `frn` from its MFT record (and the record holding its
+    /// The size and date of file `frn` from its MFT record (and the record holding its
     /// data, for a file spread over several), as NTFS returns them.
-    fn size_from_record(volume: &Owned, frn: u64, buf: &mut [u64]) -> Option<u64> {
+    fn facts_from_record(volume: &Owned, frn: u64, buf: &mut [u64]) -> Option<(u64, i64)> {
         let record = frn & RECORD_MASK;
-        let own = match record_size(file_record(volume, record, buf)?) {
-            Some((0, size)) => return Some(size),
-            _ => data_record(file_record(volume, record, buf)?)?,
+        let bytes = file_record(volume, record, buf)?;
+        let modified = record_modified(bytes);
+        let own = match record_size(bytes) {
+            Some((0, size)) => return Some((size, modified)),
+            _ => data_record(bytes)?,
         };
         match record_size(file_record(volume, own, buf)?)? {
-            (base, size) if base == record => Some(size),
+            (base, size) if base == record => Some((size, modified)),
             _ => None,
         }
     }
@@ -254,10 +273,10 @@ pub(crate) mod imp {
         bytes.get(12..12usize.checked_add(len)?)
     }
 
-    /// The current size of file `frn` on the volume `volume` is on, from the
+    /// The current size and date (a `FILETIME`) of file `frn` on the volume `volume` is on, from the
     /// file system (opened by ID for its attributes only: no data is read, a
     /// cloud file stays online-only). `None` if it is gone or a folder.
-    pub fn size_by_id(volume: &Owned, frn: u64) -> Option<u64> {
+    pub fn facts_by_id(volume: &Owned, frn: u64) -> Option<(u64, i64)> {
         let id = FILE_ID_DESCRIPTOR {
             dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
             Type: FileIdType,
@@ -291,7 +310,21 @@ pub(crate) mod imp {
             )
         }
         .ok()?;
-        (info.Directory == 0).then(|| u64::try_from(info.EndOfFile).unwrap_or(0))
+        if info.Directory != 0 {
+            return None;
+        }
+        let mut basic = FILE_BASIC_INFO::default();
+        // SAFETY: as above, for `basic`.
+        let dated = unsafe {
+            GetFileInformationByHandleEx(
+                file.0,
+                FileBasicInfo,
+                &mut basic as *mut _ as *mut c_void,
+                size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        };
+        let modified = dated.map_or(0, |()| basic.LastWriteTime);
+        Some((u64::try_from(info.EndOfFile).unwrap_or(0), modified))
     }
 
     fn volume_data(volume: &Owned) -> io::Result<NTFS_VOLUME_DATA_BUFFER> {
@@ -341,7 +374,11 @@ pub(crate) mod imp {
                 let path = std::path::PathBuf::from(format!(r"{system}\{file}"));
                 let frn = crate::file_reference(&path).unwrap();
                 let slot = ix.slot_of(frn).unwrap();
-                assert_eq!(ix.size(slot), Some(std::fs::metadata(&path).unwrap().len()));
+                let meta = std::fs::metadata(&path).unwrap();
+                assert_eq!(ix.size(slot), Some(meta.len()));
+                let modified = meta.modified().unwrap();
+                let since = modified.duration_since(std::time::UNIX_EPOCH).unwrap();
+                assert_eq!(ix.modified(slot), Some(since.as_secs() as i64));
             }
             let windows = ix
                 .slot_of(
@@ -411,6 +448,22 @@ mod tests {
         e[8..16].copy_from_slice(&vcn.to_le_bytes());
         e[0x10..0x18].copy_from_slice(&(record | 3 << 48).to_le_bytes());
         e
+    }
+
+    #[test]
+    fn dates_come_from_the_standard_information() {
+        let mut times = [0u8; 0x30];
+        times[..8].copy_from_slice(&1u64.to_le_bytes());
+        times[8..16].copy_from_slice(&134_000_000_000_000_000u64.to_le_bytes());
+        let r = record(0, true, &[resident(0x10, 0, &times), resident_data(0, 3)]);
+        assert_eq!(record_modified(&r), 134_000_000_000_000_000);
+        // None, cut short, or nonsense: not known.
+        assert_eq!(record_modified(&record(0, true, &[resident_data(0, 3)])), 0);
+        let short = record(0, true, &[resident(0x10, 0, &times[..8])]);
+        assert_eq!(record_modified(&short), 0);
+        let odd = record(0, true, &[resident(0x10, 0, &[0xFF; 0x30])]);
+        assert_eq!(record_modified(&odd), 0);
+        assert_eq!(record_modified(&[]), 0);
     }
 
     #[test]

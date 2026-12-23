@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-const QUERIES: [&str; 8] = [
+const QUERIES: [&str; 14] = [
     "e",
     "readme",
     "*.rs",
@@ -18,6 +18,12 @@ const QUERIES: [&str; 8] = [
     "crwexp",
     "zzqxj",
     "report 2024 final",
+    "size:>100mb",
+    "type:image",
+    "modified:<7d",
+    "type:folder size:>1gb",
+    "*.rs modified:<7d",
+    "readme size:<10kb",
 ];
 /// Searches of each query.
 const SEARCHES: usize = 100;
@@ -32,7 +38,10 @@ pub fn run(work: &Path, runs: usize) -> Result<(), String> {
         let none = AtomicBool::new(false);
         let mut first = None;
         loop {
-            if first.is_none() && engine.search("zzqxj", None, 1, &none) != Err(Miss::NotReady) {
+            if first.is_none()
+                && engine.search(&crowbar_index::Query::parse("zzqxj"), None, 1, &none)
+                    != Err(Miss::NotReady)
+            {
                 first = Some(t.elapsed());
             }
             let status = engine.status().remove(0);
@@ -76,7 +85,7 @@ pub fn run(work: &Path, runs: usize) -> Result<(), String> {
             for _ in 0..SEARCHES {
                 let t = Instant::now();
                 let found = engine
-                    .search(query, scope, 10_000, &AtomicBool::new(false))
+                    .search(&crate::query(query), scope, 10_000, &AtomicBool::new(false))
                     .map_err(|e| format!("{e:?}"))?;
                 times.push(t.elapsed());
                 total = found.map_or(0, |(total, _)| total);

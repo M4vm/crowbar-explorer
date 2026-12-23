@@ -2,6 +2,10 @@
 
 Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
+## Not released yet
+
+- **Shortcut labels** (Ctrl+P, F3 and others) have their text in the middle; on Windows it sat too high
+
 ## 1.13.0: search filters, and what's eating my disk
 
 - **What's eating my disk?**: right-click a drive in the navigation pane for a map of its largest files and folders, each as large as its share and coloured by what it is; the worst offenders are numbered and listed. Double-click or scroll to go into a folder, and delete or find a file from the map. Any folder has one: Ctrl+Shift+7. Straight from the index; drives without one are read once

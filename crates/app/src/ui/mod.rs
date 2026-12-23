@@ -104,9 +104,9 @@ pub fn keycap_width(ui: &egui::Ui, keys: &str) -> f32 {
 pub fn keycap(ui: &egui::Ui, left: f32, y: f32, keys: &str) -> f32 {
     let visuals = ui.visuals();
     let font = egui::FontId::monospace(11.0);
-    let text = ui
-        .painter()
-        .layout_no_wrap(keys.to_owned(), font, crate::theme::muted(visuals));
+    let text =
+        ui.painter()
+            .layout_no_wrap(keys.to_owned(), font.clone(), crate::theme::muted(visuals));
     let size = egui::vec2(text.size().x + 10.0, 18.0);
     let rect = egui::Rect::from_min_size(egui::pos2(left, y - size.y / 2.0), size);
     let painter = ui.painter();
@@ -117,9 +117,19 @@ pub fn keycap(ui: &egui::Ui, left: f32, y: f32, keys: &str) -> f32 {
         egui::Stroke::new(1.0, crate::theme::control_line(visuals)),
         egui::StrokeKind::Inside,
     );
-    let at = rect.center() - text.size() / 2.0;
+    let at = egui::pos2(left + 5.0, y - capital_middle(ui, font));
     painter.galley(at, text, crate::theme::muted(visuals));
     size.x
+}
+
+/// How far below the top of a line of `font` the middle of its capitals is.
+/// Not half the line: Cascadia Mono and Consolas leave more room below the
+/// letters than above them.
+fn capital_middle(ui: &egui::Ui, font: egui::FontId) -> f32 {
+    let capital = ui
+        .painter()
+        .layout_no_wrap("H".to_owned(), font, egui::Color32::PLACEHOLDER);
+    capital.mesh_bounds.center().y
 }
 
 /// A dialog's frame: the flyout surface, 24 inside, rounded 12, a hairline
@@ -193,4 +203,37 @@ pub fn row_mark(painter: &egui::Painter, row: egui::Rect, visuals: &egui::Visual
         egui::vec2(3.0, 16.0),
     );
     painter.rect_filled(mark, 1.5, crate::theme::accent(visuals));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The letters are in the middle of the key, also with a font that sits
+    /// high in its line, as Windows' mono fonts do.
+    #[test]
+    fn keycap_letters_are_centred() {
+        for shift in [-0.2, 0.0, 0.2] {
+            let mut fonts = egui::FontDefinitions::default();
+            for data in fonts.font_data.values_mut() {
+                std::sync::Arc::make_mut(data).tweak.y_offset_factor = shift;
+            }
+            let ctx = egui::Context::default();
+            ctx.set_fonts(fonts);
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                keycap(ui, 20.0, 50.0, "F3");
+            });
+            out.textures_delta.clear();
+            let letters = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.mesh_bounds.translate(t.pos.to_vec2())),
+                    _ => None,
+                })
+                .unwrap();
+            let off = letters.center().y - 50.0;
+            assert!(off.abs() <= 0.75, "shift {shift}: {off} px off");
+        }
+    }
 }

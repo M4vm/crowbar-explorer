@@ -275,7 +275,7 @@ After v1, in order:
   measured from the table's body; the scroll offset kept when the columns change)
 - **v1.13**: **search filters**: `size:`, `modified:`, `type:`, `ext:`; dates in the
   index, pipe protocol 5 (docs/SEARCH_FILTERS.md; numbers in BENCHMARKS, "Search
-  filters"). To do: test and measure on Windows
+  filters"). To do: measure on Windows
 - **Quick filter and filters to click** (v1.13): `/` narrows the list on the UI thread
   from the names in memory (BENCHMARKS, "Quick filter"); rows are hidden, flat indices stay,
   so sorting, refreshes and the selection work unchanged (`folder.rs`, `Narrow`). A click in
@@ -286,7 +286,7 @@ After v1, in order:
   protocol 5); without an index the folder is walked once and the walk kept
   (`fs_engine::size_tree`, `app/src/disk_map.rs`). Drawn as one mesh
   (`ui/disk_map.rs`). While it shows, nothing in the list is selected, so no key acts
-  on what cannot be seen. To do: test and measure on Windows
+  on what cannot be seen. To do: measure on Windows
 - **Next**: not decided. Open ideas:
   - **Duplicate finder**: files grouped by size from the index, then only those
     hashed; deletes go to the Recycle Bin, so undo works. Must skip cloud-only

@@ -1,6 +1,6 @@
 # Search filters: plan
 
-Status: released in v1.13.0. Left to do: test and measure the filters on Windows.
+Status: released in v1.13.0. Works on Windows; left to do: measure the filters there.
 
 Type filters into the search box, with or without words:
 

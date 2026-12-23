@@ -1,7 +1,7 @@
 # Installs and uninstalls the setup silently, both ways, and checks what
 # each leaves. Run as administrator (CI is): the machine install adds the
 # index service.
-#   pwsh packaging\windows\test-install.ps1 target\installer\CrowbarExplorer-1.12.1-setup-x64.exe
+#   pwsh packaging\windows\test-install.ps1 target\installer\CrowbarExplorer-1.13.0-setup-x64.exe
 param([Parameter(Mandatory)][string]$Setup)
 $ErrorActionPreference = 'Stop'
 $Setup = (Resolve-Path $Setup).Path

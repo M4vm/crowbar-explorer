@@ -273,14 +273,14 @@ After v1, in order:
      KDE's `xdg-open` refuses them; scripts ask whether to run or open
 - **v1.12.1**: the selection box in details fixed (the list's visible part
   measured from the table's body; the scroll offset kept when the columns change)
-- **Search filters** (not released): `size:`, `modified:`, `type:`, `ext:`; dates in the
+- **v1.13**: **search filters**: `size:`, `modified:`, `type:`, `ext:`; dates in the
   index, pipe protocol 5 (docs/SEARCH_FILTERS.md; numbers in BENCHMARKS, "Search
   filters"). To do: test and measure on Windows
-- **Quick filter and filters to click** (not released): `/` narrows the list on the UI thread
+- **Quick filter and filters to click** (v1.13): `/` narrows the list on the UI thread
   from the names in memory (BENCHMARKS, "Quick filter"); rows are hidden, flat indices stay,
   so sorting, refreshes and the selection work unchanged (`folder.rs`, `Narrow`). A click in
   the search box offers the search filters as buttons (`ui/filter_deck.rs`)
-- **"What's eating my disk?"** (not released): a treemap as a third view of a folder
+- **"What's eating my disk?"** (v1.13): a treemap as a third view of a folder
   (`View::Map`), so going into a folder is ordinary navigation. The index picks the
   6,000 largest items below it in one pass (`index/src/map.rs`; pipe message 7, still
   protocol 5); without an index the folder is walked once and the walk kept

@@ -20,9 +20,9 @@ Data flow: `fs-engine` / `index` / `thumbs` → channels (crossbeam or flume) �
 
 ## Where the project is
 
-**Current phase: search filters, the quick filter and the size map ("What's eating my disk?"),
-built but not tested on Windows or released (docs/SEARCH_FILTERS.md, docs/PLAN.md); next not decided (open ideas and the roadmap in docs/PLAN.md). Latest
-release: v1.12.1; what each version holds is in docs/CHANGELOG.md.** Update this line when
+**Current phase: search filters, the quick filter and the size map ("What's eating my disk?")
+are released but still to be tested and measured on Windows (docs/SEARCH_FILTERS.md, docs/PLAN.md); next not decided (open ideas and the roadmap in docs/PLAN.md). Latest
+release: v1.13.0; what each version holds is in docs/CHANGELOG.md.** Update this line when
 a phase is done or a version is released. (Phase 1–5 results: docs/BENCHMARKS.md.)
 
 ## Commands

@@ -822,7 +822,7 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "crowbar-app"
-version = "1.12.1"
+version = "1.13.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -848,7 +848,7 @@ dependencies = [
 
 [[package]]
 name = "crowbar-bench"
-version = "1.12.1"
+version = "1.13.0"
 dependencies = [
  "block_compression",
  "crowbar-fs-engine",
@@ -864,7 +864,7 @@ dependencies = [
 
 [[package]]
 name = "crowbar-fs-engine"
-version = "1.12.1"
+version = "1.13.0"
 dependencies = [
  "crc32fast",
  "crossbeam-channel",
@@ -887,7 +887,7 @@ dependencies = [
 
 [[package]]
 name = "crowbar-helper"
-version = "1.12.1"
+version = "1.13.0"
 dependencies = [
  "anyhow",
  "crowbar-index",
@@ -896,7 +896,7 @@ dependencies = [
 
 [[package]]
 name = "crowbar-index"
-version = "1.12.1"
+version = "1.13.0"
 dependencies = [
  "crc32fast",
  "crossbeam-channel",
@@ -910,7 +910,7 @@ dependencies = [
 
 [[package]]
 name = "crowbar-thumbs"
-version = "1.12.1"
+version = "1.13.0"
 dependencies = [
  "block_compression",
  "crossbeam-channel",

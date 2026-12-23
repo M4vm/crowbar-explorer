@@ -1,7 +1,6 @@
 # Search filters: plan
 
-Status: built, not released. Left to do: test and measure on Windows, where the code
-type-checks but has not run yet.
+Status: released in v1.13.0. Left to do: test and measure the filters on Windows.
 
 Type filters into the search box, with or without words:
 

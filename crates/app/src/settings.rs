@@ -19,6 +19,7 @@
 //! updates-latest<tab>1.7.0
 //! updates-dismissed<tab>1.7.0
 //! search-index<tab>on
+//! one-window<tab>on
 //! ```
 //!
 //! The window line is Windows' placement (`shell::placement`): the restored
@@ -104,6 +105,8 @@ pub struct Settings {
     pub updates_dismissed: Option<Version>,
     /// The index of this computer's disks (Linux only).
     pub search_index: bool,
+    /// Folders opened from other programs come as tabs (one_window.rs).
+    pub one_window: bool,
 }
 
 pub const NAV_WIDTH: f32 = 240.0;
@@ -126,6 +129,7 @@ impl Default for Settings {
             updates_latest: None,
             updates_dismissed: None,
             search_index: true,
+            one_window: true,
         }
     }
 }
@@ -231,6 +235,7 @@ impl Kept for Settings {
         if cfg!(target_os = "linux") {
             text.push_str(&format!("search-index\t{}\n", on_off(self.search_index)));
         }
+        text.push_str(&format!("one-window\t{}\n", on_off(self.one_window)));
         text
     }
 
@@ -268,6 +273,7 @@ impl Kept for Settings {
                 "updates-checked" => s.updates_checked = value.parse().unwrap_or(0),
                 "updates-latest" => s.updates_latest = Version::parse(value),
                 "search-index" => s.search_index = flag(value).unwrap_or(s.search_index),
+                "one-window" => s.one_window = flag(value).unwrap_or(s.one_window),
                 "updates-dismissed" => s.updates_dismissed = Version::parse(value),
                 _ => {}
             }
@@ -303,6 +309,7 @@ mod tests {
             updates_latest: Some(Version(1, 7, 0)),
             updates_dismissed: Some(Version(1, 6, 9)),
             search_index: !cfg!(target_os = "linux"),
+            one_window: false,
         }
     }
 

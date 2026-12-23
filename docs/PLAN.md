@@ -234,9 +234,8 @@ After v1, in order:
      Crowbar); real mouse double-clicks on a desktop folder and on a folder
      in a File Explorer window each started Crowbar with the whole path
      (both names with a space); the install test in CI passed both install
-     modes, keys set and then gone after each uninstall. Later: one window
-     for many folders (a second start hands its folder to the running
-     Crowbar over a pipe)
+     modes, keys set and then gone after each uninstall. One window
+     for many folders came later (below)
 - **v1.9** (steps as asked)
   1. Details columns resize under the pointer: Name, Date modified and Type
      keep widths of their own, Size takes what is left and stays in view
@@ -275,7 +274,7 @@ After v1, in order:
   measured from the table's body; the scroll offset kept when the columns change)
 - **v1.13**: **search filters**: `size:`, `modified:`, `type:`, `ext:`; dates in the
   index, pipe protocol 5 (docs/SEARCH_FILTERS.md; numbers in BENCHMARKS, "Search
-  filters"). To do: test and measure on Windows
+  filters"). To do: measure on Windows
 - **Quick filter and filters to click** (v1.13): `/` narrows the list on the UI thread
   from the names in memory (BENCHMARKS, "Quick filter"); rows are hidden, flat indices stay,
   so sorting, refreshes and the selection work unchanged (`folder.rs`, `Narrow`). A click in
@@ -286,8 +285,14 @@ After v1, in order:
   protocol 5); without an index the folder is walked once and the walk kept
   (`fs_engine::size_tree`, `app/src/disk_map.rs`). Drawn as one mesh
   (`ui/disk_map.rs`). While it shows, nothing in the list is selected, so no key acts
-  on what cannot be seen. To do: test and measure on Windows
+  on what cannot be seen. To do: measure on Windows
+- **One window for many folders** (not released): a second start hands its folder to the
+  running Crowbar and ends (`app/src/one_window.rs`): a named pipe on Windows, a socket in
+  `$XDG_RUNTIME_DIR` on Linux. Claimed before the window opens, so several folders opened
+  at once still make one window; another window takes over when the owner closes. Root and
+  administrator windows stay apart. To do: test on Windows
 - **Next**: not decided. Open ideas:
+  - Archives with passwords: ask for it (they are refused now)
   - **Duplicate finder**: files grouped by size from the index, then only those
     hashed; deletes go to the Recycle Bin, so undo works. Must skip cloud-only
     files (hashing would download them)

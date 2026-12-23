@@ -1421,3 +1421,9 @@ Linux, release build. The index's part: the largest items of a made-up drive of 
 | Another folder's map from a walk already done | 7 ms |
 
 Not measured on Windows yet, nor with a cold disk cache.
+
+## One window for many folders
+
+`crowbar <folder>` with a Crowbar already open, from its start to its end, release build, Linux
+(KWin on a virtual screen): 3 ms, five runs; 10 ms the one time the window had only just taken
+the door over from one that closed. Not measured on Windows yet.

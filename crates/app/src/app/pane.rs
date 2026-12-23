@@ -10,6 +10,7 @@
 use super::{open_folder, start_watch, CrowbarApp, View, WatchStatus};
 use crate::folder::FolderModel;
 use crate::nav::History;
+use crate::one_window::Ask;
 use crate::refresh::RefreshTimer;
 use crate::search::Scope;
 use crate::selection::{Selection, TypeAhead};
@@ -394,6 +395,113 @@ impl CrowbarApp {
         self.active = active;
     }
 
+    /// Takes folders from Crowbars started later. Coming to the front is
+    /// asked for from the listener's thread: a hidden window draws nothing.
+    pub fn listen(&mut self, ctx: &egui::Context, listener: crate::one_window::Listener) {
+        let ctx = ctx.clone();
+        #[cfg(target_os = "linux")]
+        let raise = self.desktop.raiser();
+        #[cfg(windows)]
+        let raise = {
+            let hwnd = self.hwnd;
+            move |_: Option<&std::ffi::OsStr>| crate::one_window::to_front(hwnd)
+        };
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let raise = |_: Option<&std::ffi::OsStr>| {};
+        listener.attach(Box::new(move |token| {
+            raise(token);
+            ctx.request_repaint();
+        }));
+        self.listener = Some(listener);
+    }
+
+    /// Opens what other Crowbars were started on, each in a tab.
+    pub(super) fn open_handed(&mut self, ctx: &egui::Context) {
+        while let Some(ask) = self.listener.as_ref().and_then(|l| l.next()) {
+            self.leave_pane();
+            match ask {
+                Ask::Open(folder) => match self.tab_on(&folder) {
+                    Some(tab) => self.show_tab(tab),
+                    None => self.new_tab(ctx, folder),
+                },
+                // The window that has the user's tabs only comes to the front.
+                Ask::Tabs(kept) if !self.session.is_on() => {
+                    self.add_tabs(ctx, kept);
+                    self.keep_tabs();
+                }
+                Ask::Tabs(_) => {}
+            }
+        }
+    }
+
+    /// A tab whose pane with the keys lists `folder`: the shown one, else
+    /// the first.
+    fn tab_on(&self, folder: &std::path::Path) -> Option<usize> {
+        let shows = |pane: &Pane| {
+            pane.query.is_none()
+                && pane.view != View::Map
+                && crate::shell::dragdrop::same_path(pane.history.current(), folder)
+        };
+        if shows(&self.pane) {
+            return Some(self.active);
+        }
+        self.tabs.iter().position(|tab| {
+            let pane = tab.panes.get(tab.focus).and_then(Option::as_ref);
+            pane.is_some_and(shows)
+        })
+    }
+
+    /// The tabs kept from the last run, after the ones open here.
+    fn add_tabs(&mut self, ctx: &egui::Context, session: Session) {
+        let first = self.tabs.len();
+        let room = MAX_TABS.saturating_sub(first);
+        for kept in session.tabs.into_iter().take(room) {
+            let focus = kept.focus.min(kept.panes.len().saturating_sub(1));
+            let panes = kept
+                .panes
+                .into_iter()
+                .map(|p| {
+                    let (sort, view) = (sort_of(p.sort), view_of(p.grid));
+                    Some(Pane::new(ctx, &self.lister, p.folder, sort, view))
+                })
+                .collect();
+            self.tabs.push(Tab { panes, focus });
+        }
+        if self.tabs.len() > first {
+            self.show_tab((first + session.active).min(self.tabs.len() - 1));
+        }
+    }
+
+    /// A second window, on the folder shown here.
+    pub(super) fn new_window(&mut self) {
+        if crowbar_fs_engine::is_root() {
+            self.message = Some("A root window starts no programs".into());
+            return;
+        }
+        let folder = self.pane.history.current().to_path_buf();
+        let spawned = std::thread::Builder::new()
+            .name("crowbar-new-window".into())
+            .spawn(move || {
+                let child = std::env::current_exe().and_then(|exe| {
+                    std::process::Command::new(exe)
+                        .arg("--new-window")
+                        .arg(folder)
+                        // Ours, and used up.
+                        .env_remove("XDG_ACTIVATION_TOKEN")
+                        .stdin(std::process::Stdio::null())
+                        .spawn()
+                });
+                // Waited for, so that none is left behind as a zombie.
+                match child {
+                    Ok(mut child) => drop(child.wait()),
+                    Err(e) => eprintln!("cannot open a window: {e}"),
+                }
+            });
+        if let Err(e) = spawned {
+            self.message = Some(format!("Cannot open a window: {e}"));
+        }
+    }
+
     /// Closes tab `index`; the last one closes the window, as in Explorer.
     pub(super) fn close_tab(&mut self, ctx: &egui::Context, index: usize) {
         if index >= self.tabs.len() {
@@ -559,7 +667,9 @@ impl CrowbarApp {
     pub(super) fn tab_command(&mut self, ctx: &egui::Context, key: TabKey) {
         // Whatever moves the keys to another pane leaves this one first.
         let moves = match key {
-            TabKey::Split | TabKey::Move(..) | TabKey::ToOtherPane { .. } => false,
+            TabKey::NewWindow | TabKey::Split | TabKey::Move(..) | TabKey::ToOtherPane { .. } => {
+                false
+            }
             TabKey::CloseAt(i) => i == self.active,
             _ => true,
         };
@@ -571,6 +681,7 @@ impl CrowbarApp {
                 let here = self.pane.history.current().to_path_buf();
                 self.new_tab(ctx, here);
             }
+            TabKey::NewWindow => self.new_window(),
             TabKey::Close => self.close_tab(ctx, self.active),
             TabKey::CloseAt(i) => self.close_tab(ctx, i),
             TabKey::Next => self.cycle_tab(false),
@@ -599,12 +710,14 @@ impl CrowbarApp {
     }
 }
 
-/// Keys for tabs and panes, from anywhere but a text field: Ctrl+T, Ctrl+W
+/// Keys for tabs and panes, from anywhere but a text field: Ctrl+T, Ctrl+N, Ctrl+W
 /// (or Ctrl+F4), Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+1..8 and Ctrl+9 (the last),
 /// F3, F6, and Shift+F5 / Shift+F6 to copy / move to the other pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TabKey {
     New,
+    /// A second window (Ctrl+N).
+    NewWindow,
     Close,
     Next,
     Previous,
@@ -660,9 +773,13 @@ pub(super) fn tab_key(ui: &mut egui::Ui) -> Option<TabKey> {
         Key::Num7,
         Key::Num8,
     ];
-    // Ctrl+Shift+digits pick the view; consume_key would take those too.
+    // Ctrl+Shift+digits pick the view and Ctrl+Shift+N makes a folder;
+    // consume_key would take those too.
     if ui.input(|i| i.modifiers.shift) {
         return None;
+    }
+    if pressed(Modifiers::COMMAND, Key::N) {
+        return Some(TabKey::NewWindow);
     }
     for (i, key) in digits.into_iter().enumerate() {
         if pressed(Modifiers::COMMAND, key) {

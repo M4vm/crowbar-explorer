@@ -36,12 +36,22 @@ From [Releases](https://github.com/M4vm/crowbar-explorer/releases):
 
 `crowbar [folder]` opens the folder; without one, the tabs from last time come back (or your home folder).
 
+### One window
+
+With Crowbar already open, a folder opened from another program (or `crowbar <folder>`) comes to that window as a new tab, and the window comes to the front; a tab already on that folder is shown instead of a second one. Started without a folder (its icon, or Win+E), the open window comes to the front, with the tabs from last time if it does not have them yet. A folder waits while a dialog or the command palette is open there.
+
+- **Another window**: Ctrl+N (or the palette: "New window"), on the folder you are in; or `crowbar --new-window [folder]`
+- **A window for each folder, as before**: the command palette, "Folders from other programs: Open a window for each"; the same place turns it back
+
+Windows run as root or as administrator stay apart: they take no folders and hand none over. On Linux some desktops only mark the window in the taskbar instead of bringing it to the front, if the program that opened the folder does not pass on permission.
+
 | Flag | |
 |---|---|
 | `--split` | start with two panes |
 | `--grid` | start in the thumbnail grid |
 | `--theme light` / `--theme dark` | override the system's mode for this run |
 | `--windows-icons` | Windows' icons (on Linux, the desktop's) instead of the Material ones, for this run |
+| `--new-window` | a window of its own, though Crowbar is [already open](#one-window); the flags above do the same |
 | `--set-explorer` / `--unset-explorer` | turn [Open folders in Crowbar](#open-folders-in-crowbar) on or off, no window |
 | `--version` | print the version |
 
@@ -52,7 +62,7 @@ It follows Windows' light/dark mode and accent colour, also when you change them
 Off until you turn it on (Windows only). On, these open in Crowbar instead of File Explorer:
 
 - Win+E (the last tabs come back)
-- a folder or drive opened through Windows: double-clicked on the desktop, or opened by another program
+- a folder or drive opened through Windows: double-clicked on the desktop, or opened by another program; each comes as a tab in the [one window](#one-window)
 
 These stay with File Explorer: This PC, the Recycle Bin, Control Panel and other places that are not folders, `shell:` paths and Explorer's own `/select` (the app hands them over and closes), and `explorer.exe` started by name.
 
@@ -80,7 +90,7 @@ Click, Ctrl/Shift+click, arrows, PgUp/PgDn, Home/End, Ctrl+A, type a name; or pr
 
 ### Tabs
 
-In the title row: Ctrl+T opens a new tab on the folder you are in, Ctrl+W (or Ctrl+F4, its x, or a middle click) closes one (the last closes the window), Ctrl+Tab / Ctrl+Shift+Tab move between them, Ctrl+1 to 8 pick one and Ctrl+9 the last. Drag a tab to move it. A middle click on a folder (in the list or the nav pane) opens it in a new tab behind this one; so do right-click → Open in new tab and, for the selected folders, Ctrl+Enter. Each tab keeps its own folder, history, selection, search, view and scroll. Started without a folder, Crowbar opens the tabs (and splits) it had when it last closed, each with its view and sort, kept in `%LOCALAPPDATA%\Crowbar Explorer\tabs.txt`; started on a folder (`crowbar C:\x`), it opens just that one and leaves the kept tabs alone
+In the title row: Ctrl+T opens a new tab on the folder you are in (Ctrl+N a new window), Ctrl+W (or Ctrl+F4, its x, or a middle click) closes one (the last closes the window), Ctrl+Tab / Ctrl+Shift+Tab move between them, Ctrl+1 to 8 pick one and Ctrl+9 the last. Drag a tab to move it. A middle click on a folder (in the list or the nav pane) opens it in a new tab behind this one; so do right-click → Open in new tab and, for the selected folders, Ctrl+Enter. Each tab keeps its own folder, history, selection, search, view and scroll. Started without a folder, Crowbar opens the tabs (and splits) it had when it last closed, each with its view and sort, kept in `%LOCALAPPDATA%\Crowbar Explorer\tabs.txt`; started on a folder (`crowbar C:\x`), it opens just that one and leaves the kept tabs alone, until you start Crowbar without a folder
 
 ### Split panes
 
@@ -214,7 +224,7 @@ The count and selection, then the last error in red (until the next command), or
 
 ### Settings
 
-Remembered between runs, whatever folder the app opens on: the theme (palette → Theme), Material icons, Verify copies, whether the navigation and preview panes are shown and how wide they are, and where the window was (size, place, maximized; a window left on a monitor that is gone comes back on screen). Kept in `%LOCALAPPDATA%\Crowbar Explorer\settings.txt`; `--theme` and `--windows-icons` apply to that run only
+Remembered between runs, whatever folder the app opens on: the theme (palette → Theme), Material icons, whether folders from other programs open in [one window](#one-window), Verify copies, whether the navigation and preview panes are shown and how wide they are, and where the window was (size, place, maximized; a window left on a monitor that is gone comes back on screen). Kept in `%LOCALAPPDATA%\Crowbar Explorer\settings.txt`; `--theme` and `--windows-icons` apply to that run only
 
 ### New versions
 

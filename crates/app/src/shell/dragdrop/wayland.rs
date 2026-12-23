@@ -42,6 +42,10 @@ use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{
     delegate_noop, event_created_child, Connection, Dispatch, Proxy, QueueHandle, WEnum,
 };
+use wayland_protocols::xdg::activation::v1::client::xdg_activation_token_v1::{
+    self, XdgActivationTokenV1,
+};
+use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 
 /// How long another program may take to say which files it drags.
 const READ_TIME: Duration = Duration::from_secs(2);
@@ -55,6 +59,8 @@ const BTN_LEFT: u32 = 0x110;
 enum Command {
     Drag(Arc<Load>, Arc<Flight>),
     Cancel,
+    /// The window comes to the front, with this token.
+    Raise(Option<String>),
     Quit,
 }
 
@@ -120,6 +126,15 @@ impl Desktop {
         self.send(Command::Drag(Arc::clone(load), Arc::clone(flight)));
     }
 
+    pub fn raiser(&self) -> impl Fn(Option<&std::ffi::OsStr>) + Send + 'static {
+        let (commands, wake) = (self.commands.clone(), Arc::clone(&self.wake));
+        move |token| {
+            let token = token.and_then(|t| t.to_str()).map(str::to_owned);
+            let _ = commands.send(Command::Raise(token));
+            nudge(&wake);
+        }
+    }
+
     /// Ends our drag without a drop.
     pub fn cancel(&self) {
         self.send(Command::Cancel);
@@ -177,8 +192,10 @@ fn run(conn: &Connection, window: Window, asked: &Receiver<Command>, woken: &Uni
     let Ok(manager) = globals.bind::<WlDataDeviceManager, _, _>(&qh, 1..=3, ()) else {
         return;
     };
+    let activation = globals.bind::<XdgActivationV1, _, _>(&qh, 1..=1, ()).ok();
     let mut state = State {
         manager,
+        activation,
         window,
         tag: tag(),
         root: crowbar_fs_engine::is_root(),
@@ -201,6 +218,7 @@ fn run(conn: &Connection, window: Window, asked: &Receiver<Command>, woken: &Uni
             match command {
                 Command::Drag(load, flight) => state.start(&qh, load, flight),
                 Command::Cancel => state.cancel(),
+                Command::Raise(token) => state.raise(&qh, token),
                 Command::Quit => quit = true,
             }
         }
@@ -376,6 +394,8 @@ fn picked(offer: &WlDataOffer) -> Option<Kind> {
 
 struct State {
     manager: WlDataDeviceManager,
+    /// Brings the window to the front, where the compositor has it.
+    activation: Option<XdgActivationV1>,
     window: Window,
     /// The type that marks our own drags.
     tag: String,
@@ -413,6 +433,23 @@ impl State {
 
     fn seat(&mut self, name: u32) -> Option<&mut Seat> {
         self.seats.iter_mut().find(|s| s.name == name)
+    }
+
+    /// Asks for the window to come to the front. `token` is the leave the
+    /// program the user acted in got from the compositor; without one we ask
+    /// for our own, which most only answer by marking the window.
+    fn raise(&mut self, qh: &QueueHandle<State>, token: Option<String>) {
+        let Some(activation) = &self.activation else {
+            return;
+        };
+        match token {
+            Some(token) => activation.activate(token, &self.window.surface),
+            None => {
+                let ask = activation.get_activation_token(qh, ());
+                ask.set_app_id("crowbar-explorer".into());
+                ask.commit();
+            }
+        }
     }
 
     /// Starts our drag. Without a held button to start it from, it stays
@@ -962,6 +999,23 @@ impl Dispatch<WlDataSource, Arc<Load>> for State {
 }
 
 delegate_noop!(State: ignore WlDataDeviceManager);
+delegate_noop!(State: ignore XdgActivationV1);
+
+impl Dispatch<XdgActivationTokenV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        ask: &XdgActivationTokenV1,
+        event: xdg_activation_token_v1::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_activation_token_v1::Event::Done { token } = event {
+            ask.destroy();
+            state.raise(qh, Some(token));
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

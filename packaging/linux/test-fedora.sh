@@ -2,7 +2,7 @@
 # Runs inside a Fedora container, as root: installs and removes the .rpm
 # and the tarball, and starts the app once on a virtual screen.
 #   docker run --rm -v "$PWD:/src:ro" -v "$OUT:/out" fedora:latest \
-#       sh /src/packaging/linux/test-fedora.sh 1.13.0
+#       sh /src/packaging/linux/test-fedora.sh 1.14.0
 set -eu
 version="${1:?usage: $0 VERSION}"
 src=/src

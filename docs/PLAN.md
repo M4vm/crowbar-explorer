@@ -286,11 +286,11 @@ After v1, in order:
   (`fs_engine::size_tree`, `app/src/disk_map.rs`). Drawn as one mesh
   (`ui/disk_map.rs`). While it shows, nothing in the list is selected, so no key acts
   on what cannot be seen. To do: measure on Windows
-- **One window for many folders** (not released): a second start hands its folder to the
+- **v1.14**: **one window for many folders**: a second start hands its folder to the
   running Crowbar and ends (`app/src/one_window.rs`): a named pipe on Windows, a socket in
   `$XDG_RUNTIME_DIR` on Linux. Claimed before the window opens, so several folders opened
   at once still make one window; another window takes over when the owner closes. Root and
-  administrator windows stay apart. To do: test on Windows
+  administrator windows stay apart. Tried by hand on Windows
 - **Next**: not decided. Open ideas:
   - Archives with passwords: ask for it (they are refused now)
   - **Duplicate finder**: files grouped by size from the index, then only those

@@ -2,7 +2,7 @@
 
 Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
-## Not released yet
+## 1.14.0: one window for many folders
 
 - **One window for many folders**: a folder opened from another program, or from the desktop with "Open folders in Crowbar" on, comes to the Crowbar already open as a tab, and that window comes to the front; one already open in a tab is shown. The command palette switches back to a window for each
 - **New window**: Ctrl+N, or `crowbar --new-window`

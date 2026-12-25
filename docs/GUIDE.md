@@ -136,7 +136,7 @@ Windows' own menu (Open with, Send to, Properties, your extensions); Shift for m
 
 ### Copy queue
 
-Pasting or dropping files to copy or move them puts the job in a queue docked at the bottom: progress, speed and time left; pause, resume or cancel each job; "Verify copies" reads each copy back and compares it. Jobs run one after another. Nothing is overwritten: a name taken gets " (2)", a copy into its own folder " - Copy". Problems (a missing or locked file) are listed and the rest is copied; Retry hands the files that failed to Windows' copy. Folded, the queue is one line (the job running, its bar, speed and time left, Pause, Show queue); Show queue opens the list. Closing the app cancels a running job (files already copied stay)
+Pasting or dropping files to copy or move them puts the job in a queue docked at the bottom: progress, speed and time left; pause, resume or cancel each job; "Verify copies" reads each copy back and compares it. Jobs run one after another. Nothing is overwritten: a name taken gets " (2)", a copy into its own folder " - Copy". Problems (a missing or locked file) are listed and the rest is copied; Retry hands the files that failed to Windows' copy. Folded, the queue is one line (the job running, its bar, speed and time left, Pause, Show queue); Show queue opens the list. Closing the app cancels a running job (files already copied stay; the one half copied is deleted)
 
 ### Batch rename
 

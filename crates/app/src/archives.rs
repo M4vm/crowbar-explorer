@@ -8,9 +8,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 use crowbar_fs_engine::{archive, ControlFlow};
+
+/// How long closing the app waits for the jobs to delete what is half
+/// written: a stopped job ends within a chunk.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
 
 /// What the extracted items are for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,8 +167,17 @@ impl Extractions {
 }
 
 impl Drop for Extractions {
+    /// Stops the jobs and waits (not for long) until each has deleted the
+    /// file it was writing: the process may end right after this.
     fn drop(&mut self) {
         self.stop();
+        let until = Instant::now() + CLOSE_WAIT;
+        while !self.jobs.is_empty() {
+            let Ok((id, _)) = self.rx.recv_deadline(until) else {
+                break;
+            };
+            self.jobs.retain(|(j, _)| *j != id);
+        }
     }
 }
 

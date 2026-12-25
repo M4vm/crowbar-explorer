@@ -13,6 +13,7 @@
 //! - Pausing stops inside the file being copied (its progress callback
 //!   waits) and between files. Cancelling deletes the file half copied; the
 //!   ones done stay, and a move's originals not yet deleted stay too.
+//!   Dropping the queue (closing the app) cancels, and waits for that.
 //! - Checking ("verify") reads each copy back from the disk, not the cache
 //!   (`FILE_FLAG_NO_BUFFERING`), and compares it with the original.
 //! - A file that fails is reported and skipped; the job goes on. Links to
@@ -29,7 +30,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Receiver, Sender};
 
 /// Files under this size are copied several at a time.
 pub const SMALL: u64 = 1 << 20;
@@ -42,6 +43,10 @@ const MAX_PROBLEMS: usize = 200;
 /// Files in use whose holders are looked up, at most, per job: each lookup
 /// asks every program (tens of milliseconds).
 const MAX_LOOKUPS: usize = 5;
+/// How long dropping the queue waits for the file half copied to be deleted.
+/// A cancelled job stops within a chunk; only a disk that does not answer
+/// takes longer.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
 
 pub type JobId = u64;
 
@@ -156,10 +161,13 @@ impl JobView {
 
 type Notify = Arc<dyn Fn() + Send + Sync>;
 
-/// The queue. Dropping it cancels what is left.
+/// The queue. Dropping it cancels what is left and waits (up to
+/// [`CLOSE_WAIT`]) until no file is left half copied.
 pub struct CopyQueue {
     shared: Arc<Shared>,
     jobs_tx: Option<Sender<Arc<Job>>>,
+    /// Disconnected once the queue's thread has ended.
+    ended: Receiver<()>,
     next: AtomicU64,
 }
 
@@ -179,10 +187,12 @@ impl CopyQueue {
             notify: Arc::new(notify),
         });
         let (jobs_tx, jobs_rx) = crossbeam_channel::unbounded::<Arc<Job>>();
+        let (running, ended) = crossbeam_channel::bounded::<()>(0);
         let worker = Arc::clone(&shared);
         thread::Builder::new()
             .name("crowbar-copy".into())
             .spawn(move || {
+                let _running = running;
                 for job in jobs_rx {
                     run(&job, &worker);
                     (worker.notify)();
@@ -191,6 +201,7 @@ impl CopyQueue {
         Ok(Self {
             shared,
             jobs_tx: Some(jobs_tx),
+            ended,
             next: AtomicU64::new(1),
         })
     }
@@ -270,6 +281,9 @@ impl Drop for CopyQueue {
             job.cancel();
         }
         self.jobs_tx = None;
+        // The process may end right after this: without the wait, the file
+        // being copied would stay, cut off, under its final name.
+        let _ = self.ended.recv_timeout(CLOSE_WAIT);
     }
 }
 
@@ -1375,6 +1389,28 @@ mod tests {
         assert_eq!(wait(&q, id).phase, Phase::Cancelled);
         q.clear_ended();
         assert!(q.jobs().is_empty());
+        clean(&root);
+    }
+
+    /// Closing the app in the middle of a copy: no cut-off file stays.
+    #[test]
+    fn dropping_the_queue_leaves_no_half_copied_file() {
+        let root = temp("drop");
+        let src = root.join("large.bin");
+        write(&src, &vec![7u8; 64 << 20]);
+        let dest = root.join("dest");
+        write(&dest.join("keep.txt"), b"x");
+        let q = CopyQueue::start(|| {}).unwrap();
+        q.add(Kind::Copy, vec![src.clone()], dest.clone());
+        let copy = dest.join("large.bin");
+        let until = Instant::now() + Duration::from_secs(10);
+        while !exists(&copy) && Instant::now() < until {
+            thread::yield_now();
+        }
+        assert!(exists(&copy), "the copy started");
+        drop(q);
+        // Gone, or (a very fast disk) whole.
+        assert!(!exists(&copy) || read(&copy).len() == 64 << 20);
         clean(&root);
     }
 

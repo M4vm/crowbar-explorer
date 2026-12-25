@@ -21,7 +21,11 @@ pub fn read_volume(root: &str, buffer: usize) -> io::Result<VolumeIndex> {
 }
 
 /// [`read_volume`], given up with [`stopped`] once `stop` is set.
-fn read_volume_until(root: &str, buffer: usize, stop: &AtomicBool) -> io::Result<VolumeIndex> {
+pub(crate) fn read_volume_until(
+    root: &str,
+    buffer: usize,
+    stop: &AtomicBool,
+) -> io::Result<VolumeIndex> {
     #[cfg(windows)]
     {
         imp::read_volume(root, buffer, stop)

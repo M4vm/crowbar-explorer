@@ -45,6 +45,7 @@ pub struct Follower {
     index: Shared,
     events: Receiver<FollowEvent>,
     stop: Arc<Stop>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 /// Tells the follower thread to stop.
@@ -94,6 +95,15 @@ impl Follower {
         crate::persist::write_saved(&saved, path)
     }
 
+    /// Stops the thread and waits for it: from then on it writes no more to the
+    /// index. It ends at once, or after the batch it is at.
+    pub(crate) fn end(mut self) {
+        self.stop.set();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+
     /// The events, read with `try_recv`/`recv_timeout` after `notify` ran.
     pub fn events(&self) -> &Receiver<FollowEvent> {
         &self.events
@@ -109,6 +119,7 @@ impl Follower {
             index,
             events,
             stop,
+            thread: None,
         }
     }
 }
@@ -138,7 +149,7 @@ pub(crate) fn follow_shared(index: Shared, notify: Notify) -> io::Result<Followe
     #[cfg(windows)]
     {
         let (thread_stop, thread_index) = (Arc::clone(&stop), Arc::clone(&index));
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("crowbar-journal".into())
             .spawn(move || {
                 let send = |event| send(&tx, &notify, event);
@@ -150,6 +161,7 @@ pub(crate) fn follow_shared(index: Shared, notify: Notify) -> io::Result<Followe
             index,
             events: rx,
             stop,
+            thread: Some(thread),
         })
     }
     #[cfg(not(windows))]
@@ -163,6 +175,7 @@ pub(crate) fn follow_shared(index: Shared, notify: Notify) -> io::Result<Followe
             index,
             events: rx,
             stop,
+            thread: None,
         })
     }
 }
@@ -262,7 +275,6 @@ pub(crate) fn read(index: &Shared) -> RwLockReadGuard<'_, VolumeIndex> {
     index.read().unwrap_or_else(PoisonError::into_inner)
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn write(index: &Shared) -> RwLockWriteGuard<'_, VolumeIndex> {
     index.write().unwrap_or_else(PoisonError::into_inner)
 }

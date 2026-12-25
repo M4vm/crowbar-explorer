@@ -20,6 +20,7 @@
 // Elsewhere only the tests use the parsing.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+use crate::journal::{read, write, Shared};
 use crate::store::VolumeIndex;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -143,18 +144,47 @@ pub fn fill(ix: &mut VolumeIndex) -> io::Result<usize> {
 /// [`fill`], given up between files once `stop` is set: `ix` then stays as it
 /// was, without sizes.
 pub(crate) fn fill_until(ix: &mut VolumeIndex, stop: &AtomicBool) -> io::Result<usize> {
+    let facts = read_facts(ix.root(), &ix.file_references(), stop)?;
+    set_facts(ix, &facts);
+    Ok(facts.len())
+}
+
+/// [`fill_until`] for an index that is searched meanwhile, and that nothing
+/// else changes: it is locked only while the sizes are put in.
+pub(crate) fn fill_shared(index: &Shared, stop: &AtomicBool) -> io::Result<()> {
+    let (root, frns) = {
+        let ix = read(index);
+        (ix.root().to_owned(), ix.file_references())
+    };
+    let facts = read_facts(&root, &frns, stop)?;
+    set_facts(&mut write(index), &facts);
+    Ok(())
+}
+
+/// Reads the size and date of the files `frns` (in record order).
+fn read_facts(root: &str, frns: &[u64], stop: &AtomicBool) -> io::Result<Vec<Facts>> {
     #[cfg(windows)]
     {
-        imp::fill(ix, stop)
+        imp::read_facts(root, frns, stop)
     }
     #[cfg(not(windows))]
     {
-        let _ = (ix, stop);
+        let _ = (root, frns, stop);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "reading the MFT needs Windows",
         ))
     }
+}
+
+/// Puts `facts` (in record order) into `ix`.
+fn set_facts(ix: &mut VolumeIndex, facts: &[Facts]) {
+    ix.set_file_facts(|frn| {
+        facts
+            .binary_search_by_key(&(frn & RECORD_MASK), |&(record, ..)| record)
+            .ok()
+            .map(|i| (facts[i].1, facts[i].2))
+    });
 }
 
 /// A file's record number, size and date (a `FILETIME`).
@@ -182,7 +212,6 @@ fn facts_until(
 #[cfg(windows)]
 pub(crate) mod imp {
     use super::{data_record, facts_until, record_modified, record_size, Facts, RECORD_MASK};
-    use crate::store::VolumeIndex;
     use crate::win::{as_bytes, open_volume, win_err, Owned};
     use std::ffi::c_void;
     use std::io;
@@ -203,10 +232,8 @@ pub(crate) mod imp {
     /// synchronous handle serves one request at a time).
     const THREADS: usize = 8;
 
-    pub fn fill(ix: &mut VolumeIndex, stop: &AtomicBool) -> io::Result<usize> {
-        let root = ix.root().to_owned();
-        let record_bytes = volume_data(&open_volume(&root, false)?)?.BytesPerFileRecordSegment;
-        let frns = ix.file_references();
+    pub fn read_facts(root: &str, frns: &[u64], stop: &AtomicBool) -> io::Result<Vec<Facts>> {
+        let record_bytes = volume_data(&open_volume(root, false)?)?.BytesPerFileRecordSegment;
         let threads = std::thread::available_parallelism()
             .map_or(1, |n| n.get())
             .clamp(1, THREADS);
@@ -217,7 +244,6 @@ pub(crate) mod imp {
             let handles: Vec<_> = frns
                 .chunks(per)
                 .map(|part| {
-                    let root = &root;
                     scope.spawn(move || -> io::Result<Vec<Facts>> {
                         let volume = open_volume(root, false)?;
                         let mut buf = vec![0u64; (record_bytes as usize + 16).div_ceil(8)];
@@ -241,14 +267,7 @@ pub(crate) mod imp {
         for part in parts {
             table.extend(part?);
         }
-        let found = table.len();
-        ix.set_file_facts(|frn| {
-            table
-                .binary_search_by_key(&(frn & RECORD_MASK), |&(record, ..)| record)
-                .ok()
-                .map(|i| (table[i].1, table[i].2))
-        });
-        Ok(found)
+        Ok(table)
     }
 
     /// The size and date of file `frn` from its MFT record (and the record holding its
@@ -382,8 +401,6 @@ pub(crate) mod imp {
 
     #[cfg(test)]
     mod tests {
-        use std::sync::atomic::AtomicBool;
-
         /// Fills sizes for the whole system drive: opt-in, elevated.
         #[test]
         #[ignore = "reads the whole system drive"]
@@ -396,7 +413,7 @@ pub(crate) mod imp {
                 }
                 Ok(ix) => ix,
             };
-            let found = super::fill(&mut ix, &AtomicBool::new(false)).unwrap();
+            let found = crate::fill_sizes(&mut ix).unwrap();
             assert!(found > 10_000, "{found} sizes");
             for file in [r"Windows\notepad.exe", r"Windows\explorer.exe"] {
                 let path = std::path::PathBuf::from(format!(r"{system}\{file}"));

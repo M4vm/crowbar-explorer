@@ -2,13 +2,14 @@
 //! what the helper service runs, and the app runs itself when elevated.
 //!
 //! Each volume gets a thread that loads its saved index (or reads the volume
-//! when there is none or it is unusable), follows the journal, saves every
+//! when there is none or it is unusable), reads the file sizes if it has none
+//! yet, follows the journal, saves every
 //! [`SAVE_EVERY`] when something changed, and saves once more on shutdown.
 //! What fails is tried again, after a pause that grows ([`Pause`]).
 
 use crate::journal::{follow_shared, read, Follower, Notify, Shared};
 use crate::map::MapItem;
-use crate::mft::read_volume_sized_until;
+use crate::mft::{read_volume_until, DEFAULT_BUFFER};
 use crate::proto::{FolderSize, Item, RecentChange, Scope, VolumeState, VolumeStatus};
 use crate::{load, search, FollowEvent, Query, VolumeIndex};
 use std::io;
@@ -97,8 +98,10 @@ impl Signal {
 
 /// What a volume's thread asks of the drive; tests put their own here.
 trait Drive: Send + Sync {
-    /// Reads the volume at `root`; fails once `stop` is set.
+    /// Reads the names on the volume at `root`; fails once `stop` is set.
     fn read(&self, root: &str, stop: &AtomicBool) -> io::Result<VolumeIndex>;
+    /// Reads the sizes of the files in `index`; fails once `stop` is set.
+    fn sizes(&self, index: &Shared, stop: &AtomicBool) -> io::Result<()>;
     /// Follows the volume's changes from where `index` stands.
     fn follow(&self, index: Shared, notify: Notify) -> io::Result<Follower>;
 }
@@ -108,11 +111,48 @@ struct Ntfs;
 
 impl Drive for Ntfs {
     fn read(&self, root: &str, stop: &AtomicBool) -> io::Result<VolumeIndex> {
-        read_volume_sized_until(root, stop)
+        read_volume_until(root, DEFAULT_BUFFER, stop)
+    }
+
+    fn sizes(&self, index: &Shared, stop: &AtomicBool) -> io::Result<()> {
+        crate::sizes::fill_shared(index, stop)
     }
 
     fn follow(&self, index: Shared, notify: Notify) -> io::Result<Follower> {
         follow_shared(index, notify)
+    }
+}
+
+/// What a volume says about itself.
+#[derive(Clone, PartialEq)]
+struct Status {
+    state: VolumeState,
+    detail: String,
+    /// Why there are no file sizes, or the last save failed. Beside the
+    /// detail, which goes on changing; gone once it works.
+    no_sizes: Option<String>,
+    unsaved: Option<String>,
+}
+
+impl Status {
+    fn new(state: VolumeState) -> Self {
+        Self {
+            state,
+            detail: String::new(),
+            no_sizes: None,
+            unsaved: None,
+        }
+    }
+
+    fn text(&self) -> String {
+        let mut text = self.detail.clone();
+        if let Some(why) = &self.no_sizes {
+            text.push_str(&format!(" (no file sizes: {why})"));
+        }
+        if let Some(why) = &self.unsaved {
+            text.push_str(&format!(" (could not save: {why})"));
+        }
+        text
     }
 }
 
@@ -122,7 +162,7 @@ struct Volume {
     file: Option<PathBuf>,
     /// `None` until loaded or read.
     index: RwLock<Option<Shared>>,
-    status: Mutex<(VolumeState, String)>,
+    status: Mutex<Status>,
     /// It failed and waits to be tried again.
     resting: AtomicBool,
     /// The drive was gone and is there again: no need to wait any longer.
@@ -135,20 +175,26 @@ impl Volume {
             root,
             file,
             index: RwLock::new(None),
-            status: Mutex::new((VolumeState::Loading, String::new())),
+            status: Mutex::new(Status::new(VolumeState::Loading)),
             resting: AtomicBool::new(false),
             back: AtomicBool::new(false),
         }
     }
 
     fn set(&self, state: VolumeState, detail: impl Into<String>, notify: &Notify) {
-        let new = (state, detail.into());
-        let old = std::mem::replace(
-            &mut *self.status.lock().unwrap_or_else(PoisonError::into_inner),
-            new.clone(),
-        );
+        let detail = detail.into();
+        self.change(notify, |s| (s.state, s.detail) = (state, detail));
+    }
+
+    fn change(&self, notify: &Notify, change: impl FnOnce(&mut Status)) {
+        let changed = {
+            let mut status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+            let old = status.clone();
+            change(&mut status);
+            *status != old
+        };
         // A drive that stays away says so once, not each time it is tried.
-        if old != new {
+        if changed {
             notify();
         }
     }
@@ -302,7 +348,7 @@ impl Engine {
         let volumes = indexes.into_iter().map(|ix| {
             let volume = Volume::new(ix.root().to_owned(), None);
             *volume.status.lock().unwrap_or_else(PoisonError::into_inner) =
-                (VolumeState::Ready, String::new());
+                Status::new(VolumeState::Ready);
             *volume.index.write().unwrap_or_else(PoisonError::into_inner) =
                 Some(Arc::new(RwLock::new(ix)));
             Arc::new(volume)
@@ -321,7 +367,7 @@ impl Engine {
             .volumes()
             .iter()
             .map(|v| {
-                let (state, detail) = v
+                let status = v
                     .status
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -332,10 +378,10 @@ impl Engine {
                 });
                 VolumeStatus {
                     root: v.root.clone(),
-                    state,
+                    state: status.state,
                     records,
                     memory,
-                    detail,
+                    detail: status.text(),
                 }
             })
             .collect()
@@ -610,33 +656,77 @@ fn run_volume(engine: &Inner, volume: &Volume) {
     let opened = format!("{how} in {:.1} s", took.as_secs_f64());
     let shared = Arc::new(RwLock::new(index));
     *volume.index.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&shared));
-    let catching_up = format!("{opened}, catching up");
-    volume.set(VolumeState::Loading, catching_up.as_str(), notify);
     // A fresh read is saved at once, so the next start loads it.
     let mut dirty = how == "read";
     let mut last_save: Option<Instant> = None;
+    let to_save = |last: Option<Instant>| {
+        last.map_or(Duration::ZERO, |t| times.save.saturating_sub(t.elapsed()))
+    };
+    // When to read the sizes: now if there are none (also in the saved index,
+    // when they could not be read before).
+    let mut sizes_at = (!read(&shared).has_sizes()).then(Instant::now);
+    let mut sizes_pause = Pause::default();
+    if sizes_at.is_some() {
+        let detail = format!("{opened}, reading sizes");
+        volume.set(VolumeState::Loading, detail, notify);
+    }
     let mut follower: Option<Follower> = None;
+    let mut starting = true;
     let mut begun = Instant::now();
     let mut next_try = begun;
     let mut pause = Pause::default();
     while !engine.signal.stopped() {
         let now = Instant::now();
-        let to_save = last_save.map_or(Duration::ZERO, |t| times.save.saturating_sub(now - t));
-        if dirty && to_save.is_zero() {
-            save(volume, &shared);
-            (dirty, last_save) = (false, Some(Instant::now()));
+        if sizes_at.is_some_and(|at| now >= at) {
+            // Nobody else may write to the index meanwhile. What changes on
+            // the drive waits in the journal.
+            if let Some(f) = follower.take() {
+                let events = f.events().clone();
+                f.end();
+                dirty |= events.try_iter().any(|e| {
+                    matches!(e, FollowEvent::Applied { .. } | FollowEvent::Rebuilt { .. })
+                });
+                next_try = now;
+            }
+            let no_sizes = match engine.drive.sizes(&shared, &engine.signal.stop) {
+                Ok(()) => {
+                    (sizes_at, sizes_pause) = (None, Pause::default());
+                    dirty = true;
+                    None
+                }
+                Err(_) if engine.signal.stopped() => break,
+                Err(e) => {
+                    let wait = sizes_pause.next(times, Duration::ZERO);
+                    sizes_at = Some(Instant::now() + wait);
+                    Some(e.to_string())
+                }
+            };
+            volume.change(notify, |s| s.no_sizes = no_sizes);
+            continue;
+        }
+        if dirty && to_save(last_save).is_zero() {
+            // Not tried again at once if it fails (a full disk).
+            dirty = !save(volume, &shared, notify);
+            last_save = Some(Instant::now());
         }
         let Some(following) = &follower else {
             let mut wait = next_try.saturating_duration_since(now);
             if !wait.is_zero() {
                 if dirty {
-                    wait = wait.min(to_save);
+                    wait = wait.min(to_save(last_save));
+                }
+                if let Some(at) = sizes_at {
+                    wait = wait.min(at.saturating_duration_since(now));
                 }
                 if engine.rest(volume, wait) {
                     (pause, next_try) = (Pause::default(), Instant::now());
-                    volume.set(VolumeState::Loading, catching_up.as_str(), notify);
+                    starting = true;
                 }
                 continue;
+            }
+            if std::mem::take(&mut starting) {
+                let detail = format!("{opened}, catching up");
+                volume.set(VolumeState::Loading, detail, notify);
             }
             begun = Instant::now();
             match engine.drive.follow(Arc::clone(&shared), Arc::clone(notify)) {
@@ -664,6 +754,12 @@ fn run_volume(engine: &Inner, volume: &Volume) {
             }
             Ok(FollowEvent::Rebuilt { took }) => {
                 dirty = true;
+                sizes_at = if read(&shared).has_sizes() {
+                    volume.change(notify, |s| s.no_sizes = None);
+                    None
+                } else {
+                    Some(Instant::now() + sizes_pause.next(times, Duration::ZERO))
+                };
                 let detail = format!("read again in {:.1} s, catching up", took.as_secs_f64());
                 volume.set(VolumeState::Loading, detail, notify);
                 continue;
@@ -678,13 +774,18 @@ fn run_volume(engine: &Inner, volume: &Volume) {
         volume.set(VolumeState::Stopped, detail, notify);
     }
     drop(follower);
+    // Without sizes too, if it was stopped while it read them: the next start
+    // reads them then.
     if dirty {
-        save(volume, &shared);
+        save(volume, &shared, notify);
     }
 }
 
-fn save(volume: &Volume, index: &Shared) {
-    let Some(file) = &volume.file else { return };
+/// Saves the index; false if it failed, and the status says why.
+fn save(volume: &Volume, index: &Shared, notify: &Notify) -> bool {
+    let Some(file) = &volume.file else {
+        return true;
+    };
     let saved = read(index).to_saved();
     let result = saved.and_then(|s| {
         if let Some(dir) = file.parent() {
@@ -692,11 +793,10 @@ fn save(volume: &Volume, index: &Shared) {
         }
         crate::persist::write_saved(&s, file)
     });
-    if let Err(e) = result {
-        // Keep following; the next save tries again. The status says why.
-        let mut status = volume.status.lock().unwrap_or_else(PoisonError::into_inner);
-        status.1 = format!("{} (could not save: {e})", status.1);
-    }
+    let unsaved = result.err().map(|e| e.to_string());
+    let worked = unsaved.is_none();
+    volume.change(notify, |s| s.unsaved = unsaved);
+    worked
 }
 
 #[cfg(test)]
@@ -964,6 +1064,10 @@ mod tests {
                 Err(crate::mft::stopped())
             }
 
+            fn sizes(&self, _index: &Shared, _stop: &AtomicBool) -> io::Result<()> {
+                panic!("nothing to size")
+            }
+
             fn follow(&self, _index: Shared, _notify: Notify) -> io::Result<Follower> {
                 panic!("nothing to follow")
             }
@@ -987,11 +1091,15 @@ mod tests {
     /// Drives that fail as often as told, then work.
     #[derive(Clone, Default)]
     struct Fake {
-        /// How often to fail still: reading, following.
+        /// How often to fail still: reading names and sizes, following.
         bad_reads: Arc<Mutex<u32>>,
+        bad_sizes: Arc<Mutex<u32>>,
         bad_follows: Arc<Mutex<u32>>,
-        /// The drives asked to be read and to be followed.
+        /// Reads sizes until told to stop.
+        slow_sizes: bool,
+        /// The drives asked to be read, to be sized and to be followed.
         reads: Arc<Mutex<Vec<String>>>,
+        sizes: Arc<Mutex<Vec<String>>>,
         follows: Arc<Mutex<Vec<String>>>,
         /// Keeps the followers' events open.
         open: Arc<Mutex<Vec<crossbeam_channel::Sender<FollowEvent>>>>,
@@ -1012,6 +1120,19 @@ mod tests {
                 return Err(io::Error::other("not ready"));
             }
             Ok(volume(root, &[(1 << 48 | 20, 5, 0, "a.txt")]))
+        }
+
+        fn sizes(&self, index: &Shared, stop: &AtomicBool) -> io::Result<()> {
+            self.sizes.lock().unwrap().push(read(index).root().into());
+            if self.slow_sizes {
+                until("stop", || stop.load(Ordering::Relaxed));
+                return Err(crate::mft::stopped());
+            }
+            if take(&self.bad_sizes) {
+                return Err(io::Error::other("busy"));
+            }
+            crate::journal::write(index).set_file_sizes(|_| Some(7));
+            Ok(())
         }
 
         fn follow(&self, index: Shared, _notify: Notify) -> io::Result<Follower> {
@@ -1075,9 +1196,108 @@ mod tests {
         assert_eq!(fake.reads.lock().unwrap().len(), 4);
         // Not read again: it goes on from where it was.
         assert_eq!(fake.follows.lock().unwrap().len(), 5);
-        // Not ready, catching up, not following, ready: each said once.
+        // Not ready, reading sizes, catching up, not following, ready: each
+        // said once.
         e.shutdown();
-        assert_eq!(*said.lock().unwrap(), 4);
+        assert_eq!(*said.lock().unwrap(), 5);
+    }
+
+    /// Never tries anything again by itself.
+    const ONCE: Times = Times {
+        save: NEVER,
+        first: NEVER,
+        most: NEVER,
+        look: NEVER,
+    };
+
+    fn start(fake: &Fake, times: Times, dir: &Path) -> Engine {
+        Engine::start_on(
+            Box::new(fake.clone()),
+            times,
+            Some(dir),
+            vec![r"C:\".into()],
+            Arc::new(|| {}),
+        )
+    }
+
+    fn sized(e: &Engine) -> bool {
+        let index = e.inner.volumes()[0].index();
+        index.is_some_and(|ix| read(&ix).has_sizes())
+    }
+
+    #[test]
+    fn sizes_that_fail_are_read_again() {
+        let dir = Temp::new("sizes");
+        let fake = Fake::default();
+        *fake.bad_sizes.lock().unwrap() = 3;
+        let times = Times {
+            first: SOON,
+            most: SOON,
+            ..ONCE
+        };
+        let e = start(&fake, times, &dir.0);
+        until("sizes", || sized(&e));
+        until("ready", || e.status()[0].state == VolumeState::Ready);
+        assert_eq!(fake.sizes.lock().unwrap().len(), 4);
+        assert_eq!(fake.reads.lock().unwrap().len(), 1);
+        assert!(!e.status()[0].detail.contains("no file sizes"));
+        e.shutdown();
+        // The file has them too, although it was first saved without.
+        let saved = load(&crate::index_file(&dir.0, r"C:\")).unwrap();
+        assert!(saved.has_sizes());
+    }
+
+    #[test]
+    fn an_index_saved_without_sizes_gets_them_at_the_next_start() {
+        let dir = Temp::new("sizeless");
+        let fake = Fake::default();
+        *fake.bad_sizes.lock().unwrap() = 1;
+        let e = start(&fake, ONCE, &dir.0);
+        until("ready", || e.status()[0].state == VolumeState::Ready);
+        let detail = e.status().remove(0).detail;
+        assert!(detail.ends_with(" (no file sizes: busy)"), "{detail}");
+        e.shutdown();
+        assert!(!load(&crate::index_file(&dir.0, r"C:\"))
+            .unwrap()
+            .has_sizes());
+        let e = start(&fake, ONCE, &dir.0);
+        until("sizes", || sized(&e));
+        assert_eq!(fake.reads.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn stopped_while_reading_sizes_the_names_are_kept() {
+        let dir = Temp::new("half");
+        let fake = Fake {
+            slow_sizes: true,
+            ..Fake::default()
+        };
+        let e = start(&fake, ONCE, &dir.0);
+        until("reading sizes", || !fake.sizes.lock().unwrap().is_empty());
+        e.shutdown();
+        let saved = load(&crate::index_file(&dir.0, r"C:\")).unwrap();
+        // Marked as having none, so the next start reads them.
+        assert!(!saved.has_sizes());
+        assert_eq!(saved.len(), 1);
+        assert!(!e.status()[0].detail.contains("no file sizes"));
+    }
+
+    #[test]
+    fn a_failed_save_is_tried_again_and_its_note_goes() {
+        let dir = Temp::new("save");
+        // A file where the folder should be.
+        let index = dir.0.join("index");
+        std::fs::write(&index, b"").unwrap();
+        let times = Times { save: SOON, ..ONCE };
+        let e = start(&Fake::default(), times, &index);
+        let notes = || e.status()[0].detail.matches("could not save").count();
+        until("ready", || e.status()[0].state == VolumeState::Ready);
+        // Saved (in vain) before it was followed, and again and again since.
+        assert_eq!(notes(), 1);
+        std::fs::remove_file(&index).unwrap();
+        // Nothing changed on the drive meanwhile.
+        until("saved", || notes() == 0);
+        assert!(crate::index_file(&index, r"C:\").exists());
     }
 
     #[test]

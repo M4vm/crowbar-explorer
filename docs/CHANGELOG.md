@@ -2,7 +2,7 @@
 
 Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
-## Not released yet: file safety, freezes and the index service
+## Not released yet: file safety, freezes, the index service and less work
 
 - **Closing Crowbar during a copy, an extraction or a compression** no longer leaves a cut-off file under its final name
 - **Split view**: a click on a menu, the palette or a dialog lying over the other pane runs its command on the pane it belongs to; it could hit the other one's files
@@ -25,6 +25,12 @@ Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and 
 - **The index service** (Windows) is found again after it restarts, restarts after an error, no longer ends when 16 windows connect, stops quickly while it reads a drive, tries a failed drive again, frees the memory of deleted files, and indexes drives that come or are unlocked later, USB disks too, and lets go of a disk when Windows is asked to remove it safely. It has the files that changed while a drive was first read, sizes that could not be read at first, and the other name of a hard-linked file. **After the update it reads each drive once more**
 - **The installer** (Windows) installs the service for the account signed in, not the administrator whose password was typed; the programs need no Visual C++ runtime; installing again right after an uninstall no longer loses the service at the next restart
 - **The index on Linux** watches disks mounted while it runs, and an older listing no longer undoes a newer change
+- **Less work in the background**: about half the wake-ups while idle; a folder that never stops changing takes a quarter of the processor time (20,000 files: 70% to 17% of a core), next to none in a hidden tab, which catches up the moment it is shown. Folder sizes and recent changes are asked for only where you see them, in the window you use; spinners no longer redraw the window at the display's full rate
+- **Large copy jobs** no longer slow the window (20,000 files: 10 ms a frame), and copies on Linux are faster: small files 1.8 times, large ones 1.4 times; on btrfs and XFS a copy on the same disk is there at once and takes no room at first
+- **`*.ext` searches** are about 7 times faster
+- **The index is written to the disk less**: every 4 hours, on Windows it was every 10 minutes
+- **A file deleted while its folder is listed** (Linux) no longer cuts the list short
+- **Undo** knows of a copy that ended and was dismissed at once
 
 ## 1.14.0: one window for many folders
 

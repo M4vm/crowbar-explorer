@@ -1452,3 +1452,35 @@ Linux, release build, 8 threads, warm cache, other builds running: take ratios.
 
 Compacting an index of 1M files takes 110-210 ms beside the searches, which are held up for
 about 1 microsecond.
+
+## Less work
+
+Linux, release build, 8 threads, before and after in turn. The whole app on a virtual display
+(KWin), two runs each of 12-15 s, saved index, nothing else running:
+
+| | Before | After |
+|---|---|---|
+| Idle in `/usr/lib64`: wake-ups | 89-94/s | 41-42/s |
+| Idle: processor time | 12-14 ms/s | 10 ms/s |
+| A folder of 20,000 files with some 600 changes a second: processor time | 70-71% of a core | 16-18% |
+| The same: wake-ups | 2,170-2,210/s | 340-400/s |
+
+Idle, most of what is left is the index following files that change. Memory is as before
+(127 MB). The parts, with other builds running (take ratios):
+
+| | Before | After |
+|---|---|---|
+| The same busy folder in a hidden tab (refresh loop without a window) | 63-78% of a core | 0.1% |
+| Questions for folder sizes in 60 s, 10 tabs (played, as on Windows) | 300 | 30; 0 in a window behind |
+| Frames a second while a file is compressed (played, 60 Hz) | 59 | 12.5 |
+| A look at the copy queue, 20,000 files (each frame, twice at times) | 10 ms | 0.003 ms |
+| Copying 100,000 loose files with a look every 16 ms | 25.8 s | 12.6 s |
+| Copying 5,000 files of 1-64 KB (ext4, NVMe, median of 7) | 176 ms | 100 ms |
+| Copying one file of 1 GB | 399 ms | 290 ms |
+| Copying one file of 256 MB on btrfs / XFS (in a virtual machine) | 255 / 78 ms | 5 / 0.6 ms |
+| Searching 2.4M names for `*.rs` (median of 15) | 94-121 ms | 14-15 ms |
+| The same for `comp*.rs` | 118-141 ms | 19-22 ms |
+| The same for `*_12*` | 111-113 ms | 92-97 ms |
+| Written for the index of a C: of 2.4M files in 8 hours (calculated) | 6 GB | 250 MB |
+
+Not measured on Windows yet.

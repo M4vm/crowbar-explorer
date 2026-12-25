@@ -10,10 +10,11 @@ Windows, so everything that is only on Windows is *read*. Timings were taken on 
 absolute times.
 
 **State.** A is fixed on the branch `fix/file-safety`, B on `fix/freezes` and C on
-`fix/search-service`, each on top of the one before, one commit each; the rest is open. What is
-only on Windows was type-checked, not run. Fixed with A: extracting and compressing left half
-files on closing as copies did (A1); Retry on Linux copies just the files that failed (from the
-smaller ones in D). Decided on the way:
+`fix/search-service`, each on top of the one before, one commit each. O1-O5, O7, O8 and O10 are
+done on `perf/less-work`, on top of those (measured: BENCHMARKS.md, "Less work"). The rest is
+open. What is only on Windows was type-checked, not run. Fixed with A: extracting and compressing
+left half files on closing as copies did (A1); Retry on Linux copies just the files that failed
+(from the smaller ones in D). Decided on the way:
 
 - **B4**: the limit is 600 MiB, not 512 MB: a 200 megapixel photo needs 572 MiB.
 - **B5**: a rename whose field is scrolled away is cancelled, not carried out: the name may be
@@ -24,9 +25,22 @@ smaller ones in D). Decided on the way:
   volume keeps it open, and Windows then refuses to remove the disk safely, so the index lets go
   of it when Windows asks (`index/src/removal.rs`), also of those there at the start. To try on
   Windows: that a volume's handle gets that notice in a service.
+- **O2**: a window in sight but not in use keeps the sizes and recent changes it has until it is
+  used again. A folder whose listing changes is still sized.
+- **O3**: every 4 hours, or after 10 minutes once 8 MB of journal passed: Windows' own journals
+  hold 32 MB, and falling out of one means reading the drive again.
+- **O4**: a folder that never stops changing takes 16-18% of a core, not 10%: the wait is 10
+  times what a refresh took, and sorting uses several cores. The wait is 5 s at most. On Windows
+  the watching thread still wakes for each batch of changes; the window no longer does.
+- **O7**: copies within one btrfs or XFS disk share their blocks with the original, so they are
+  no second copy on the disk, and "Verify copies" then only says that those blocks can be read.
+- Fixed with O4 and O5: on Linux a file deleted while its folder was listed ended the listing;
+  Undo skipped a copy job that ended and was dismissed at once.
 
 Found on the way, open (all *read*):
 
+- What an operation made is not selected if another tab is shown when it ends.
+- A copy job with very many failed sources gets slow: each failure searches the list of them.
 - Windows: a tab that shows a folder of a USB disk keeps that folder open
   (`fs-engine/src/watch.rs:205`), so Windows probably refuses to remove the disk safely until
   the tab is elsewhere. The notice of `index/src/removal.rs` would do here as well.

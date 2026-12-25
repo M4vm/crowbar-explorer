@@ -35,6 +35,7 @@ pub fn show(
 ) -> Option<Answer> {
     let mut answer = None;
     let frame = crate::ui::dialog_frame(&ctx.global_style()).inner_margin(0);
+    let edges = frame.total_margin().sum().y;
     let modal = egui::Modal::new(egui::Id::unique("properties"))
         .frame(frame)
         .show(ctx, |ui| {
@@ -51,12 +52,10 @@ pub fn show(
                     ui.add(egui::Label::new(title).truncate());
                 });
             tabs(ui, props, width);
-            let height = HEIGHT.min(screen.y - 190.0).max(120.0);
+            let list = crate::ui::dialog_list(ui, edges, HEIGHT);
             ui.add_enabled_ui(!props.applying(), |ui| {
-                egui::ScrollArea::vertical()
+                crate::ui::list_area(list.height)
                     .id_salt(("properties tab", props.tab.name()))
-                    .max_height(height)
-                    .min_scrolled_height(height)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         // Inside: the scroll bar keeps to the margin.
@@ -70,6 +69,7 @@ pub fn show(
                             });
                     });
             });
+            let list_end = ui.min_rect().height();
             line(ui, width);
             if let Some(e) = &props.error {
                 egui::Frame::new()
@@ -99,6 +99,7 @@ pub fn show(
                         });
                     });
                 });
+            list.end(ui, list_end);
         });
     if modal.should_close() && answer.is_none() {
         let outside = modal.backdrop_response.clicked();

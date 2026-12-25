@@ -10,8 +10,8 @@ mod filter_deck;
 mod filter_hints;
 pub mod grid;
 pub mod launch;
-mod long_list;
 pub mod locks;
+mod long_list;
 pub mod marquee;
 pub mod nav_pane;
 pub mod palette;
@@ -183,6 +183,53 @@ pub fn dialog_frame(style: &egui::Style) -> egui::Frame {
         .shadow(v.window_shadow)
 }
 
+/// A list as high as its rows, `height` at most. (By itself egui makes it as
+/// high as the window or menu around it was the last time, however little
+/// was in it then.)
+pub fn list_area(height: f32) -> egui::ScrollArea {
+    egui::ScrollArea::vertical()
+        .max_height(height)
+        .min_scrolled_height(height)
+}
+
+/// A dialog's list, or all between its title and its buttons, `most` points
+/// high at most, and never so high that what is under it leaves the window.
+/// `edges` is the dialog's frame, above and below. Call `end` of the answer
+/// at the end of the dialog.
+pub fn dialog_list(ui: &egui::Ui, edges: f32, most: f32) -> DialogList {
+    let id = ui.scope_id().with("under the list");
+    let below = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0);
+    let above = ui.min_rect().height();
+    let room = ui.ctx().content_rect().height() - 16.0 - edges - above - below;
+    DialogList {
+        id,
+        below,
+        height: room.min(most).max(0.0),
+    }
+}
+
+pub struct DialogList {
+    /// The most the list may be high.
+    pub height: f32,
+    id: egui::Id,
+    below: f32,
+}
+
+impl DialogList {
+    /// `list_end` is how high the dialog's content was up to the list's end
+    /// (its `min_rect`). When what is under the list has another height than
+    /// the last time, the frame is drawn again.
+    pub fn end(self, ui: &egui::Ui, list_end: f32) {
+        let below = ui.min_rect().height() - list_end;
+        if (below - self.below).abs() > 0.5 {
+            ui.data_mut(|d| d.insert_temp(self.id, below));
+            ui.ctx()
+                .request_discard("what is under a dialog's list changed");
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
 /// Inside a dialog: fields, boxes and buttons get edges, the focused field
 /// the accent, and controls room to aim at.
 pub fn dialog_style(ui: &mut egui::Ui) {
@@ -325,6 +372,118 @@ mod tests {
         assert_eq!(frame(false, false), (true, true));
         frame(false, true);
         assert_eq!(frame(false, true), (false, false));
+    }
+
+    /// A dialog drawn in a window `size` big until it has settled: where it
+    /// is (its frame too).
+    fn dialog(size: egui::Vec2, id: &str, mut draw: impl FnMut(&egui::Context)) -> egui::Rect {
+        let ctx = egui::Context::default();
+        for i in 0..6 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(f64::from(i) * 0.1),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| draw(ui.ctx()));
+            out.textures_delta.clear();
+        }
+        ctx.memory(|m| m.area_rect(egui::Id::unique(id)))
+            .expect("the dialog is drawn")
+    }
+
+    /// The buttons are at the bottom of each dialog: they are in the window
+    /// when the dialog is. In a high one it is as high as it needs.
+    #[test]
+    fn dialogs_fit_a_short_window() {
+        use std::path::PathBuf;
+        // The least the window can be made, and one with room.
+        let (least, large) = (egui::vec2(480.0, 320.0), egui::vec2(1200.0, 900.0));
+        let long = "a long name ".repeat(20);
+        let path = PathBuf::from(&long);
+        let fits = |id: &str, high: f32, draw: &mut dyn FnMut(&egui::Context)| {
+            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, least);
+            let rect = dialog(least, id, &mut *draw);
+            assert!(window.contains_rect(rect), "{id}: {rect:?}");
+            let rect = dialog(large, id, draw);
+            assert!(rect.height() >= high, "{id}: {rect:?}");
+        };
+        let ctx = egui::Context::default();
+
+        let items = (0..40).map(|i| crowbar_fs_engine::rename::Item {
+            path: PathBuf::from(format!("{i}.txt")),
+            is_dir: false,
+        });
+        let mut batch = crate::batch_rename::BatchRename::open(items.collect(), &ctx).unwrap();
+        fits("batch rename", 600.0, &mut |ctx| {
+            batch_rename::show(ctx, &mut batch);
+        });
+        let failed = (0..9).map(|_| (path.clone(), "in use".to_owned()));
+        batch.stage = crate::batch_rename::Stage::Undone {
+            failed: failed.collect(),
+        };
+        fits("batch rename", 600.0, &mut |ctx| {
+            batch_rename::show(ctx, &mut batch);
+        });
+
+        let mut who = crate::locks::Locks::open(vec![path.clone()], &ctx);
+        fits("who is using it", 100.0, &mut |ctx| {
+            locks::show(ctx, &who);
+        });
+        let program = |pid| crowbar_fs_engine::locks::Locker {
+            pid,
+            started: 1,
+            name: "Word".into(),
+            service: None,
+            kind: crowbar_fs_engine::locks::LockerKind::Window,
+            windowed: true,
+            exe: None,
+        };
+        who.looking = false;
+        who.found = Some(Ok(crowbar_fs_engine::locks::Found {
+            lockers: (1..20).map(program).collect(),
+            capped: true,
+            skipped: 3,
+            unseen: true,
+            ..Default::default()
+        }));
+        let why = "the program belongs to someone else, or it is not running any more";
+        who.note = Some(Err(format!("Cannot close Word: {why}")));
+        // Its list 320 high, though it was drawn first with nothing found.
+        let mut frames = 0;
+        fits("who is using it", 320.0 + 200.0, &mut |ctx| {
+            let found = (frames % 6 == 0).then(|| who.found.take());
+            locks::show(ctx, &who);
+            who.found = found.unwrap_or(who.found.take());
+            frames += 1;
+        });
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut props = crate::properties::Properties::open(vec![path.clone()], true, &ctx);
+            fits("properties", 500.0, &mut |ctx| {
+                properties::show(ctx, &mut props, None);
+            });
+            props.error = Some(format!("Cannot rename {long}"));
+            fits("properties", 500.0, &mut |ctx| {
+                properties::show(ctx, &mut props, None);
+            });
+        }
+
+        let forever = trash::Question::Forever(vec![path.clone()]);
+        fits("delete from the trash", 150.0, &mut |ctx| {
+            trash::show(ctx, &forever);
+        });
+        let other = std::ffi::OsString::from("Some other file manager");
+        fits("open folders in crowbar", 150.0, &mut |ctx| {
+            explorer_switch::show(ctx, Some(&other));
+        });
+        let run = launch::Question {
+            item: path,
+            program: None,
+        };
+        fits("launch", 150.0, &mut |ctx| {
+            launch::show(ctx, &run, None);
+        });
     }
 
     /// The letters are in the middle of the key, also with a font that sits

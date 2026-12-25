@@ -423,8 +423,9 @@ impl CrowbarApp {
                     Some(tab) => self.show_tab(tab),
                     None => self.new_tab(ctx, folder),
                 },
-                // The window that has the user's tabs only comes to the front.
-                Ask::Tabs(kept) if !self.session.is_on() => {
+                // The window that has the user's tabs only comes to the front;
+                // so does this one when they could not be read.
+                Ask::Tabs(Some(kept)) if !self.session.is_on() => {
                     self.add_tabs(ctx, kept);
                     self.keep_tabs();
                 }

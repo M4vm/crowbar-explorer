@@ -3,8 +3,9 @@
 //!
 //! Kept in `%LOCALAPPDATA%\Crowbar Explorer\saved-searches.txt`, one per
 //! line. The file is read and written on a thread of its own
-//! ("crowbar-saved"), never on the UI thread; each change is written whole
-//! (to a temporary file, then renamed), the newest list only.
+//! ("crowbar-saved"), never on the UI thread. That thread makes each change
+//! in the list the file holds by then, so windows do not undo each other's,
+//! and sends the result back.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -46,10 +47,35 @@ impl SavedSearch {
 /// The saved searches, as last read or changed.
 pub struct SavedSearches {
     list: Vec<SavedSearch>,
-    /// The file's list, until it arrives.
-    loading: Option<Receiver<Vec<SavedSearch>>>,
-    /// To the writer thread; none when there is no file.
-    write: Option<Sender<Vec<SavedSearch>>>,
+    /// To and from the file's thread; none when there is no file.
+    file: Option<Link>,
+}
+
+struct Link {
+    changes: Sender<Change>,
+    /// Changes sent.
+    sent: u64,
+    /// The file's list, with that many changes in it.
+    lists: Receiver<(u64, Vec<SavedSearch>)>,
+}
+
+#[derive(Debug, Clone)]
+enum Change {
+    Add(SavedSearch),
+    Remove(SavedSearch),
+}
+
+impl Change {
+    /// Makes the change in `list`; false if there is nothing to change.
+    fn apply(&self, list: &mut Vec<SavedSearch>) -> bool {
+        let before = list.len();
+        match self {
+            Change::Add(s) if list.len() < MAX && !list.contains(s) => list.push(s.clone()),
+            Change::Add(_) => {}
+            Change::Remove(s) => list.retain(|kept| kept != s),
+        }
+        list.len() != before
+    }
 }
 
 impl SavedSearches {
@@ -60,75 +86,46 @@ impl SavedSearches {
 
     /// As [`Self::start`], with this file (none: nothing is kept).
     pub fn with_file(file: Option<PathBuf>, notify: impl Fn() + Send + 'static) -> Self {
-        let Some(file) = file else {
-            return Self {
-                list: Vec::new(),
-                loading: None,
-                write: None,
-            };
-        };
-        let (loaded_tx, loaded) = crossbeam_channel::bounded(1);
-        let (write, writes) = crossbeam_channel::unbounded::<Vec<SavedSearch>>();
-        let spawned = std::thread::Builder::new()
-            .name("crowbar-saved".into())
-            .spawn(move || {
-                let _ = loaded_tx.send(read(&file));
-                notify();
-                // Only the newest list matters: skip any queued behind it.
-                while let Ok(mut list) = writes.recv() {
-                    while let Ok(newer) = writes.try_recv() {
-                        list = newer;
-                    }
-                    if let Err(e) = write_file(&file, &list) {
-                        eprintln!("saved searches: {}: {e}", file.display());
-                    }
-                }
-            });
-        match spawned {
-            Ok(_) => Self {
-                list: Vec::new(),
-                loading: Some(loaded),
-                write: Some(write),
-            },
-            Err(_) => Self {
-                list: Vec::new(),
-                loading: None,
-                write: None,
-            },
+        let file = file.and_then(|file| {
+            let (changes, asked) = crossbeam_channel::unbounded();
+            let (list, lists) = crossbeam_channel::unbounded();
+            std::thread::Builder::new()
+                .name("crowbar-saved".into())
+                .spawn(move || keep(&file, &asked, &list, notify))
+                .ok()?;
+            Some(Link {
+                changes,
+                sent: 0,
+                lists,
+            })
+        });
+        Self {
+            list: Vec::new(),
+            file,
         }
     }
 
-    /// Takes the file's list once it is read. Searches saved before then
-    /// are kept, after the file's.
+    /// Takes the file's list as it is read and after each change, but not
+    /// one that lacks a change made here since.
     pub fn poll(&mut self) {
-        let Some(loading) = &self.loading else {
+        let Some(link) = &self.file else {
             return;
         };
-        let Ok(mut list) = loading.try_recv() else {
-            return;
-        };
-        self.loading = None;
-        let added = std::mem::take(&mut self.list);
-        let changed = !added.is_empty();
-        for s in added {
-            if !list.contains(&s) {
-                list.push(s);
+        for (changes, list) in link.lists.try_iter() {
+            if changes == link.sent {
+                self.list = list;
             }
         }
-        list.truncate(MAX);
-        self.list = list;
-        if changed {
-            self.save();
-        }
     }
 
-    /// Blocks until the file's list is in (tests only).
+    /// Blocks until the file has every change made here (tests only).
     #[cfg(test)]
-    fn wait_loaded(&mut self) {
-        if let Some(loading) = &self.loading {
-            if let Ok(list) = loading.recv() {
-                self.loading = None;
+    fn wait(&mut self) {
+        while let Some(link) = &self.file {
+            let (changes, list) = link.lists.recv().expect("the thread runs");
+            if changes == link.sent {
                 self.list = list;
+                return;
             }
         }
     }
@@ -143,58 +140,83 @@ impl SavedSearches {
 
     /// Saves `search` at the end; false if it is there already or the list
     /// is full.
-    pub fn add(&mut self, search: SavedSearch) -> bool {
-        if self.contains(&search) || self.list.len() >= MAX {
-            return false;
-        }
-        self.list.push(search);
-        self.save();
-        true
+    pub fn add(&mut self, mut search: SavedSearch) -> bool {
+        // As the file will hold it: it is removed by its text.
+        search.text = one_line(&search.text);
+        self.change(Change::Add(search))
     }
 
     /// Forgets the search at `index`.
     pub fn remove(&mut self, index: usize) {
-        if index < self.list.len() {
-            self.list.remove(index);
-            self.save();
+        if let Some(search) = self.list.get(index).cloned() {
+            self.change(Change::Remove(search));
         }
     }
 
-    fn save(&self) {
-        // While loading, the list is merged and written once it is in.
-        if self.loading.is_none() {
-            if let Some(write) = &self.write {
-                let _ = write.send(self.list.clone());
+    /// Shown at once, then made in the file.
+    fn change(&mut self, change: Change) -> bool {
+        if !change.apply(&mut self.list) {
+            return false;
+        }
+        if let Some(link) = &mut self.file {
+            link.sent += 1;
+            let _ = link.changes.send(change);
+        }
+        true
+    }
+}
+
+/// The "crowbar-saved" thread: sends the file's list, then makes `changes`
+/// in it until the app closes. One that could not be written is made again
+/// with the next.
+fn keep(
+    file: &Path,
+    changes: &Receiver<Change>,
+    lists: &Sender<(u64, Vec<SavedSearch>)>,
+    notify: impl Fn(),
+) {
+    let tell = |e: std::io::Error| eprintln!("saved searches: {}: {e}", file.display());
+    match crate::keep::read(file) {
+        Ok(text) => {
+            let _ = lists.send((0, parse(&text.unwrap_or_default())));
+            notify();
+        }
+        Err(e) => tell(e),
+    }
+    let mut made = 0;
+    let mut owed = Vec::new();
+    while let Ok(change) = changes.recv() {
+        owed.push(change);
+        owed.extend(changes.try_iter());
+        let mut now = None;
+        let written = crate::keep::update(file, |text| {
+            let mut list = parse(text.unwrap_or_default());
+            for change in &owed {
+                change.apply(&mut list);
             }
+            let text = format(&list);
+            now = Some(list);
+            text
+        });
+        let count = made + owed.len() as u64;
+        // None: the file could not be read. The window keeps what it shows.
+        if let Some(list) = now {
+            let _ = lists.send((count, list));
+            notify();
+        }
+        match written {
+            Ok(()) => {
+                made = count;
+                owed.clear();
+            }
+            Err(e) => tell(e),
         }
     }
 }
 
-/// The file's searches; none when it is missing or not ours.
-// On the "crowbar-saved" thread, never the UI thread.
-#[allow(clippy::disallowed_methods)]
-fn read(file: &Path) -> Vec<SavedSearch> {
-    std::fs::read_to_string(file)
-        .map(|text| parse(&text))
-        .unwrap_or_default()
-}
-
-// On the "crowbar-saved" thread, never the UI thread.
-#[allow(clippy::disallowed_methods)]
-fn write_file(file: &Path, list: &[SavedSearch]) -> std::io::Result<()> {
-    use std::io::Write;
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut temp = file.as_os_str().to_owned();
-    temp.push(".tmp");
-    let temp = PathBuf::from(temp);
-    {
-        let mut f = std::fs::File::create(&temp)?;
-        f.write_all(format(list).as_bytes())?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&temp, file)
+/// The box is one line; tabs and line breaks would only split words.
+fn one_line(text: &str) -> String {
+    text.replace(['\t', '\n', '\r'], " ")
 }
 
 /// One search a line: `A<tab>text` (all drives) or `F<tab>path<tab>text`.
@@ -202,18 +224,7 @@ fn format(list: &[SavedSearch]) -> String {
     let mut out = String::from(HEADER);
     out.push('\n');
     for s in list {
-        // The box is one line; tabs and line breaks would only split words.
-        let text: String = s
-            .text
-            .chars()
-            .map(|c| {
-                if matches!(c, '\t' | '\n' | '\r') {
-                    ' '
-                } else {
-                    c
-                }
-            })
-            .collect();
+        let text = one_line(&s.text);
         match &s.scope {
             Scope::AllDrives => out.push_str(&format!("A\t{text}\n")),
             Scope::Folder(path) => out.push_str(&format!("F\t{}\t{text}\n", put_path(path))),
@@ -362,41 +373,112 @@ mod tests {
         assert_eq!(parse(&text), vec![all("good")]);
     }
 
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Removes its own temporary folder.
-    fn searches_are_kept_on_disk() {
-        let dir = std::env::temp_dir().join(format!("crowbar-saved-{}", std::process::id()));
-        let file = dir.join("saved-searches.txt");
-        {
-            let mut saved = SavedSearches::with_file(Some(file.clone()), || {});
-            saved.wait_loaded();
-            assert!(saved.list().is_empty());
-            assert!(saved.add(all("*.rs")));
-            assert!(!saved.add(all("*.rs")), "already saved");
-            assert!(saved.add(below("todo", r"C:\Work")));
-            saved.remove(0);
-        }
-        // The writer finishes once the store is dropped, on its own thread:
-        // until then the file can still hold an earlier list (just "*.rs").
-        let want = [below("todo", r"C:\Work")];
-        let mut tries = 0;
-        let mut again = SavedSearches::with_file(Some(file.clone()), || {});
-        again.wait_loaded();
-        while again.list() != want && tries < 100 {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            again = SavedSearches::with_file(Some(file.clone()), || {});
-            again.wait_loaded();
-            tries += 1;
-        }
-        assert_eq!(again.list(), want);
-        let _ = std::fs::remove_dir_all(dir);
+    /// A file in a temporary folder of its own.
+    #[allow(clippy::disallowed_methods)] // Test files.
+    fn file(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("crowbar-saved-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("saved-searches.txt")
+    }
+
+    #[allow(clippy::disallowed_methods)] // Test files.
+    fn done(file: &Path) {
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    fn window(file: &Path) -> SavedSearches {
+        let mut saved = SavedSearches::with_file(Some(file.to_owned()), || {});
+        saved.wait();
+        saved
     }
 
     #[test]
-    fn searches_saved_while_loading_are_kept() {
-        let mut saved = SavedSearches::with_file(None, || {});
+    fn searches_are_kept_on_disk() {
+        let file = file("disk");
+        let mut saved = window(&file);
+        assert!(saved.list().is_empty());
+        assert!(saved.add(all("*.rs")));
+        assert!(!saved.add(all("*.rs")), "already saved");
+        assert!(saved.add(below("to\tdo", r"C:\Work")));
+        saved.remove(0);
+        saved.wait();
+        assert_eq!(window(&file).list(), [below("to do", r"C:\Work")]);
+        saved.remove(0);
+        saved.wait();
+        assert!(window(&file).list().is_empty());
+        done(&file);
+    }
+
+    #[test]
+    fn two_windows_keep_each_others_searches() {
+        let file = file("two");
+        let mut a = window(&file);
+        assert!(a.add(all("old")));
+        a.wait();
+        let mut b = window(&file);
+        assert!(a.add(all("from a")));
+        a.wait();
+        assert!(b.add(all("from b")));
+        b.wait();
+        let both = [all("old"), all("from a"), all("from b")];
+        assert_eq!(b.list(), both, "the other window's shows up");
+        assert_eq!(window(&file).list(), both);
+        // One removed in one window does not come back from the other.
+        a.remove(0);
+        a.wait();
+        assert!(b.add(all("more")));
+        b.wait();
+        assert_eq!(
+            window(&file).list(),
+            [all("from a"), all("from b"), all("more")]
+        );
+        done(&file);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Test files.
+    fn a_list_that_cannot_be_read_is_not_replaced() {
+        let file = file("unread");
+        // A folder in its place: not missing, not readable.
+        std::fs::create_dir_all(&file).unwrap();
+        let (told, tell) = crossbeam_channel::unbounded();
+        let mut saved = SavedSearches::with_file(Some(file.clone()), move || {
+            let _ = told.send(());
+        });
         assert!(saved.add(all("x")));
+        assert!(tell
+            .recv_timeout(std::time::Duration::from_millis(200))
+            .is_err());
         saved.poll();
         assert_eq!(saved.list(), [all("x")]);
+        // Readable again: the change is made with the next.
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, format(&[all("kept")])).unwrap();
+        assert!(saved.add(all("y")));
+        saved.wait();
+        assert_eq!(saved.list(), [all("kept"), all("x"), all("y")]);
+        assert_eq!(window(&file).list(), saved.list());
+        done(&file);
+    }
+
+    #[test]
+    fn a_list_from_before_a_change_is_not_shown() {
+        let (changes, _asked) = crossbeam_channel::unbounded();
+        let (list, lists) = crossbeam_channel::unbounded();
+        let mut saved = SavedSearches {
+            list: Vec::new(),
+            file: Some(Link {
+                changes,
+                sent: 0,
+                lists,
+            }),
+        };
+        assert!(saved.add(all("x")));
+        list.send((0, vec![all("kept")])).unwrap();
+        saved.poll();
+        assert_eq!(saved.list(), [all("x")]);
+        list.send((1, vec![all("kept"), all("x")])).unwrap();
+        saved.poll();
+        assert_eq!(saved.list(), [all("kept"), all("x")]);
     }
 }

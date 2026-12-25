@@ -139,7 +139,6 @@ fn main() -> anyhow::Result<()> {
             }
         }
     }
-    let keep_tabs = args.restore;
     // The settings: read unless benchmarking (runs stay comparable), kept
     // unless a flag set one for this run only.
     let settings_load = (!args.scroll_bench)
@@ -168,7 +167,10 @@ fn main() -> anyhow::Result<()> {
         "Crowbar Explorer",
         options,
         Box::new(move |cc| {
-            let restored = restore.and_then(|r| r.take(std::time::Duration::from_millis(50)));
+            let restored = restore.map(|r| r.take(std::time::Duration::from_millis(50)));
+            // Tabs that are there but not read (in time) are left as they are.
+            let keep_tabs = matches!(restored, Some(Ok(_)));
+            let restored = restored.and_then(|r| r.ok().flatten());
             // The first pane opens where the restored tabs had the keys.
             let start = restored
                 .as_ref()
@@ -176,7 +178,8 @@ fn main() -> anyhow::Result<()> {
                 .map(|p| p.to_path_buf())
                 .unwrap_or(start);
             let mut app = app::CrowbarApp::new(cc, start, fonts, bench, grid, wait_sizes, accent)?;
-            let settings = settings_load.and_then(|s| s.take(std::time::Duration::from_millis(50)));
+            let settings =
+                settings_load.and_then(|s| s.take(std::time::Duration::from_millis(50)).ok()?);
             if let Some(settings) = &settings {
                 app.apply_settings(&cc.egui_ctx, settings);
             }

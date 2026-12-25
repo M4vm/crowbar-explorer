@@ -26,11 +26,13 @@
 //! rectangle in physical pixels, then `normal` or `maximized`.
 //!
 //! A setting missing or not understood keeps its default, so a file from an
-//! older or newer build still reads.
+//! older or newer build still reads. A window writes only the lines it
+//! changed, so two windows do not undo each other's settings.
 
 use crate::keep::Kept;
 use crate::shell::placement::Placement;
 use crate::updates::Version;
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 const HEADER: &str = "crowbar-settings 1";
@@ -239,6 +241,35 @@ impl Kept for Settings {
         text
     }
 
+    /// `file` with the lines that differ between `base` and this state; the
+    /// rest stays as another window, or a newer build, left it.
+    fn merged(&self, base: Option<&Self>, file: &str) -> String {
+        let Some(base) = base.filter(|_| Self::parse(file).is_some()) else {
+            return self.format();
+        };
+        let (old, new) = (base.format(), self.format());
+        let key = |line: &str| line.split('\t').next().unwrap_or(line).to_owned();
+        let in_new: HashSet<&str> = new.lines().collect();
+        let in_old: HashSet<&str> = old.lines().collect();
+        let changed: Vec<&str> = new.lines().filter(|l| !in_old.contains(l)).collect();
+        let gone: HashSet<String> = old
+            .lines()
+            .filter(|l| !in_new.contains(l))
+            .chain(changed.iter().copied())
+            .map(key)
+            .collect();
+        let mut out = String::new();
+        for line in file
+            .lines()
+            .filter(|l| !gone.contains(&key(l)))
+            .chain(changed)
+        {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out
+    }
+
     /// None unless it is our file; inside it, what is not understood keeps
     /// its default.
     fn parse(text: &str) -> Option<Self> {
@@ -366,8 +397,63 @@ mod tests {
         saver.save(changed());
         drop(saver); // waits for the last write
         let loaded = SettingsLoad::spawn(file).take(Duration::from_secs(5));
-        assert_eq!(loaded, Some(changed()));
+        assert_eq!(loaded, Ok(Some(changed())));
         #[allow(clippy::disallowed_methods)] // test clean-up
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_windows_keep_each_others_settings() {
+        let dir = std::env::temp_dir().join(format!("crowbar-settings2-{}", std::process::id()));
+        let file = dir.join("settings.txt");
+        let start = Settings {
+            updates_dismissed: Some(Version(1, 6, 9)),
+            ..Settings::default()
+        };
+        let mut first = SettingsSaver::start(Some(file.clone()));
+        first.save(start.clone());
+        drop(first);
+        let (mut a, mut b) = (
+            SettingsSaver::start(Some(file.clone())),
+            SettingsSaver::start(Some(file.clone())),
+        );
+        a.known(start.clone());
+        b.known(start.clone());
+        a.save(Settings {
+            theme: Theme::Dark,
+            updates_dismissed: None,
+            ..start.clone()
+        });
+        drop(a);
+        b.save(Settings {
+            nav_width: 300.0,
+            ..start.clone()
+        });
+        drop(b);
+        let loaded = SettingsLoad::spawn(file).take(Duration::from_secs(5));
+        let both = Settings {
+            theme: Theme::Dark,
+            nav_width: 300.0,
+            ..Settings::default()
+        };
+        assert_eq!(loaded, Ok(Some(both)));
+        #[allow(clippy::disallowed_methods)] // test clean-up
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_changed_lines_are_written() {
+        let base = Settings::default();
+        let new = Settings {
+            theme: Theme::Dark,
+            ..Settings::default()
+        };
+        // What a newer build keeps stays.
+        let file = "crowbar-settings 1\ntheme\tlight\nverify-copies\ton\ncolour\tred\n";
+        assert_eq!(
+            new.merged(Some(&base), file),
+            "crowbar-settings 1\nverify-copies\ton\ncolour\tred\ntheme\tdark\n"
+        );
+        assert_eq!(new.merged(Some(&base), "not ours"), new.format());
     }
 }

@@ -7,7 +7,7 @@
 //!   earlier by someone else (or a link) is removed first, so the service
 //!   never writes where another user can point it.
 //! - The service runs as LocalSystem, starts with Windows, keeps only
-//!   `SeChangeNotifyPrivilege`, and is restarted after a crash.
+//!   `SeChangeNotifyPrivilege`, and is restarted when it fails.
 
 use anyhow::{bail, Context, Result};
 use crowbar_index::pipe::sid_string;
@@ -32,10 +32,11 @@ use windows::Win32::System::Services::{
     CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatus, StartServiceW,
     SC_ACTION, SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE,
     SERVICE_AUTO_START, SERVICE_CHANGE_CONFIG, SERVICE_CONFIG_DESCRIPTION,
-    SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, SERVICE_CONTROL_STOP,
-    SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS,
-    SERVICE_REQUIRED_PRIVILEGES_INFOW, SERVICE_RUNNING, SERVICE_START, SERVICE_STATUS,
-    SERVICE_STOP, SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS,
+    SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+    SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW,
+    SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_FAILURE_ACTIONS_FLAG,
+    SERVICE_QUERY_STATUS, SERVICE_REQUIRED_PRIVILEGES_INFOW, SERVICE_RUNNING, SERVICE_START,
+    SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS,
 };
 
 pub const SERVICE_NAME: &str = "CrowbarIndex";
@@ -363,7 +364,7 @@ impl Sc {
         }
     }
 
-    /// Description, the one privilege it keeps, and restarts after a crash.
+    /// Description, the one privilege it keeps, and restarts when it fails.
     fn configure(&self) -> Result<()> {
         let mut description: Vec<u16> = DESCRIPTION.encode_utf16().chain([0]).collect();
         let info = SERVICE_DESCRIPTIONW {
@@ -405,6 +406,12 @@ impl Sc {
                 Type: SC_ACTION_RESTART,
                 Delay: 60_000,
             },
+            // This one repeats: a service that cannot run should not load its
+            // index every minute.
+            SC_ACTION {
+                Type: SC_ACTION_RESTART,
+                Delay: 600_000,
+            },
         ];
         let info = SERVICE_FAILURE_ACTIONSW {
             dwResetPeriod: 24 * 60 * 60,
@@ -422,7 +429,21 @@ impl Sc {
                 Some(&info as *const _ as *const c_void),
             )
         }
-        .context("setting restart after a crash")?;
+        .context("setting restart after a failure")?;
+        // Without this, Windows restarts it only after a crash, not when it
+        // ends with an error of its own.
+        let info = SERVICE_FAILURE_ACTIONS_FLAG {
+            fFailureActionsOnNonCrashFailures: true.into(),
+        };
+        // SAFETY: as above.
+        unsafe {
+            ChangeServiceConfig2W(
+                self.0,
+                SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+                Some(&info as *const _ as *const c_void),
+            )
+        }
+        .context("setting restart after an error")?;
         Ok(())
     }
 }

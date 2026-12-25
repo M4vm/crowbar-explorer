@@ -265,6 +265,42 @@ pub(crate) fn settle(index: &Shared) {
     write(index).add_up_folders();
 }
 
+/// Following a journal from where the index stood until it is up to date.
+#[cfg_attr(not(windows), allow(dead_code))]
+struct CatchUp {
+    /// Where the journal stood when following started.
+    target: i64,
+    /// What changed the index so far; `None` once it is up to date.
+    changes: Option<usize>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl CatchUp {
+    fn new(target: i64) -> Self {
+        Self {
+            target,
+            changes: Some(0),
+        }
+    }
+
+    /// After `changes` more were applied: all of them, the one time the index
+    /// is up to date. Nobody may hold a lock on the index here, not even in an
+    /// argument of the call: it is taken for reading, then for writing.
+    fn reached(&mut self, index: &Shared, changes: usize) -> Option<usize> {
+        let all = self.changes.as_mut()?;
+        *all += changes;
+        let next = read(index).journal().next_usn;
+        if next < self.target {
+            return None;
+        }
+        let all = self.changes.take()?;
+        if all > 0 {
+            settle(index);
+        }
+        Some(all)
+    }
+}
+
 /// Swaps in a compacted copy of a wasteful index. The copy is made under the
 /// read lock, so searches go on; nothing else writes meanwhile (see
 /// [`apply_batch`]).
@@ -297,7 +333,7 @@ pub(crate) fn write(index: &Shared) -> RwLockWriteGuard<'_, VolumeIndex> {
 
 #[cfg(windows)]
 mod imp {
-    use super::{apply_batch, read, settle, write, FollowEvent, Shared, Stop};
+    use super::{apply_batch, read, write, CatchUp, FollowEvent, Shared, Stop};
     use crate::mft::imp::record_from;
     use crate::mft::read_volume_sized_until;
     use crate::sizes::imp::facts_by_id;
@@ -370,30 +406,17 @@ mod imp {
         let volume = open_volume(root, true)?;
         let done = Event::new()?;
         let mut buf = vec![0u64; BUFFER / 8];
-        // Up to date once the position reaches where the journal stood now.
-        let target = journal.NextUsn;
-        let mut behind = Some(0usize);
-        let mut caught_up = |next: i64, changes: usize| -> bool {
-            match behind.as_mut() {
-                Some(total) => {
-                    *total += changes;
-                    if next < target {
-                        return true;
-                    }
-                    let changes = *total;
-                    behind = None;
-                    if changes > 0 {
-                        settle(index);
-                    }
-                    send(FollowEvent::CaughtUp {
-                        changes,
-                        took: start.elapsed(),
-                    })
-                }
+        let mut catching_up = CatchUp::new(journal.NextUsn);
+        let mut caught_up = |changes: usize| -> bool {
+            match catching_up.reached(index, changes) {
+                Some(changes) => send(FollowEvent::CaughtUp {
+                    changes,
+                    took: start.elapsed(),
+                }),
                 None => true,
             }
         };
-        if !caught_up(pos.next_usn, 0) {
+        if !caught_up(0) {
             return Ok(Outcome::Stopped);
         }
         loop {
@@ -429,7 +452,7 @@ mod imp {
             if changes > 0 && !send(FollowEvent::Applied { changes }) {
                 return Ok(Outcome::Stopped);
             }
-            if !caught_up(read(index).journal().next_usn, changes) {
+            if !caught_up(changes) {
                 return Ok(Outcome::Stopped);
             }
         }
@@ -547,6 +570,33 @@ mod tests {
         );
         let new = ix.slot_of(30 | 1 << 48).unwrap();
         assert_eq!(ix.path_wtf8(new).unwrap(), br"C:\Renamed\new.txt");
+    }
+
+    /// It once waited for its own lock here, for ever, and everyone who asked
+    /// the index with it.
+    #[test]
+    fn catching_up_with_changes_ends() {
+        let ix = Builder::new(r"C:\").finish(JournalPos { id: 7, next_usn: 0 });
+        let index: Shared = Arc::new(RwLock::new(ix));
+        let (done, wait) = crossbeam_channel::bounded(1);
+        let shared = Arc::clone(&index);
+        std::thread::spawn(move || {
+            let mut catching_up = CatchUp::new(64);
+            let mut told = vec![catching_up.reached(&shared, 0)];
+            for usn in [0, 32, 64] {
+                let bytes = made_and_deleted(usn);
+                let changes = apply_batch(&shared, &bytes, |_| None, |_| None).unwrap();
+                assert!(changes > 0);
+                told.push(catching_up.reached(&shared, changes));
+            }
+            let _ = done.send(told);
+        });
+        let told = wait.recv_timeout(std::time::Duration::from_secs(20));
+        let told = told.expect("it waits for itself");
+        assert_eq!(told[..2], [None, None]);
+        assert!(told[2].is_some_and(|changes| changes > 0));
+        assert_eq!(told[3], None);
+        assert!(index.try_write().is_ok());
     }
 
     /// One journal result: 16 new files, each with its deletion.

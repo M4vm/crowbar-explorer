@@ -1215,6 +1215,32 @@ impl CrowbarApp {
     }
 }
 
+/// The panes beside the list that there is room for, each with the most it
+/// may be wide.
+#[derive(Debug, PartialEq)]
+struct SidePanes {
+    nav: Option<f32>,
+    preview: Option<f32>,
+}
+
+impl SidePanes {
+    /// What the list keeps, in points.
+    const LIST: f32 = 200.0;
+
+    /// `nav` and `preview`: how wide they are, if they are on. In a narrow
+    /// window the preview gives way first; both come back with the room.
+    fn fit(window: f32, nav: Option<f32>, preview: Option<f32>) -> SidePanes {
+        let fits = |width: &f32, room: f32| *width <= room + 1.0; // rounded when kept
+        let room = window - Self::LIST;
+        let nav = nav.filter(|w| fits(w, room));
+        let preview = preview.filter(|w| fits(w, room - nav.unwrap_or(0.0)));
+        SidePanes {
+            nav: nav.map(|_| room - preview.unwrap_or(0.0)),
+            preview: preview.map(|_| room - nav.unwrap_or(0.0)),
+        }
+    }
+}
+
 impl eframe::App for CrowbarApp {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let previous_frame = frame.info().cpu_usage;
@@ -1474,7 +1500,13 @@ impl eframe::App for CrowbarApp {
         let places = self.places.get();
         let (mut open_saved, mut unsave, mut new_tab, mut unpin) = (None, None, None, None);
         let (mut empty_trash, mut open_map) = (None, None);
-        if self.nav_pane {
+        let sides = SidePanes::fit(
+            ui.available_width(),
+            self.nav_pane.then_some(self.nav_width),
+            // The map needs the room, and has nothing selected to show.
+            (self.preview && !self.on_map()).then_some(self.preview_width),
+        );
+        if let Some(most) = sides.nav {
             let pane = egui::Frame::side_top_panel(ui.style())
                 .fill(ui.visuals().panel_fill)
                 .inner_margin(0.0);
@@ -1484,7 +1516,7 @@ impl eframe::App for CrowbarApp {
                 .resizable(true)
                 .default_size(self.nav_width)
                 .min_size(140.0)
-                .max_size(420.0)
+                .max_size(most.clamp(140.0, 420.0))
                 .show(ui, |ui| {
                     let shown = ui::nav_pane::Shown {
                         folder: self.pane.history.current(),
@@ -1532,8 +1564,7 @@ impl eframe::App for CrowbarApp {
             self.ask_empty_trash(Some(path));
         }
         self.preview_want = None;
-        // The map needs the room, and has nothing selected to show.
-        if self.preview && !self.on_map() {
+        if let Some(most) = sides.preview {
             let side = egui::Frame::side_top_panel(ui.style())
                 .fill(crate::theme::side_fill(ui.visuals()))
                 .inner_margin(egui::Margin::symmetric(16, 12));
@@ -1542,7 +1573,7 @@ impl eframe::App for CrowbarApp {
                 .resizable(true)
                 .default_size(self.preview_width)
                 .min_size(200.0)
-                .max_size(800.0)
+                .max_size(most.clamp(200.0, 800.0))
                 .show(ui, |ui| {
                     let art = ui::Art {
                         thumbs: &mut self.thumbs,
@@ -1560,7 +1591,7 @@ impl eframe::App for CrowbarApp {
         }
         // The sheet the work sits on, set into the frame: its corners round
         // where it meets the nav pane.
-        let corner = if self.nav_pane { 12 } else { 0 };
+        let corner = if sides.nav.is_some() { 12 } else { 0 };
         // The frame's colour behind the sheet, so its corners show it.
         let behind = ui.available_rect_before_wrap();
         ui.painter()
@@ -2573,5 +2604,26 @@ mod tests {
         assert_eq!(View::Grid(256.0).zoomed(true), View::Grid(256.0));
         // A size between steps goes to the next one.
         assert_eq!(View::Grid(100.0).zoomed(true), View::Grid(128.0));
+    }
+
+    #[test]
+    fn a_narrow_window_keeps_room_for_the_list() {
+        let (nav, preview) = (Some(240.0), Some(270.0));
+        let shown = |window, nav, preview| {
+            let fit = SidePanes::fit(window, nav, preview);
+            (fit.nav.is_some(), fit.preview.is_some())
+        };
+        assert_eq!(shown(1100.0, nav, preview), (true, true));
+        assert_eq!(shown(710.0, nav, preview), (true, true));
+        assert_eq!(shown(700.0, nav, preview), (true, false));
+        assert_eq!(shown(480.0, nav, preview), (true, false), "the smallest");
+        assert_eq!(shown(480.0, None, preview), (false, true));
+        assert_eq!(shown(480.0, Some(400.0), preview), (false, true));
+        assert_eq!(shown(1100.0, None, None), (false, false));
+        // Pulled as wide as it goes, neither pane drives the other away.
+        let most = SidePanes::fit(900.0, nav, preview);
+        assert_eq!(most.nav, Some(430.0));
+        assert_eq!(shown(900.0, most.nav, preview), (true, true));
+        assert_eq!(shown(900.0, nav, most.preview), (true, true));
     }
 }

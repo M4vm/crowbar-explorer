@@ -33,7 +33,7 @@ use crate::store::Slot;
 use crate::{Badge, Query};
 use crowbar_fs_engine::IndexMounts;
 use scan::{Job, Pool, Read};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -400,6 +400,15 @@ struct Sweep {
     started_at: i64,
 }
 
+/// A folder handed out to be read, and the names in it that changed in the
+/// tree since: what the readers bring can be older than that.
+#[derive(Default)]
+struct Asked {
+    /// How many answers are still to come.
+    out: usize,
+    names: HashSet<Vec<u8>>,
+}
+
 /// The thread that changes the tree: hands folders to the readers, takes
 /// their answers, follows inotify, saves.
 struct Keeper {
@@ -413,6 +422,8 @@ struct Keeper {
     sweep: Option<Sweep>,
     /// Chunks handed out and not answered.
     out: usize,
+    /// The folders in those chunks.
+    asked: HashMap<Slot, Asked>,
     /// Mount points that are another disk since the last look: watched once
     /// they are read.
     mounted: Vec<PathBuf>,
@@ -456,6 +467,7 @@ impl Keeper {
             queue: Vec::new(),
             sweep: None,
             out: 0,
+            asked: HashMap::new(),
             mounted: Vec::new(),
             pending: HashMap::new(),
             pending_since: None,
@@ -596,6 +608,9 @@ impl Keeper {
             if jobs.is_empty() {
                 continue;
             }
+            for job in &jobs {
+                self.asked.entry(job.slot).or_default().out += 1;
+            }
             if self
                 .pool
                 .jobs
@@ -610,7 +625,11 @@ impl Keeper {
 
     /// Puts what the readers found into the tree.
     fn take(&mut self, answers: Vec<(Slot, Read)>) {
-        for (slot, read) in answers {
+        for (slot, mut read) in answers {
+            let newer = self.newer_names(slot);
+            if let (Read::Listed { listing, .. }, false) = (&mut read, newer.is_empty()) {
+                *listing = listing.renewed(&self.look_at(slot, newer));
+            }
             let mut tree = self.shared.write();
             let applied = match read {
                 Read::Same | Read::Failed => continue,
@@ -621,18 +640,49 @@ impl Keeper {
                     else {
                         continue;
                     };
-                    let gone = Renewed {
-                        name: name.to_vec(),
-                        found: None,
-                        arrived: None,
-                    };
+                    let name = name.to_vec();
+                    drop(tree);
+                    // It can have been made again since.
+                    let now = self.look_at(parent, [name]);
+                    tree = self.shared.write();
                     // What else its folder holds is seen by its own time.
-                    tree.apply_names(parent, &[gone])
+                    tree.apply_names(parent, &now)
                 }
             };
             drop(tree);
             self.settle(slot, applied);
         }
+    }
+
+    /// The names in `folder` that changed in the tree since it was handed out
+    /// for the answer that came now.
+    fn newer_names(&mut self, folder: Slot) -> HashSet<Vec<u8>> {
+        let Some(asked) = self.asked.get_mut(&folder) else {
+            return HashSet::new();
+        };
+        asked.out -= 1;
+        if asked.out > 0 {
+            return asked.names.clone();
+        }
+        self.asked.remove(&folder).unwrap_or_default().names
+    }
+
+    /// What is on the disk under these names in `folder` now.
+    fn look_at(&self, folder: Slot, names: impl IntoIterator<Item = Vec<u8>>) -> Vec<Renewed> {
+        let Some(path) = self.shared.read().path(folder) else {
+            return Vec::new();
+        };
+        names
+            .into_iter()
+            .map(|name| {
+                let at = path.join(std::ffi::OsStr::from_bytes(&name));
+                Renewed {
+                    found: scan::look_at(&at, &name, &self.mounts),
+                    arrived: None,
+                    name,
+                }
+            })
+            .collect()
     }
 
     /// After a change in `folder`: its new folders are read, and watched if
@@ -724,7 +774,7 @@ impl Keeper {
         let tree = self.shared.read();
         let mut wanted: Vec<(Slot, PathBuf)> = Vec::new();
         let mut hidden = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         for start in starts {
             self.pick(
                 &tree,
@@ -756,7 +806,7 @@ impl Keeper {
         tree: &Tree,
         mut at: Vec<Slot>,
         wanted: &mut Vec<(Slot, PathBuf)>,
-        seen: &mut std::collections::HashSet<Slot>,
+        seen: &mut HashSet<Slot>,
         mut hidden: Option<&mut Vec<Slot>>,
     ) {
         while !at.is_empty() {
@@ -821,22 +871,16 @@ impl Keeper {
             if self.shared.stopped() {
                 return;
             }
+            if let Some(asked) = self.asked.get_mut(&folder) {
+                asked.names.extend(names.keys().cloned());
+            }
             // None: it is gone, which its own folder tells.
-            let Some(path) = self.shared.read().path(folder) else {
-                continue;
-            };
-            let names: Vec<Renewed> = names
-                .into_iter()
-                .map(|(name, arrived)| {
-                    let at = path.join(std::ffi::OsStr::from_bytes(&name));
-                    Renewed {
-                        found: scan::look_at(&at, &name, &self.mounts),
-                        arrived: arrived.then_some(now),
-                        name,
-                    }
-                })
-                .collect();
-            let applied = self.shared.write().apply_names(folder, &names);
+            let mut found = self.look_at(folder, names.keys().cloned());
+            for renewed in &mut found {
+                let arrived = names.get(&renewed.name).copied().unwrap_or_default();
+                renewed.arrived = arrived.then_some(now);
+            }
+            let applied = self.shared.write().apply_names(folder, &found);
             self.settle(folder, applied);
         }
     }

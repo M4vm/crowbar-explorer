@@ -84,7 +84,7 @@ fn total(engine: &LocalEngine, folder: &Path) -> u64 {
 }
 
 /// Checks the whole index against the disk.
-fn assert_true_to_disk(engine: &LocalEngine, root: &Path) {
+fn assert_true_to_disk(shared: &Shared, root: &Path) {
     fn walk(dir: &Path, all: &mut Vec<PathBuf>) -> u64 {
         let mut bytes = 0;
         for e in fs::read_dir(dir).unwrap().flatten() {
@@ -100,7 +100,7 @@ fn assert_true_to_disk(engine: &LocalEngine, root: &Path) {
     let mut disk = Vec::new();
     let bytes = walk(root, &mut disk);
     disk.sort();
-    let tree = engine.shared.read();
+    let tree = shared.read();
     let mut have: Vec<PathBuf> = tree.ix.slots().map(|s| tree.path(s).unwrap()).collect();
     have.sort();
     assert_eq!(have, disk);
@@ -207,7 +207,7 @@ fn changes_in_watched_folders_show_up_at_once() {
     fs::remove_dir_all(root.join("made")).unwrap();
     fs::write(root.join("made"), b"1").unwrap();
     wait(|| total(&engine, &root) == 1);
-    assert_true_to_disk(&engine, &root);
+    assert_true_to_disk(&engine.shared, &root);
     assert_eq!(
         engine.recent_changes(10).len(),
         1,
@@ -272,7 +272,7 @@ fn the_next_start_finds_what_changed_meanwhile() {
     };
     let engine = t.start(options);
     assert!(engine.status()[0].detail.starts_with("loaded"));
-    assert_true_to_disk(&engine, &root);
+    assert_true_to_disk(&engine.shared, &root);
 }
 
 #[test]
@@ -443,6 +443,50 @@ fn a_disk_mounted_later_is_watched() {
 }
 
 #[test]
+fn a_listing_does_not_undo_what_changed_after_it() {
+    let t = Temp::new("older");
+    t.write("docs/gone.txt", 1);
+    t.write("docs/grown.txt", 1);
+    t.write("docs/same.txt", 1);
+    t.write("docs/again/inner.txt", 1);
+    let mut k = keeper(t.options());
+    let docs = t.tree().join("docs");
+    let slot = |k: &Keeper, name: &str| k.shared.read().slot_of(&docs.join(name));
+    // Read, but the answer waits.
+    let again = slot(&k, "again").unwrap();
+    k.queue = vec![(slot(&k, "").unwrap(), true)];
+    k.hand_out();
+    let listed = k.pool.answers.recv().unwrap();
+    k.out -= 1;
+    // Meanwhile this happens, and the watch tells.
+    fs::write(docs.join("new.txt"), b"new").unwrap();
+    fs::create_dir(docs.join("made")).unwrap();
+    fs::write(docs.join("grown.txt"), b"grown").unwrap();
+    fs::remove_file(docs.join("gone.txt")).unwrap();
+    let size = |k: &Keeper, name| slot(k, name).and_then(|s| k.shared.read().ix.size(s));
+    wait(|| {
+        k.follow();
+        size(&k, "new.txt") == Some(3)
+            && size(&k, "grown.txt") == Some(5)
+            && slot(&k, "made").is_some()
+            && slot(&k, "gone.txt").is_none()
+    });
+    let made = slot(&k, "made");
+    k.take(listed);
+    assert_eq!(size(&k, "new.txt"), Some(3));
+    assert_eq!(size(&k, "grown.txt"), Some(5));
+    assert_eq!(size(&k, "same.txt"), Some(1));
+    assert_eq!(slot(&k, "made"), made, "kept, not read anew");
+    assert_eq!(slot(&k, "gone.txt"), None);
+    // A reader missed this folder, but it is there (again).
+    k.take(vec![(again, Read::Gone)]);
+    assert_eq!(slot(&k, "again"), Some(again));
+    while k.work() {}
+    assert!(k.asked.is_empty());
+    assert_true_to_disk(&k.shared, &t.tree());
+}
+
+#[test]
 fn too_few_watches_and_lost_events_are_made_up_for() {
     let t = Temp::new("few");
     for i in 0..20 {
@@ -458,7 +502,7 @@ fn too_few_watches_and_lost_events_are_made_up_for() {
         t.write(&format!("d{i}/new/g.txt"), 1);
     }
     wait(|| find(&engine, "g.txt", None).len() == 20);
-    assert_true_to_disk(&engine, &t.tree());
+    assert_true_to_disk(&engine.shared, &t.tree());
 }
 
 #[test]

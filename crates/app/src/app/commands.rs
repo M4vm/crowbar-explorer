@@ -491,7 +491,7 @@ impl CrowbarApp {
             }
             // Selected once the folder shows them.
             Purpose::Here | Purpose::Compress => {
-                self.pane.refresh.changed(Instant::now());
+                self.changed_by_user(Instant::now());
                 self.select_landed(&made, Some(finished.selection));
                 None
             }
@@ -693,7 +693,7 @@ impl CrowbarApp {
                     // The shell did it (delete, new, send to...): a folder
                     // that is not watched shows the result too.
                     Choice::Ran(_) => {
-                        self.pane.refresh.changed(now);
+                        self.changed_by_user(now);
                         // "Pin to Quick access" and the like show in the
                         // nav pane at once.
                         self.places.refresh();
@@ -1651,8 +1651,23 @@ impl CrowbarApp {
         }
     }
 
+    /// Something the user started is done: the folder shows it soon, however
+    /// busy it is. So does a split's other pane, if that is what changed.
+    fn changed_by_user(&mut self, now: Instant) {
+        self.pane.refresh.changed_by_user(now);
+        self.skip_rests();
+    }
+
+    /// The next change in the panes on screen shows without a rest.
+    pub(super) fn skip_rests(&mut self) {
+        let others = self.tabs[self.active].panes.iter_mut().flatten();
+        for pane in others.chain([&mut self.pane]) {
+            pane.refresh.skip_rest();
+        }
+    }
+
     fn queue_ended(&mut self, outcome: CopyOutcome, watch: QueueWatch, now: Instant) {
-        self.pane.refresh.changed(now);
+        self.changed_by_user(now);
         let clean = outcome.phase == CopyPhase::Done && outcome.problem_count == 0;
         let shown = watch.select_in.filter(|(folder, _)| {
             same_path(folder, self.pane.folder.path()) && !self.pane.folder.is_results()
@@ -1935,7 +1950,7 @@ impl CrowbarApp {
         }
         // A folder that is not watched still shows the result.
         if what != Some("Open") {
-            self.pane.refresh.changed(now);
+            self.changed_by_user(now);
         }
         if let Some(want) = &mut self.pane.want {
             if want.op == id {
@@ -1998,6 +2013,8 @@ impl CrowbarApp {
         if self.pane.folder.is_results() {
             return;
         }
+        // Or the wait for them may be over before the folder is listed.
+        self.pane.refresh.skip_rest();
         let folder = self.pane.folder.path().to_path_buf();
         let names: Vec<OsString> = paths
             .iter()

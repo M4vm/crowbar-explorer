@@ -588,7 +588,7 @@ impl CrowbarApp {
         if self.searcher.is_instant() {
             self.pane.refresh.now(now);
         } else {
-            self.pane.refresh.changed(now);
+            self.pane.refresh.changed_by_user(now);
         }
         ctx.request_repaint();
     }
@@ -805,7 +805,7 @@ impl CrowbarApp {
                     self.pane.watch = WatchStatus::Off(e.to_string());
                     self.pane.watcher = None;
                     // The folder may be gone: a re-list shows what is there.
-                    self.pane.refresh.changed(now);
+                    self.pane.refresh.changed_by_user(now);
                 }
             }
         }
@@ -903,6 +903,9 @@ impl CrowbarApp {
                     self.pane.selection.keep_shown(&self.pane.folder);
                     self.pane.type_ahead.reset();
                     self.try_select(now);
+                    if !self.pane.folder.is_results() {
+                        self.pane.refresh.done(Instant::now());
+                    }
                 }
             }
         }
@@ -1195,6 +1198,8 @@ impl eframe::App for CrowbarApp {
         let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
         if focused && !self.was_focused {
             self.places.refresh();
+            // Looked at again: what is shown is right at once.
+            self.skip_rests();
         }
         self.was_focused = focused;
         // Windows' menus and dialogs follow the app's light or dark look.

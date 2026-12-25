@@ -270,7 +270,8 @@ mod shell {
         SHCreateItemFromParsingName, ShellExecuteExW, CMF_NORMAL, CMINVOKECOMMANDINFO,
         COPYENGINE_E_USER_CANCELLED, FILEOPERATION_FLAGS, FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO,
         FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOF_SILENT,
-        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH,
+        FOF_WANTNUKEWARNING, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+        SIGDN_FILESYSPATH,
     };
     use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, SW_SHOWNORMAL};
 
@@ -328,7 +329,9 @@ mod shell {
         let mut flags = FOF_NOCONFIRMMKDIR | FOF_ALLOWUNDO;
         if let Op::Delete { recycle, .. } = op {
             flags = if *recycle {
-                flags | FOFX_RECYCLEONDELETE
+                // Asks before it deletes for good what cannot go into the
+                // bin: too big for it, or on a drive without one.
+                flags | FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING
             } else {
                 FILEOPERATION_FLAGS(flags.0 & !FOF_ALLOWUNDO.0)
             };
@@ -346,6 +349,7 @@ mod shell {
             _ => {}
         }
         if options.quiet {
+            flags = FILEOPERATION_FLAGS(flags.0 & !FOF_WANTNUKEWARNING.0);
             flags |= FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI;
         }
         // Copies and moves report every nested item too; only those created

@@ -22,6 +22,44 @@ function Uninstall($dir) {
 
 function Service { Get-Service CrowbarIndex -ErrorAction SilentlyContinue }
 
+$data = "$env:ProgramData\Crowbar Explorer"
+function KeepLog($name) {
+    Copy-Item "$data\helper.log" "$env:RUNNER_TEMP\$name.log" -ErrorAction SilentlyContinue
+}
+
+# What the service is at: its log, what it reads and writes, and where each of
+# its threads waits (with the debugger of the Windows SDK, if it is there).
+function WhereItHangs {
+    KeepLog 'helper-hangs'
+    $id = (Get-CimInstance Win32_Service -Filter "Name='CrowbarIndex'").ProcessId
+    $report = "$env:RUNNER_TEMP\hang.log"
+    foreach ($i in 1..2) {
+        Get-CimInstance Win32_Process -Filter "ProcessId=$id" |
+            Format-List ProcessId, KernelModeTime, UserModeTime, ReadTransferCount, WriteTransferCount, WriteOperationCount |
+            Out-String | Add-Content $report
+        Start-Sleep 5
+    }
+    (Get-Process -Id $id).Threads | Format-Table Id, ThreadState, WaitReason, TotalProcessorTime -AutoSize |
+        Out-String | Add-Content $report
+    $cdb = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe"
+    if (Test-Path $cdb) {
+        & $cdb -pv -p $id -y (Resolve-Path 'target\release').Path -c '~*k 40;q' 2>&1 | Out-String | Add-Content $report
+    } else {
+        Add-Content $report "no $cdb"
+    }
+    Get-Content $report, "$env:RUNNER_TEMP\helper-hangs.log" | Write-Host
+}
+
+# Asked to stop, the service does so soon, whatever it is at.
+function StopsSoon($what) {
+    & "$machine\crowbar-helper.exe" status | Write-Host
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    sc.exe stop CrowbarIndex | Out-Null
+    while ((Service).Status -ne 'Stopped' -and $clock.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 100 }
+    if ((Service).Status -ne 'Stopped') { WhereItHangs }
+    Check ((Service).Status -eq 'Stopped') ("machine: the service stops $what ({0:n1} s)" -f $clock.Elapsed.TotalSeconds)
+}
+
 # "Open folders in Crowbar": the keys crowbar --set-explorer writes (HKCU).
 $classes = 'HKCU:\Software\Classes'
 $winE = "$classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow"
@@ -90,8 +128,27 @@ Check ((Test-Path "$machine\crowbar.exe") -and (Test-Path "$machine\unins000.exe
 Check ((Service).Status -eq 'Running') "machine: and leaves the service running"
 Stop-Process -Id $app.Id
 SetExplorer $machine 'machine'
+# The service stops at any moment: just after a window was closed, while it
+# reads the drive for the first time, and with an index it has loaded.
+StopsSoon 'after a window was closed'
+foreach ($after in 1, 4, 10, 20, 40) {
+    Remove-Item "$data\index" -Recurse -Force -ErrorAction SilentlyContinue
+    Start-Service CrowbarIndex
+    $app = Start-Process "$machine\crowbar.exe" -PassThru
+    Start-Sleep $after
+    Stop-Process -Id $app.Id
+    StopsSoon "$after s into a first start"
+}
+foreach ($after in 1, 5) {
+    Start-Service CrowbarIndex
+    Start-Sleep $after
+    StopsSoon "$after s into a later start"
+}
+Start-Service CrowbarIndex
+KeepLog 'helper'
 # Installing again over it (an update) keeps the service.
 Start-Process $Setup -ArgumentList '/ALLUSERS', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS=', "/LOG=$env:RUNNER_TEMP\machine-update.log" -Wait
+if ((Service).Status -ne 'Running') { WhereItHangs }
 Check ((Service).Status -eq 'Running') "machine: the service runs again after an update"
 Uninstall $machine
 Check (-not (Service)) "machine: service removed"

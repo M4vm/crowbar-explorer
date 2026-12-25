@@ -403,6 +403,45 @@ fn mounts_that_are_not_read_are_left_alone() {
     );
 }
 
+/// The thread that keeps the index, run by hand: everything is read.
+fn keeper(options: Options) -> Keeper {
+    let mut k = Keeper::new(options, Box::new(|| {})).unwrap();
+    let root = k.shared.read().ix.root_slot();
+    k.start(Why::Build, vec![root], true);
+    while k.work() {}
+    assert!(k.is_ready());
+    k
+}
+
+#[test]
+fn a_disk_mounted_later_is_watched() {
+    let t = Temp::new("mounted");
+    t.write("disk/a/old.txt", 1);
+    let disk = t.tree().join("disk");
+    let without = IndexMounts::for_test(vec![disk.clone()], Vec::new());
+    let mut k = keeper(Options {
+        mounts: Some(without.clone()),
+        ..t.options()
+    });
+    let slot = |k: &Keeper, path: &Path| k.shared.read().slot_of(path);
+    let file = disk.join("a/new.txt");
+    assert_eq!(slot(&k, &disk.join("a")), None);
+    k.set_mounts(IndexMounts::for_test(Vec::new(), vec![disk.clone()]));
+    while k.work() {}
+    let a = slot(&k, &disk.join("a")).unwrap();
+    assert!(k.watches.has(a) && k.watches.has(slot(&k, &disk).unwrap()));
+    // Followed from now on, without another look at all folders.
+    fs::write(&file, b"new").unwrap();
+    wait(|| {
+        k.work();
+        slot(&k, &file).is_some()
+    });
+    // Unmounted: nothing there is watched any more.
+    k.set_mounts(without);
+    while k.work() {}
+    assert!(!k.watches.has(a) && !k.watches.has(slot(&k, &disk).unwrap()));
+}
+
 #[test]
 fn too_few_watches_and_lost_events_are_made_up_for() {
     let t = Temp::new("few");

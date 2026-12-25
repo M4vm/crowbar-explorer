@@ -19,6 +19,8 @@ mod disk_map;
 mod drag;
 mod palette;
 mod pane;
+#[cfg(all(test, not(windows)))]
+mod pane_tests;
 mod quick_filter;
 
 use pane::Pane;
@@ -497,10 +499,14 @@ impl CrowbarApp {
             recent: crate::recent::RecentWatch::default(),
             palette: crate::palette::Palette::default(),
             nav_pane: true,
-            saved_searches: crate::saved::SavedSearches::start({
+            saved_searches: {
                 let notify = cc.egui_ctx.clone();
-                move || notify.request_repaint()
-            }),
+                let notify = move || notify.request_repaint();
+                match cfg!(test) {
+                    true => crate::saved::SavedSearches::with_file(None, notify),
+                    false => crate::saved::SavedSearches::start(notify),
+                }
+            },
             session: crate::session::SessionSaver::start(None),
             listener: None,
             one_window: true,
@@ -509,10 +515,13 @@ impl CrowbarApp {
             preview_width: crate::settings::PREVIEW_WIDTH,
             menus_dark: None,
             was_focused: true,
-            places: crate::places::PlacesWatch::start({
-                let notify = cc.egui_ctx.clone();
-                move || notify.request_repaint()
-            }),
+            places: match cfg!(test) {
+                true => crate::places::PlacesWatch::none(),
+                false => crate::places::PlacesWatch::start({
+                    let notify = cc.egui_ctx.clone();
+                    move || notify.request_repaint()
+                }),
+            },
         })
     }
 
@@ -1829,12 +1838,20 @@ impl CrowbarApp {
     /// A match picked with the keys: one of the folder's is selected in the
     /// list too, while the list shows the folder.
     fn show_picked(&mut self, picked: Option<ui::suggest::Item>) {
-        if let Some(ui::suggest::Item::Here(flat)) = picked {
-            if !self.pane.folder.is_results() && self.pane.folder.get(flat).is_some() {
-                self.uncover(&[flat]);
-                self.pane.selection.choose([flat], flat);
-                self.pane.scroll = Scroll::Row(self.pane.folder.row_of(flat));
+        if let Some(ui::suggest::Item::Here(name)) = picked {
+            if !self.pane.folder.is_results() {
+                self.choose_named(&name);
             }
+        }
+    }
+
+    /// Selects the item called `name` in the folder shown, if it is still
+    /// there.
+    fn choose_named(&mut self, name: &std::ffi::OsStr) {
+        if let Some(flat) = find_flat(&self.pane.folder, name, 0) {
+            self.uncover(&[flat]);
+            self.pane.selection.choose([flat], flat);
+            self.pane.scroll = Scroll::Row(self.pane.folder.row_of(flat));
         }
     }
 
@@ -1863,16 +1880,12 @@ impl CrowbarApp {
                 self.open_filter();
                 None
             }
-            ui::suggest::Item::Here(flat) => {
+            ui::suggest::Item::Here(name) => {
                 self.leave_map();
                 // Back to the folder (if results were shown), the item selected.
                 self.end_search(ctx);
                 self.pane.search_box.clear();
-                if self.pane.folder.get(flat).is_some() {
-                    self.uncover(&[flat]);
-                    self.pane.selection.choose([flat], flat);
-                    self.pane.scroll = Scroll::Row(self.pane.folder.row_of(flat));
-                }
+                self.choose_named(&name);
                 None
             }
             ui::suggest::Item::Everywhere(path) => {
@@ -1880,10 +1893,8 @@ impl CrowbarApp {
                 self.pane.search_box.clear();
                 self.reveal(&path)
             }
-            ui::suggest::Item::Saved(i) => {
-                if let Some(search) = self.saved_searches.list().get(i).cloned() {
-                    self.open_saved(ctx, search);
-                }
+            ui::suggest::Item::Saved(search) => {
+                self.open_saved(ctx, search);
                 None
             }
         }

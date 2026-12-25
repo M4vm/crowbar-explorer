@@ -159,6 +159,21 @@ pub struct PlacesWatch {
 }
 
 impl PlacesWatch {
+    /// No places and no thread: for tests of the app, which leave the
+    /// user's pins and disks alone.
+    pub fn none() -> PlacesWatch {
+        let (mounts, mounted) = crossbeam_channel::unbounded();
+        PlacesWatch {
+            current: Arc::new(Places::default()),
+            updates: crossbeam_channel::never(),
+            asks: crossbeam_channel::bounded(0).0,
+            pinned: crossbeam_channel::never(),
+            mounted,
+            mounts,
+            notify: Arc::new(|| {}),
+        }
+    }
+
     /// Starts the thread; `notify` is called after each change.
     pub fn start(notify: impl Fn() + Send + Sync + 'static) -> PlacesWatch {
         let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(notify);

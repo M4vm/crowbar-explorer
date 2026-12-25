@@ -1136,20 +1136,31 @@ impl Lister for WithArchives {
     }
 
     fn list(&self, dir: &Path, sink: &mut Sink<'_>) -> io::Result<()> {
-        match list(dir) {
-            None => self.0.list(dir, sink),
-            Some(entries) => {
-                let mut batcher = Batcher::new(sink);
-                for entry in entries? {
-                    if batcher.push(entry).is_break() {
-                        return Ok(());
-                    }
-                }
-                batcher.finish();
-                Ok(())
-            }
+        list_or(dir, sink, |sink| self.0.list(dir, sink))
+    }
+
+    fn list_in_walk(&self, dir: &Path, sink: &mut Sink<'_>) -> io::Result<()> {
+        list_or(dir, sink, |sink| self.0.list_in_walk(dir, sink))
+    }
+}
+
+/// Lists `dir` if it is in an archive; anything else is for `outside`.
+fn list_or(
+    dir: &Path,
+    sink: &mut Sink<'_>,
+    outside: impl FnOnce(&mut Sink<'_>) -> io::Result<()>,
+) -> io::Result<()> {
+    let Some(entries) = list(dir) else {
+        return outside(sink);
+    };
+    let mut batcher = Batcher::new(sink);
+    for entry in entries? {
+        if batcher.push(entry).is_break() {
+            return Ok(());
         }
     }
+    batcher.finish();
+    Ok(())
 }
 
 /// `items` (paths inside `archive`, files or folders) unpacked into
@@ -2886,6 +2897,31 @@ mod tests {
         File::open(&old).unwrap().set_modified(then).unwrap();
         let made = new_folder_in(&root).unwrap();
         assert!(made.is_dir() && new.is_dir() && !old.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The app lists through [`WithArchives`]: its walks (folder sizes,
+    /// searches) leave links unresolved too, and hear what was not read.
+    #[test]
+    #[cfg(unix)]
+    fn a_walk_through_archives_too_leaves_links_alone() {
+        let dir = scratch("walk");
+        fs::create_dir(dir.join("real")).unwrap();
+        std::os::unix::fs::symlink("real", dir.join("link")).unwrap();
+        let lister = WithArchives(crate::default_lister());
+        let is_dir = |entries: Vec<Entry>| {
+            let link = entries.into_iter().find(|e| e.name == "link").unwrap();
+            assert!(link.link);
+            link.is_dir
+        };
+        assert!(is_dir(lister.list_all(&dir).unwrap()));
+        let mut walked = Vec::new();
+        let result = lister.list_in_walk(&dir, &mut |batch| {
+            walked.extend(batch);
+            ControlFlow::Continue(())
+        });
+        result.unwrap();
+        assert!(!is_dir(walked));
         let _ = fs::remove_dir_all(&dir);
     }
 

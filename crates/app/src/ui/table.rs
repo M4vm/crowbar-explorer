@@ -212,6 +212,19 @@ pub enum Scroll {
     Anchor(usize),
 }
 
+impl Scroll {
+    /// This, but with display row `row` in view too.
+    pub fn with_row(self, row: usize, last: Option<Viewport>) -> Scroll {
+        match (self, last) {
+            (Scroll::Offset(offset), Some(v)) => {
+                let v = Viewport { offset, ..v };
+                Scroll::Offset(v.offset_to_show(row).unwrap_or(offset))
+            }
+            _ => Scroll::Row(row),
+        }
+    }
+}
+
 /// Draws the table for `folder` with `selection` highlighted. `last` is the
 /// viewport the previous frame measured, used to scroll to a row.
 pub fn show(
@@ -234,6 +247,7 @@ pub fn show(
     let visuals = ui.visuals().clone();
     let mut first_drawn = usize::MAX;
     let mut last_drawn = 0;
+    let mut field_drawn = false;
     let key = folder.sort_key();
     let results = folder.is_results();
     let columns = visible_columns(results, ui.available_width());
@@ -399,7 +413,8 @@ pub fn show(
                     grid::paint_picture(ui, square, look, &visuals, false);
                     match renaming.as_deref_mut() {
                         Some(rename) => {
-                            if let Some(end) = rename.show(ui) {
+                            field_drawn = true;
+                            if let Some(end) = rename.show(ui, index) {
                                 out.rename_end = Some(end);
                             }
                         }
@@ -524,6 +539,9 @@ pub fn show(
         });
     if first_drawn < last_drawn {
         out.visible = first_drawn..last_drawn;
+    }
+    if !field_drawn {
+        out.rename_end = marks.rename.and_then(|r| r.undrawn());
     }
     out
 }

@@ -18,6 +18,9 @@ pub struct Rename {
     /// The entry's name in the list, to find it again after a refresh: the
     /// same as `original` in a folder, the full path in search results.
     pub key: OsString,
+    /// The display row its field was last drawn in; none before the first
+    /// time.
+    pub row: Option<usize>,
     text: String,
     /// Select the text (without the extension) on the next frame.
     focus_next: bool,
@@ -43,6 +46,7 @@ impl Rename {
             flat,
             original: name.to_owned(),
             key: name.to_owned(),
+            row: None,
             text,
             focus_next: true,
             whole: is_dir,
@@ -54,8 +58,18 @@ impl Rename {
         self.focus_next = true;
     }
 
-    /// Draws the field in the current cell. Returns how editing ended, once it has.
-    pub fn show(&mut self, ui: &mut Ui) -> Option<RenameEnd> {
+    /// How a rename ends whose field was not drawn in this frame's list:
+    /// scrolled out of view, it is cancelled. Not renamed, as the name may be
+    /// half typed; nor kept, as the keys would go to a field nobody sees.
+    /// One not drawn yet is still on its way into view.
+    pub fn undrawn(&self) -> Option<RenameEnd> {
+        self.row.map(|_| RenameEnd::Cancel)
+    }
+
+    /// Draws the field in the current cell, of display row `row`. Returns how
+    /// editing ended, once it has.
+    pub fn show(&mut self, ui: &mut Ui, row: usize) -> Option<RenameEnd> {
+        self.row = Some(row);
         // The field's focus edge in the accent, like the other fields.
         let accent = crate::theme::accent(ui.visuals());
         ui.visuals_mut().selection.stroke = egui::Stroke::new(1.0, accent);
@@ -125,6 +139,119 @@ pub fn validate(typed: &str, original: &OsStr) -> Result<Option<OsString>, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::folder::{FolderModel, LoadState};
+    use crate::selection::Selection;
+    use crate::sort::SortKey;
+    use crate::ui::table::{Marks, Scroll, TableOutput, Viewport};
+    use crate::ui::{grid, table, Art};
+    use std::path::Path;
+    use std::sync::Arc;
+
+    /// A folder of 500 files.
+    struct Files;
+
+    impl crowbar_fs_engine::Lister for Files {
+        fn name(&self) -> &str {
+            "files"
+        }
+
+        fn list(&self, _dir: &Path, sink: &mut crowbar_fs_engine::Sink<'_>) -> std::io::Result<()> {
+            let file = |i| crowbar_fs_engine::Entry {
+                name: format!("{i:03}.txt").into(),
+                is_dir: false,
+                size: 0,
+                modified: None,
+                hidden: false,
+                link: false,
+                cloud: false,
+            };
+            let _ = sink((0..500).map(file).collect());
+            Ok(())
+        }
+    }
+
+    /// F2, some typing, then the row is scrolled out of view: in both views
+    /// the rename is over, and nothing is renamed, then or later.
+    #[test]
+    fn scrolling_the_field_away_cancels() {
+        let mut folder = FolderModel::open("x".into(), SortKey::default(), Arc::new(Files), || {});
+        while *folder.state() == LoadState::Loading {
+            folder.poll();
+            std::thread::yield_now();
+        }
+        assert_eq!(folder.len(), 500);
+        for tiles in [None, Some(96.0)] {
+            let ctx = egui::Context::default();
+            let mut icons = crate::icons::Icons::new(&ctx);
+            let mut thumbs = crate::thumbs::Thumbs::new(None, || unreachable!());
+            let mut last: Option<Viewport> = None;
+            let mut frame = |rename: &mut Rename, scroll: Scroll, typed: &str| {
+                let size = egui::vec2(800.0, 600.0);
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                };
+                if !typed.is_empty() {
+                    input.events.push(egui::Event::Text(typed.into()));
+                }
+                let mut seen = TableOutput::default();
+                let mut out = ctx.run_ui(input, |ui| {
+                    let marks = Marks {
+                        rename: Some(&mut *rename),
+                        ..Marks::default()
+                    };
+                    let art = Art {
+                        thumbs: &mut thumbs,
+                        icons: &mut icons,
+                    };
+                    let none = Selection::default();
+                    seen = match tiles {
+                        None => table::show(ui, &folder, &none, scroll, last, marks, art),
+                        Some(edge) => {
+                            grid::show(ui, &folder, &none, scroll, last, marks, art, edge)
+                        }
+                    };
+                });
+                out.textures_delta.clear();
+                last = seen.viewport;
+                seen.rename_end
+            };
+            let mut rename = Rename::new(1, OsStr::new("001.txt"), false).unwrap();
+            for typed in ["", "", "half"] {
+                assert_eq!(frame(&mut rename, Scroll::Keep, typed), None);
+            }
+            assert_eq!((rename.text.as_str(), rename.row), ("half.txt", Some(1)));
+            let end = frame(&mut rename, Scroll::Offset(3000.0), "");
+            assert_eq!(end, Some(RenameEnd::Cancel), "tiles: {tiles:?}");
+            // One that starts out of view waits to be scrolled to.
+            let mut rename = Rename::new(1, OsStr::new("001.txt"), false).unwrap();
+            assert_eq!(frame(&mut rename, Scroll::Keep, ""), None);
+            assert_eq!(frame(&mut rename, Scroll::Row(1), ""), None);
+            assert_eq!(rename.row, Some(1));
+        }
+    }
+
+    /// A refresh that moves the renamed row goes along with it, and leaves
+    /// its own offset alone where that shows the row.
+    #[test]
+    fn a_scroll_can_keep_a_row_in_view() {
+        let last = Some(Viewport {
+            offset: 0.0,
+            height: 100.0,
+            stride: 10.0,
+            columns: 1,
+            table: None,
+        });
+        let offset = |o: f32, row| match Scroll::Offset(o).with_row(row, last) {
+            Scroll::Offset(o) => Some(o),
+            _ => None,
+        };
+        assert_eq!(offset(50.0, 7), Some(50.0));
+        assert_eq!(offset(50.0, 2), Some(20.0));
+        assert_eq!(offset(50.0, 20), Some(110.0));
+        assert!(Scroll::Keep.with_row(20, last) == Scroll::Row(20));
+        assert!(Scroll::Offset(50.0).with_row(20, None) == Scroll::Row(20));
+    }
 
     #[test]
     fn the_extension_is_left_out_of_the_selection() {

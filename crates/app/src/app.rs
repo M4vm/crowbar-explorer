@@ -1040,6 +1040,9 @@ impl CrowbarApp {
         self.pane.view = view;
         // The new layout puts it on another row: measured afresh.
         self.pane.viewport = None;
+        if let Some(rename) = &mut self.pane.rename {
+            rename.row = None;
+        }
         self.pane.scroll = if keep == 0 {
             Scroll::Top
         } else {
@@ -1891,6 +1894,8 @@ impl CrowbarApp {
             return again.then_some(NavCommand::Refresh);
         }
         if self.on_map() {
+            // No list, so no field to go on typing in.
+            self.pane.rename = None;
             // Files dropped here go into the folder, as on the list.
             self.update_zone(area, &[]);
             return self.map(ui);
@@ -1918,7 +1923,16 @@ impl CrowbarApp {
             ui.scope_id().with("table-background"),
             egui::Sense::CLICK | egui::Sense::DRAG,
         );
-        let scroll = std::mem::replace(&mut self.pane.scroll, Scroll::Keep);
+        let mut scroll = std::mem::replace(&mut self.pane.scroll, Scroll::Keep);
+        // The renamed row is on its way into view, or a refresh or a sort
+        // moved it: the list goes along. (Scrolled away by the user, the
+        // rename is over.)
+        if let Some(rename) = &self.pane.rename {
+            let row = self.pane.folder.row_of(rename.flat);
+            if rename.row != Some(row) {
+                scroll = scroll.with_row(row, self.pane.viewport);
+            }
+        }
         let drop_on = self.drop_on();
         let marks = Marks {
             cut: self.pane.cut.as_ref().map(|cut| &cut.items),

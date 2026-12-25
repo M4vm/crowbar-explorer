@@ -148,6 +148,7 @@ pub fn show(
     let focus = selection.focus();
     let drop_on = marks.drop_on;
     let mut origin_seen = None;
+    let mut field_drawn = false;
     let shown = area.show_viewport(ui, |ui, viewport| {
         ui.style_mut().interaction.selectable_labels = false;
         let total = Vec2::new(ui.available_width(), layout.rows(items) as f32 * stride);
@@ -215,10 +216,11 @@ pub fn show(
             let mut renaming = marks.rename.as_deref_mut().filter(|r| r.flat == flat);
             match renaming.as_deref_mut() {
                 Some(rename) => {
+                    field_drawn = true;
                     let field =
                         Rect::from_min_size(label.min, Vec2::new(label.width(), line_height + 6.0));
                     let mut child = ui.new_child(UiBuilder::new().max_rect(field));
-                    if let Some(end) = rename.show(&mut child) {
+                    if let Some(end) = rename.show(&mut child, item) {
                         out.rename_end = Some(end);
                     }
                 }
@@ -256,6 +258,9 @@ pub fn show(
         columns: layout.columns,
         table: None,
     });
+    if !field_drawn {
+        out.rename_end = marks.rename.and_then(|r| r.undrawn());
+    }
     out.visible = shown.inner;
     out.thumb_edge = size;
     out.space = origin_seen.map(|origin| crate::ui::marquee::Space {

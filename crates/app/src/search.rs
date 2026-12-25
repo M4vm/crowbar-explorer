@@ -9,9 +9,13 @@
 //!
 //! A search streams [`SearchEvent`]s, like a folder listing. Each entry's
 //! name is the item's full path, so `folder.join(&entry.name)` is that path
-//! for every command. Index results carry no size or date: those are filled
-//! in chunk by chunk afterwards, top results first, from the file system's
-//! metadata (which never downloads a cloud-only file).
+//! for every command. Index results carry the size and date the index has, so
+//! they show and sort at once. The disk has the last word: what the index did
+//! not know is asked of it first, then all the rest is checked, chunk by
+//! chunk, top results first (metadata only, which never downloads a cloud-only
+//! file). The index can be behind (on Linux up to a day), knows dates only to
+//! the second, and also holds files deleted since or that the user may not
+//! see.
 //!
 //! Filters in the text (`size:>1gb`; [`crowbar_index::filter`]) are taken out
 //! here, where the user's time zone is known.
@@ -23,7 +27,7 @@ use crowbar_fs_engine::{on_walk_threads, ControlFlow, Entry, Lister};
 use crowbar_index::filter::Parsed;
 #[cfg(target_os = "linux")]
 use crowbar_index::local::{LocalEngine, Miss};
-use crowbar_index::proto::VolumeStatus;
+use crowbar_index::proto::{Item, VolumeStatus};
 #[cfg(any(windows, test))]
 use crowbar_index::remote::{Client, ConnectError};
 #[cfg(not(target_os = "linux"))]
@@ -36,7 +40,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(not(target_os = "linux"))]
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// Elsewhere than on Windows only its tests use it.
 #[cfg(any(windows, test))]
@@ -64,7 +68,8 @@ pub enum SearchEvent {
     /// More results (in rank order for the index), and how many match in all
     /// so far.
     Batch { entries: Vec<Entry>, total: u64 },
-    /// Size and date for the `chunk`-th batch, same entries in the same order.
+    /// Size and date from the disk for the `chunk`-th batch, same entries in
+    /// the same order; can come twice, the first time not for all of them.
     /// The channel closes when no more of these come.
     Filled { chunk: usize, entries: Vec<Entry> },
     /// No more results. `Err` says why the search stopped.
@@ -655,7 +660,7 @@ struct Job {
     scope: Scope,
     /// Results asked for.
     limit: u32,
-    /// Read sizes and dates for index results.
+    /// Ask the disk for the sizes and dates of index results.
     fill: bool,
     cancel: Arc<AtomicBool>,
     reply: Sender<SearchEvent>,
@@ -686,7 +691,7 @@ enum Found {
 }
 
 /// Runs one search on its own thread: asks the source, streams batches, then
-/// fills in sizes and dates when the source did not have them.
+/// has the disk say the sizes and dates of what an index found.
 fn run_job(inner: &Arc<Inner>, source: Source, job: Job) {
     if let Some(problem) = job.parsed.problems.first() {
         let message = format!("{}: {}", problem.word, problem.message);
@@ -774,20 +779,47 @@ fn run_job(inner: &Arc<Inner>, source: Source, job: Job) {
     }
     // Disk reads: not on rayon's shared threads, which the UI thread waits for.
     let _ = on_walk_threads(|| {
-        for (i, mut entries) in chunks.into_iter().enumerate() {
-            if job.cancelled() {
+        // What the index did not know, and the first chunk: it is on screen.
+        for (i, entries) in chunks.iter_mut().enumerate() {
+            let asks = |e: &Entry| match e.modified {
+                None => true,
+                Some(date) => is_rough(date) && (i == 0 || e.link),
+            };
+            if !fill_those(&job, i, entries, asks, 1) {
                 return;
             }
-            // Walked for, they came with it.
-            if entries.iter().all(|e| e.modified.is_some()) {
-                continue;
-            }
-            entries.par_iter_mut().for_each(fill);
-            if !job.send(SearchEvent::Filled { chunk: i, entries }) {
+        }
+        // The rest is there to be seen, so nobody waits: two reads at a time,
+        // not one for each processor, leave the disk to others.
+        let rough = |e: &Entry| e.modified.is_some_and(is_rough);
+        for (i, entries) in chunks.iter_mut().enumerate() {
+            if !fill_those(&job, i, entries, rough, CHUNK / 2) {
                 return;
             }
         }
     });
+}
+
+/// Asks the disk for those of the `chunk`-th batch that `asks` picks, at least
+/// `least` entries to a thread, and sends the batch if there were any. False
+/// once nobody waits for it.
+fn fill_those(
+    job: &Job,
+    chunk: usize,
+    entries: &mut [Entry],
+    asks: impl Fn(&Entry) -> bool + Sync,
+    least: usize,
+) -> bool {
+    if !entries.iter().any(&asks) {
+        return !job.cancelled();
+    }
+    entries
+        .par_iter_mut()
+        .with_min_len(least)
+        .filter(|e| asks(e) && !job.cancelled())
+        .for_each(fill);
+    let entries = entries.to_vec();
+    !job.cancelled() && job.send(SearchEvent::Filled { chunk, entries })
 }
 
 /// No index: walk the folder (results come with metadata). All drives
@@ -839,10 +871,7 @@ fn local_search(
     };
     match (engine.search(query, folder, limit as usize, cancel), folder) {
         (Ok(Some((total, items))), _) => {
-            let entries = items
-                .into_iter()
-                .map(|i| entry_of(&i.path, i.attributes))
-                .collect();
+            let entries = items.into_iter().map(entry_of_item).collect();
             let _ = found.send(Found::Items(entries, total));
             let _ = found.send(Found::Done(Ok(())));
         }
@@ -858,8 +887,8 @@ fn local_search(
     }
 }
 
-/// Has the helper search. Returns true: index results need their metadata
-/// filled in.
+/// Has the helper search. Returns true: index results are looked up on the
+/// disk as well.
 #[cfg(windows)]
 fn helper_search(hub: &Arc<hub::Hub>, job: &Job, found: Sender<Found>) -> bool {
     let scope = match &job.scope {
@@ -898,10 +927,7 @@ fn engine_search(
     };
     match engine.search(query, scope, limit as usize, cancel) {
         Ok(Some((total, items))) => {
-            let entries = items
-                .into_iter()
-                .map(|i| entry_of(&i.path, i.attributes))
-                .collect();
+            let entries = items.into_iter().map(entry_of_item).collect();
             let _ = found.send(Found::Items(entries, total));
             let _ = found.send(Found::Done(Ok(())));
         }
@@ -1200,6 +1226,28 @@ fn index_scope(path: &Path) -> Result<crowbar_index::proto::Scope, String> {
     Ok(crowbar_index::proto::Scope { drive, frn })
 }
 
+/// An entry for an index hit, with the size and date the index has.
+fn entry_of_item(item: Item) -> Entry {
+    let mut entry = entry_of(&item.path, item.attributes);
+    if let Some(details) = item.details {
+        let date = Duration::from_secs(details.modified.get().into()) + ROUGH;
+        entry.size = details.size;
+        entry.modified = Some(SystemTime::UNIX_EPOCH + date);
+    }
+    entry
+}
+
+/// Marks a date that is the index's, to the second: what it has past the
+/// second. Files have that by chance only, and are then asked for once more
+/// than needed. Windows keeps no less than this.
+const ROUGH: Duration = Duration::from_nanos(100);
+
+/// Whether a result's date is the index's: the disk was not asked yet.
+pub fn is_rough(date: SystemTime) -> bool {
+    date.duration_since(SystemTime::UNIX_EPOCH)
+        .is_ok_and(|d| d.subsec_nanos() == ROUGH.subsec_nanos())
+}
+
 /// An entry for an index hit: its WTF-8 full path and attributes; no size or
 /// date yet.
 fn entry_of(path: &[u8], attributes: u32) -> Entry {
@@ -1271,15 +1319,18 @@ pub fn parent(name: &OsStr) -> &OsStr {
 }
 
 /// Size, date, hidden and folder flags from the file system. Metadata only:
-/// a cloud-only file stays in the cloud.
+/// a cloud-only file stays in the cloud. One that is gone, or that the user
+/// may not see, has no size or date, whatever the index said.
 fn fill(entry: &mut Entry) {
-    if let Some(m) = metadata(&entry.name) {
-        entry.size = if m.is_dir { 0 } else { m.size };
-        entry.modified = m.modified;
-        entry.is_dir = m.is_dir;
-        entry.hidden = m.hidden;
-        entry.cloud = m.cloud;
-    }
+    let Some(m) = metadata(&entry.name) else {
+        (entry.size, entry.modified) = (0, None);
+        return;
+    };
+    entry.size = if m.is_dir { 0 } else { m.size };
+    entry.modified = m.modified;
+    entry.is_dir = m.is_dir;
+    entry.hidden = m.hidden;
+    entry.cloud = m.cloud;
 }
 
 struct Meta {
@@ -1489,7 +1540,7 @@ pub fn is_elevated() -> bool {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     #[test]
     #[cfg(unix)]
@@ -1778,6 +1829,91 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
 
+    /// The index's sizes and dates show at once, and in the end the results
+    /// are what the disk says, as if the index had said nothing.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_disk_has_the_last_word_on_sizes_and_dates() {
+        use crowbar_index::proto::VolumeState;
+        let dir = std::env::temp_dir().join(format!("crowbar-app-details-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("thing folder")).unwrap();
+        // More than the index looks at before it answers, and than a chunk.
+        let file = |i: usize| dir.join(format!("thing {i:04}"));
+        for i in 0..1200 {
+            std::fs::write(file(i), vec![b'x'; i % 7]).unwrap();
+        }
+        let start = SystemTime::UNIX_EPOCH;
+        let date = |i, time| {
+            let opened = std::fs::File::open(file(i)).unwrap();
+            opened.set_modified(time).unwrap();
+        };
+        date(700, start - Duration::from_secs(9));
+        date(701, start + Duration::new(1_700_000_000, 123_456_700));
+        date(702, start + Duration::from_secs(9_000_000_000));
+        date(703, start);
+        for (name, target) in [("thing link", "thing folder"), ("thing lost", "nowhere")] {
+            std::os::unix::fs::symlink(target, dir.join(name)).unwrap();
+        }
+        let mut options = crowbar_index::local::Options::everything(None);
+        (options.root, options.home, options.watches) = (dir.clone(), None, 0);
+        options.mounts = Some(Default::default());
+        let engine = Arc::new(LocalEngine::start(options, || {}).unwrap());
+        while engine.status()[0].state != VolumeState::Ready {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // The index does not see these.
+        std::fs::write(file(800), vec![b'x'; 5000]).unwrap();
+        date(801, start + Duration::from_secs(1_000_000_000));
+        std::fs::remove_file(file(1100)).unwrap();
+        std::fs::remove_file(file(1101)).unwrap();
+        std::fs::create_dir(file(1101)).unwrap();
+        let lister: Arc<dyn Lister> = Arc::from(crowbar_fs_engine::default_lister());
+        let inner = Inner::new(Source::InProcess, lister, Arc::new(|| {}));
+        inner.local.set(Some(engine));
+        inner.local_changed();
+        let searcher = Searcher {
+            inner: Arc::new(inner),
+        };
+        let run = searcher.search("thing", &Scope::AllDrives, || {});
+        let mut chunks: Vec<Vec<Entry>> = Vec::new();
+        let (mut done, mut filled) = (false, Vec::new());
+        for event in run.events() {
+            match event {
+                SearchEvent::Batch { entries, .. } => {
+                    for e in &entries {
+                        assert_eq!(e.modified.is_some_and(is_rough), !e.is_dir, "{e:?}");
+                    }
+                    chunks.push(entries);
+                }
+                SearchEvent::Done(result) => {
+                    result.unwrap();
+                    done = true;
+                }
+                SearchEvent::Filled { chunk, entries } => {
+                    assert!(done && chunks[chunk].len() == entries.len());
+                    filled.push(chunk);
+                    chunks[chunk] = entries;
+                }
+            }
+        }
+        assert_eq!(filled[0], 0, "the best first");
+        assert_eq!(chunks.len(), 3);
+        let all: Vec<Entry> = chunks.into_iter().flatten().collect();
+        assert_eq!(all.len(), 1203);
+        for e in &all {
+            let attributes = if e.link { 0x400 } else { 0 };
+            let mut asked = entry_of(e.name.as_encoded_bytes(), attributes);
+            fill(&mut asked);
+            assert_eq!(*e, asked);
+        }
+        let of = |i| all.iter().find(|e| Path::new(&e.name) == file(i)).unwrap();
+        assert_eq!(of(800).size, 5000);
+        assert_eq!((of(1100).size, of(1100).modified), (0, None));
+        assert!(of(1101).is_dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The helper says how the drives are every few seconds.
     #[test]
     fn the_same_status_again_draws_nothing() {
@@ -1965,6 +2101,77 @@ mod tests {
                 ms(first(&suggest)),
                 ms(done(&suggest)),
             );
+        }
+    }
+
+    /// How long results take on this computer's own disks, medians of 15: until
+    /// the search is done, until the last size and date is there, and until
+    /// nothing more comes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "reads every folder of this computer's disks"]
+    fn details_timings() {
+        use crowbar_index::proto::VolumeState;
+        let mut options = crowbar_index::local::Options::everything(None);
+        options.watches = 0;
+        let engine = Arc::new(LocalEngine::start(options, || {}).unwrap());
+        while engine.status()[0].state != VolumeState::Ready {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let lister: Arc<dyn Lister> = Arc::from(crowbar_fs_engine::default_lister());
+        let inner = Inner::new(Source::InProcess, lister, Arc::new(|| {}));
+        inner.local.set(Some(engine));
+        inner.local_changed();
+        let searcher = Searcher {
+            inner: Arc::new(inner),
+        };
+        for text in ["e", "type:file e", "type:folder e"] {
+            for limit in [1_000, 10_000, 100_000] {
+                let mut times = [const { Vec::new() }; 3];
+                let (mut shown, mut blank, mut asked) = (0, 0, 0);
+                for run in 0..16 {
+                    let started = Instant::now();
+                    let run_of = searcher.start_job(text, &Scope::AllDrives, limit, true, || {});
+                    let (mut done, mut last) = (started, started);
+                    let mut dated: Vec<Vec<bool>> = Vec::new();
+                    let is_dated = |e: &Entry| e.modified.is_some();
+                    for event in run_of.events() {
+                        match event {
+                            SearchEvent::Batch { entries, .. } => {
+                                dated.push(entries.iter().map(is_dated).collect());
+                            }
+                            SearchEvent::Done(r) => {
+                                r.unwrap();
+                                done = Instant::now();
+                                last = done;
+                                blank = dated.iter().flatten().filter(|d| !**d).count();
+                            }
+                            SearchEvent::Filled { chunk, entries } => {
+                                let now: Vec<bool> = entries.iter().map(is_dated).collect();
+                                if now != std::mem::replace(&mut dated[chunk], now.clone()) {
+                                    last = Instant::now();
+                                }
+                                asked += usize::from(run == 0);
+                            }
+                        }
+                    }
+                    shown = dated.iter().map(Vec::len).sum();
+                    // The first one warms up.
+                    if run > 0 {
+                        for (all, at) in times.iter_mut().zip([done, last, Instant::now()]) {
+                            all.push((at - started).as_secs_f64() * 1e3);
+                        }
+                    }
+                }
+                let [done, last, over] = times.map(|mut all| {
+                    all.sort_by(f64::total_cmp);
+                    all[all.len() / 2]
+                });
+                println!(
+                    "{text:<14} {shown:>7} results, {blank} blank: done {done:6.1} ms, last detail {last:6.1} ms, \
+                     over {over:6.1} ms ({asked} updates)"
+                );
+            }
         }
     }
 

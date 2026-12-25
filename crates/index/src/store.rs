@@ -12,9 +12,11 @@
 //! the root, so a folder's total is always one lookup away.
 
 use crate::persist::{corrupt, Saved, SavedNode};
+use crate::proto::Details;
 use crate::record::UsnRecord;
 use crate::wtf8;
 use std::io;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 /// What the Linux index needs on top.
@@ -376,6 +378,23 @@ impl VolumeIndex {
     pub fn modified(&self, slot: Slot) -> Option<i64> {
         let date = *self.dates.get(slot as usize)?;
         (date != 0 && self.node(slot).is_some()).then(|| date.into())
+    }
+
+    /// A file's size and date for a search result. None where the disk has to
+    /// be asked: for a folder (it has no date here, and its size is a total),
+    /// before sizes are filled in, and for a date that is not known or past
+    /// what [`date`] holds. (One before 1970 comes as 1970: files with no date
+    /// of their own have the first second of it, all of a Flatpak's do.)
+    pub fn details(&self, slot: Slot) -> Option<Details> {
+        let node = self.node(slot).filter(|_| self.sized)?;
+        if node.attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            return None;
+        }
+        let modified = *self.dates.get(slot as usize)?;
+        Some(Details {
+            size: node.size,
+            modified: NonZeroU32::new(modified).filter(|&m| m != NonZeroU32::MAX)?,
+        })
     }
 
     /// The reference numbers of every live file (not folder), in record order.
@@ -1160,6 +1179,34 @@ mod tests {
 
     fn total(ix: &VolumeIndex, name: &str) -> u64 {
         ix.size(slot_named(ix, name)).unwrap()
+    }
+
+    #[test]
+    fn details_are_only_those_the_index_is_sure_of() {
+        const UNIX_EPOCH: i64 = 116_444_736_000_000_000;
+        let mut ix = sized();
+        let slot = |ix: &VolumeIndex, name| slot_named(ix, name);
+        // Sizes without a date, and folders.
+        assert_eq!(ix.details(slot(&ix, "a.txt")), None);
+        ix.set_file_facts(|f| match f & RECORD_MASK {
+            40 => Some((0, UNIX_EPOCH + 1_700_000_000 * 10_000_000 + 9_999_999)),
+            41 => Some((50, UNIX_EPOCH)),
+            42 => Some((7, i64::MAX)),
+            _ => None,
+        });
+        let known = ix.details(slot(&ix, "a.txt")).unwrap();
+        assert_eq!((known.size, known.modified.get()), (0, 1_700_000_000));
+        let first = ix.details(slot(&ix, "b.bin")).unwrap();
+        assert_eq!((first.size, first.modified.get()), (50, 1));
+        for name in ["top.log", "Docs"] {
+            assert_eq!(ix.details(slot(&ix, name)), None, "{name}");
+        }
+        // One made since, until its size and date were asked for.
+        apply(&mut ix, frn(43, 1), frn(20, 1), CREATE, 0, "new.txt");
+        assert_eq!(ix.details(slot(&ix, "new.txt")), None);
+        // Not read yet at all.
+        let ix = tree();
+        assert_eq!(ix.details(slot(&ix, "a.txt")), None);
     }
 
     #[test]

@@ -25,7 +25,7 @@
 //! The quick filter ([`FolderModel::set_narrow`]) hides rows, not entries: flat
 //! indices stay, `len()` counts the rows shown and `count()` every entry.
 
-use crate::search::{leaf, SearchEvent, SearchRun};
+use crate::search::{is_rough, leaf, SearchEvent, SearchRun};
 use crate::selection::Rows;
 use crate::sizes::FolderSizes;
 use crate::sort::{Column, SortKey, SortRequest, SortResult};
@@ -329,10 +329,10 @@ impl FolderModel {
         self.search.is_some()
     }
 
-    /// Whether `entry`, a search result, has no size and date yet that may
-    /// still come.
+    /// Whether the size and date of `entry`, a search result, may still come
+    /// from the disk; until then it has none, or the index's.
     pub fn awaits_details(&self, entry: &Entry) -> bool {
-        entry.modified.is_none() && self.search.as_ref().is_some_and(|s| !s.over)
+        entry.modified.is_none_or(is_rough) && self.search.as_ref().is_some_and(|s| !s.over)
     }
 
     /// Results worth showing before the search ends (a walk can take long):
@@ -1149,13 +1149,19 @@ mod tests {
         let batch = |entries| SearchEvent::Batch { entries, total: 2 };
         tx.send(batch(vec![entry("/a/there.jpg"), entry("/a/gone.jpg")]))
             .unwrap();
-        // One that came with its date, as from a walk.
-        tx.send(batch(vec![there.clone()])).unwrap();
+        // One that came with its date, as from a walk, and one with the
+        // index's, which the disk has not confirmed yet.
+        let rough = Entry {
+            modified: Some(std::time::UNIX_EPOCH + Duration::from_nanos(100)),
+            ..there.clone()
+        };
+        tx.send(batch(vec![there.clone(), rough])).unwrap();
         tx.send(SearchEvent::Done(Ok(()))).unwrap();
         m.poll();
         let asks = |m: &FolderModel, i| request(m, m.get(i).unwrap(), 96);
         assert_eq!((asks(&m, 0), asks(&m, 1)), (None, None));
         assert!(asks(&m, 2).is_some());
+        assert_eq!(asks(&m, 3), None);
         // Its details: asked for as the file is, once.
         tx.send(SearchEvent::Filled {
             chunk: 0,
@@ -1173,7 +1179,7 @@ mod tests {
         drop(tx);
         m.poll();
         assert!(asks(&m, 1).is_some());
-        assert_eq!((m.len(), m.state()), (3, &LoadState::Done));
+        assert_eq!((m.len(), m.state()), (4, &LoadState::Done));
     }
 
     #[test]

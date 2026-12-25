@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// Results per `Hits` frame, in bytes (about 2,500 typical paths).
+/// Results per `Hits` frame, in bytes (about 2,200 typical paths).
 pub const BATCH_BYTES: usize = 256 * 1024;
 /// Clients at once; more are refused.
 pub const MAX_CLIENTS: usize = 16;
@@ -361,7 +361,7 @@ fn run_search(engine: &Engine, pipe: &dyn Link, out: &Mutex<()>, job: &Job) {
     let mut batch = Vec::new();
     let mut bytes = 0;
     for item in items {
-        bytes += 16 + item.path.len();
+        bytes += item.wire_bytes();
         batch.push(item);
         if bytes >= BATCH_BYTES {
             if cancelled() {
@@ -668,6 +668,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sizes_and_dates_come_with_the_results() {
+        let mut b = Builder::new(r"C:\");
+        for (record, attributes, name) in [(20, 0x10, "one"), (21, 0, "one.txt"), (22, 0, "one")] {
+            b.add(frn(record), ROOT, attributes, name.encode_utf16())
+                .unwrap();
+        }
+        let mut ix = b.finish(JournalPos::default());
+        // The second file's could not be read.
+        let date = 116_444_736_000_000_000 + 1_700_000_000 * 10_000_000;
+        ix.set_file_facts(|f| (f == frn(21)).then_some((0, date)));
+        let helper = Helper::start(Arc::new(Engine::with_indexes(vec![ix])));
+        let (_, items) = search(&helper.client(), 1, "one", None, 10).unwrap();
+        let of = |i: &Item| i.details.map(|d| (d.size, d.modified.get()));
+        let mut details: Vec<_> = items.iter().map(of).collect();
+        details.sort();
+        assert_eq!(details, [None, None, Some((0, 1_700_000_000))]);
+    }
+
     fn paths(items: &[Item]) -> Vec<String> {
         items
             .iter()
@@ -929,6 +948,19 @@ mod tests {
             }
         );
         assert!(read_frame(&mut Stream(&pipe), MAX_RESPONSE).is_err());
+    }
+
+    /// The app then offers to update the helper.
+    #[test]
+    #[cfg(unix)]
+    fn a_helper_from_before_an_update_is_told_apart() {
+        let (link, old) = UnixStream::pair().unwrap();
+        let version = PROTOCOL_VERSION - 1;
+        write_frame(&mut Stream(&old), &Response::Hello { version }.encode()).unwrap();
+        match Client::over(link, Duration::from_secs(20)) {
+            Err(ConnectError::Version { helper }) => assert_eq!(helper, version),
+            other => panic!("{:?}", other.err()),
+        }
     }
 
     #[test]

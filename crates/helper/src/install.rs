@@ -47,7 +47,8 @@ use windows::Win32::UI::Shell::{
 pub const SERVICE_NAME: &str = "CrowbarIndex";
 const DISPLAY_NAME: &str = "Crowbar Explorer index";
 const DESCRIPTION: &str = "Keeps a file-name index of the local NTFS drives for Crowbar \
-    Explorer's search. Search results can include names in folders you cannot open.";
+    Explorer's search. Search results can include names, sizes and dates in folders you cannot \
+    open.";
 const EXE: &str = "crowbar-helper.exe";
 /// Owner Administrators; SYSTEM and Administrators full control, inherited;
 /// nothing inherited from ProgramData (which lets every user create files).

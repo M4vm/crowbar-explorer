@@ -2,10 +2,10 @@
 //! answers sent to each request by id.
 //!
 //! Searches are sent one at a time, the next once the one before is done or
-//! cancelled: a helper up to 1.14 drops a running search without an answer
-//! when another one comes, and it speaks the same protocol version.
+//! cancelled: the helper runs them one after the other, and one dropped while
+//! it waits is never sent.
 
-use super::{entry_of, Found, Job};
+use super::{entry_of_item, Found, Job};
 use crossbeam_channel::Sender;
 use crowbar_index::map::MapItem;
 use crowbar_index::proto::{FolderSize, RecentChange, Request, Response, Scope, VolumeStatus};
@@ -182,10 +182,7 @@ impl Hub {
                 items,
             } => {
                 if let Some(search) = waiting.searches.get(&id) {
-                    let entries = items
-                        .iter()
-                        .map(|i| entry_of(&i.path, i.attributes))
-                        .collect();
+                    let entries = items.into_iter().map(entry_of_item).collect();
                     let _ = search.found.send(Found::Items(entries, total));
                 }
                 if done {
@@ -420,6 +417,7 @@ pub mod tests {
             items: vec![Item {
                 path: format!("/found/{id}").into_bytes(),
                 attributes: 0,
+                details: None,
                 rank: 0,
             }],
         }
@@ -443,8 +441,7 @@ pub mod tests {
         let (_b, right) = start(&hub, "right");
         let (first, text) = helper.next_search();
         assert_eq!(text, "left");
-        // An old helper would drop the first one for the second: that is not
-        // sent before the first is answered.
+        // Not sent before the first is answered.
         assert_eq!(hub.waiting().as_ref().unwrap().queue.len(), 1);
         hub.answer(hits(first));
         assert_eq!(end(&left), Ok(1));

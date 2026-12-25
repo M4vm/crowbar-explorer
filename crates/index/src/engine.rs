@@ -323,6 +323,11 @@ impl Volume {
         }
     }
 
+    fn is_ready(&self) -> bool {
+        let status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+        status.state == VolumeState::Ready
+    }
+
     fn index(&self) -> Option<Shared> {
         self.index
             .read()
@@ -586,6 +591,9 @@ impl Engine {
             let Some(index) = volume.index() else {
                 continue;
             };
+            // Not following its drive just now, it can be far behind: then the
+            // app asks the disk for every size and date.
+            let follows = volume.is_ready();
             let ix = read(&index);
             if query.filter().size.is_some() && !ix.has_sizes() {
                 sizeless = true;
@@ -607,6 +615,7 @@ impl Engine {
                 Some(Item {
                     rank: hit.rank,
                     attributes: ix.attributes(hit.slot)?,
+                    details: ix.details(hit.slot).filter(|_| follows),
                     path: ix.path_wtf8(hit.slot)?,
                 })
             }));
@@ -1111,6 +1120,33 @@ mod tests {
             .iter()
             .map(|i| String::from_utf8(i.path.clone()).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn details_come_only_from_an_index_that_follows_its_drive() {
+        const DAY: i64 = 864_000_000_000;
+        let root = 5 | 5 << 48;
+        let mut ix = volume(
+            r"C:\",
+            &[
+                (1 << 48 | 20, root, 0x10, "one"),
+                (1 << 48 | 21, root, 0, "one.txt"),
+            ],
+        );
+        ix.set_file_facts(|_| Some((9, 150_000 * DAY)));
+        let engine = Engine::with_indexes(vec![ix]);
+        let sizes = || {
+            let never = AtomicBool::new(false);
+            let found = engine.search(&Query::parse("one"), None, 9, &never);
+            let (_, items) = found.unwrap().unwrap();
+            let of = |i: &Item| (i.attributes, i.details.map(|d| d.size));
+            items.iter().map(of).collect::<Vec<_>>()
+        };
+        assert_eq!(sizes(), [(0x10, None), (0, Some(9))]);
+        // Following ended: from now on it can be wrong for long.
+        let volume = engine.inner.volumes().remove(0);
+        volume.set(VolumeState::Stopped, "", &engine.inner.notify);
+        assert_eq!(sizes(), [(0x10, None), (0, None)]);
     }
 
     #[test]

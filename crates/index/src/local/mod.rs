@@ -167,6 +167,10 @@ impl Shared {
         (self.notify)();
     }
 
+    fn is_up_to_date(&self) -> bool {
+        self.status.lock().unwrap_or_else(PoisonError::into_inner).0 == VolumeState::Ready
+    }
+
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
@@ -261,6 +265,9 @@ impl LocalEngine {
         let Some(hits) = crate::search(&tree.ix, query, slot, limit, cancel) else {
             return Ok(None);
         };
+        // Just loaded, it can be days old: until every folder was looked at,
+        // the caller asks the disk for every size and date.
+        let looked = self.shared.is_up_to_date();
         let mut items: Vec<Item> = hits
             .hits
             .into_iter()
@@ -269,6 +276,7 @@ impl LocalEngine {
                     rank: hit.rank,
                     // UNREAD is ours alone.
                     attributes: tree.ix.attributes(hit.slot)? & !tree::UNREAD,
+                    details: tree.ix.details(hit.slot).filter(|_| looked),
                     path: tree.ix.path_wtf8(hit.slot)?,
                 })
             })

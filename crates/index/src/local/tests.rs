@@ -255,6 +255,34 @@ fn dates_follow_the_disk_and_are_saved() {
 }
 
 #[test]
+fn results_carry_sizes_and_dates() {
+    use std::os::unix::fs::MetadataExt;
+    let t = Temp::new("details");
+    t.write("thing/thing.txt", 70);
+    t.write("thing/empty thing", 0);
+    let engine = t.start(t.options());
+    let details = |engine: &LocalEngine| {
+        let never = AtomicBool::new(false);
+        let found = engine.search(&crate::Query::parse("thing"), None, 9, &never);
+        let (_, mut items) = found.unwrap().unwrap();
+        items.sort_by(|a, b| a.path.cmp(&b.path));
+        items
+    };
+    let items = details(&engine);
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].details, None, "a folder");
+    for item in &items[1..] {
+        let known = item.details.unwrap();
+        let disk = fs::metadata(std::ffi::OsStr::from_bytes(&item.path)).unwrap();
+        assert_eq!(known.size, disk.len());
+        assert_eq!(i64::from(known.modified.get()), disk.mtime());
+    }
+    // Loaded and not looked over yet, it does not say.
+    engine.shared.set(VolumeState::Rebuilding, "");
+    assert!(details(&engine).iter().all(|i| i.details.is_none()));
+}
+
+#[test]
 fn the_next_start_finds_what_changed_meanwhile() {
     let t = Temp::new("restart");
     for i in 0..50 {

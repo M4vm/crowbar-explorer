@@ -10,11 +10,13 @@
 use crate::filter::{Files, Filter};
 use crate::map::MapItem;
 use std::io::{self, Read, Write};
+use std::num::NonZeroU32;
 
 /// Bumped when a message changes; the app offers to update the helper when
 /// the versions differ. 2: folder sizes. 3: recent changes. 4: project
-/// badges with folder sizes. 5: search filters, size maps.
-pub const PROTOCOL_VERSION: u32 = 5;
+/// badges with folder sizes. 5: search filters, size maps. 6: size and date
+/// with the search results.
+pub const PROTOCOL_VERSION: u32 = 6;
 /// The largest request the helper reads.
 pub const MAX_REQUEST: usize = 64 * 1024;
 /// The largest response the app reads.
@@ -30,8 +32,7 @@ pub enum Request {
     },
     Status,
     /// Starts search `id`, once those before it are done (answered with
-    /// `Hits` or `Error`, unless it is cancelled). Helpers up to 1.14 drop the
-    /// one before it without an answer: the app sends one at a time.
+    /// `Hits` or `Error`, unless it is cancelled).
     Search {
         id: u32,
         /// Words only: the app has taken the filters out.
@@ -154,8 +155,25 @@ pub struct Item {
     /// Lower is better; comparable across volumes.
     pub rank: u64,
     pub attributes: u32,
+    /// None: the disk has to be asked (see [`crate::VolumeIndex::details`]).
+    pub details: Option<Details>,
     /// Full path as WTF-8 (see [`crate::to_utf16`]).
     pub path: Vec<u8>,
+}
+
+impl Item {
+    /// The most bytes a message takes for it.
+    pub(crate) fn wire_bytes(&self) -> usize {
+        28 + self.path.len()
+    }
+}
+
+/// A file's size and date, as the index has them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Details {
+    pub size: u64,
+    /// When it was last changed, in seconds since 1970; 1 for earlier too.
+    pub modified: NonZeroU32,
 }
 
 impl Request {
@@ -289,6 +307,7 @@ impl Response {
                 for item in items {
                     put_u64(&mut w, item.rank);
                     put_u32(&mut w, item.attributes);
+                    put_details(&mut w, item.details);
                     put_bytes(&mut w, &item.path);
                 }
             }
@@ -365,12 +384,14 @@ impl Response {
                     1 => true,
                     d => return Err(bad(format!("done flag {d}"))),
                 };
-                let n = r.count(16)?;
+                // Each result takes at least 20 bytes.
+                let n = r.count(20)?;
                 let mut items = Vec::with_capacity(n);
                 for _ in 0..n {
                     items.push(Item {
                         rank: r.u64()?,
                         attributes: r.u32()?,
+                        details: r.details()?,
                         path: r.bytes()?.to_vec(),
                     });
                 }
@@ -475,6 +496,14 @@ fn put_bytes(w: &mut Vec<u8>, b: &[u8]) {
     w.extend_from_slice(b);
 }
 
+/// The date, 0 for no details; the size follows only if there are some.
+fn put_details(w: &mut Vec<u8>, details: Option<Details>) {
+    put_u32(w, details.map_or(0, |d| d.modified.get()));
+    if let Some(d) = details {
+        put_u64(w, d.size);
+    }
+}
+
 /// What a filter holds: bits of its first byte.
 const FOLDERS: u8 = 1;
 const EXTENSIONS: u8 = 2;
@@ -536,6 +565,14 @@ impl<'a> Cursor<'a> {
             drive,
             frn: self.u64()?,
         })
+    }
+
+    fn details(&mut self) -> io::Result<Option<Details>> {
+        let Some(modified) = NonZeroU32::new(self.u32()?) else {
+            return Ok(None);
+        };
+        let size = self.u64()?;
+        Ok(Some(Details { size, modified }))
     }
 
     fn filter(&mut self) -> io::Result<Filter> {
@@ -662,6 +699,11 @@ mod tests {
         ]
     }
 
+    fn details(size: u64, modified: u32) -> Option<Details> {
+        let modified = NonZeroU32::new(modified)?;
+        Some(Details { size, modified })
+    }
+
     fn responses() -> Vec<Response> {
         vec![
             Response::Hello { version: 1 },
@@ -685,11 +727,14 @@ mod tests {
                 id: 3,
                 total: 12_089,
                 done: true,
-                items: vec![Item {
-                    rank: 1 << 62,
-                    attributes: 0x20,
-                    path: br"C:\Users\a\report.pdf".to_vec(),
-                }],
+                items: [None, details(0, 1), details(u64::MAX, u32::MAX)]
+                    .map(|details| Item {
+                        rank: 1 << 62,
+                        attributes: 0x20,
+                        details,
+                        path: br"C:\Users\a\report.pdf".to_vec(),
+                    })
+                    .into(),
             },
             Response::Error {
                 id: 9,
@@ -751,6 +796,29 @@ mod tests {
                 ],
             },
         ]
+    }
+
+    #[test]
+    fn a_result_takes_as_many_bytes_as_batches_count() {
+        let bytes = |details| {
+            let item = Item {
+                rank: 1,
+                attributes: 2,
+                details,
+                path: b"/a".to_vec(),
+            };
+            let most = item.wire_bytes();
+            let hits = |items| Response::Hits {
+                id: 1,
+                total: 1,
+                done: true,
+                items,
+            };
+            let taken = hits(vec![item]).encode().len() - hits(Vec::new()).encode().len();
+            (taken, most)
+        };
+        assert_eq!(bytes(details(0, 1)), (30, 30));
+        assert_eq!(bytes(None), (22, 30));
     }
 
     /// An item's folder must come before it: whoever draws the map relies on

@@ -237,8 +237,9 @@ mod imp {
             println!("  … {} more sent", items.len() - 20);
         }
         let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        let detailed = items.iter().filter(|i| i.details.is_some()).count();
         println!(
-            "{total} matches, {} sent; connect {:.1} ms, first results {:.1} ms, all {:.1} ms",
+            "{total} matches, {} sent, {detailed} with size and date; connect {:.1} ms, first results {:.1} ms, all {:.1} ms",
             items.len(),
             ms(connected),
             ms(first.unwrap_or(all)),

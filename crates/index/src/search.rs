@@ -30,7 +30,7 @@ const CHUNK: usize = 32 * 1024;
 #[derive(Debug, Clone)]
 pub struct Query {
     words: Vec<Finder<'static>>,
-    patterns: Vec<Vec<u8>>,
+    patterns: Vec<Pattern>,
     /// The words again, for fuzzy matching when one is not in a name.
     fuzzy: Vec<Vec<u8>>,
     /// Whether anything is filtered out: most searches need not ask.
@@ -46,7 +46,7 @@ impl Query {
         let mut patterns = Vec::new();
         for word in text.split_whitespace().map(fold_str) {
             if word.contains(['*', '?']) {
-                patterns.push(word.into_bytes());
+                patterns.push(Pattern::new(word.into_bytes()));
             } else {
                 words.push(Finder::new(word.as_bytes()).into_owned());
             }
@@ -131,13 +131,18 @@ impl Query {
         }
         folded.clear();
         fold_wtf8(name, folded);
-        self.patterns.iter().all(|p| wildcard(p, folded))
+        self.patterns.iter().all(|p| p.fits(folded))
             && self.words.iter().all(|w| w.find(folded).is_some())
+    }
+
+    /// False if a name, not folded yet, cannot fit every pattern.
+    fn may_fit(&self, name: &[u8]) -> bool {
+        self.patterns.iter().all(|p| p.may_fit(name))
     }
 
     /// Whether a case-folded name matches, and how well (lower is better).
     fn rank(&self, folded: &[u8]) -> Option<Class> {
-        if self.patterns.iter().any(|p| !wildcard(p, folded)) {
+        if self.patterns.iter().any(|p| !p.fits(folded)) {
             return None;
         }
         // Every match has each word's letters in order, and most names fail
@@ -161,6 +166,62 @@ impl Query {
     fn fuzzy(&self, folded: &[u8]) -> Option<Class> {
         let score = crate::fuzzy::score_words(&self.fuzzy, folded)?;
         Some(Class::Fuzzy(score))
+    }
+}
+
+/// A word with `*` or `?`: a pattern for the whole name.
+#[derive(Debug, Clone)]
+struct Pattern {
+    all: Vec<u8>,
+    /// What follows the last `*` or `?`: every match ends with it, which
+    /// is quick to see (`*.rs`).
+    end: Vec<u8>,
+    rest: Rest,
+}
+
+/// What is to be looked at besides the end.
+#[derive(Debug, Clone)]
+enum Rest {
+    /// Nothing: `*` and the end.
+    Nothing,
+    /// `*text*`.
+    Within(Box<Finder<'static>>),
+    Whole,
+}
+
+impl Pattern {
+    fn new(all: Vec<u8>) -> Self {
+        let is_wild = |b: &u8| matches!(b, b'*' | b'?');
+        let wild = all.iter().rposition(is_wild);
+        let end = all[wild.map_or(0, |at| at + 1)..].to_vec();
+        let rest = match all.as_slice() {
+            [b'*', ..] if wild == Some(0) => Rest::Nothing,
+            [b'*', text @ .., b'*'] if !text.iter().any(is_wild) => {
+                Rest::Within(Box::new(Finder::new(text).into_owned()))
+            }
+            _ => Rest::Whole,
+        };
+        Self { all, end, rest }
+    }
+
+    /// Whether a case-folded name fits.
+    fn fits(&self, folded: &[u8]) -> bool {
+        folded.ends_with(&self.end)
+            && match &self.rest {
+                Rest::Nothing => true,
+                Rest::Within(text) => text.find(folded).is_some(),
+                Rest::Whole => wildcard(&self.all, folded),
+            }
+    }
+
+    /// False if a name, not folded yet, cannot fit. Names are folded letter by
+    /// letter, so an ASCII end stays the end; what others become is not known.
+    fn may_fit(&self, name: &[u8]) -> bool {
+        let Some(at) = name.len().checked_sub(self.end.len()) else {
+            return true;
+        };
+        let end = &name[at..];
+        end.eq_ignore_ascii_case(&self.end) || !end.is_ascii()
     }
 }
 
@@ -261,8 +322,17 @@ fn wildcard(pattern: &[u8], name: &[u8]) -> bool {
             p += 1;
             n += 1;
         } else if let Some((sp, sn)) = star {
-            // Let the star eat one more character and try again.
-            let next = sn + char_len(name, sn);
+            // Let the star eat one more character and try again, straight
+            // from where the text after it can start.
+            let mut next = sn + char_len(name, sn);
+            match pattern.get(sp + 1) {
+                None => return true,
+                Some(b'*' | b'?') => {}
+                Some(first) => match name[next..].iter().position(|b| b == first) {
+                    Some(at) => next += at,
+                    None => return false,
+                },
+            }
             star = Some((sp, next));
             p = sp + 1;
             n = next;
@@ -380,6 +450,9 @@ fn scan<K: Ord + Copy + Send>(
                     continue;
                 }
                 let class = if names {
+                    if !query.may_fit(name) {
+                        continue;
+                    }
                     buf.clear();
                     fold_wtf8(name, &mut buf);
                     match query.rank(&buf) {
@@ -510,11 +583,67 @@ mod tests {
         assert!(!wildcard("??.txt".as_bytes(), "🎉.txt".as_bytes()));
     }
 
+    /// The plain way: a `*` is nothing, or one character and a `*`.
+    fn slowly(pattern: &[char], name: &[char]) -> bool {
+        match (pattern, name) {
+            ([], _) => name.is_empty(),
+            (['*', rest @ ..], _) => {
+                slowly(rest, name) || (!name.is_empty() && slowly(pattern, &name[1..]))
+            }
+            ([p, rest @ ..], [n, left @ ..]) => (*p == '?' || p == n) && slowly(rest, left),
+            _ => false,
+        }
+    }
+
+    /// Every pattern of up to four characters on every name of up to four.
+    #[test]
+    fn patterns_fit_what_the_plain_way_says() {
+        let all = |letters: &[char]| {
+            let mut texts = vec![String::new()];
+            let mut from = 0;
+            for _ in 0..4 {
+                let to = texts.len();
+                for i in from..to {
+                    for c in letters {
+                        texts.push(format!("{}{c}", texts[i]));
+                    }
+                }
+                from = to;
+            }
+            texts
+        };
+        // K is the Kelvin sign: it folds to an ASCII k. The Turkish I folds to
+        // two characters.
+        let names: Vec<_> = all(&['a', 'K', 'é', '\u{212A}', 'İ'])
+            .into_iter()
+            .map(|name| {
+                let mut folded = Vec::new();
+                fold_wtf8(name.as_bytes(), &mut folded);
+                let chars: Vec<char> = std::str::from_utf8(&folded).unwrap().chars().collect();
+                (name, folded, chars)
+            })
+            .collect();
+        for text in all(&['*', '?', 'A', 'k', 'é', '\u{307}']) {
+            let pattern = Pattern::new(fold_str(&text).into_bytes());
+            let plain: Vec<char> = fold_str(&text).chars().collect();
+            for (name, folded, chars) in &names {
+                let fits = slowly(&plain, chars);
+                assert_eq!(pattern.fits(folded), fits, "{text} on {name}");
+                assert_eq!(wildcard(&pattern.all, folded), fits, "{text} on {name}");
+                assert!(
+                    !fits || pattern.may_fit(name.as_bytes()),
+                    "{text} on {name}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn queries_fold_and_split() {
         let q = Query::parse("  Report  *.PDF ");
         assert_eq!(q.words.len(), 1);
-        assert_eq!(q.patterns, vec![b"*.pdf".to_vec()]);
+        assert_eq!(q.patterns.len(), 1);
+        assert_eq!(q.patterns[0].all, b"*.pdf");
         assert_eq!(q.rank(b"q3 report.pdf"), Some(Class::WordStart));
         assert_eq!(q.rank(b"q3 report.docx"), None);
         assert!(Query::parse("   ").is_empty());

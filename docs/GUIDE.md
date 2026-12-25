@@ -116,7 +116,7 @@ Alt+Enter properties (of the selection, or the folder); Ctrl+Shift+C copies the 
 
 ### Files
 
-F2 rename, Del to Recycle Bin, Shift+Del permanently, Ctrl+Shift+N new folder
+F2 rename, Del to Recycle Bin, Shift+Del permanently (after a question), Ctrl+Shift+N new folder
 
 ### Undo
 
@@ -272,7 +272,7 @@ programs into an administrator window does not work.
 The Linux build lists, sorts, tabs, splits, copies, moves, renames and opens archives like the Windows one, and:
 
 - **Live updates** through inotify: a folder changed by another program updates by itself.
-- **The trash** (Del): the desktop's own, by the freedesktop.org spec, so GNOME Files, Dolphin and the rest list and restore what Crowbar trashed, and Ctrl+Z brings it back. Files on another drive go to that drive's `.Trash-<uid>`.
+- **The trash** (Del): the desktop's own, by the freedesktop.org spec, so GNOME Files, Dolphin and the rest list and restore what Crowbar trashed, and Ctrl+Z brings it back. Shift+Del (or Shift and right-click → Delete permanently) deletes for good, after asking. Files on another drive go to that drive's `.Trash-<uid>`.
 - **Trash in the navigation pane**: click it to see what is in it. Right-click an item (or use the command bar) for Restore, which puts it back where it was; Del there deletes for good, after asking. Empty Trash is on the row's right-click menu, in the command bar while the trash is shown, and in the command palette; it asks first. Another drive's trash has a row of its own while there is something in it, and is emptied on its own.
 - **Instant search**: Crowbar keeps an index of the names, sizes and dates of the files on this computer's built-in disks, made at the first start (seconds to minutes) and kept in `~/.local/share/crowbar-explorer/index`, readable only by you. It needs no admin rights, so folders you may not open are not in it. Not in it either: USB sticks, network and FUSE mounts, NTFS through ntfs-3g; those are searched by walking them when open. Changes in your home folder show within about a second; in system folders, caches, `.git`, `node_modules` and `target`, within about 20 minutes. A file rewritten in place there can show its old size and date for up to a day. Ctrl+P → "Search index: Turn off and delete it" turns it off.
 - **Folder sizes** come from the index; folders outside it on a local disk are walked in the background. Network shares, FUSE mounts and `/proc` show no size, nor do folders you may not open.

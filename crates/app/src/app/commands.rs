@@ -359,8 +359,8 @@ impl CrowbarApp {
         }
     }
 
-    /// Draws the question before deleting from the trash, if asked, and
-    /// does it once answered.
+    /// Draws the question before deleting for good, if asked, and does it
+    /// once answered.
     pub(super) fn show_trash_question(&mut self, ctx: &egui::Context) {
         let Some(question) = &self.trash_question else {
             return;
@@ -372,7 +372,7 @@ impl CrowbarApp {
             (Answer::Delete, Some(Question::Empty(folder))) => {
                 self.submit(Op::EmptyTrash { folder });
             }
-            (Answer::Delete, Some(Question::Erase(items))) => {
+            (Answer::Delete, Some(Question::Erase(items) | Question::Forever(items))) => {
                 self.submit(Op::Delete {
                     items,
                     recycle: false,
@@ -1370,8 +1370,8 @@ impl CrowbarApp {
             .collect()
     }
 
-    /// Del: to the Recycle Bin. Shift+Del: permanently. The shell confirms
-    /// (on Linux nothing does, but for items in the trash the app asks).
+    /// Del: to the Recycle Bin. Shift+Del: permanently, after a question
+    /// (the shell's on Windows, the app's elsewhere and in the trash).
     fn delete(&mut self, recycle: bool) {
         if self.read_only("Delete") {
             return;
@@ -1380,15 +1380,17 @@ impl CrowbarApp {
         self.delete_these(items, recycle);
     }
 
-    /// Deletes `items`; the operation, if one started.
+    /// Deletes `items`, after a question if nothing would bring them back;
+    /// the operation, if one started.
     pub(super) fn delete_these(&mut self, items: Vec<PathBuf>, recycle: bool) -> Option<OpId> {
-        // In the trash there is only deleting for good, and it asks first.
-        let trashed = items.iter().filter(|i| bin_of(i).is_some()).count();
-        if trashed > 0 && trashed == items.len() {
-            self.trash_question = Some(Question::Erase(items));
+        if items.is_empty() {
             return None;
         }
-        (!items.is_empty()).then(|| self.submit(Op::Delete { items, recycle }))
+        if let Some(question) = question_first(&items, recycle, cfg!(windows)) {
+            self.trash_question = Some(question(items));
+            return None;
+        }
+        Some(self.submit(Op::Delete { items, recycle }))
     }
 
     /// F2: edit the focused item's name in place.
@@ -2103,12 +2105,29 @@ impl CrowbarApp {
     }
 }
 
-/// The operations thread, with its dialogs owned by `hwnd`.
+/// The question to ask before deleting `items`, if the app has to. In the
+/// trash there is only deleting for good, and the app asks; elsewhere it asks
+/// before a permanent delete, unless the shell does (`shell_asks`).
+fn question_first(
+    items: &[PathBuf],
+    recycle: bool,
+    shell_asks: bool,
+) -> Option<fn(Vec<PathBuf>) -> Question> {
+    if items.iter().all(|i| bin_of(i).is_some()) {
+        Some(Question::Erase)
+    } else if !recycle && !shell_asks {
+        Some(Question::Forever)
+    } else {
+        None
+    }
+}
+
 /// The mouse pointer, in points.
 fn pointer(ctx: &egui::Context) -> egui::Pos2 {
     ctx.input(|i| i.pointer.latest_pos()).unwrap_or_default()
 }
 
+/// The operations thread, with its dialogs owned by `hwnd`.
 pub(super) fn spawn_ops(ctx: &egui::Context, hwnd: isize) -> io::Result<FileOps> {
     let ctx = ctx.clone();
     let options = crowbar_fs_engine::OpsOptions {
@@ -2230,6 +2249,20 @@ mod tests {
             repeat: false,
             modifiers,
         }
+    }
+
+    #[test]
+    fn only_deleting_for_good_asks() {
+        let items = vec![PathBuf::from("/home/me/a"), PathBuf::from("/home/me/b")];
+        let ask = |items: &[PathBuf], recycle, shell_asks| {
+            question_first(items, recycle, shell_asks).map(|q| q(items.to_vec()))
+        };
+        assert_eq!(ask(&items, true, false), None);
+        assert_eq!(
+            ask(&items, false, false),
+            Some(Question::Forever(items.clone()))
+        );
+        assert_eq!(ask(&items, false, true), None, "Windows' own question");
     }
 
     #[test]

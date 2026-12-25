@@ -29,6 +29,7 @@ use crate::search::{leaf, SearchEvent, SearchRun};
 use crate::selection::Rows;
 use crate::sizes::FolderSizes;
 use crate::sort::{Column, SortKey, SortRequest, SortResult};
+use crossbeam_channel::TryRecvError;
 use crowbar_fs_engine::{list_in_background, Entry, ListEvent, Lister, Listing};
 use crowbar_index::filter::Filter;
 use crowbar_index::Query;
@@ -130,6 +131,8 @@ struct Search {
     run: Option<SearchRun>,
     /// How many match in all (more than are shown past the limit).
     total: u64,
+    /// Nothing more comes, sizes and dates neither.
+    over: bool,
 }
 
 struct SortState {
@@ -316,6 +319,7 @@ impl FolderModel {
         model.search = Some(Search {
             run: Some(run),
             total: 0,
+            over: false,
         });
         model
     }
@@ -323,6 +327,12 @@ impl FolderModel {
     /// True for search results.
     pub fn is_results(&self) -> bool {
         self.search.is_some()
+    }
+
+    /// Whether `entry`, a search result, has no size and date yet that may
+    /// still come.
+    pub fn awaits_details(&self, entry: &Entry) -> bool {
+        entry.modified.is_none() && self.search.as_ref().is_some_and(|s| !s.over)
     }
 
     /// Results worth showing before the search ends (a walk can take long):
@@ -339,9 +349,18 @@ impl FolderModel {
     /// Takes everything the listing thread has sent so far. Never blocks.
     pub fn poll(&mut self) {
         if let Some(run) = self.search.as_ref().and_then(|s| s.run.as_ref()) {
-            let events: Vec<SearchEvent> = run.events().try_iter().collect();
+            let mut events = Vec::new();
+            let over = loop {
+                match run.events().try_recv() {
+                    Ok(event) => events.push(event),
+                    Err(e) => break e == TryRecvError::Disconnected,
+                }
+            };
             for event in events {
                 self.apply_search(event);
+            }
+            if let Some(search) = &mut self.search {
+                search.over = over;
             }
             return;
         }
@@ -1115,6 +1134,46 @@ mod tests {
         tx.send(SearchEvent::Done(Err("gone".into()))).unwrap();
         m.poll();
         assert_eq!(m.state(), &LoadState::Failed("gone".into()));
+    }
+
+    #[test]
+    fn results_ask_for_pictures_once_their_details_are_in() {
+        use crate::ui::grid::request;
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut m = FolderModel::search(SearchRun::for_test(rx));
+        let there = Entry {
+            size: 5,
+            modified: Some(std::time::UNIX_EPOCH),
+            ..entry("/a/there.jpg")
+        };
+        let batch = |entries| SearchEvent::Batch { entries, total: 2 };
+        tx.send(batch(vec![entry("/a/there.jpg"), entry("/a/gone.jpg")]))
+            .unwrap();
+        // One that came with its date, as from a walk.
+        tx.send(batch(vec![there.clone()])).unwrap();
+        tx.send(SearchEvent::Done(Ok(()))).unwrap();
+        m.poll();
+        let asks = |m: &FolderModel, i| request(m, m.get(i).unwrap(), 96);
+        assert_eq!((asks(&m, 0), asks(&m, 1)), (None, None));
+        assert!(asks(&m, 2).is_some());
+        // Its details: asked for as the file is, once.
+        tx.send(SearchEvent::Filled {
+            chunk: 0,
+            entries: vec![there, entry("/a/gone.jpg")],
+        })
+        .unwrap();
+        m.poll();
+        let asked = asks(&m, 0).unwrap();
+        assert_eq!(
+            (asked.size, asked.modified),
+            (5, Some(std::time::UNIX_EPOCH))
+        );
+        assert_eq!(asks(&m, 1), None);
+        // No more details come: asked for without.
+        drop(tx);
+        m.poll();
+        assert!(asks(&m, 1).is_some());
+        assert_eq!((m.len(), m.state()), (3, &LoadState::Done));
     }
 
     #[test]

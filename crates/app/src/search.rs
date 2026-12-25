@@ -65,6 +65,7 @@ pub enum SearchEvent {
     /// so far.
     Batch { entries: Vec<Entry>, total: u64 },
     /// Size and date for the `chunk`-th batch, same entries in the same order.
+    /// The channel closes when no more of these come.
     Filled { chunk: usize, entries: Vec<Entry> },
     /// No more results. `Err` says why the search stopped.
     Done(Result<(), String>),
@@ -590,7 +591,12 @@ impl Searcher {
         let source = self.source();
         let spawned = std::thread::Builder::new()
             .name("crowbar-search".into())
-            .spawn(move || run_job(&inner, source, job));
+            .spawn(move || {
+                let notify = Arc::clone(&job.notify);
+                run_job(&inner, source, job);
+                // Its channel is closed now: no more details come.
+                notify();
+            });
         if let Err(e) = spawned {
             let _ = reply.send(SearchEvent::Done(Err(format!(
                 "cannot start the search: {e}"
@@ -1570,6 +1576,34 @@ mod tests {
                 SearchEvent::Done(r) => return (entries, total, r),
             }
         }
+    }
+
+    #[test]
+    fn the_end_of_a_search_wakes_the_window() {
+        let lister: Arc<dyn Lister> = Arc::from(crowbar_fs_engine::default_lister());
+        let inner = Inner::new(Source::Walk(NoIndex::NotRunning), lister, Arc::new(|| {}));
+        let searcher = Searcher {
+            inner: Arc::new(inner),
+        };
+        let (wake, woken) = crossbeam_channel::unbounded();
+        let scope = Scope::Folder(PathBuf::from("/no/such/folder"));
+        let run = searcher.search("report", &scope, move || {
+            let _ = wake.send(());
+        });
+        // After the last wake-up the channel is closed.
+        let mut last = None;
+        while woken
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .is_ok()
+        {
+            last = loop {
+                match run.events().try_recv() {
+                    Ok(_) => {}
+                    Err(e) => break Some(e),
+                }
+            };
+        }
+        assert_eq!(last, Some(crossbeam_channel::TryRecvError::Disconnected));
     }
 
     #[test]

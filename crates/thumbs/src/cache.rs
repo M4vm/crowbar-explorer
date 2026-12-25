@@ -68,18 +68,19 @@ pub struct Key {
 }
 
 impl Key {
-    /// The key for `request`, or `None` when its size is not cached.
+    /// The key for `request`, or `None` when its size is not cached, or the
+    /// file has no modified time: a changed one could not be told apart.
     pub fn of(request: &Request) -> Option<Self> {
         if !SIZES.contains(&request.edge) {
             return None;
         }
+        let modified = request.modified?;
         let mut h = Fnv::new();
         hash_path(&mut h, &request.path);
         h.bytes(&[0xff]);
         h.bytes(&request.size.to_le_bytes());
-        let nanos = request
-            .modified
-            .and_then(|m| m.duration_since(SystemTime::UNIX_EPOCH).ok())
+        let nanos = modified
+            .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         h.bytes(&nanos.to_le_bytes());
         h.bytes(&request.edge.to_le_bytes());
@@ -973,6 +974,9 @@ mod tests {
             assert_ne!(Key::of(&changed), Some(k));
         }
         assert_ne!(Key::of(&req("a.jpg", 96)).unwrap().hash, k.hash);
+        let mut undated = base.clone();
+        undated.modified = None;
+        assert_eq!(Key::of(&undated), None);
         // Sizes outside SIZES are never cached.
         assert_eq!(Key::of(&req("a.jpg", 600)), None);
     }

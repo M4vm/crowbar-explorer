@@ -1144,7 +1144,7 @@ mod tests {
             path: PathBuf::from(name),
             edge: 96,
             size: 1,
-            modified: None,
+            modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
             cloud: false,
         }
     }

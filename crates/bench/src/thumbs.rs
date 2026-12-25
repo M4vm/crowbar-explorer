@@ -551,7 +551,7 @@ fn cached_runs(files: &[PathBuf], threads: usize, runs: usize) -> Result<(), Str
             path: f.clone(),
             edge: THUMB,
             size: 0,
-            modified: None,
+            modified: Some(std::time::UNIX_EPOCH), // without one it is not cached
             cloud: false,
         })
         .collect();

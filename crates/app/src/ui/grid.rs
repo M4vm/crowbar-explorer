@@ -87,9 +87,12 @@ pub fn thumb_edge(edge_px: f32) -> u32 {
         .unwrap_or(sizes[sizes.len() - 1])
 }
 
-/// The request for `entry`'s thumbnail, or `None` for folders.
+/// The request for `entry`'s thumbnail, or `None` for folders, and for search
+/// results whose size and date are still to come: with those the request is
+/// another one, and the picture would be made twice.
 pub fn request(folder: &FolderModel, entry: &Entry, edge: u32) -> Option<Request> {
-    (!entry.is_dir).then(|| Request::new(folder.path(), entry, edge))
+    (!entry.is_dir && !folder.awaits_details(entry))
+        .then(|| Request::new(folder.path(), entry, edge))
 }
 
 /// Draws the grid for `folder`, tiles `edge` points square.

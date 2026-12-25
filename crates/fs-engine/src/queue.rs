@@ -31,7 +31,7 @@
 //! costs the same however many files a job has; what it made, a long list,
 //! is asked for once it has ended ([`JobWatch::outcome`]).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -410,7 +410,8 @@ struct Progress {
     current: Option<PathBuf>,
     problems: Arc<Vec<Problem>>,
     problem_count: usize,
-    failed: Vec<usize>,
+    /// The sources with a problem, by number.
+    failed: BTreeSet<usize>,
     /// What could not be copied (single files, and what could not be looked
     /// at), and where it belongs.
     failed_files: Vec<(PathBuf, PathBuf)>,
@@ -460,7 +461,7 @@ impl Job {
                 current: None,
                 problems: Arc::default(),
                 problem_count: 0,
-                failed: Vec::new(),
+                failed: BTreeSet::new(),
                 failed_files: Vec::new(),
                 created: BTreeMap::new(),
             }),
@@ -597,9 +598,7 @@ impl Job {
                 in_use_by,
             });
         }
-        if !p.failed.contains(&top) {
-            p.failed.push(top);
-        }
+        p.failed.insert(top);
         drop(p);
         notify();
     }
@@ -1942,7 +1941,7 @@ mod tests {
         let e = io::Error::other("input/output error");
         keep_originals(&job, &items, &[true, true, false, true], &e, &notify);
         let view = job.view();
-        assert_eq!(job.progress().failed, [0, 2]);
+        assert_eq!(job.progress().failed, BTreeSet::from([0, 2]));
         assert!(view.problems[0].what.contains("original is kept"));
     }
 

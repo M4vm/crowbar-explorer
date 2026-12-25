@@ -19,10 +19,12 @@ use crossbeam_channel::{Receiver, Sender};
 use crowbar_fs_engine::locks::{self, Found, Locker};
 
 /// Looked up again after "Close": a program asking to save takes a while.
-const AFTER_CLOSE: [Duration; 3] = [
+const AFTER_CLOSE: [Duration; 5] = [
     Duration::from_millis(1_500),
     Duration::from_secs(4),
     Duration::from_secs(10),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
 ];
 
 /// What the window asks for.
@@ -43,6 +45,8 @@ enum Answer {
     Progress(u64, usize, usize),
     Found(u64, Result<Found, String>),
     Did(Result<String, String>),
+    /// "End task" is done: what became of the program.
+    Ended(Result<String, String>),
 }
 
 pub struct Locks {
@@ -150,6 +154,15 @@ impl Locks {
                     self.found = Some(found);
                 }
                 Answer::Found(..) => {}
+                Answer::Ended(note) => {
+                    // A lookup running now may have seen the program before
+                    // it ended: a new one takes its place.
+                    if note.is_err() {
+                        self.rechecks = AFTER_CLOSE.iter().map(|d| now + *d).collect();
+                    }
+                    self.note = Some(note);
+                    self.look();
+                }
                 Answer::Did(note) => {
                     self.note = Some(note);
                     if self.rechecks.is_empty() && !self.looking {
@@ -211,7 +224,7 @@ impl Locks {
                 self.confirm_end = None;
                 self.rechecks.clear();
                 self.spawn(move || {
-                    Answer::Did(
+                    Answer::Ended(
                         locks::end(&l)
                             .map(|()| format!("Ended {}.", l.name))
                             .map_err(|e| format!("Cannot end {}: {e}", l.name)),
@@ -290,6 +303,46 @@ mod tests {
         assert_eq!(locks.confirm_end, Some((7, 9)));
         locks.ask(LocksAsk::KeepRunning, Instant::now());
         assert_eq!(locks.confirm_end, None);
+    }
+
+    /// The lookup that ran while the program was ended may still list it.
+    #[test]
+    fn a_program_ended_during_a_lookup_does_not_stay_listed() {
+        let ctx = egui::Context::default();
+        let mut locks = Locks::open(Vec::new(), &ctx);
+        let before = locks.generation;
+        assert!(locks.looking);
+        let seen = Found {
+            lockers: vec![Locker {
+                pid: 7,
+                started: 9,
+                name: "Word".into(),
+                service: None,
+                kind: locks::LockerKind::Window,
+                windowed: true,
+                exe: None,
+            }],
+            ..Found::default()
+        };
+        let (tx, now) = (locks.tx.clone(), Instant::now());
+        tx.send(Answer::Ended(Ok("Ended Word.".into()))).unwrap();
+        tx.send(Answer::Found(before, Ok(seen))).unwrap();
+        locks.poll(now);
+        assert_ne!(locks.generation, before, "looks again");
+        wait_found(&mut locks);
+        let lockers = locks
+            .found
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .map(|f| f.lockers.len());
+        assert_ne!(lockers, Ok(1));
+        assert_eq!(locks.note, Some(Ok("Ended Word.".into())));
+        // One that takes long to end is looked for a while longer.
+        tx.send(Answer::Ended(Err("it is still ending".into())))
+            .unwrap();
+        locks.poll(now);
+        assert!(!locks.rechecks.is_empty());
     }
 
     #[test]

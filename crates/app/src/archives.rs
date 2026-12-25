@@ -37,7 +37,15 @@ pub struct Finished {
     pub purpose: Purpose,
     /// What was made (for `All`: the new folder), or why not.
     pub result: Result<Vec<PathBuf>, String>,
-    /// The selection when it started, as given to [`Extractions::start`].
+    /// As given to [`Extractions::start`].
+    pub starter: Starter,
+}
+
+/// Whom a job is for, as it was when the job started.
+#[derive(Debug, Clone, Default)]
+pub struct Starter {
+    pub pane: u64,
+    /// That pane's selection.
     pub selection: Stamp,
 }
 
@@ -71,7 +79,7 @@ impl Extractions {
     }
 
     /// Starts extracting `items` (paths inside `archive`; ignored for
-    /// `All`). `what` names the job while it runs; `selection` comes back
+    /// `All`). `what` names the job while it runs; `starter` comes back
     /// with what was made.
     pub fn start(
         &mut self,
@@ -79,7 +87,7 @@ impl Extractions {
         archive: PathBuf,
         items: Vec<PathBuf>,
         what: String,
-        selection: Stamp,
+        starter: Starter,
     ) {
         let job = Job {
             what,
@@ -92,6 +100,7 @@ impl Extractions {
         self.next += 1;
         let (done, total, stop) = (job.done.clone(), job.total.clone(), job.stop.clone());
         let (tx, repaint) = (self.tx.clone(), self.repaint.clone());
+        let failed = starter.clone();
         let started = thread::Builder::new()
             .name("crowbar-extract".into())
             .spawn(move || {
@@ -120,7 +129,7 @@ impl Extractions {
                 let finished = Finished {
                     purpose,
                     result,
-                    selection,
+                    starter,
                 };
                 let _ = tx.send((id, finished));
                 repaint.request_repaint();
@@ -133,7 +142,7 @@ impl Extractions {
                     Finished {
                         purpose,
                         result: Err(format!("Cannot extract: {e}")),
-                        selection,
+                        starter: failed,
                     },
                 ));
             }
@@ -260,7 +269,7 @@ mod pace {
             dir.clone(),
             items,
             "50 files".into(),
-            Stamp::default(),
+            Starter::default(),
         );
         // No frame is drawn here, so egui passes on each earlier time once.
         let wait = Duration::from_secs(20);
@@ -321,7 +330,7 @@ mod tests {
             zip.clone(),
             vec![PathBuf::from(r"a\readme.txt")],
             "readme.txt".into(),
-            Stamp::default(),
+            Starter::default(),
         );
         assert!(x
             .busy()
@@ -337,7 +346,7 @@ mod tests {
             zip.clone(),
             Vec::new(),
             "box.zip".into(),
-            Stamp::default(),
+            Starter::default(),
         );
         let done = wait(&mut x);
         assert_eq!(done[0].result.as_ref().unwrap(), &[dir.join("box")]);
@@ -349,7 +358,7 @@ mod tests {
             zip,
             vec![PathBuf::from("nope")],
             "nope".into(),
-            Stamp::default(),
+            Starter::default(),
         );
         assert!(wait(&mut x)[0].result.is_err());
         assert!(x.busy().is_none());

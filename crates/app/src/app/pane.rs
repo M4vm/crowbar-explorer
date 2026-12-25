@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use super::commands::{CutMarks, WantSelect};
+use super::commands::{CutMarks, Folders, WantSelect};
 
 /// The most tabs open at once.
 pub const MAX_TABS: usize = 30;
@@ -153,6 +153,16 @@ impl Pane {
         }
     }
 
+    /// Whether a change in `folders` shows here, so that it is to be read
+    /// again. A search runs again in the pane that `started` the change, and
+    /// on screen if it looks in such a folder.
+    pub(super) fn shows_change(&self, folders: &Folders, started: bool, on_screen: bool) -> bool {
+        match &self.query {
+            None => folders.has(self.folder.path()),
+            Some((_, scope)) => started || (on_screen && folders.any_in(scope)),
+        }
+    }
+
     /// How it shows a list: under the map, the view there was before.
     fn list_view(&self) -> View {
         match self.view {
@@ -248,6 +258,52 @@ impl CrowbarApp {
         if let Some(t) = self.tabs.get_mut(tab) {
             t.focus = slot;
         }
+    }
+
+    /// Every pane, in no order.
+    pub(super) fn panes_mut(&mut self) -> impl Iterator<Item = &mut Pane> {
+        let others = self.tabs.iter_mut().flat_map(|t| t.panes.iter_mut());
+        others.flatten().chain([&mut self.pane])
+    }
+
+    /// The tab and slot of pane `id`, wherever its tab was moved; none once
+    /// it is closed.
+    fn place_of(&self, id: u64) -> Option<(usize, usize)> {
+        if self.pane.id == id {
+            return Some((self.active, self.tab().focus));
+        }
+        self.tabs.iter().enumerate().find_map(|(t, tab)| {
+            let is_it = |p: &Option<Pane>| p.as_ref().is_some_and(|p| p.id == id);
+            Some((t, tab.panes.iter().position(is_it)?))
+        })
+    }
+
+    pub(super) fn is_open(&self, id: u64) -> bool {
+        self.place_of(id).is_some()
+    }
+
+    /// Runs `f` with pane `id` swapped in, then puts the focused one back:
+    /// the keys stay where they are. None if that pane is closed. (`f` must
+    /// not open, close or show tabs.)
+    pub(super) fn on_pane<R>(
+        &mut self,
+        id: u64,
+        f: impl FnOnce(&mut CrowbarApp) -> R,
+    ) -> Option<R> {
+        let (tab, slot) = self.place_of(id)?;
+        let (active, focus) = (self.active, self.tab().focus);
+        if (tab, slot) == (active, focus) {
+            return Some(f(self));
+        }
+        let kept = self.tabs[tab].focus;
+        // About to open in the pane with the keys: `f` may drop its own only.
+        let (menu, drag) = (self.menu.take(), self.drag.take());
+        self.focus_on(tab, slot);
+        let done = f(self);
+        (self.menu, self.drag) = (menu, drag);
+        self.focus_on(active, focus);
+        self.tabs[tab].focus = kept;
+        Some(done)
     }
 
     /// Runs `f` with each pane in turn swapped in, then puts the focused
@@ -669,6 +725,10 @@ impl CrowbarApp {
     pub(super) fn leave_pane(&mut self) {
         self.pane.rename = None;
         self.pane.marquee = None;
+        // A new folder is selected there, but its name would take the keys.
+        if let Some(want) = &mut self.pane.want {
+            want.rename = false;
+        }
         self.menu = None;
         self.drag = None;
     }

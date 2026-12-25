@@ -104,8 +104,8 @@ pub struct CrowbarApp {
     /// The window (an `HWND`), for the clipboard and shell dialogs; 0 if unknown.
     hwnd: isize,
     ops: FileOps,
-    /// Operations not finished yet, and what they are called in messages.
-    running: Vec<(OpId, &'static str)>,
+    /// Operations not finished yet.
+    running: Vec<commands::Running>,
     /// What Ctrl+Z and Ctrl+Y take back and do again, across every tab.
     history: crate::undo::History,
     /// A paste that moves cut files, and the clipboard it read them from.
@@ -147,11 +147,12 @@ pub struct CrowbarApp {
     /// The template files that menu offers, and the look for them.
     menu_templates: Vec<PathBuf>,
     templates_found: Option<crossbeam_channel::Receiver<Vec<PathBuf>>>,
-    /// A paste waiting for the clipboard to be read (Linux), and the
-    /// folder it goes into.
+    /// A paste waiting for the clipboard to be read (Linux), the folder it
+    /// goes into, and the pane it was asked for in.
     paste_wait: Option<(
         crossbeam_channel::Receiver<Option<crate::shell::clipboard::Files>>,
         PathBuf,
+        u64,
     )>,
     /// The Properties window (Linux: the system has none).
     #[cfg(target_os = "linux")]
@@ -1646,6 +1647,9 @@ impl eframe::App for CrowbarApp {
             }
         }
         if !renamed.is_empty() {
+            // The window keeps the keys in the pane it was opened in.
+            let folders = commands::Folders::with(&renamed);
+            self.changed_by_user(&folders, self.pane.id, Instant::now());
             self.select_landed(&renamed, None);
         }
         if let Some(command) = command {

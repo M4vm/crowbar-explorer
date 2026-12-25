@@ -7,8 +7,8 @@
 //! created is selected once a refresh shows it.
 
 use super::CrowbarApp;
-use crate::archives::{Finished, Purpose};
-use crate::search::{leaf, parent};
+use crate::archives::{Finished, Purpose, Starter};
+use crate::search::{leaf, parent, Scope};
 use crate::selection::{find_flat, Mods, Rows, Selection, Stamp};
 use crate::shell::clipboard::{self, Effect, Files};
 use crate::shell::context_menu::{self, Choice, Request, Target};
@@ -26,6 +26,7 @@ use crowbar_fs_engine::{
     archive, CopyKind, CopyOutcome, CopyPhase, FileOps, JobId, JobView, JobWatch, Op, OpEvent, OpId,
 };
 use egui::{Event, Key, Modifiers};
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -42,13 +43,96 @@ const MAX_PINS: usize = 50;
 /// be selected.
 const SELECT_WAIT: Duration = Duration::from_secs(3);
 
+/// An operation not finished yet.
+pub(super) struct Running {
+    op: OpId,
+    /// What it is called in messages.
+    what: &'static str,
+    /// The pane it was started in.
+    pane: u64,
+    changes: Folders,
+}
+
+/// The folders whose items an operation adds, removes or renames.
+#[derive(Default)]
+pub(super) struct Folders {
+    /// As [`dragdrop::plain`] has them.
+    all: HashSet<PathBuf>,
+    /// The last one added: most items come from one folder.
+    last: PathBuf,
+}
+
+impl Folders {
+    /// The folders `items` are in.
+    pub(super) fn with<'a>(items: impl IntoIterator<Item = &'a PathBuf>) -> Folders {
+        let mut folders = Folders::default();
+        folders.add_all(items);
+        folders
+    }
+
+    /// Those `op` changes, as far as it says itself.
+    fn of(op: &Op) -> Folders {
+        let mut folders = Folders::default();
+        match op {
+            Op::Copy { dest, .. } => folders.add(dest),
+            Op::Move { sources, dest } => {
+                folders.add_all(sources);
+                folders.add(dest);
+            }
+            Op::Delete { items, .. } | Op::PutBack { items } => folders.add_all(items),
+            Op::Rename { item, .. } => folders.add_all([item]),
+            Op::NewFolder { parent, .. } | Op::NewFile { parent, .. } => folders.add(parent),
+            Op::MoveTo { pairs } | Op::Renames { pairs } => {
+                folders.add_all(pairs.iter().map(|(from, _)| from));
+                folders.add_all(pairs.iter().map(|(_, to)| to));
+            }
+            Op::Restore { items } => folders.add_all(items.iter().map(|(_, to)| to)),
+            Op::EmptyTrash { folder } => folders.add(folder),
+            Op::Open { .. } | Op::OpenWith { .. } | Op::Terminal { .. } | Op::Run { .. } => {}
+        }
+        folders
+    }
+
+    fn add(&mut self, folder: &Path) {
+        if self.last.as_os_str() != folder.as_os_str() {
+            self.last = folder.to_path_buf();
+            let plain = dragdrop::plain(folder);
+            if !self.all.contains::<Path>(plain.as_ref()) {
+                self.all.insert(plain.to_path_buf());
+            }
+        }
+    }
+
+    fn add_all<'a>(&mut self, items: impl IntoIterator<Item = &'a PathBuf>) {
+        for folder in items.into_iter().filter_map(|item| item.parent()) {
+            self.add(folder);
+        }
+    }
+
+    pub(super) fn has(&self, folder: &Path) -> bool {
+        self.all.contains::<Path>(dragdrop::plain(folder).as_ref())
+    }
+
+    /// Whether a search in `scope` looks in one of them.
+    pub(super) fn any_in(&self, scope: &Scope) -> bool {
+        match scope {
+            Scope::AllDrives => true,
+            Scope::Folder(top) => {
+                let top = dragdrop::plain(top).to_path_buf();
+                self.all.iter().any(|folder| folder.starts_with(&top))
+            }
+        }
+    }
+}
+
 /// Items an operation creates, to select once the list shows them.
 pub(super) struct WantSelect {
     op: OpId,
     folder: PathBuf,
     names: Vec<OsString>,
-    /// Rename the item once it is selected (a new folder).
-    rename: bool,
+    /// Rename the item once it is selected (a new folder), if the pane has
+    /// had the keys all the time.
+    pub(super) rename: bool,
     /// The quick filter stays, even if it hides them: items the user renamed.
     keep_filter: bool,
     /// Set when the operation ends: stop waiting after this.
@@ -70,8 +154,11 @@ pub(super) struct SelectAfter {
 /// A queue job not ended yet, and what to do when it ends.
 pub(super) struct QueueWatch {
     job: JobWatch,
-    /// Select what it made if this folder is still shown, and its selection
-    /// is still the one it had.
+    /// The pane it was started in.
+    pane: u64,
+    changes: Folders,
+    /// Select what it made if that pane still shows this folder, and its
+    /// selection is still the one it had.
     select_in: Option<(PathBuf, Stamp)>,
     /// A paste of cut files: the clipboard's sequence, emptied once done.
     clipboard: Option<u32>,
@@ -408,6 +495,14 @@ impl CrowbarApp {
             .collect()
     }
 
+    /// Whom a job started now is for.
+    fn starter(&self) -> Starter {
+        Starter {
+            pane: self.pane.id,
+            selection: self.pane.selection.stamp(),
+        }
+    }
+
     /// Extracts `paths` (in the archive shown) for `purpose`.
     fn extract(&mut self, purpose: Purpose, paths: Vec<PathBuf>) {
         let Some((archive, _)) = archive::split(self.pane.folder.path()) else {
@@ -427,9 +522,9 @@ impl CrowbarApp {
         };
         if !items.is_empty() {
             self.message = None;
-            let selection = self.pane.selection.stamp();
+            let starter = self.starter();
             self.extractions
-                .start(purpose, archive, items, what, selection);
+                .start(purpose, archive, items, what, starter);
         }
     }
 
@@ -449,9 +544,9 @@ impl CrowbarApp {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let selection = self.pane.selection.stamp();
+            let starter = self.starter();
             self.extractions
-                .start(Purpose::All, archive, Vec::new(), what, selection);
+                .start(Purpose::All, archive, Vec::new(), what, starter);
         }
     }
 
@@ -491,8 +586,11 @@ impl CrowbarApp {
             }
             // Selected once the folder shows them.
             Purpose::Here | Purpose::Compress => {
-                self.changed_by_user(Instant::now());
-                self.select_landed(&made, Some(finished.selection));
+                let pane = finished.starter.pane;
+                self.changed_by_user(&Folders::with(&made), pane, Instant::now());
+                self.on_pane(pane, |app| {
+                    app.select_landed(&made, Some(finished.starter.selection));
+                });
                 None
             }
         }
@@ -693,7 +791,13 @@ impl CrowbarApp {
                     // The shell did it (delete, new, send to...): a folder
                     // that is not watched shows the result too.
                     Choice::Ran(_) => {
-                        self.changed_by_user(now);
+                        let mut changes = Folders::default();
+                        if ask.items {
+                            changes.add_all(&self.selected_paths());
+                        } else {
+                            changes.add(self.pane.folder.path());
+                        }
+                        self.changed_by_user(&changes, self.pane.id, now);
                         // "Pin to Quick access" and the like show in the
                         // nav pane at once.
                         self.places.refresh();
@@ -908,9 +1012,9 @@ impl CrowbarApp {
             many => format!("{} items", crate::format::thousands(many.len() as u64)),
         };
         let folder = self.pane.folder.path().to_path_buf();
-        let selection = self.pane.selection.stamp();
+        let starter = self.starter();
         self.extractions
-            .start(Purpose::Compress, folder, sources, what, selection);
+            .start(Purpose::Compress, folder, sources, what, starter);
     }
 
     /// Each selected archive unpacked here, or into a new folder beside it.
@@ -921,9 +1025,9 @@ impl CrowbarApp {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let selection = self.pane.selection.stamp();
+            let starter = self.starter();
             self.extractions
-                .start(purpose, archive, Vec::new(), what, selection);
+                .start(purpose, archive, Vec::new(), what, starter);
         }
     }
 
@@ -1524,20 +1628,20 @@ impl CrowbarApp {
         let dest = self.pane.folder.path().to_path_buf();
         #[cfg(windows)]
         match clipboard::files(self.hwnd) {
-            Ok(files) => self.paste_files(files, dest),
+            Ok(files) => self.paste_files(files, dest, self.pane.id),
             Err(e) => self.message = Some(format!("Cannot use the clipboard: {e}")),
         }
         // The desktop's clipboard is read off the UI thread: the paste
         // goes on in `poll_paste` once it is.
         #[cfg(not(windows))]
         {
-            self.paste_wait = Some((clipboard::files_later(self.hwnd), dest));
+            self.paste_wait = Some((clipboard::files_later(self.hwnd), dest, self.pane.id));
         }
     }
 
     /// A paste whose clipboard read has come back: carries it out.
     pub(super) fn poll_paste(&mut self) {
-        let Some((answer, _)) = &self.paste_wait else {
+        let Some((answer, ..)) = &self.paste_wait else {
             return;
         };
         let files = match answer.try_recv() {
@@ -1545,24 +1649,32 @@ impl CrowbarApp {
             Err(crossbeam_channel::TryRecvError::Empty) => return,
             Err(crossbeam_channel::TryRecvError::Disconnected) => None,
         };
-        if let Some((_, dest)) = self.paste_wait.take() {
-            self.paste_files(files, dest);
+        if let Some((_, dest, pane)) = self.paste_wait.take() {
+            self.paste_files(files, dest, pane);
         }
     }
 
     /// Copies or moves `files` (from the clipboard) into `dest`, selecting
-    /// them if `dest` is still the folder shown.
-    fn paste_files(&mut self, files: Option<Files>, dest: PathBuf) {
+    /// them in `pane` if it still shows `dest`.
+    fn paste_files(&mut self, files: Option<Files>, dest: PathBuf, pane: u64) {
         let Some(files) = files else {
             return;
         };
         let sequence = clipboard::sequence();
-        let select = same_path(&dest, self.pane.folder.path());
         let Some(op) = paste_op(files, &dest) else {
             return;
         };
-        let moving = matches!(op, Op::Move { .. });
-        self.copy_or_submit(op, select, moving.then_some(sequence), false);
+        let cut = matches!(op, Op::Move { .. }).then_some(sequence);
+        // Closed since: pasted all the same.
+        let pane = if self.is_open(pane) {
+            pane
+        } else {
+            self.pane.id
+        };
+        self.on_pane(pane, |app| {
+            let select = same_path(&dest, app.pane.folder.path());
+            app.copy_or_submit(op, select, cut, false);
+        });
     }
 
     /// Copies and moves go to the copy queue; anything else (or everything,
@@ -1570,6 +1682,7 @@ impl CrowbarApp {
     /// `select`: select what it makes once done (this folder only).
     /// `redo`: it does an undone step again.
     fn copy_or_submit(&mut self, op: Op, select: bool, clipboard: Option<u32>, redo: bool) {
+        let changes = Folders::of(&op);
         let origin = |plan| {
             if redo {
                 Origin::Redo(plan)
@@ -1608,20 +1721,24 @@ impl CrowbarApp {
             // The folded queue line shows it; Show queue opens the list.
             let here = select && !self.pane.folder.is_results();
             let select_in = here.then(|| (dest, self.pane.selection.stamp()));
-            self.watch_job(id, select_in, clipboard);
+            self.watch_job(id, changes, select_in, clipboard);
         }
     }
 
-    /// Hears of the end of queue job `id` ([`Self::poll_queue`]).
+    /// Hears of the end of queue job `id` ([`Self::poll_queue`]), started
+    /// in the pane with the keys.
     fn watch_job(
         &mut self,
         id: JobId,
+        changes: Folders,
         select_in: Option<(PathBuf, Stamp)>,
         clipboard: Option<u32>,
     ) {
         if let Some(job) = self.copy_queue.as_ref().and_then(|q| q.watch(id)) {
             self.queue_watch.push(QueueWatch {
                 job,
+                pane: self.pane.id,
+                changes,
                 select_in,
                 clipboard,
             });
@@ -1651,10 +1768,21 @@ impl CrowbarApp {
         }
     }
 
-    /// Something the user started is done: the folder shows it soon, however
-    /// busy it is. So does a split's other pane, if that is what changed.
-    fn changed_by_user(&mut self, now: Instant) {
-        self.pane.refresh.changed_by_user(now);
+    /// Something the user started in `pane` is done, and changed `folders`:
+    /// every pane on one of them shows it soon, however busy it is (in a
+    /// hidden tab, when it is shown).
+    pub(super) fn changed_by_user(&mut self, folders: &Folders, pane: u64, now: Instant) {
+        if folders.all.is_empty() {
+            return;
+        }
+        let split = self.tab().panes.iter().flatten();
+        let shown: Vec<u64> = split.chain([&self.pane]).map(|p| p.id).collect();
+        for p in self.panes_mut() {
+            if p.shows_change(folders, p.id == pane, shown.contains(&p.id)) {
+                p.refresh.changed_by_user(now);
+            }
+        }
+        // What is told of it later, under another name of the folder.
         self.skip_rests();
     }
 
@@ -1667,12 +1795,9 @@ impl CrowbarApp {
     }
 
     fn queue_ended(&mut self, outcome: CopyOutcome, watch: QueueWatch, now: Instant) {
-        self.changed_by_user(now);
+        self.changed_by_user(&watch.changes, watch.pane, now);
         let clean = outcome.phase == CopyPhase::Done && outcome.problem_count == 0;
-        let shown = watch.select_in.filter(|(folder, _)| {
-            same_path(folder, self.pane.folder.path()) && !self.pane.folder.is_results()
-        });
-        let select = shown.map(|(folder, unless_touched)| {
+        let select = watch.select_in.map(|(folder, unless_touched)| {
             // An undo may put items back in several folders.
             let names: Vec<OsString> = outcome
                 .made
@@ -1700,10 +1825,7 @@ impl CrowbarApp {
             }
         }
         if let Some((folder, unless_touched, names)) = select {
-            if names.is_empty() {
-                return;
-            }
-            self.pane.want = Some(WantSelect {
+            let want = WantSelect {
                 // Matches no operation of `self.ops`: ids start at 1.
                 op: 0,
                 folder,
@@ -1712,8 +1834,15 @@ impl CrowbarApp {
                 keep_filter: false,
                 until: Some(now + SELECT_WAIT),
                 unless_touched,
+            };
+            self.on_pane(watch.pane, |app| {
+                let shown = same_path(&want.folder, app.pane.folder.path())
+                    && !app.pane.folder.is_results();
+                if shown && !want.names.is_empty() {
+                    app.pane.want = Some(want);
+                    app.try_select(now);
+                }
             });
-            self.try_select(now);
         }
     }
 
@@ -1744,21 +1873,21 @@ impl CrowbarApp {
                 let Some(job) = jobs.iter().find(|j| j.id == id) else {
                     return;
                 };
+                let (sources, dest) = (queue.failed_sources(id), job.dest.clone());
+                let op = match job.kind {
+                    CopyKind::Copy => Op::Copy { sources, dest },
+                    CopyKind::Move => Op::Move { sources, dest },
+                };
                 // Windows' own copy can ask for administrator rights;
                 // elsewhere the queue copies what failed again.
                 if !cfg!(windows) {
                     if let Some(new) = queue.retry(id) {
                         let plan = Plan::job(job.kind == CopyKind::Move, &job.dest);
                         self.history.track(Track::Job(new), Origin::New(plan));
-                        self.watch_job(new, None, None);
+                        self.watch_job(new, Folders::of(&op), None, None);
                     }
                     return;
                 }
-                let (sources, dest) = (queue.failed_sources(id), job.dest.clone());
-                let op = match job.kind {
-                    CopyKind::Copy => Op::Copy { sources, dest },
-                    CopyKind::Move => Op::Move { sources, dest },
-                };
                 queue.dismiss(id);
                 self.submit(op);
             }
@@ -1779,8 +1908,14 @@ impl CrowbarApp {
             Some(Origin::Redo(_)) => "Redo",
             _ => describe(&op),
         };
+        let changes = Folders::of(&op);
         let id = self.ops.submit(op);
-        self.running.push((id, what));
+        self.running.push(Running {
+            op: id,
+            what,
+            pane: self.pane.id,
+            changes,
+        });
         if let Some(origin) = origin {
             self.history.track(Track::Op(id), origin);
         }
@@ -1801,6 +1936,7 @@ impl CrowbarApp {
     /// copy queue where the engine only renames (off Windows), which fails
     /// between disks.
     fn back_or_again(&mut self, op: Op, origin: Option<Origin>) {
+        let changes = Folders::of(&op);
         match (&self.copy_queue, op, origin) {
             (Some(queue), Op::MoveTo { pairs }, Some(origin)) if !cfg!(windows) => {
                 let id = queue.add_exact(CopyKind::Move, pairs);
@@ -1812,7 +1948,7 @@ impl CrowbarApp {
                     (folder, self.pane.selection.stamp())
                 };
                 let select_in = here.then(shown);
-                self.watch_job(id, select_in, None);
+                self.watch_job(id, changes, select_in, None);
             }
             (_, op, origin) => {
                 let id = self.submit_as(op, origin);
@@ -1886,12 +2022,16 @@ impl CrowbarApp {
                     .push_back(crate::ui::launch::Question { item, program }),
                 // Only items directly in the destination are reported.
                 OpEvent::Created { id, from, path } => {
-                    if let (Some(want), Some(name)) = (&mut self.pane.want, path.file_name()) {
+                    if let Some(run) = self.running.iter_mut().find(|r| r.op == id) {
+                        // Where it went, if the operation did not say.
+                        run.changes.add_all([&path]);
+                    }
+                    if let (Some(want), Some(name)) = (self.want_of(id), path.file_name()) {
                         // An undo may put items back in several folders.
                         let here = path
                             .parent()
                             .is_some_and(|parent| same_path(parent, &want.folder));
-                        if want.op == id && here {
+                        if here {
                             want.names.push(name.to_owned());
                         }
                     }
@@ -1921,11 +2061,9 @@ impl CrowbarApp {
     }
 
     fn finished(&mut self, id: OpId, result: io::Result<()>, now: Instant) {
-        let what = self
-            .running
-            .iter()
-            .position(|&(op, _)| op == id)
-            .map(|at| self.running.remove(at).1);
+        let ended = self.running.iter().position(|r| r.op == id);
+        let ended = ended.map(|at| self.running.remove(at));
+        let what = ended.as_ref().map(|r| r.what);
         self.deleted_on_map(id, result.is_ok());
         match result {
             // The user cancelled in a shell dialog: nothing to report.
@@ -1948,16 +2086,22 @@ impl CrowbarApp {
         if self.paste_move.is_some_and(|(op, _)| op == id) {
             self.paste_move = None;
         }
+        let Some(ended) = ended else {
+            return;
+        };
         // A folder that is not watched still shows the result.
-        if what != Some("Open") {
-            self.changed_by_user(now);
+        self.changed_by_user(&ended.changes, ended.pane, now);
+        if let Some(want) = self.want_of(id) {
+            want.until = Some(now + SELECT_WAIT);
+            self.on_pane(ended.pane, |app| app.try_select(now));
         }
-        if let Some(want) = &mut self.pane.want {
-            if want.op == id {
-                want.until = Some(now + SELECT_WAIT);
-            }
-        }
-        self.try_select(now);
+    }
+
+    /// What operation `id` creates, if the pane it was started in still
+    /// waits for it.
+    fn want_of(&mut self, id: OpId) -> Option<&mut WantSelect> {
+        let mut wants = self.panes_mut().filter_map(|p| p.want.as_mut());
+        wants.find(|want| want.op == id)
     }
 
     /// Selects the file picked in "Recent changes", or the items a batch
@@ -2294,6 +2438,32 @@ mod tests {
             Some(Question::Forever(items.clone()))
         );
         assert_eq!(ask(&items, false, true), None, "Windows' own question");
+    }
+
+    #[test]
+    fn an_operation_changes_the_folders_of_its_items() {
+        let path = |p: &str| std::env::temp_dir().join(p);
+        let folders = Folders::of(&Op::Move {
+            sources: vec![path("a/1"), path("a/2"), path("b/3")],
+            dest: path("c/d"),
+        });
+        assert_eq!(folders.all.len(), 3);
+        for folder in ["a", "b", "c/d"] {
+            assert!(folders.has(&path(folder)), "{folder}");
+        }
+        assert!(!folders.has(&path("c")));
+        // A search looks in the folders below its own.
+        assert!(folders.any_in(&Scope::AllDrives));
+        assert!(folders.any_in(&Scope::Folder(path("c"))));
+        assert!(!folders.any_in(&Scope::Folder(path("a/1"))));
+
+        // A copy leaves its sources as they were; opening changes nothing.
+        let copy = Folders::of(&Op::Copy {
+            sources: vec![path("a/1")],
+            dest: path("c"),
+        });
+        assert!(copy.has(&path("c")) && !copy.has(&path("a")));
+        assert!(Folders::of(&Op::Open { item: path("a/1") }).all.is_empty());
     }
 
     #[test]

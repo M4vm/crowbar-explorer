@@ -70,14 +70,14 @@ pub fn choose(keys: Keys, allowed: Allowed, same_volume: bool) -> Option<Kind> {
 /// The path without a `\\?\` prefix and in lower case, for comparing.
 /// String work only: no disk access.
 #[cfg(windows)]
-fn plain(p: &Path) -> PathBuf {
+pub fn plain(p: &Path) -> PathBuf {
     let p = crowbar_fs_engine::shell_path(p);
     PathBuf::from(p.as_os_str().to_ascii_lowercase())
 }
 
 /// Elsewhere `Photos` and `photos` are two folders: the path as it is.
 #[cfg(not(windows))]
-fn plain(p: &Path) -> &Path {
+pub fn plain(p: &Path) -> &Path {
     p
 }
 

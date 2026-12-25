@@ -2,7 +2,10 @@
 //! in those that do not. Only `logic` runs, nothing is drawn, and only
 //! folders of the tests' own are touched.
 
+use super::pane::TabKey;
 use super::*;
+use crate::ui::command_bar::Ask;
+use crowbar_fs_engine::Op;
 use eframe::App as _;
 use std::path::Path;
 use std::time::Duration;
@@ -68,6 +71,37 @@ impl Bench {
         self.until(&format!("{names:?} listed"), |app| {
             *app.pane.folder.state() == LoadState::Done && names_in(&app.pane) == names
         });
+    }
+
+    fn key(&mut self, key: TabKey) {
+        let ctx = self.ctx.clone();
+        self.app.tab_command(&ctx, key);
+    }
+
+    /// Goes to `folder`, in the pane with the keys.
+    fn go(&mut self, folder: &Path, names: &[&str]) {
+        let ctx = self.ctx.clone();
+        self.app.run(&ctx, NavCommand::Go(folder.to_path_buf()));
+        self.listed(names);
+    }
+
+    /// Nobody tells the panes of changes, as in a folder that cannot be
+    /// watched.
+    fn unwatch(&mut self) {
+        for pane in self.app.panes_mut() {
+            pane.watcher = None;
+        }
+    }
+
+    /// Files dropped on the pane with the keys, in the folder shown there.
+    fn drop_here(&mut self, op: Op) {
+        let into = self.app.pane.folder.path().to_path_buf();
+        let dropped = crate::shell::dragdrop::Dropped { op, into };
+        self.app.take_drop(dropped);
+    }
+
+    fn jobs_ended(&mut self) {
+        self.until("the job ended", |app| app.queue_watch.is_empty());
     }
 
     #[allow(clippy::disallowed_methods)] // Test setup.
@@ -136,4 +170,126 @@ fn a_match_is_the_item_named_after_a_refresh_too() {
     };
     b.app.show_picked(Some(left));
     assert_eq!(selected_in(&b.app.pane), [name.to_string_lossy()]);
+}
+
+#[test]
+fn what_an_operation_made_is_selected_where_it_was_started() {
+    let mut b = Bench::new("made-tab");
+    b.unwatch();
+    let ctx = b.ctx.clone();
+    b.app.command_bar(&ctx, Ask::NewFolder);
+    // Another tab, on the same folder, has the keys when it ends.
+    b.key(TabKey::New);
+    b.app.pane.watcher = None;
+    b.until("done", |app| app.running.is_empty());
+    b.listed(&["New folder"]);
+    assert!(selected_in(&b.app.pane).is_empty());
+    assert!(b.app.pane.rename.is_none());
+
+    b.key(TabKey::Show(0));
+    b.until("selected", |app| selected_in(&app.pane) == ["New folder"]);
+    assert!(b.app.pane.rename.is_none(), "its name took the keys");
+}
+
+#[test]
+fn a_new_folder_is_named_where_the_keys_stayed() {
+    let mut b = Bench::new("made-here");
+    let ctx = b.ctx.clone();
+    b.app.command_bar(&ctx, Ask::NewFolder);
+    b.until("named", |app| app.pane.rename.is_some());
+    assert_eq!(selected_in(&b.app.pane), ["New folder"]);
+}
+
+#[test]
+fn a_job_selects_in_its_own_half_of_a_split() {
+    let mut b = Bench::new("made-split");
+    let file = b.write("sub/x.txt");
+    b.listed(&["sub"]);
+    b.key(TabKey::Split);
+    let left = b.app.pane.id;
+    b.drop_here(Op::Copy {
+        sources: vec![file],
+        dest: b.dir.clone(),
+    });
+    b.key(TabKey::OtherPane);
+    let right = b.app.pane.id;
+    b.jobs_ended();
+    b.until("selected", |app| {
+        app.on_pane(left, |app| selected_in(&app.pane) == ["x.txt"]) == Some(true)
+    });
+    b.listed(&["sub", "x.txt"]);
+    assert!(selected_in(&b.app.pane).is_empty());
+    assert_eq!((b.app.pane.id, b.app.tab().focus), (right, 1));
+}
+
+#[test]
+fn every_pane_on_a_changed_folder_shows_it() {
+    let mut b = Bench::new("changed-panes");
+    let file = b.write("from/x.txt");
+    let (from, to, other) = (b.dir.join("from"), b.dir.join("to"), b.dir.join("other"));
+    b.write("to/y.txt");
+    b.write("other/z.txt");
+    b.listed(&["from", "other", "to"]);
+    // One tab on each; the job is started in "to".
+    b.go(&from, &["x.txt"]);
+    b.key(TabKey::New);
+    b.go(&other, &["z.txt"]);
+    b.key(TabKey::New);
+    b.go(&to, &["y.txt"]);
+    b.unwatch();
+    b.drop_here(Op::Move {
+        sources: vec![file],
+        dest: to,
+    });
+    b.key(TabKey::Show(1));
+    b.jobs_ended();
+    b.key(TabKey::Show(0));
+    b.listed(&[]);
+    b.key(TabKey::Show(2));
+    b.listed(&["x.txt", "y.txt"]);
+    b.until("selected", |app| selected_in(&app.pane) == ["x.txt"]);
+}
+
+#[test]
+fn a_selection_changed_meanwhile_stays_in_other_panes_too() {
+    let mut b = Bench::new("made-touched");
+    let file = b.write("sub/x.txt");
+    b.listed(&["sub"]);
+    b.drop_here(Op::Copy {
+        sources: vec![file],
+        dest: b.dir.clone(),
+    });
+    let pane = &mut b.app.pane;
+    pane.selection.click(&pane.folder, 0, Mods::default());
+    b.key(TabKey::New);
+    b.jobs_ended();
+    b.key(TabKey::Show(0));
+    b.listed(&["sub", "x.txt"]);
+    assert_eq!(selected_in(&b.app.pane), ["sub"]);
+}
+
+#[test]
+fn a_moved_tab_is_found_and_a_closed_one_is_no_trouble() {
+    let mut b = Bench::new("made-moved");
+    let file = b.write("sub/x.txt");
+    b.listed(&["sub"]);
+    let started = b.app.pane.id;
+    let copy = Op::Copy {
+        sources: vec![file],
+        dest: b.dir.clone(),
+    };
+    b.drop_here(copy.clone());
+    b.key(TabKey::New);
+    b.key(TabKey::Move(0, 1));
+    b.jobs_ended();
+    b.key(TabKey::Show(1));
+    assert_eq!(b.app.pane.id, started);
+    b.until("selected", |app| selected_in(&app.pane) == ["x.txt"]);
+
+    b.drop_here(copy);
+    b.key(TabKey::Close);
+    b.jobs_ended();
+    assert!(!b.app.is_open(started));
+    b.listed(&["sub", "x (2).txt", "x.txt"]);
+    assert!(selected_in(&b.app.pane).is_empty());
 }

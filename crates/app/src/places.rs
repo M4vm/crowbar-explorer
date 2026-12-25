@@ -303,14 +303,6 @@ fn run(
     }
 }
 
-/// Takes `path` off Windows' Quick access. Windows finishes it in the
-/// background; `PlacesWatch::refresh` then shows the change. (Elsewhere the
-/// app unpins through `PlacesWatch::pin`.)
-#[cfg(windows)]
-pub fn unpin(path: &std::path::Path) -> std::io::Result<()> {
-    imp::unpin(path)
-}
-
 /// Pins or unpins each of `folders`, stopping at the first failure. Folders
 /// that were not pinned are no failure when unpinning.
 fn pin_all(folders: &[PathBuf], on: bool) -> PinOutcome {
@@ -395,7 +387,7 @@ mod imp {
         SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
     };
     use windows::Win32::UI::Shell::{
-        BHID_SFUIObject, IContextMenu, CMF_NORMAL, CMINVOKECOMMANDINFO,
+        BHID_SFUIObject, IContextMenu, CMF_NORMAL, CMINVOKECOMMANDINFO, SEE_MASK_NOASYNC,
     };
     use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, SW_SHOWNORMAL};
 
@@ -569,8 +561,6 @@ mod imp {
         Ok(out)
     }
 
-    /// See the portable `unpin`. Unpinning is a command of the item inside
-    /// Quick access: the folder's own menu only ever offers to pin it.
     pub fn pin(_path: &std::path::Path) -> std::io::Result<()> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
@@ -578,8 +568,10 @@ mod imp {
         ))
     }
 
+    /// Unpinning is a command of the item inside Quick access: the folder's
+    /// own menu only ever offers to pin it. For the places thread, which has
+    /// COM; Windows may finish it a second or more later.
     pub fn unpin(path: &std::path::Path) -> std::io::Result<()> {
-        let _com = Com::init();
         let same = |item: &IShellItem| {
             display_name(item, SIGDN_FILESYSPATH)
                 .is_some_and(|p| p.eq_ignore_ascii_case(path.as_os_str()))
@@ -596,6 +588,8 @@ mod imp {
             let filled = menu.QueryContextMenu(popup, 0, 1, 0x7FFF, CMF_NORMAL).ok();
             let info = CMINVOKECOMMANDINFO {
                 cbSize: std::mem::size_of::<CMINVOKECOMMANDINFO>() as u32,
+                // The places thread has no message loop.
+                fMask: SEE_MASK_NOASYNC,
                 lpVerb: windows::core::s!("unpinfromhome"),
                 nShow: SW_SHOWNORMAL.0,
                 ..Default::default()

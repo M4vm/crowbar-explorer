@@ -222,15 +222,9 @@ impl CrowbarApp {
         let _ = item;
     }
 
-    /// Takes `path` off Windows' Quick access (the nav pane's menu).
+    /// Takes `path` off Quick access (the nav pane's menu), on the places
+    /// thread; [`Self::pinned`] tells how it went.
     pub(super) fn unpin(&mut self, path: &Path) {
-        #[cfg(windows)]
-        match crate::places::unpin(path) {
-            Ok(()) => self.places.refresh(),
-            Err(e) => self.message = Some(format!("Unpin from Quick access: {e}")),
-        }
-        // The bookmarks file is read and written on the places thread.
-        #[cfg(not(windows))]
         self.places.pin(vec![path.to_path_buf()], false);
     }
 

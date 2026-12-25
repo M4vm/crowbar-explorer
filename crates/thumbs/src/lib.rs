@@ -1013,7 +1013,7 @@ fn read(
 
 /// Encodes `image` to BC7 (where there is an encoder) and writes it to the cache.
 fn store(shared: &Shared, key: &Key, image: &Image) {
-    let Some(cache) = &shared.cache else {
+    let Some(cache) = shared.cache.as_ref().filter(|c| c.writes()) else {
         return;
     };
     let stored = match bc7::encode(image) {

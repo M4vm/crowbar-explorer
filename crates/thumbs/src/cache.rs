@@ -21,6 +21,11 @@
 //!   file until it is three quarters full, and the rest are dropped. The copy
 //!   runs without a lock; only records appended meanwhile are copied under
 //!   the pack's.
+//! - **Two windows**: one process writes, the first to lock `thumbs.lock`;
+//!   it alone appends, compacts and saves the index. The others read what was
+//!   there when they opened it, and store nothing. When the one that writes
+//!   has ended, the next one with something to store takes over
+//!   ([`Cache::writes`]).
 //!
 //! Opening reads the index from disk: do it on a worker, not the UI thread.
 //! [`Cache::contains`] never touches the disk, nor waits for a thread that
@@ -28,7 +33,7 @@
 
 use crate::{Pixels, Request, Thumb};
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -296,43 +301,64 @@ struct Pack {
 }
 
 impl Pack {
-    fn open(dir: &Path, edge: u32, cap: u64) -> io::Result<Self> {
+    /// `writes`: this process is the one that writes the cache.
+    fn open(dir: &Path, edge: u32, cap: u64, writes: bool) -> io::Result<Self> {
         let pack = dir.join(format!("thumbs-{edge}.pack"));
         let index = dir.join(format!("thumbs-{edge}.index"));
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&pack)?;
-        let len = file.metadata()?.len();
-        let (mut entries, saved_len, tick) = match load_index(&index) {
-            Some((entries, saved_len, tick)) if saved_len <= len => (entries, saved_len, tick),
-            _ => (HashMap::new(), 0, 0),
-        };
-        let mut tick = tick;
-        // Records the index does not know (it is missing, or older than a crash).
-        let end = scan(&file, saved_len, len, &mut entries, &mut tick)?;
-        if end < len {
-            file.set_len(end)?;
-        }
-        let unsaved = if end != saved_len { 1 } else { 0 };
+        let (file, inner) = Self::read(&pack, &index, cap, writes)?;
         Ok(Self {
             edge,
             pack,
             index,
             cap,
             file: RwLock::new(file),
-            inner: Mutex::new(Inner {
-                entries,
-                len: end,
-                tick,
-                unsaved,
-                compact_at: cap,
-            }),
+            inner: Mutex::new(inner),
             saving: Mutex::new(()),
             compacting: AtomicBool::new(false),
         })
+    }
+
+    /// Reads it again: this process writes it from now on, and another one
+    /// did until now.
+    fn take_over(&self) -> io::Result<()> {
+        let (new, inner) = Self::read(&self.pack, &self.index, self.cap, true)?;
+        let mut file = self.file.write().unwrap_or_else(PoisonError::into_inner);
+        *file = new;
+        let old = std::mem::replace(&mut *self.lock(), inner);
+        drop(file);
+        drop(old);
+        Ok(())
+    }
+
+    /// The pack file, and what is in it.
+    fn read(pack: &Path, index: &Path, cap: u64, writes: bool) -> io::Result<(File, Inner)> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(pack)?;
+        let len = file.metadata()?.len();
+        let (mut entries, saved_len, tick) = match load_index(index) {
+            Some((entries, saved_len, tick)) if saved_len <= len => (entries, saved_len, tick),
+            _ => (HashMap::new(), 0, 0),
+        };
+        let mut tick = tick;
+        // Records the index does not know (it is missing, or older than a crash).
+        let end = scan(&file, saved_len, len, &mut entries, &mut tick)?;
+        // The bytes after that may be a record another window is writing.
+        if end < len && writes {
+            file.set_len(end)?;
+        }
+        let unsaved = if end != saved_len { 1 } else { 0 };
+        let inner = Inner {
+            entries,
+            len: end,
+            tick,
+            unsaved,
+            compact_at: cap,
+        };
+        Ok((file, inner))
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -727,6 +753,18 @@ fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// The cache: a pack per size in [`SIZES`].
 pub struct Cache {
     packs: Vec<Arc<Pack>>,
+    /// Locked while this process writes the cache; the system lets go of it
+    /// however the process ends.
+    lock: File,
+    /// Whether it is. Never held by [`Cache::contains`].
+    writes: Mutex<bool>,
+}
+
+/// Locks `lock` unless another process has. Where files cannot be locked,
+/// this one writes too: what two then do to each other's records shows as
+/// damage, never as a wrong picture.
+fn try_lock(lock: &File) -> bool {
+    !matches!(lock.try_lock(), Err(TryLockError::WouldBlock))
 }
 
 impl Cache {
@@ -734,12 +772,37 @@ impl Cache {
     /// shared as [`SHARES`] says.
     pub fn open(dir: &Path, max_bytes: u64) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("thumbs.lock"))?;
+        let writes = try_lock(&lock);
         let packs = SIZES
             .iter()
             .zip(SHARES)
-            .map(|(&edge, share)| Pack::open(dir, edge, max_bytes * share / 20).map(Arc::new))
+            .map(|(&edge, share)| {
+                Pack::open(dir, edge, max_bytes * share / 20, writes).map(Arc::new)
+            })
             .collect::<io::Result<_>>()?;
-        Ok(Self { packs })
+        Ok(Self {
+            packs,
+            lock,
+            writes: Mutex::new(writes),
+        })
+    }
+
+    /// Whether this process writes the cache, taking over if the one that did
+    /// has ended: then first reads what that one added. Reads the disk.
+    pub(crate) fn writes(&self) -> bool {
+        let mut writes = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*writes && try_lock(&self.lock) {
+            *writes = self.packs.iter().all(|p| p.take_over().is_ok());
+            if !*writes {
+                let _ = self.lock.unlock();
+            }
+        }
+        *writes
     }
 
     /// `%LOCALAPPDATA%\Crowbar Explorer\thumbs` on Windows; elsewhere the
@@ -777,19 +840,26 @@ impl Cache {
     }
 
     /// Stores `thumb`, and starts compaction in the background when the
-    /// pack has grown past its share.
+    /// pack has grown past its share. Does nothing while another process
+    /// writes the cache.
     pub fn put(&self, key: &Key, thumb: &Thumb) -> io::Result<()> {
         let pack = self
             .pack(key.edge)
             .ok_or_else(|| io::Error::other("size not cached"))?;
+        if !self.writes() {
+            return Ok(());
+        }
         if pack.put(key.hash, thumb)? {
             pack.compact_later();
         }
         Ok(())
     }
 
-    /// Saves every index that has changed.
+    /// Saves every index that has changed, if this process writes the cache.
     pub fn save(&self) -> io::Result<()> {
+        if !*self.writes.lock().unwrap_or_else(PoisonError::into_inner) {
+            return Ok(());
+        }
         for p in &self.packs {
             p.save()?;
         }
@@ -812,6 +882,9 @@ impl Cache {
 
     /// Compacts every pack now, on this thread (tests and benchmarks).
     pub fn compact_now(&self) -> io::Result<()> {
+        if !self.writes() {
+            return Ok(());
+        }
         for p in &self.packs {
             while p.compacting.swap(true, Ordering::AcqRel) {
                 std::thread::sleep(std::time::Duration::from_millis(1));
@@ -1018,6 +1091,60 @@ mod tests {
         assert!(!c.contains(&key("1")));
         assert!(!c.contains(&key("2")));
         assert_eq!(std::fs::metadata(&pack).unwrap().len(), record);
+    }
+
+    #[test]
+    fn two_windows_never_undo_each_others_records() {
+        let dir = Scratch::new("two");
+        let first = Cache::open(&dir.0, DEFAULT_BYTES).unwrap();
+        first.put(&key("a"), &thumb(1, 4, 4)).unwrap();
+        let second = Cache::open(&dir.0, DEFAULT_BYTES).unwrap();
+        assert_eq!(second.get(&key("a")), Some(thumb(1, 4, 4)));
+        // Both add: only the first one's stays, whole.
+        for i in 0..20u8 {
+            first.put(&key(&format!("1-{i}")), &thumb(i, 8, 8)).unwrap();
+            second
+                .put(&key(&format!("2-{i}")), &thumb(i, 4, 4))
+                .unwrap();
+        }
+        let all_there =
+            |c: &Cache| (0..20u8).all(|i| c.get(&key(&format!("1-{i}"))) == Some(thumb(i, 8, 8)));
+        assert!(all_there(&first));
+        assert!(!second.contains(&key("2-1")));
+        // Compacted under the second: it still reads what it knows.
+        first.compact_now().unwrap();
+        assert_eq!(second.get(&key("a")), Some(thumb(1, 4, 4)));
+        assert_eq!(first.get(&key("a")), Some(thumb(1, 4, 4)));
+
+        // The first is closed: the second finds all of it, and goes on.
+        drop(first);
+        second.put(&key("b"), &thumb(2, 4, 4)).unwrap();
+        assert!(all_there(&second));
+        let third = Cache::open(&dir.0, DEFAULT_BYTES).unwrap();
+        third.put(&key("c"), &thumb(3, 4, 4)).unwrap();
+        drop(second);
+        // It saved last, and changed nothing.
+        drop(third);
+        let c = Cache::open(&dir.0, DEFAULT_BYTES).unwrap();
+        assert_eq!(c.len(), 22);
+        assert!(all_there(&c));
+        assert_eq!(c.get(&key("b")), Some(thumb(2, 4, 4)));
+    }
+
+    #[test]
+    fn a_record_being_written_is_not_cut_off_by_another_window() {
+        let dir = Scratch::new("half");
+        let first = Cache::open(&dir.0, DEFAULT_BYTES).unwrap();
+        first.put(&key("a"), &thumb(1, 4, 4)).unwrap();
+        // Half of the next record is in the file when the second opens it.
+        let pack = pack_path(&dir.0);
+        let mut b = std::fs::read(&pack).unwrap();
+        b.extend_from_slice(&PACK_MAGIC);
+        std::fs::write(&pack, &b).unwrap();
+        let second = Cache::open(&dir.0, DEFAULT_BYTES).unwrap();
+        assert_eq!(second.get(&key("a")), Some(thumb(1, 4, 4)));
+        drop(second);
+        assert_eq!(std::fs::read(&pack).unwrap(), b);
     }
 
     /// The whole budget that gives the 256 px pack `cap` bytes.

@@ -289,6 +289,11 @@ pub(crate) fn shares_in(dir: &Path) -> Vec<OsString> {
     now().shares_in(dir)
 }
 
+/// [`Mounts::is_local`], of the mounts now.
+pub(crate) fn is_local(path: &Path) -> bool {
+    now().is_local(path)
+}
+
 /// The mounts now: read once, and again by a thread of its own whenever
 /// they change.
 fn now() -> RwLockReadGuard<'static, Mounts> {

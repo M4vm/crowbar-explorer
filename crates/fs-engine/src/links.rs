@@ -52,11 +52,24 @@ impl Links {
         }
     }
 
+    /// [`of`](Self::of) `dir`, a path without links, as if `shares` were ones.
+    #[cfg(all(test, target_os = "linux"))]
+    pub fn with_shares(dir: &Path, shares: Vec<PathBuf>) -> Links {
+        let dir = dir.to_path_buf();
+        Links { dir, shares }
+    }
+
     /// The names in the folder that network shares are mounted at.
     pub fn shares_here(&self) -> Vec<OsString> {
         let here = self.shares.iter().filter(|s| s.parent() == Some(&self.dir));
         here.filter_map(|s| Some(s.file_name()?.to_owned()))
             .collect()
+    }
+
+    /// Whether the folder is on a disk of this computer. Asks no disk.
+    #[cfg(target_os = "linux")]
+    pub fn on_local_disk(&self) -> bool {
+        crate::mounts::is_local(&self.dir)
     }
 
     /// What the link `name` in the folder leads to. Asks no share but the one

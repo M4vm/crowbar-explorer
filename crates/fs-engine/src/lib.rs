@@ -27,7 +27,7 @@
 
 use std::ffi::OsString;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 pub use std::ops::ControlFlow;
@@ -95,6 +95,8 @@ mod ops;
 #[cfg(target_os = "linux")]
 pub mod properties;
 mod queue;
+#[cfg(target_os = "linux")]
+mod readers;
 pub mod rename;
 mod stream;
 pub mod templates;
@@ -257,7 +259,8 @@ impl<'a, 's> Batcher<'a, 's> {
 }
 
 /// Portable baseline. Note: `DirEntry::metadata()` costs an extra syscall per file
-/// on some platforms, which is exactly what the Windows backends avoid.
+/// on some platforms, which is exactly what the Windows backends avoid. On Linux
+/// a few threads make them for a large folder on a local disk.
 pub struct StdLister;
 
 impl Lister for StdLister {
@@ -294,77 +297,134 @@ fn std_list(
     links: Option<&links::Links>,
     sink: &mut Sink<'_>,
 ) -> io::Result<()> {
-    let mut batcher = Batcher::new(sink);
-    // Links into network shares, asked about when all else is listed.
-    let (mut waiting, mut asked) = (Vec::new(), Vec::new());
-    // In a walk: why the details of an item could not be read.
-    let mut unread = None;
-    for item in std::fs::read_dir(dir)? {
-        let item = item?;
-        let name = item.file_name();
-        if shares.contains(&name) {
-            if batcher.push(unknown(&item, name)).is_break() {
+    let mut rows = Rows {
+        batcher: Batcher::new(sink),
+        waiting: Vec::new(),
+        asked: Vec::new(),
+        unread: None,
+    };
+    let look = |item: std::fs::DirEntry| look_at(&item, shares, links);
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut names = std::fs::read_dir(dir)?;
+    #[cfg(target_os = "linux")]
+    if let Some(links) = links {
+        // The first rows, all of a small folder's, as fast as can be.
+        for item in names.by_ref().take(BATCH_SIZE) {
+            if rows.take(look(item?)).is_break() {
                 return Ok(());
             }
-            continue;
         }
-        // On Windows this comes from the directory listing itself, no extra syscall.
-        let meta = match item.metadata() {
-            Ok(meta) => meta,
-            // Deleted since its name was read: the rest is still there.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            // In a folder whose names may be read but nothing more (`r--`),
-            // or damaged: there all the same.
-            Err(e) => {
-                if links.is_none() {
-                    unread.get_or_insert(e);
+        if links.on_local_disk() {
+            if readers::in_order(names, look, |found| rows.take(found))?.is_break() {
+                return Ok(());
+            }
+            return rows.finish();
+        }
+    }
+    for item in names {
+        if rows.take(look(item?)).is_break() {
+            return Ok(());
+        }
+    }
+    rows.finish()
+}
+
+/// What looking at one item gave.
+enum Found {
+    Item(Entry),
+    /// In a walk: its details could not be read.
+    Unread(Entry, io::Error),
+    /// Deleted since its name was read.
+    Gone,
+    /// A link into a network share and what to ask about it, when all else is
+    /// listed. Boxed: rare, and the others are moved faster without its size.
+    OnShare(Box<(Entry, (PathBuf, PathBuf))>),
+}
+
+/// What the listing shows of `item`; see [`std_list`] for the rest. On Linux
+/// it runs on several threads at once for a large folder.
+fn look_at(item: &std::fs::DirEntry, shares: &[OsString], links: Option<&links::Links>) -> Found {
+    let name = item.file_name();
+    if shares.contains(&name) {
+        return Found::Item(unknown(item, name));
+    }
+    // On Windows this comes from the directory listing itself, no extra syscall.
+    let meta = match item.metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Found::Gone,
+        // In a folder whose names may be read but nothing more (`r--`),
+        // or damaged: there all the same.
+        Err(e) if links.is_none() => return Found::Unread(unknown(item, name), e),
+        Err(_) => return Found::Item(unknown(item, name)),
+    };
+    let flags = std_flags(&name, &meta);
+    let mut entry = Entry {
+        name,
+        is_dir: flags.is_dir,
+        size: if flags.is_dir { 0 } else { meta.len() },
+        modified: meta.modified().ok(),
+        hidden: flags.hidden,
+        link: meta.file_type().is_symlink(),
+        cloud: flags.cloud,
+    };
+    if let Some(links) = links.filter(|_| entry.link) {
+        match links.look(&entry.name) {
+            links::Leads::Folder => as_folder(&mut entry),
+            links::Leads::Elsewhere => {}
+            links::Leads::Share { share, path } => {
+                return Found::OnShare(Box::new((entry, (share, path))))
+            }
+        }
+    }
+    Found::Item(entry)
+}
+
+/// The rows of one listing on their way to the sink.
+struct Rows<'a, 's> {
+    batcher: Batcher<'a, 's>,
+    /// Links into network shares, and what to ask about each.
+    waiting: Vec<Entry>,
+    asked: Vec<(PathBuf, PathBuf)>,
+    /// In a walk: why the details of an item could not be read, the first time.
+    unread: Option<io::Error>,
+}
+
+impl Rows<'_, '_> {
+    fn take(&mut self, found: Found) -> ControlFlow<()> {
+        match found {
+            Found::Item(entry) => self.batcher.push(entry),
+            Found::Unread(entry, e) => {
+                self.unread.get_or_insert(e);
+                self.batcher.push(entry)
+            }
+            // The rest is still there.
+            Found::Gone => ControlFlow::Continue(()),
+            Found::OnShare(link) => {
+                let (entry, ask) = *link;
+                self.waiting.push(entry);
+                self.asked.push(ask);
+                ControlFlow::Continue(())
+            }
+        }
+    }
+
+    fn finish(mut self) -> io::Result<()> {
+        if !self.waiting.is_empty() {
+            if self.batcher.flush().is_break() {
+                return Ok(());
+            }
+            for (mut entry, is_dir) in self.waiting.into_iter().zip(links::ask(&self.asked)) {
+                if is_dir {
+                    as_folder(&mut entry);
                 }
-                if batcher.push(unknown(&item, name)).is_break() {
+                if self.batcher.push(entry).is_break() {
                     return Ok(());
                 }
-                continue;
-            }
-        };
-        let flags = std_flags(&name, &meta);
-        let mut entry = Entry {
-            name,
-            is_dir: flags.is_dir,
-            size: if flags.is_dir { 0 } else { meta.len() },
-            modified: meta.modified().ok(),
-            hidden: flags.hidden,
-            link: meta.file_type().is_symlink(),
-            cloud: flags.cloud,
-        };
-        if let Some(links) = links.filter(|_| entry.link) {
-            match links.look(&entry.name) {
-                links::Leads::Folder => as_folder(&mut entry),
-                links::Leads::Elsewhere => {}
-                links::Leads::Share { share, path } => {
-                    waiting.push(entry);
-                    asked.push((share, path));
-                    continue;
-                }
             }
         }
-        if batcher.push(entry).is_break() {
-            return Ok(());
-        }
+        self.batcher.finish();
+        self.unread.map_or(Ok(()), Err)
     }
-    if !waiting.is_empty() {
-        if batcher.flush().is_break() {
-            return Ok(());
-        }
-        for (mut entry, is_dir) in waiting.into_iter().zip(links::ask(&asked)) {
-            if is_dir {
-                as_folder(&mut entry);
-            }
-            if batcher.push(entry).is_break() {
-                return Ok(());
-            }
-        }
-    }
-    batcher.finish();
-    unread.map_or(Ok(()), Err)
 }
 
 /// A link that leads to a folder counts as one.
@@ -636,7 +696,8 @@ mod tests {
     #[test]
     fn a_file_deleted_while_listing_is_left_out() {
         let dir = temp_dir("deleted");
-        for i in 0..BATCH_SIZE * 2 {
+        // Enough for several threads, on Linux.
+        for i in 0..BATCH_SIZE * 8 {
             fs::write(dir.join(format!("{i}")), b"").unwrap();
         }
         for lister in listers() {
@@ -661,6 +722,70 @@ mod tests {
             }
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Several threads show what one does: the same rows in the same order,
+    /// links into a share last, in batches as large.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_large_folder_is_listed_as_by_one_thread() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = fs::canonicalize(temp_dir("large")).unwrap();
+        let (dir, nas) = (root.join("dir"), root.join("nas"));
+        fs::create_dir_all(nas.join("photos")).unwrap();
+        fs::write(nas.join("file"), b"x").unwrap();
+        fs::create_dir(&dir).unwrap();
+        for i in 0..BATCH_SIZE * 8 {
+            // As good as random, and the same each time.
+            let random = i.wrapping_mul(0x9E37_79B9) >> 7;
+            let at = dir.join(format!(
+                "{}{i}",
+                if random.is_multiple_of(11) { "." } else { "" }
+            ));
+            match random % 16 {
+                0 => fs::create_dir(at).unwrap(),
+                1 => symlink(".", at).unwrap(),
+                2 => symlink("nowhere", at).unwrap(),
+                3 => symlink("../nas/photos", at).unwrap(),
+                4 => symlink("../nas/file", at).unwrap(),
+                _ => fs::write(at, vec![b'x'; random % 100]).unwrap(),
+            }
+        }
+        let links = links::Links::with_shares(&dir, vec![nas]);
+        let shares: Vec<OsString> = (0..40).map(|i| (i * 100).to_string().into()).collect();
+        for mode in [0o700, 0o400] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            let (mut want, mut last) = (Vec::new(), Vec::new());
+            for item in fs::read_dir(&dir).unwrap() {
+                match look_at(&item.unwrap(), &shares, Some(&links)) {
+                    Found::Item(entry) => want.push(entry),
+                    Found::OnShare(link) => {
+                        let (mut entry, (_, path)) = *link;
+                        if path.is_dir() {
+                            as_folder(&mut entry);
+                        }
+                        last.push(entry);
+                    }
+                    Found::Unread(..) | Found::Gone => panic!(),
+                }
+            }
+            assert!(mode != 0o700 || last.len() > 100);
+            let mut sizes: Vec<usize> = want.chunks(BATCH_SIZE).map(<[_]>::len).collect();
+            sizes.extend(last.chunks(BATCH_SIZE).map(<[_]>::len));
+            want.append(&mut last);
+            let (mut got, mut got_sizes) = (Vec::new(), Vec::new());
+            let listed = std_list(&dir, &shares, Some(&links), &mut |batch| {
+                got_sizes.push(batch.len());
+                got.extend(batch);
+                ControlFlow::Continue(())
+            });
+            assert!(listed.is_ok(), "{listed:?}");
+            assert_eq!(got.len(), BATCH_SIZE * 8);
+            assert!(got == want, "mode {mode:o}");
+            assert_eq!(got_sizes, sizes);
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -756,7 +881,7 @@ mod tests {
     #[test]
     fn batches_are_bounded() {
         let dir = temp_dir("batch");
-        for i in 0..(BATCH_SIZE * 2 + 3) {
+        for i in 0..(BATCH_SIZE * 6 + 3) {
             fs::write(dir.join(format!("f{i}")), b"").unwrap();
         }
         for lister in listers() {
@@ -772,7 +897,7 @@ mod tests {
                 "{}",
                 lister.name()
             );
-            assert_eq!(sizes.iter().sum::<usize>(), BATCH_SIZE * 2 + 3);
+            assert_eq!(sizes.iter().sum::<usize>(), BATCH_SIZE * 6 + 3);
         }
         fs::remove_dir_all(&dir).unwrap();
     }

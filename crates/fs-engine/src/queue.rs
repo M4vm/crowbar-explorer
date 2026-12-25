@@ -411,7 +411,8 @@ struct Progress {
     problems: Arc<Vec<Problem>>,
     problem_count: usize,
     failed: Vec<usize>,
-    /// Single files that could not be copied, and where they belong.
+    /// What could not be copied (single files, and what could not be looked
+    /// at), and where it belongs.
     failed_files: Vec<(PathBuf, PathBuf)>,
     /// What this job made or moved, by source.
     created: BTreeMap<usize, PathBuf>,
@@ -782,6 +783,15 @@ fn walk(
         };
         for (name, meta) in entries {
             let (f, t) = (from.join(&name), to.join(&name));
+            let meta = match meta {
+                Ok(m) => m,
+                // The rest is copied all the same.
+                Err(e) => {
+                    job.progress().failed_files.push((f.clone(), t));
+                    job.problem(top, &f, &e, notify);
+                    continue;
+                }
+            };
             if meta.link && meta.dir {
                 let e = io::Error::other("links to folders are not copied");
                 job.problem(top, &f, &e, notify);
@@ -1142,13 +1152,12 @@ mod imp {
         })
     }
 
-    pub fn list(dir: &Path) -> io::Result<Vec<(OsString, Meta)>> {
+    /// The names in `dir`, each with its details or why there are none.
+    pub fn list(dir: &Path) -> io::Result<Vec<(OsString, io::Result<Meta>)>> {
         let mut out = Vec::new();
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
-            let path = entry.path();
-            let meta = metadata(&path)?;
-            out.push((entry.file_name(), meta));
+            out.push((entry.file_name(), metadata(&entry.path())));
         }
         Ok(out)
     }
@@ -1686,6 +1695,41 @@ mod tests {
         let dir = root.join("other");
         write(&dir.join("keep.txt"), b"x");
         dir
+    }
+
+    /// What cannot be looked at (all in a folder of mode `r--`) is told one
+    /// by one, and Retry brings just that.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::disallowed_methods)] // Test setup.
+    #[test]
+    fn an_unreadable_entry_does_not_skip_its_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::is_root() {
+            return; // may read everything
+        }
+        let root = temp("unreadable");
+        let src = tree(&root);
+        let dest = root.join("dest");
+        write(&dest.join("keep.txt"), b"x");
+        let deep = src.join("sub").join("deep");
+        let mode = |dir: &Path, mode| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(&deep, 0o400);
+        let q = CopyQueue::start(|| {}).unwrap();
+        let job = wait(&q, q.add(Kind::Copy, vec![src.clone()], dest.clone()));
+        mode(&deep, 0o700);
+        let problems: Vec<_> = job.problems.iter().map(|p| p.path.clone()).collect();
+        assert_eq!(problems, [deep.join("c.txt")]);
+        let out = dest.join("src").join("sub");
+        assert_eq!(read(&out.join("b.txt")), b"beta");
+        assert!(exists(&out.join("deep")));
+        // The copy has the original's permissions.
+        mode(&out.join("deep"), 0o700);
+        let again = wait(&q, q.retry(job.id).unwrap());
+        assert!(again.problems.is_empty(), "{:?}", again.problems);
+        assert_eq!(read(&out.join("deep").join("c.txt")), b"gamma");
+        clean(&root);
     }
 
     #[cfg(target_os = "linux")]

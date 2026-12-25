@@ -3,8 +3,10 @@
 //!
 //! The index (the helper, or this process when elevated) keeps every folder's
 //! total current. [`SizesWatch`] asks for the open folder's subfolders once
-//! its listing is done, and again every [`REFRESH`] while it stays open, so a
-//! download or a delete deep inside shows up within seconds. Each answer
+//! its listing is done, and again every [`REFRESH`] while it is on screen in
+//! the window being used, so a download or a delete deep inside shows up
+//! within seconds. A folder off screen, or in a window behind, is asked about
+//! once; what is due by then is asked when it is looked at again. Each answer
 //! takes a few milliseconds of the helper's time (one pass over the volume's
 //! folders) and nothing of the UI thread's: asking, and comparing the answer
 //! with the last one, run on threads of their own, and the folder model is
@@ -174,9 +176,16 @@ impl SizesWatch {
             _ => now,
         };
         // Sizes known already wait until the window is used again (which
-        // draws a frame).
-        let idle = folder.totals().is_some() && !ctx.input(|i| i.focused);
-        if walks && (!shown || idle) {
+        // draws a frame), and off screen until the folder is shown again.
+        // A new listing of a folder in sight is asked about all the same.
+        let last = self.next.as_ref();
+        let idle = if shown {
+            let same = walks || last.is_some_and(|(model, _, _)| *model == folder.id());
+            same && folder.totals().is_some() && !ctx.input(|i| i.focused)
+        } else {
+            walks || last.is_some_and(|(_, path, _)| path == folder.path())
+        };
+        if idle {
             return;
         }
         if now < due {
@@ -233,5 +242,137 @@ mod tests {
     fn long_walks_are_repeated_less_often() {
         assert_eq!(walk_again(Duration::from_millis(5)), WALK_REFRESH);
         assert_eq!(walk_again(Duration::from_secs(6)), Duration::from_secs(120));
+    }
+
+    /// A folder with one subfolder in a window, its time and focus played.
+    /// The source is one that is asked again and again (as on Windows); here
+    /// it answers by walking.
+    #[cfg(unix)]
+    struct Stage {
+        root: PathBuf,
+        folder: FolderModel,
+        searcher: Searcher,
+        watch: SizesWatch,
+        ctx: egui::Context,
+        now: Instant,
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::disallowed_methods)] // Test setup.
+    impl Stage {
+        fn new(name: &str) -> Stage {
+            let root = std::env::temp_dir().join(format!("crowbar-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("sub")).unwrap();
+            std::fs::write(root.join("sub/a"), b"abc").unwrap();
+            Stage {
+                folder: listed(&root),
+                root,
+                searcher: Searcher::played(Source::Helper),
+                watch: SizesWatch::default(),
+                ctx: egui::Context::default(),
+                now: Instant::now(),
+            }
+        }
+
+        /// One frame; when the next one is due.
+        fn frame(&mut self, shown: bool, focused: bool) -> Duration {
+            let input = egui::RawInput {
+                focused,
+                ..Default::default()
+            };
+            let mut out = self.ctx.clone().run_ui(input, |ui| {
+                let (folder, searcher) = (&mut self.folder, &self.searcher);
+                let ctx = ui.ctx().clone();
+                self.watch.step(folder, searcher, shown, &ctx, self.now);
+            });
+            out.textures_delta.clear();
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        }
+
+        /// Whether the sizes are asked for in a frame `later`; the answer is
+        /// taken before this returns.
+        fn asks(&mut self, later: Duration, shown: bool, focused: bool) -> bool {
+            self.now += later;
+            self.frame(shown, focused);
+            let Some(ask) = &self.watch.ask else {
+                return false;
+            };
+            let t = Instant::now();
+            while ask.answer.is_empty() {
+                assert!(t.elapsed() < Duration::from_secs(20), "no answer");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            self.frame(shown, focused);
+            assert!(self.watch.ask.is_none());
+            true
+        }
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::disallowed_methods)] // Test setup.
+    impl Drop for Stage {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[cfg(unix)]
+    fn listed(root: &std::path::Path) -> FolderModel {
+        let lister = Arc::from(crowbar_fs_engine::default_lister());
+        let mut folder = FolderModel::open(root.into(), Default::default(), lister, || {});
+        let sorter = crate::sort::SortWorker::spawn(|| {}).unwrap();
+        let t = Instant::now();
+        while !folder.is_settled() {
+            assert!(t.elapsed() < Duration::from_secs(20), "not listed");
+            folder.poll();
+            if let Some(request) = folder.take_sort_request(Instant::now()) {
+                sorter.request(request);
+            }
+            sorter.try_results().for_each(|r| folder.apply_sort(r));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        folder
+    }
+
+    /// Longer than any wait between two asks.
+    #[cfg(unix)]
+    const LATER: Duration = Duration::from_secs(60);
+
+    #[test]
+    #[cfg(unix)]
+    #[allow(clippy::disallowed_methods)] // Test setup.
+    fn a_hidden_folder_is_asked_about_once() {
+        let mut s = Stage::new("sizes-hidden");
+        assert!(s.asks(LATER, false, true), "ready when it is shown");
+        assert_eq!(s.folder.totals().map(|t| t.total), Some(3));
+        assert!(!s.asks(LATER, false, true));
+        // Changed while hidden: still not asked, and no frame is due.
+        s.folder = listed(&s.root);
+        assert!(!s.asks(LATER, false, true));
+        assert_eq!(s.frame(false, true), Duration::MAX);
+        // Shown: what is due is asked at once, and goes on.
+        std::fs::write(s.root.join("sub/b"), b"de").unwrap();
+        assert!(s.asks(Duration::ZERO, true, true));
+        assert_eq!(s.folder.totals().map(|t| t.total), Some(5));
+        assert!(!s.asks(Duration::ZERO, true, true), "not due yet");
+        assert!(s.asks(LATER, true, true));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_unused_window_asks_for_the_first_sizes_only() {
+        let mut s = Stage::new("sizes-behind");
+        assert!(s.asks(LATER, true, false), "the first sizes still come");
+        assert!(s.folder.totals().is_some());
+        assert!(!s.asks(LATER, true, false));
+        assert_eq!(s.frame(true, false), Duration::MAX);
+        // Its listing changed: a new subfolder has no size otherwise.
+        s.folder = listed(&s.root);
+        assert!(s.asks(Duration::ZERO, true, false));
+        assert!(!s.asks(LATER, true, false));
+        // Used again: at once.
+        assert!(s.asks(Duration::ZERO, true, true));
+        assert!(s.frame(true, true) < Duration::MAX, "and again later");
     }
 }

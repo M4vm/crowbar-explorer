@@ -1201,7 +1201,9 @@ impl eframe::App for CrowbarApp {
             let shown = app.active == active;
             app.pane_logic(ctx, now, &mut results, shown);
         });
-        self.recent.step(&self.searcher, ctx, now);
+        // In the nav pane, and among what the palette finds.
+        let recent = (self.nav_pane && ui::nav_pane::recent_open(ctx)) || self.palette.is_open();
+        self.recent.step(&self.searcher, recent, ctx, now);
         self.saved_searches.poll();
         self.bench_step(ctx, previous_frame);
     }

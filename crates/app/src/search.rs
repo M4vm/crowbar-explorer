@@ -208,10 +208,16 @@ impl Inner {
         (self.notify)();
     }
 
+    /// The drives' status, asked for every few seconds: only one that says
+    /// something new draws a frame.
     #[cfg_attr(not(windows), allow(dead_code))]
     fn set_volumes(&self, volumes: Vec<VolumeStatus>) {
-        *self.volumes.lock().unwrap_or_else(PoisonError::into_inner) = volumes;
-        (self.notify)();
+        let mut known = self.volumes.lock().unwrap_or_else(PoisonError::into_inner);
+        if *known != volumes {
+            *known = volumes;
+            drop(known);
+            (self.notify)();
+        }
     }
 
     /// Starts or stops the index in this process, as last asked for. It is
@@ -381,6 +387,15 @@ impl Inner {
 }
 
 impl Searcher {
+    /// One whose source is `source` and does not change.
+    #[cfg(test)]
+    pub fn played(source: Source) -> Searcher {
+        let lister = Arc::from(crowbar_fs_engine::default_lister());
+        Searcher {
+            inner: Arc::new(Inner::new(source, lister, Arc::new(|| {}))),
+        }
+    }
+
     /// Starts looking for a source: the helper, or when it is not there and
     /// `elevated`, the index in this process. `notify` wakes the UI when the
     /// source or the index status changes.
@@ -1715,6 +1730,33 @@ mod tests {
         assert!(result.unwrap_err().contains("command palette"));
         assert_eq!(sizes(&disk).total, 4);
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// The helper says how the drives are every few seconds.
+    #[test]
+    fn the_same_status_again_draws_nothing() {
+        use crowbar_index::proto::VolumeState;
+        let lister: Arc<dyn Lister> = Arc::from(crowbar_fs_engine::default_lister());
+        let frames = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&frames);
+        let notify = Arc::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        let inner = Inner::new(Source::Helper, lister, notify);
+        let status = |state| {
+            vec![VolumeStatus {
+                root: "C:\\".into(),
+                state,
+                records: 1,
+                memory: 0,
+                detail: String::new(),
+            }]
+        };
+        inner.set_volumes(status(VolumeState::Loading));
+        inner.set_volumes(status(VolumeState::Loading));
+        assert_eq!(frames.load(Ordering::Relaxed), 1);
+        inner.set_volumes(status(VolumeState::Ready));
+        assert_eq!(frames.load(Ordering::Relaxed), 2);
     }
 
     /// The helper's service restarts while the app runs.

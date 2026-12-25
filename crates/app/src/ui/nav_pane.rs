@@ -209,16 +209,16 @@ pub fn show(
             }
             heading(ui, "Activity", false);
             // Recent changes: one row, its files under it once opened.
-            let open_id = ui.make_persistent_id("recent changes open");
-            let open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+            let open = recent_open(ui.ctx());
             let row = Row {
                 name: "Recent changes",
-                tip: if recent.is_empty() {
+                // Folded, the list is not asked for: nothing is known of it.
+                tip: if !open {
+                    "Show the files changed lately on the indexed drives".to_owned()
+                } else if recent.is_empty() {
                     "Files changed lately on the indexed drives (none yet)".to_owned()
-                } else if open {
-                    "Hide the files changed lately".to_owned()
                 } else {
-                    "Show the files changed lately".to_owned()
+                    "Hide the files changed lately".to_owned()
                 },
                 here: false,
                 space: None,
@@ -227,7 +227,8 @@ pub fn show(
                 side: Some(if open { "\u{25B4}" } else { "\u{25BE}" }),
             };
             if item(ui, row) {
-                ui.data_mut(|d| d.insert_temp(open_id, !open));
+                ui.data_mut(|d| d.insert_temp(recent_id(), !open));
+                ui.ctx().request_repaint();
             }
             if open {
                 let now = SystemTime::now();
@@ -253,6 +254,15 @@ pub fn show(
             ui.add_space(12.0);
         });
     pick
+}
+
+fn recent_id() -> egui::Id {
+    egui::Id::unique("recent changes open")
+}
+
+/// Whether the files under "Recent changes" are unfolded.
+pub fn recent_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp(recent_id()).unwrap_or(false))
 }
 
 /// A section's name: small and muted, nearer its own rows (8) than the

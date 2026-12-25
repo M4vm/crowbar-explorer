@@ -11,8 +11,8 @@ absolute times.
 
 **State.** A is fixed on the branch `fix/file-safety`, B on `fix/freezes` and C on
 `fix/search-service`, each on top of the one before, one commit each. O1-O5, O7, O8 and O10 are
-done on `perf/less-work`, on top of those (measured: BENCHMARKS.md, "Less work"). The rest is
-open. What is only on Windows was type-checked, not run. Fixed with A: extracting and compressing
+done on `perf/less-work`, on top of those (measured: BENCHMARKS.md, "Less work"). D, with its
+smaller ones, is fixed on `fix/display`, on top of that. The other optimizations are open. What is only on Windows was type-checked, not run. Fixed with A: extracting and compressing
 left half files on closing as copies did (A1); Retry on Linux copies just the files that failed
 (from the smaller ones in D). Decided on the way:
 
@@ -36,22 +36,42 @@ left half files on closing as copies did (A1); Retry on Linux copies just the fi
   no second copy on the disk, and "Verify copies" then only says that those blocks can be read.
 - Fixed with O4 and O5: on Linux a file deleted while its folder was listed ended the listing;
   Undo skipped a copy job that ended and was dismissed at once.
+- **D1**: what a link leads to is looked up only for the folder shown, never in walks (folder
+  sizes, the size map, searches), and `type:folder` finds no links. One that leads to a network
+  share is asked for 1 s at most. Only links cost more: `/usr/lib64` with 1,927 of them lists in
+  12.7 ms instead of 6.5, a folder without any as before.
+- **D3**: a default program that does not name the file's type is offered all the same, which is
+  more than the standard asks for.
+- **D7**: a new folder in a pane left meanwhile is selected, not opened for a name: the keys
+  stay where they are.
+- **D9**: one window writes the thumbnail cache, the others only read it until that one is closed.
+- **Archives**: links that lead out of the folder, those of a RAR and devices are left out, and
+  the status bar says so. No setuid, setgid or sticky. Extracted folders do not get their date.
+- **Open as root** refuses a Crowbar that other users can change.
+- **Size map**: btrfs subvolumes and ZFS datasets of the same disk count, other disks do not; on
+  image-based systems, where `/` is an overlay, all local disks still do.
+- **Rows past 262,000**: slow scrolling did stick, now measured: 0 points of 40 at 500,000 rows.
+
+Seen while trying D in the app on a virtual display, and fixed: at the smallest window size the
+side panes left no room for the list. Also fixed with D: a copy job with very many failed
+sources was slow, and thumbnails of a share that timed out once stayed off until a restart.
 
 Found on the way, open (all *read*):
 
-- What an operation made is not selected if another tab is shown when it ends.
-- A copy job with very many failed sources gets slow: each failure searches the list of them.
 - Windows: a tab that shows a folder of a USB disk keeps that folder open
   (`fs-engine/src/watch.rs:205`), so Windows probably refuses to remove the disk safely until
   the tab is elsewhere. The notice of `index/src/removal.rs` would do here as well.
 - Linux: a folder deleted and made again within 0.3 s (`rm -rf target && cargo build`) is not
   watched or read again, so what is in it can be up to 20 min old (`local/mod.rs`, `follow`).
-- Linux: a search by walking has no time limit on a dead share, and a link that leads to a
-  share is not known for one. After a share timed out once, its thumbnails stay off until a
-  restart (as on Windows).
+- Linux: a search by walking has no time limit on a dead share, nor has a folder opened through
+  a link that leads to one.
+- Cut items stay dimmed in the other panes after the paste; files dropped on the half of a split
+  without the keys are not selected there.
+- Linux: the navigation pane marks both `~/docs` and `~/Docs`; on a disk where case does not
+  count (FAT, exFAT) a rename that changes only the case is refused.
 
-**Order of work**: A and the Shift+Del question; B and C; O1-O5, O7, O8, O10; D, then O6, O9,
-O11, O12. One branch a step; bugs get tests, speed changes get before and after numbers.
+**Order of work**: A and the Shift+Del question; B and C; O1-O5, O7, O8, O10; D (all done);
+trying it all on Windows; O6, O9, O11, O12. One branch a step; bugs get tests, speed changes get before and after numbers.
 
 ## A. Can lose or damage files
 

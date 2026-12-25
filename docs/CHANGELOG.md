@@ -2,7 +2,7 @@
 
 Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
-## Not released yet: file safety, freezes, the index service and less work
+## Not released yet: file safety, freezes, the index service, less work and display bugs
 
 - **Closing Crowbar during a copy, an extraction or a compression** no longer leaves a cut-off file under its final name
 - **Split view**: a click on a menu, the palette or a dialog lying over the other pane runs its command on the pane it belongs to; it could hit the other one's files
@@ -31,6 +31,21 @@ Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and 
 - **The index is written to the disk less**: every 4 hours, on Windows it was every 10 minutes
 - **A file deleted while its folder is listed** (Linux) no longer cuts the list short
 - **Undo** knows of a copy that ended and was dismissed at once
+- **Links to folders on Linux** are folders: they sort, look and open as such, in search results too. A folder that only lets its names be read shows them
+- **Finished operations** show in every tab and pane they changed, and what they made is selected in the one they were started in. "Extract all" takes only that one to the new folder
+- **The search box's list** opens what you point at, also when the folder changed meanwhile
+- **Very long lists** (over some 5,500 files) scroll smoothly to the end; past 262,000 slow scrolling stuck
+- **Small windows**: the preview and navigation panes make way for the list, the buttons of batch rename, Properties and "Who's using it?" stay in sight, and the Linux right-click menu scrolls
+- **Thumbnails** come back by themselves, or with F5, when a share answers again; files that cannot be read no longer turn them off for their type. Those of search results are made once, and two windows no longer spoil each other's cache
+- **Archives on Linux**: extracted programs can be run and links are made, unless they lead out of the folder; what is left out is told. Files opened from an archive go to a folder only you can read
+- **"Open with" on Linux** has the default program and those without a menu entry
+- **Renames and moves on Linux** never replace anything, a broken link neither; an item that cannot be read no longer keeps its whole folder out of a copy
+- **`~` and `~/Docs`** work in the address bar and the palette, which takes `/home/...` too
+- **"What's eating my disk?" on Linux** leaves out other disks mounted inside the drive
+- **"Who's using it?"** no longer keeps a program that has ended
+- **Recycle Bin** (Windows): asks before it deletes for good what does not fit in the bin
+- **Show in File Explorer** (Windows) finds paths with a comma, and the uninstaller asks to close Crowbar first
+- **Linux desktops**: no busy pointer left over after the start, dropped files stay where you let go on X11, New window and Open as root work after an upgrade, and `install.sh` takes any folder
 
 ## 1.14.0: one window for many folders
 

@@ -906,6 +906,11 @@ impl Drop for Cache {
             }
         }
         let _ = self.save();
+        // Closing the file is not enough: a program being started has it open
+        // too, until it runs.
+        if *self.writes.lock().unwrap_or_else(PoisonError::into_inner) {
+            let _ = self.lock.unlock();
+        }
     }
 }
 
@@ -1133,6 +1138,20 @@ mod tests {
         assert_eq!(c.len(), 22);
         assert!(all_there(&c));
         assert_eq!(c.get(&key("b")), Some(thumb(2, 4, 4)));
+    }
+
+    /// A program started at that moment has the lock file open too, until it
+    /// runs: here as long as `copy` lives.
+    #[test]
+    fn a_closed_window_lets_go_of_the_cache_at_once() {
+        let dir = Scratch::new("let-go");
+        let first = Cache::open(&dir.0, DEFAULT_BYTES).unwrap();
+        let copy = first.lock.try_clone().unwrap();
+        let second = Cache::open(&dir.0, DEFAULT_BYTES).unwrap();
+        assert!(!second.writes());
+        drop(first);
+        assert!(second.writes());
+        drop(copy);
     }
 
     #[test]

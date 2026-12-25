@@ -4,16 +4,17 @@
 //! Each volume gets a thread that loads its saved index (or reads the volume
 //! when there is none or it is unusable), follows the journal, saves every
 //! [`SAVE_EVERY`] when something changed, and saves once more on shutdown.
+//! What fails is tried again, after a pause that grows ([`Pause`]).
 
-use crate::journal::{read, Shared};
+use crate::journal::{follow_shared, read, Follower, Notify, Shared};
 use crate::map::MapItem;
 use crate::mft::read_volume_sized_until;
 use crate::proto::{FolderSize, Item, RecentChange, Scope, VolumeState, VolumeStatus};
-use crate::{follow, load, search, FollowEvent, Query, VolumeIndex};
+use crate::{load, search, FollowEvent, Query, VolumeIndex};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -25,12 +26,81 @@ pub const MAX_SIZE_BYTES: usize = crate::proto::MAX_RESPONSE / 2;
 /// How often a volume thread looks at the stop flag while idle.
 const TICK: Duration = Duration::from_millis(250);
 
-type Notify = Arc<dyn Fn() + Send + Sync>;
+/// How long the engine waits for what; tests wait less.
+#[derive(Clone, Copy)]
+struct Times {
+    /// Between two saves.
+    save: Duration,
+    /// Before a drive that failed is tried again: the first pause, and the
+    /// longest one.
+    first: Duration,
+    most: Duration,
+    /// Between two looks for drives that came.
+    look: Duration,
+}
+
+const TIMES: Times = Times {
+    save: SAVE_EVERY,
+    first: Duration::from_secs(5),
+    most: Duration::from_secs(30 * 60),
+    look: Duration::from_secs(60),
+};
+
+/// How long to wait before something that failed is tried again: twice as long
+/// after each failure.
+#[derive(Default)]
+struct Pause {
+    failed: u32,
+}
+
+impl Pause {
+    /// The wait after a failure. What had `worked` for longer than the longest
+    /// pause starts from the shortest one again.
+    fn next(&mut self, times: &Times, worked: Duration) -> Duration {
+        if worked >= times.most {
+            self.failed = 0;
+        }
+        let wait = times.first.saturating_mul(1 << self.failed.min(16));
+        self.failed = self.failed.saturating_add(1);
+        wait.min(times.most)
+    }
+}
+
+/// Stops the engine's threads, and wakes those that wait.
+#[derive(Default)]
+struct Signal {
+    stop: AtomicBool,
+    lock: Mutex<()>,
+    waiting: Condvar,
+}
+
+impl Signal {
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    /// Everyone who waits looks again.
+    fn wake(&self) {
+        // Taken once, so that nobody is between looking and waiting.
+        drop(self.lock.lock().unwrap_or_else(PoisonError::into_inner));
+        self.waiting.notify_all();
+    }
+
+    /// Waits for `time`, less when stopped or once `enough`.
+    fn wait(&self, time: Duration, enough: impl Fn() -> bool) {
+        let lock = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = self
+            .waiting
+            .wait_timeout_while(lock, time, |()| !self.stopped() && !enough());
+    }
+}
 
 /// What a volume's thread asks of the drive; tests put their own here.
 trait Drive: Send + Sync {
     /// Reads the volume at `root`; fails once `stop` is set.
     fn read(&self, root: &str, stop: &AtomicBool) -> io::Result<VolumeIndex>;
+    /// Follows the volume's changes from where `index` stands.
+    fn follow(&self, index: Shared, notify: Notify) -> io::Result<Follower>;
 }
 
 /// The drives Windows has.
@@ -39,6 +109,10 @@ struct Ntfs;
 impl Drive for Ntfs {
     fn read(&self, root: &str, stop: &AtomicBool) -> io::Result<VolumeIndex> {
         read_volume_sized_until(root, stop)
+    }
+
+    fn follow(&self, index: Shared, notify: Notify) -> io::Result<Follower> {
+        follow_shared(index, notify)
     }
 }
 
@@ -49,6 +123,10 @@ struct Volume {
     /// `None` until loaded or read.
     index: RwLock<Option<Shared>>,
     status: Mutex<(VolumeState, String)>,
+    /// It failed and waits to be tried again.
+    resting: AtomicBool,
+    /// The drive was gone and is there again: no need to wait any longer.
+    back: AtomicBool,
 }
 
 impl Volume {
@@ -58,12 +136,21 @@ impl Volume {
             file,
             index: RwLock::new(None),
             status: Mutex::new((VolumeState::Loading, String::new())),
+            resting: AtomicBool::new(false),
+            back: AtomicBool::new(false),
         }
     }
 
     fn set(&self, state: VolumeState, detail: impl Into<String>, notify: &Notify) {
-        *self.status.lock().unwrap_or_else(PoisonError::into_inner) = (state, detail.into());
-        notify();
+        let new = (state, detail.into());
+        let old = std::mem::replace(
+            &mut *self.status.lock().unwrap_or_else(PoisonError::into_inner),
+            new.clone(),
+        );
+        // A drive that stays away says so once, not each time it is tried.
+        if old != new {
+            notify();
+        }
     }
 
     fn index(&self) -> Option<Shared> {
@@ -76,9 +163,85 @@ impl Volume {
 
 /// Several volumes' indexes. Dropping it stops following and saves.
 pub struct Engine {
-    volumes: Vec<Arc<Volume>>,
-    stop: Arc<AtomicBool>,
+    inner: Arc<Inner>,
+}
+
+/// What the engine's threads share.
+struct Inner {
+    volumes: RwLock<Vec<Arc<Volume>>>,
+    drive: Box<dyn Drive>,
+    /// Where the indexes are saved, if they are.
+    dir: Option<PathBuf>,
+    notify: Notify,
+    times: Times,
+    signal: Signal,
     threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Inner {
+    fn volumes(&self) -> Vec<Arc<Volume>> {
+        self.volumes
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Starts indexing the drive at `root`.
+    fn add(self: &Arc<Self>, root: String) {
+        let file = self.dir.as_ref().map(|d| crate::index_file(d, &root));
+        let volume = Arc::new(Volume::new(root, file));
+        self.volumes
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::clone(&volume));
+        let (inner, v) = (Arc::clone(self), Arc::clone(&volume));
+        if let Err(e) = self.spawn("crowbar-volume", move || run_volume(&inner, &v)) {
+            volume.set(VolumeState::Stopped, e.to_string(), &self.notify);
+        }
+    }
+
+    fn spawn(&self, name: &str, run: impl FnOnce() + Send + 'static) -> io::Result<()> {
+        let thread = std::thread::Builder::new().name(name.into()).spawn(run)?;
+        self.threads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(thread);
+        Ok(())
+    }
+
+    /// Waits before a drive that failed is tried again; true if it was gone
+    /// and came back meanwhile.
+    fn rest(&self, volume: &Volume, time: Duration) -> bool {
+        volume.resting.store(true, Ordering::Relaxed);
+        self.signal
+            .wait(time, || volume.back.load(Ordering::Relaxed));
+        volume.resting.store(false, Ordering::Relaxed);
+        volume.back.swap(false, Ordering::Relaxed)
+    }
+
+    /// Adds the drives that `find` finds and are not indexed yet, and wakes
+    /// those that were gone at the last look (not in `there`) and are back.
+    fn look(self: &Arc<Self>, find: &dyn Fn(&[String]) -> Vec<String>, there: &mut Vec<String>) {
+        let volumes = self.volumes();
+        let mut known: Vec<String> = volumes
+            .iter()
+            .filter(|v| !v.resting.load(Ordering::Relaxed))
+            .map(|v| v.root.clone())
+            .collect();
+        let found = find(&known);
+        for root in &found {
+            match volumes.iter().find(|v| v.root.eq_ignore_ascii_case(root)) {
+                None => self.add(root.clone()),
+                Some(volume) if !there.contains(root) => {
+                    volume.back.store(true, Ordering::Relaxed);
+                    self.signal.wake();
+                }
+                Some(_) => {}
+            }
+        }
+        known.extend(found);
+        *there = known;
+    }
 }
 
 impl Engine {
@@ -90,61 +253,72 @@ impl Engine {
         roots: Vec<String>,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        Self::start_on(Arc::new(Ntfs), dir, roots, Arc::new(notify))
+        Self::start_on(Box::new(Ntfs), TIMES, dir, roots, Arc::new(notify))
     }
 
     fn start_on(
-        drive: Arc<dyn Drive>,
+        drive: Box<dyn Drive>,
+        times: Times,
         dir: Option<&Path>,
         roots: Vec<String>,
         notify: Notify,
     ) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut volumes = Vec::new();
-        let mut threads = Vec::new();
+        let inner = Arc::new(Inner {
+            volumes: RwLock::new(Vec::new()),
+            drive,
+            dir: dir.map(Path::to_owned),
+            notify,
+            times,
+            signal: Signal::default(),
+            threads: Mutex::new(Vec::new()),
+        });
         for root in roots {
-            let file = dir.map(|d| crate::index_file(d, &root));
-            let volume = Arc::new(Volume::new(root, file));
-            let (v, s, n) = (Arc::clone(&volume), Arc::clone(&stop), Arc::clone(&notify));
-            let d = Arc::clone(&drive);
-            let spawned = std::thread::Builder::new()
-                .name("crowbar-volume".into())
-                .spawn(move || run_volume(&v, &*d, &s, &n));
-            match spawned {
-                Ok(handle) => threads.push(handle),
-                Err(e) => volume.set(VolumeState::Stopped, e.to_string(), &notify),
+            inner.add(root);
+        }
+        Self { inner }
+    }
+
+    /// Looks once a minute for drives plugged in or unlocked since, and indexes
+    /// them too. `find` gives the drives to index other than the ones it is
+    /// told: those are followed, and need no asking.
+    pub fn watch_drives(&self, find: impl Fn(&[String]) -> Vec<String> + Send + 'static) {
+        let inner = Arc::clone(&self.inner);
+        // Without a thread to spare, the drives there are now have to do.
+        let _ = self.inner.spawn("crowbar-drives", move || {
+            let mut there = Vec::new();
+            loop {
+                inner.signal.wait(inner.times.look, || false);
+                if inner.signal.stopped() {
+                    break;
+                }
+                inner.look(&find, &mut there);
             }
-            volumes.push(volume);
-        }
-        Self {
-            volumes,
-            stop,
-            threads: Mutex::new(threads),
-        }
+        });
     }
 
     /// Indexes that are already built, not followed or saved (tests, tools).
     pub fn with_indexes(indexes: Vec<VolumeIndex>) -> Self {
-        let volumes = indexes
-            .into_iter()
-            .map(|ix| {
-                let volume = Volume::new(ix.root().to_owned(), None);
-                *volume.status.lock().unwrap_or_else(PoisonError::into_inner) =
-                    (VolumeState::Ready, String::new());
-                *volume.index.write().unwrap_or_else(PoisonError::into_inner) =
-                    Some(Arc::new(RwLock::new(ix)));
-                Arc::new(volume)
-            })
-            .collect();
-        Self {
-            volumes,
-            stop: Arc::new(AtomicBool::new(false)),
-            threads: Mutex::new(Vec::new()),
-        }
+        let engine = Self::start(None, Vec::new(), || {});
+        let volumes = indexes.into_iter().map(|ix| {
+            let volume = Volume::new(ix.root().to_owned(), None);
+            *volume.status.lock().unwrap_or_else(PoisonError::into_inner) =
+                (VolumeState::Ready, String::new());
+            *volume.index.write().unwrap_or_else(PoisonError::into_inner) =
+                Some(Arc::new(RwLock::new(ix)));
+            Arc::new(volume)
+        });
+        engine
+            .inner
+            .volumes
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(volumes);
+        engine
     }
 
     pub fn status(&self) -> Vec<VolumeStatus> {
-        self.volumes
+        self.inner
+            .volumes()
             .iter()
             .map(|v| {
                 let (state, detail) = v
@@ -180,7 +354,7 @@ impl Engine {
         let mut total = 0u64;
         let mut items = Vec::new();
         let (mut searched, mut sizeless) = (false, false);
-        for volume in &self.volumes {
+        for volume in self.inner.volumes() {
             let drive = volume.root.as_bytes().first().map(u8::to_ascii_uppercase);
             if scope.is_some_and(|s| Some(s.drive.to_ascii_uppercase()) != drive) {
                 continue;
@@ -228,8 +402,9 @@ impl Engine {
     fn sized_index(&self, drive: u8) -> Result<Shared, String> {
         let drive = drive.to_ascii_uppercase();
         let volume = self
-            .volumes
-            .iter()
+            .inner
+            .volumes()
+            .into_iter()
             .find(|v| v.root.as_bytes().first().map(u8::to_ascii_uppercase) == Some(drive))
             .ok_or_else(|| format!("Drive {}: is not indexed.", drive as char))?;
         let index = volume
@@ -287,7 +462,7 @@ impl Engine {
     pub fn recent_changes(&self, limit: usize) -> Vec<RecentChange> {
         let limit = limit.min(MAX_RECENT);
         let mut all = Vec::new();
-        for volume in &self.volumes {
+        for volume in self.inner.volumes() {
             let Some(index) = volume.index() else {
                 continue;
             };
@@ -309,11 +484,18 @@ impl Engine {
     /// Stops following and saves every changed index, waiting for that. A
     /// drive that is still being read is given up and not saved.
     pub fn shutdown(&self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let threads =
-            std::mem::take(&mut *self.threads.lock().unwrap_or_else(PoisonError::into_inner));
-        for t in threads {
-            let _ = t.join();
+        self.inner.signal.stop.store(true, Ordering::Relaxed);
+        self.inner.signal.wake();
+        // Again and again: the last look for drives may have started another.
+        loop {
+            let mut threads = self
+                .inner
+                .threads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(thread) = threads.pop() else { break };
+            drop(threads);
+            let _ = thread.join();
         }
     }
 }
@@ -390,78 +572,112 @@ impl Drop for Engine {
     }
 }
 
-fn run_volume(volume: &Volume, drive: &dyn Drive, stop: &AtomicBool, notify: &Notify) {
+/// The index of `volume`, loaded or read, and how; `None` once told to stop.
+fn open(engine: &Inner, volume: &Volume) -> Option<(VolumeIndex, &'static str, Duration)> {
     let start = Instant::now();
-    let (index, how) = match volume.file.as_deref().map(load) {
-        Some(Ok(ix)) if ix.root().eq_ignore_ascii_case(&volume.root) => (ix, "loaded"),
-        loaded => {
-            if let Some(Err(e)) = &loaded {
-                if e.kind() != io::ErrorKind::NotFound {
-                    volume.set(
-                        VolumeState::Loading,
-                        format!("reading the drive ({e})"),
-                        notify,
-                    );
-                }
-            }
-            match drive.read(&volume.root, stop) {
-                Ok(ix) => (ix, "read"),
-                // Not all of it: nothing to keep or to save.
-                Err(_) if stop.load(Ordering::Relaxed) => return,
-                Err(e) => return volume.set(VolumeState::Stopped, e.to_string(), notify),
-            }
+    match volume.file.as_deref().map(load) {
+        Some(Ok(ix)) if ix.root().eq_ignore_ascii_case(&volume.root) => {
+            return Some((ix, "loaded", start.elapsed()));
         }
+        Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => {
+            let detail = format!("reading the drive ({e})");
+            volume.set(VolumeState::Loading, detail, &engine.notify);
+        }
+        _ => {}
+    }
+    let mut pause = Pause::default();
+    while !engine.signal.stopped() {
+        let start = Instant::now();
+        match engine.drive.read(&volume.root, &engine.signal.stop) {
+            Ok(ix) => return Some((ix, "read", start.elapsed())),
+            // Not all of it: nothing to keep or to save.
+            Err(_) if engine.signal.stopped() => return None,
+            Err(e) => volume.set(VolumeState::Stopped, e.to_string(), &engine.notify),
+        }
+        if engine.rest(volume, pause.next(&engine.times, Duration::ZERO)) {
+            pause = Pause::default();
+            volume.set(VolumeState::Loading, "reading the drive", &engine.notify);
+        }
+    }
+    None
+}
+
+fn run_volume(engine: &Inner, volume: &Volume) {
+    let (times, notify) = (&engine.times, &engine.notify);
+    let Some((index, how, took)) = open(engine, volume) else {
+        return;
     };
-    let opened = format!("{how} in {:.1} s", start.elapsed().as_secs_f64());
-    let notify_follow = Arc::clone(notify);
-    let follower = match follow(index, move || notify_follow()) {
-        Ok(f) => f,
-        Err(e) => return volume.set(VolumeState::Stopped, e.to_string(), notify),
-    };
-    let shared = Arc::clone(follower.index());
+    let opened = format!("{how} in {:.1} s", took.as_secs_f64());
+    let shared = Arc::new(RwLock::new(index));
     *volume.index.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&shared));
-    volume.set(
-        VolumeState::Loading,
-        format!("{opened}, catching up"),
-        notify,
-    );
+    let catching_up = format!("{opened}, catching up");
+    volume.set(VolumeState::Loading, catching_up.as_str(), notify);
     // A fresh read is saved at once, so the next start loads it.
     let mut dirty = how == "read";
-    let mut last_save = Instant::now() - SAVE_EVERY;
-    let mut following = true;
-    while !stop.load(Ordering::Relaxed) {
-        if dirty && last_save.elapsed() >= SAVE_EVERY {
+    let mut last_save: Option<Instant> = None;
+    let mut follower: Option<Follower> = None;
+    let mut begun = Instant::now();
+    let mut next_try = begun;
+    let mut pause = Pause::default();
+    while !engine.signal.stopped() {
+        let now = Instant::now();
+        let to_save = last_save.map_or(Duration::ZERO, |t| times.save.saturating_sub(now - t));
+        if dirty && to_save.is_zero() {
             save(volume, &shared);
-            (dirty, last_save) = (false, Instant::now());
+            (dirty, last_save) = (false, Some(Instant::now()));
         }
-        if !following {
-            std::thread::sleep(TICK);
+        let Some(following) = &follower else {
+            let mut wait = next_try.saturating_duration_since(now);
+            if !wait.is_zero() {
+                if dirty {
+                    wait = wait.min(to_save);
+                }
+                if engine.rest(volume, wait) {
+                    (pause, next_try) = (Pause::default(), Instant::now());
+                    volume.set(VolumeState::Loading, catching_up.as_str(), notify);
+                }
+                continue;
+            }
+            begun = Instant::now();
+            match engine.drive.follow(Arc::clone(&shared), Arc::clone(notify)) {
+                Ok(f) => follower = Some(f),
+                Err(e) => {
+                    next_try = begun + pause.next(times, Duration::ZERO);
+                    volume.set(VolumeState::Stopped, e.to_string(), notify);
+                }
+            }
             continue;
-        }
-        match follower.events().recv_timeout(TICK) {
+        };
+        let stopped = match following.events().recv_timeout(TICK) {
             Ok(FollowEvent::CaughtUp { took, .. }) => {
                 let detail = format!("{opened}, caught up in {} ms", took.as_millis());
                 volume.set(VolumeState::Ready, detail, notify);
+                continue;
             }
-            Ok(FollowEvent::Applied { .. }) => dirty = true,
-            Ok(FollowEvent::Rebuilding(why)) => volume.set(VolumeState::Rebuilding, why, notify),
+            Ok(FollowEvent::Applied { .. }) => {
+                dirty = true;
+                continue;
+            }
+            Ok(FollowEvent::Rebuilding(why)) => {
+                volume.set(VolumeState::Rebuilding, why, notify);
+                continue;
+            }
             Ok(FollowEvent::Rebuilt { took }) => {
                 dirty = true;
                 let detail = format!("read again in {:.1} s, catching up", took.as_secs_f64());
                 volume.set(VolumeState::Loading, detail, notify);
+                continue;
             }
-            Ok(FollowEvent::Stopped(e)) => {
-                following = false;
-                volume.set(
-                    VolumeState::Stopped,
-                    format!("not following changes: {e}"),
-                    notify,
-                );
-            }
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => following = false,
-        }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+            Ok(FollowEvent::Stopped(e)) => e.to_string(),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => "its thread ended".into(),
+        };
+        follower = None;
+        next_try = Instant::now() + pause.next(times, begun.elapsed());
+        let detail = format!("not following changes: {stopped}");
+        volume.set(VolumeState::Stopped, detail, notify);
     }
+    drop(follower);
     if dirty {
         save(volume, &shared);
     }
@@ -747,11 +963,16 @@ mod tests {
                 }
                 Err(crate::mft::stopped())
             }
+
+            fn follow(&self, _index: Shared, _notify: Notify) -> io::Result<Follower> {
+                panic!("nothing to follow")
+            }
         }
         let dir = Temp::new("stop");
         let (tx, begun) = crossbeam_channel::unbounded();
         let e = Engine::start_on(
-            Arc::new(Slow(tx)),
+            Box::new(Slow(tx)),
+            TIMES,
             Some(&dir.0),
             vec![r"C:\".into()],
             Arc::new(|| {}),
@@ -761,6 +982,190 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
         // Not an error to report.
         assert_eq!(e.status()[0].state, VolumeState::Loading);
+    }
+
+    /// Drives that fail as often as told, then work.
+    #[derive(Clone, Default)]
+    struct Fake {
+        /// How often to fail still: reading, following.
+        bad_reads: Arc<Mutex<u32>>,
+        bad_follows: Arc<Mutex<u32>>,
+        /// The drives asked to be read and to be followed.
+        reads: Arc<Mutex<Vec<String>>>,
+        follows: Arc<Mutex<Vec<String>>>,
+        /// Keeps the followers' events open.
+        open: Arc<Mutex<Vec<crossbeam_channel::Sender<FollowEvent>>>>,
+    }
+
+    /// Takes one from `left`; false if there was none.
+    fn take(left: &Mutex<u32>) -> bool {
+        let mut left = left.lock().unwrap();
+        let some = *left > 0;
+        *left = left.saturating_sub(1);
+        some
+    }
+
+    impl Drive for Fake {
+        fn read(&self, root: &str, _stop: &AtomicBool) -> io::Result<VolumeIndex> {
+            self.reads.lock().unwrap().push(root.into());
+            if take(&self.bad_reads) {
+                return Err(io::Error::other("not ready"));
+            }
+            Ok(volume(root, &[(1 << 48 | 20, 5, 0, "a.txt")]))
+        }
+
+        fn follow(&self, index: Shared, _notify: Notify) -> io::Result<Follower> {
+            self.follows
+                .lock()
+                .unwrap()
+                .push(read(&index).root().into());
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let event = if take(&self.bad_follows) {
+                FollowEvent::Stopped(io::Error::other("gone"))
+            } else {
+                FollowEvent::CaughtUp {
+                    changes: 0,
+                    took: Duration::ZERO,
+                }
+            };
+            tx.send(event).unwrap();
+            self.open.lock().unwrap().push(tx);
+            Ok(Follower::fake(index, rx))
+        }
+    }
+
+    const SOON: Duration = Duration::from_millis(1);
+    const NEVER: Duration = Duration::from_secs(1 << 20);
+
+    /// Waits for `done`, which takes milliseconds unless something is wrong.
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let begun = Instant::now();
+        while !done() {
+            assert!(begun.elapsed() < Duration::from_secs(60), "never: {what}");
+            std::thread::sleep(SOON);
+        }
+    }
+
+    fn states(e: &Engine) -> Vec<(String, VolumeState)> {
+        let status = e.status().into_iter();
+        status.map(|s| (s.root, s.state)).collect()
+    }
+
+    #[test]
+    fn a_drive_that_fails_is_tried_again() {
+        let fake = Fake::default();
+        *fake.bad_reads.lock().unwrap() = 3;
+        *fake.bad_follows.lock().unwrap() = 4;
+        let times = Times {
+            save: NEVER,
+            first: SOON,
+            most: SOON * 2,
+            look: NEVER,
+        };
+        let said = Arc::new(Mutex::new(0));
+        let n = Arc::clone(&said);
+        let e = Engine::start_on(
+            Box::new(fake.clone()),
+            times,
+            None,
+            vec![r"C:\".into()],
+            Arc::new(move || *n.lock().unwrap() += 1),
+        );
+        until("ready", || e.status()[0].state == VolumeState::Ready);
+        assert_eq!(fake.reads.lock().unwrap().len(), 4);
+        // Not read again: it goes on from where it was.
+        assert_eq!(fake.follows.lock().unwrap().len(), 5);
+        // Not ready, catching up, not following, ready: each said once.
+        e.shutdown();
+        assert_eq!(*said.lock().unwrap(), 4);
+    }
+
+    #[test]
+    fn pauses_grow_and_start_small_after_it_worked() {
+        let (mut pause, zero) = (Pause::default(), Duration::ZERO);
+        let mut next = |worked| pause.next(&TIMES, worked).as_secs();
+        assert_eq!([next(zero), next(zero), next(zero)], [5, 10, 20]);
+        assert_eq!(next(Duration::from_secs(60)), 40);
+        assert_eq!(next(TIMES.most), 5);
+        for _ in 0..100 {
+            next(zero);
+        }
+        assert_eq!(next(zero), 30 * 60);
+    }
+
+    #[test]
+    fn drives_that_come_later_are_indexed() {
+        let fake = Fake::default();
+        let times = Times {
+            save: NEVER,
+            first: NEVER,
+            most: NEVER,
+            look: SOON,
+        };
+        let e = Engine::start_on(
+            Box::new(fake.clone()),
+            times,
+            None,
+            vec![r"C:\".into()],
+            Arc::new(|| {}),
+        );
+        until("C: is ready", || e.status()[0].state == VolumeState::Ready);
+        let here = Arc::new(Mutex::new(vec![r"C:\".to_owned()]));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (h, a) = (Arc::clone(&here), Arc::clone(&asked));
+        e.watch_drives(move |known| {
+            a.lock().unwrap().push(known.to_vec());
+            let here = h.lock().unwrap();
+            let new = here.iter().filter(|r| !known.contains(r));
+            new.cloned().collect()
+        });
+        until("a look", || !asked.lock().unwrap().is_empty());
+        assert_eq!(asked.lock().unwrap()[0], [r"C:\"]);
+        assert_eq!(e.status().len(), 1);
+        here.lock().unwrap().push(r"D:\".into());
+        let ready = |root: &str| (root.to_owned(), VolumeState::Ready);
+        let both = [ready(r"C:\"), ready(r"D:\")];
+        until("both are ready", || states(&e) == both);
+        assert_eq!(*fake.reads.lock().unwrap(), [r"C:\", r"D:\"]);
+        e.shutdown();
+    }
+
+    #[test]
+    fn a_drive_that_is_back_is_followed_at_once() {
+        let fake = Fake::default();
+        *fake.bad_follows.lock().unwrap() = 1;
+        // Its own next try is years away.
+        let times = Times {
+            save: NEVER,
+            first: NEVER,
+            most: NEVER,
+            look: SOON,
+        };
+        let e = Engine::start_on(
+            Box::new(fake.clone()),
+            times,
+            None,
+            vec![r"C:\".into()],
+            Arc::new(|| {}),
+        );
+        let here = Arc::new(AtomicBool::new(false));
+        let missed = Arc::new(AtomicBool::new(false));
+        let (h, m) = (Arc::clone(&here), Arc::clone(&missed));
+        e.watch_drives(move |known| {
+            if h.load(Ordering::Relaxed) && known.is_empty() {
+                return vec![r"C:\".into()];
+            }
+            m.fetch_or(known.is_empty(), Ordering::Relaxed);
+            Vec::new()
+        });
+        until("looked for", || missed.load(Ordering::Relaxed));
+        assert_eq!(e.status()[0].state, VolumeState::Stopped);
+        // Its index still answers.
+        assert_eq!(e.status()[0].records, 1);
+        here.store(true, Ordering::Relaxed);
+        until("ready", || e.status()[0].state == VolumeState::Ready);
+        assert_eq!(fake.follows.lock().unwrap().len(), 2);
+        assert_eq!(fake.reads.lock().unwrap().len(), 1);
     }
 
     #[test]

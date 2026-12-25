@@ -286,6 +286,7 @@ impl Inner {
             };
             let roots = crowbar_index::fixed_ntfs_volumes();
             let engine = Engine::start(dir.as_deref(), roots, notify);
+            engine.watch_drives(crowbar_index::new_fixed_ntfs_volumes);
             let _ = self.engine.set(Arc::new(engine));
         }
         self.set_source(Source::InProcess);

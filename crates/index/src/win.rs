@@ -37,6 +37,11 @@ impl Drop for Owned {
 
 /// Opens the volume whose root is `root` (`C:\`) as `\\.\C:`. Needs admin.
 pub fn open_volume(root: &str, overlapped: bool) -> io::Result<Owned> {
+    open_volume_for(root, GENERIC_READ.0, overlapped)
+}
+
+/// [`open_volume`] with these access rights; 0 only to ask what it is.
+pub fn open_volume_for(root: &str, access: u32, overlapped: bool) -> io::Result<Owned> {
     let letter = match root.as_bytes() {
         [l, b':'] | [l, b':', b'\\'] if l.is_ascii_alphabetic() => *l as char,
         _ => {
@@ -60,7 +65,7 @@ pub fn open_volume(root: &str, overlapped: bool) -> io::Result<Owned> {
     let handle = unsafe {
         CreateFileW(
             PCWSTR(device.as_ptr()),
-            GENERIC_READ.0,
+            access,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             None,
             OPEN_EXISTING,

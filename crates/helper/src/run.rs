@@ -4,7 +4,7 @@
 use anyhow::{Context, Result};
 use crowbar_index::pipe::{pipe_name, Server};
 use crowbar_index::proto::VolumeStatus;
-use crowbar_index::{fixed_ntfs_volumes, remote, Engine};
+use crowbar_index::{fixed_ntfs_volumes, new_fixed_ntfs_volumes, remote, Engine};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, OnceLock};
 
@@ -17,7 +17,7 @@ pub struct RunOptions {
     /// The one account allowed on the pipe.
     pub user: String,
     pub index: Where,
-    /// `C:\`…; `None` for every fixed NTFS drive.
+    /// `C:\`…; `None` for every fixed NTFS drive, also those that come later.
     pub drives: Option<Vec<String>>,
 }
 
@@ -50,6 +50,9 @@ pub fn run(options: &RunOptions, log: &(dyn Fn(&str) + Sync), ready: impl FnOnce
     let engine = Arc::new(Engine::start(dir, roots, move || {
         let _ = changed.send(());
     }));
+    if options.drives.is_none() {
+        engine.watch_drives(new_fixed_ntfs_volumes);
+    }
     let server =
         Server::new(&pipe_name(&options.user), &options.user).context("opening the pipe")?;
     let server = Arc::new(server);

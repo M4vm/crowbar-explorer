@@ -33,12 +33,12 @@ pub enum FollowEvent {
     Rebuilding(String),
     /// The new index is in place.
     Rebuilt { took: Duration },
-    /// Following ended for good (the journal was turned off, the volume went
-    /// away). The index stays as it was. Always the last event.
+    /// Following ended (the journal was turned off, the volume went away). The
+    /// index stays as it was, and can be followed again. Always the last event.
     Stopped(io::Error),
 }
 
-type Notify = Arc<dyn Fn() + Send + Sync>;
+pub(crate) type Notify = Arc<dyn Fn() + Send + Sync>;
 
 /// An index kept current. Dropping it stops the thread without waiting.
 pub struct Follower {
@@ -100,6 +100,19 @@ impl Follower {
     }
 }
 
+#[cfg(test)]
+impl Follower {
+    /// A follower whose events a test sends.
+    pub(crate) fn fake(index: Shared, events: Receiver<FollowEvent>) -> Self {
+        let stop = Arc::new(Stop::new().unwrap());
+        Self {
+            index,
+            events,
+            stop,
+        }
+    }
+}
+
 impl Drop for Follower {
     fn drop(&mut self) {
         self.stop.set();
@@ -114,9 +127,13 @@ pub fn follow(
     index: VolumeIndex,
     notify: impl Fn() + Send + Sync + 'static,
 ) -> io::Result<Follower> {
+    follow_shared(Arc::new(RwLock::new(index)), Arc::new(notify))
+}
+
+/// [`follow`] for an index that is searched already. No other follower may
+/// still be running on it.
+pub(crate) fn follow_shared(index: Shared, notify: Notify) -> io::Result<Follower> {
     let (tx, rx) = crossbeam_channel::unbounded();
-    let notify: Notify = Arc::new(notify);
-    let index: Shared = Arc::new(RwLock::new(index));
     let stop = Arc::new(Stop::new()?);
     #[cfg(windows)]
     {

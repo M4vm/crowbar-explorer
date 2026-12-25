@@ -1883,15 +1883,87 @@ fn write_file(
     result.map(|()| path)
 }
 
-/// A new, empty folder for extracted items under the temporary folder,
-/// for opening and copying them; folders over a day old are cleared away
-/// first.
+/// A new, empty folder for extracted items, for opening and copying them;
+/// folders over a day old are cleared away first. In the temporary folder on
+/// Windows, where each user has one. On Linux all users share that, so it is
+/// in the user's cache folder (`~/.cache/crowbar-explorer/archives`): not in
+/// `$XDG_RUNTIME_DIR`, which is in memory and small.
 #[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
 pub fn temp_folder() -> io::Result<PathBuf> {
-    let root = std::env::temp_dir()
-        .join("Crowbar Explorer")
-        .join("archives");
-    if let Ok(old) = std::fs::read_dir(&root) {
+    #[cfg(not(target_os = "linux"))]
+    let root = {
+        let root = std::env::temp_dir()
+            .join("Crowbar Explorer")
+            .join("archives");
+        std::fs::create_dir_all(&root)?;
+        root
+    };
+    #[cfg(target_os = "linux")]
+    let root = {
+        let cache = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")));
+        private_root(cache.as_deref(), &std::env::temp_dir())?
+    };
+    new_folder_in(&root)
+}
+
+/// The folder for [`temp_folder`]s: in `cache`, or where that is not the
+/// user's own (a root window has the user's), in `temp` under a name with the
+/// user's number.
+#[cfg(target_os = "linux")]
+#[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
+fn private_root(cache: Option<&Path>, temp: &Path) -> io::Result<PathBuf> {
+    use std::fs::DirBuilder;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    // SAFETY: no arguments, and it cannot fail.
+    let me = unsafe { libc::geteuid() };
+    if let Some(cache) = cache {
+        let _ = DirBuilder::new().mode(0o700).create(cache);
+        // It may be a link of the user's, to another disk.
+        let own = std::fs::metadata(cache).is_ok_and(|m| m.is_dir() && m.uid() == me);
+        let ours = cache.join("crowbar-explorer");
+        let root = ours.join("archives");
+        if own
+            && private_folder(&ours, me, false).is_ok()
+            && private_folder(&root, me, true).is_ok()
+        {
+            return Ok(root);
+        }
+    }
+    let root = temp.join(format!("crowbar-explorer-{me}"));
+    private_folder(&root, me, true)?;
+    Ok(root)
+}
+
+/// Makes sure `dir` is a folder of the user `me`, not a link to one; made for
+/// this user only. With `closed`, one that was there is closed to others.
+#[cfg(target_os = "linux")]
+#[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
+fn private_folder(dir: &Path, me: u32, closed: bool) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.uid() != me {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is not a folder of this user", dir.display()),
+        ));
+    }
+    if closed && meta.mode() & 0o777 != 0o700 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// A new folder in `root`, after clearing away those over a day old.
+#[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
+fn new_folder_in(root: &Path) -> io::Result<PathBuf> {
+    if let Ok(old) = std::fs::read_dir(root) {
         let day = Duration::from_secs(86_400);
         for entry in old.filter_map(Result::ok) {
             let stale = entry
@@ -1909,7 +1981,7 @@ pub fn temp_folder() -> io::Result<PathBuf> {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let dir = root.join(format!("{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
+    std::fs::create_dir(&dir)?;
     Ok(dir)
 }
 
@@ -2775,6 +2847,45 @@ mod tests {
         );
         let all = extract_all(&tar, &dir, &mut go_on).unwrap();
         assert_eq!(fs::read(all.made[0].join("caf%E9")).unwrap(), b"\xe9");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_folder_for_opened_items_is_the_users_own() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        let dir = scratch("private");
+        let (cache, temp) = (dir.join("cache"), dir.join("tmp"));
+        fs::create_dir(&temp).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let root = private_root(Some(&cache), &temp).unwrap();
+        assert_eq!(root, cache.join("crowbar-explorer/archives"));
+        assert_eq!(mode(&root), 0o700);
+        // Closed again if it was opened to others.
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(private_root(Some(&cache), &temp).unwrap(), root);
+        assert_eq!(mode(&root), 0o700);
+
+        // No cache folder: in the one all share, but not through a link that
+        // somebody put there, nor in a file's place.
+        let me = fs::metadata(&dir).unwrap().uid();
+        let shared = temp.join(format!("crowbar-explorer-{me}"));
+        symlink(&cache, &shared).unwrap();
+        assert!(private_root(None, &temp).is_err());
+        fs::remove_file(&shared).unwrap();
+        assert_eq!(private_root(None, &temp).unwrap(), shared);
+        assert_eq!(mode(&shared), 0o700);
+        // Another user's folder is not taken.
+        assert!(private_folder(&shared, me + 1, true).is_err());
+
+        // What is over a day old goes, what is newer stays.
+        let (old, new) = (root.join("old"), root.join("new"));
+        fs::create_dir_all(old.join("sub")).unwrap();
+        fs::create_dir(&new).unwrap();
+        let then = SystemTime::now() - Duration::from_secs(90_000);
+        File::open(&old).unwrap().set_modified(then).unwrap();
+        let made = new_folder_in(&root).unwrap();
+        assert!(made.is_dir() && new.is_dir() && !old.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

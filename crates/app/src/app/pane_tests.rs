@@ -356,3 +356,25 @@ fn extract_all_of_a_closed_tab_moves_nobody() {
     assert_eq!(b.app.pane.history.current(), b.dir);
     assert!(b.app.notice.is_some());
 }
+
+/// Changes are let go by while a search is on its way: one that ends before
+/// its first result leaves a folder that is listed again.
+#[test]
+fn a_search_ended_early_leaves_a_fresh_folder() {
+    let mut b = Bench::new("search-early");
+    b.write("a.txt");
+    b.listed(&["a.txt"]);
+    b.unwatch();
+    let ctx = b.ctx.clone();
+    let now = Instant::now();
+    b.app.pane.search_box.set("nothing like it", false);
+    b.app.search_changed(&ctx, now);
+    b.app.step_refresh(&ctx, now + Duration::from_secs(1));
+    let searching = |pane: &Pane| pane.pending.as_ref().is_some_and(FolderModel::is_results);
+    assert!(searching(&b.app.pane) && b.app.pane.saved.is_none());
+
+    b.write("b.txt");
+    assert!(!b.app.end_search(&ctx), "no results were shown");
+    assert!(!searching(&b.app.pane));
+    b.listed(&["a.txt", "b.txt"]);
+}

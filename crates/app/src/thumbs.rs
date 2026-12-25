@@ -13,6 +13,7 @@ use egui::{Rect, TextureId, Vec2};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Video memory for thumbnails: about 4,000 at 256 px in BC7.
 pub const BUDGET: usize = 256 << 20;
@@ -29,6 +30,9 @@ pub const GPU_TEXTURE_VIEWS: u32 = 65_536;
 /// Thumbnails that could not be made, remembered so they are not asked for
 /// again every frame. Forgotten all at once past this many.
 const MAX_FAILED: usize = 50_000;
+/// A thumbnail that could not be made for a reason that may pass (a share
+/// that did not answer, no permission) is asked for again after this.
+const TRY_AGAIN: Duration = Duration::from_secs(30);
 /// A file type is no longer asked for after this many files of it had no
 /// thumbnail and none had one (DLLs, INIs: in a details view of System32,
 /// trying each one kept 11 workers busy and slowed scrolling).
@@ -95,7 +99,8 @@ pub struct Thumbs {
     pool: Pool,
     gpu: Option<Box<dyn Upload>>,
     shown: HashMap<Request, Slot>,
-    failed: HashSet<Request>,
+    /// Known to have none, and when to ask again (if ever).
+    failed: HashMap<Request, Option<Instant>>,
     /// Per lower-case extension.
     types: HashMap<OsString, Tally>,
     /// The requests last given to the pool.
@@ -132,7 +137,7 @@ impl Thumbs {
             pool,
             gpu,
             shown: HashMap::new(),
-            failed: HashSet::new(),
+            failed: HashMap::new(),
             types: HashMap::new(),
             asked: HashSet::new(),
             bytes: 0,
@@ -206,13 +211,18 @@ impl Thumbs {
                         place,
                         used,
                     };
+                    self.failed.remove(&done.request);
                     self.shown.insert(done.request, slot);
                 }
                 None => {
                     if self.failed.len() >= MAX_FAILED {
                         self.failed.clear();
                     }
-                    self.failed.insert(done.request);
+                    let again = done
+                        .result
+                        .is_err_and(|e| may_pass(&e))
+                        .then(|| Instant::now() + TRY_AGAIN);
+                    self.failed.insert(done.request, again);
                 }
             }
         }
@@ -222,8 +232,8 @@ impl Thumbs {
     }
 
     /// Counts a made thumbnail, or a file that has none, for its type. Cloud
-    /// files, timeouts, oversized pictures and files skipped for where they
-    /// are say nothing about the type.
+    /// files, timeouts, oversized pictures, files that cannot be read and
+    /// files skipped for where they are say nothing about the type.
     fn tally(&mut self, done: &Done) {
         let made = match &done.result {
             Ok(_) => true,
@@ -235,6 +245,22 @@ impl Thumbs {
             tally.made += 1;
         } else {
             tally.none = tally.none.saturating_add(1);
+        }
+    }
+
+    /// Whether `request` is known to have no thumbnail, as of `now`.
+    fn has_failed(&self, request: &Request, now: Instant) -> bool {
+        self.failed
+            .get(request)
+            .is_some_and(|again| again.is_none_or(|at| now < at))
+    }
+
+    /// Asks again at once for what could not be made for a reason that may
+    /// have passed, and for files skipped (F5).
+    pub fn retry(&mut self) {
+        self.failed.retain(|_, again| again.is_none());
+        if let Pool::Ready(pool, _) = &self.pool {
+            pool.retry();
         }
     }
 
@@ -258,10 +284,11 @@ impl Thumbs {
     /// and only when something new is wanted: answers arriving alone do not
     /// restart the pool's queue. Then frees textures over the budget.
     pub fn want(&mut self, wanted: impl IntoIterator<Item = Request>) {
+        let now = Instant::now();
         let missing: Vec<Request> = wanted
             .into_iter()
             .filter(|r| {
-                !self.shown.contains_key(r) && !self.failed.contains(r) && self.worth_asking(r)
+                !self.shown.contains_key(r) && !self.has_failed(r, now) && self.worth_asking(r)
             })
             .collect();
         if let Pool::Ready(pool, _) = &self.pool {
@@ -280,8 +307,9 @@ impl Thumbs {
     /// Whether every one of `requests` is shown, known to have none, or of a
     /// type not asked for.
     pub fn settled<'a>(&self, mut requests: impl Iterator<Item = &'a Request>) -> bool {
-        requests
-            .all(|r| self.shown.contains_key(r) || self.failed.contains(r) || !self.worth_asking(r))
+        requests.all(|r| {
+            self.shown.contains_key(r) || self.failed.contains_key(r) || !self.worth_asking(r)
+        })
     }
 
     /// Frees the textures off screen longest until under the budget and
@@ -579,6 +607,14 @@ fn stage(staging: &mut Vec<u8>, data: &[u8], row: u32, rows: u32) -> (usize, u32
     (offset, pitch)
 }
 
+/// Whether a thumbnail not made for this reason may be made later.
+fn may_pass(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::TimedOut | Error::Refused | Error::Unreadable(_) | Error::Skipped(_)
+    )
+}
+
 /// A request's file type: its extension, lower-cased ("" for none).
 fn type_of(request: &Request) -> OsString {
     request
@@ -594,7 +630,6 @@ mod tests {
     use crowbar_thumbs::{Decoder, Error, Image};
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
-    use std::time::{Duration, Instant};
 
     /// Pretends to upload: 1,000 bytes a thumbnail, each in a slot of its
     /// own; keeps what was freed and counts the flushes.
@@ -635,13 +670,17 @@ mod tests {
         }
     }
 
-    /// Files named "bad*" have no thumbnail; others are 2x2.
+    /// Files named "bad*" have no thumbnail, "denied*" cannot be read;
+    /// others are 2x2.
     struct Fake;
 
     impl Decoder for Fake {
         fn decode(&self, path: &Path, _edge: u32) -> Result<Image, Error> {
             if path.to_string_lossy().starts_with("bad") {
                 return Err(Error::Unsupported);
+            }
+            if path.to_string_lossy().starts_with("denied") {
+                return Err(Error::Unreadable("permission denied".into()));
             }
             Ok(Image {
                 width: 2,
@@ -675,7 +714,7 @@ mod tests {
             t.want(names.iter().map(|n| req(n)));
             let done = names
                 .iter()
-                .all(|n| t.shown.contains_key(&req(n)) || t.failed.contains(&req(n)));
+                .all(|n| t.shown.contains_key(&req(n)) || t.failed.contains_key(&req(n)));
             if done {
                 return;
             }
@@ -693,7 +732,7 @@ mod tests {
         let a = t.get(&req("a")).unwrap();
         assert_eq!(a.size, Vec2::new(2.0, 2.0));
         assert!(t.get(&req("bad")).is_none());
-        assert!(t.failed.contains(&req("bad")));
+        assert!(t.failed.contains_key(&req("bad")));
         // Nothing missing now: nothing waits in the pool.
         t.want([req("a"), req("b"), req("bad")]);
         assert!(t.asked.is_empty());
@@ -717,6 +756,43 @@ mod tests {
         settle(&mut t, &more);
         t.want([req("bad-next.png")]);
         assert!(t.asked.contains(&req("bad-next.png")));
+    }
+
+    #[test]
+    fn files_that_cannot_be_read_do_not_give_up_their_type() {
+        let mut t = thumbs(FakeGpu::default());
+        let denied: Vec<String> = (0..2 * GIVE_UP).map(|i| format!("denied{i}.jpg")).collect();
+        let denied: Vec<&str> = denied.iter().map(String::as_str).collect();
+        settle(&mut t, &denied);
+        settle(&mut t, &["fine.jpg"]);
+        assert!(t.get(&req("fine.jpg")).is_some());
+        for e in [Error::Refused, Error::TimedOut] {
+            let mut t = thumbs(FakeGpu::default());
+            for i in 0..2 * GIVE_UP {
+                t.tally(&Done {
+                    request: req(&format!("{i}.jpg")),
+                    generation: 1,
+                    result: Err(e.clone()),
+                    from_cache: false,
+                });
+            }
+            assert!(t.worth_asking(&req("fine.jpg")), "{e}");
+        }
+    }
+
+    #[test]
+    fn what_may_have_passed_is_asked_for_again() {
+        let mut t = thumbs(FakeGpu::default());
+        settle(&mut t, &["denied.jpg", "bad.jpg"]);
+        let (denied, bad, now) = (req("denied.jpg"), req("bad.jpg"), Instant::now());
+        assert!(t.has_failed(&denied, now) && t.has_failed(&bad, now));
+        // After a while...
+        let later = now + TRY_AGAIN;
+        assert!(!t.has_failed(&denied, later) && t.has_failed(&bad, later));
+        // ...or on F5.
+        t.retry();
+        t.want([denied.clone(), bad.clone()]);
+        assert!(t.asked.contains(&denied) && !t.asked.contains(&bad));
     }
 
     #[test]

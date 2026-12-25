@@ -792,6 +792,7 @@ impl CrowbarApp {
     /// F5: re-list the folder now, keeping the selection; restarts a watcher
     /// that had stopped.
     fn refresh_now(&mut self, ctx: &egui::Context) {
+        self.thumbs.retry();
         if self.pane.watcher.is_none() {
             (self.pane.watcher, self.pane.watch) = start_watch(ctx, self.pane.folder.path());
         }

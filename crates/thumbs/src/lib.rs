@@ -114,6 +114,14 @@ pub enum Error {
     Decode(String),
     #[error("making the thumbnail took too long")]
     TimedOut,
+    /// Not tried: another one from the same share, or of the same type, took
+    /// too long a short while ago ([`Timed`]).
+    #[error("the share or the program did not answer before")]
+    Refused,
+    /// It could not be read (no permission, a share that went away): says
+    /// nothing about its type.
+    #[error("{0}")]
+    Unreadable(String),
     /// Not tried, for a reason that says nothing about its type.
     #[error("no thumbnail made: {0}")]
     Skipped(&'static str),
@@ -121,6 +129,42 @@ pub enum Error {
     /// it ([`Decoder::run_program`]).
     #[error("a program makes this thumbnail")]
     NeedsProgram,
+}
+
+/// Whether a Windows error (an `HRESULT`) is about reading a file, and not
+/// about what is in it: no permission, in use, or a disk or a share that is
+/// not there. The other errors may as well mean that nothing here can make a
+/// thumbnail of it.
+#[cfg(any(windows, test))]
+fn is_unreadable(hresult: i32) -> bool {
+    /// Win32 error codes (`winerror.h`), low to high.
+    const CODES: [u32; 17] = [
+        5,    // ERROR_ACCESS_DENIED
+        21,   // ERROR_NOT_READY
+        32,   // ERROR_SHARING_VIOLATION
+        33,   // ERROR_LOCK_VIOLATION
+        51,   // ERROR_REM_NOT_LIST
+        53,   // ERROR_BAD_NETPATH
+        54,   // ERROR_NETWORK_BUSY
+        55,   // ERROR_DEV_NOT_EXIST
+        59,   // ERROR_UNEXP_NET_ERR
+        64,   // ERROR_NETNAME_DELETED
+        65,   // ERROR_NETWORK_ACCESS_DENIED
+        67,   // ERROR_BAD_NET_NAME
+        121,  // ERROR_SEM_TIMEOUT
+        1231, // ERROR_NETWORK_UNREACHABLE
+        1232, // ERROR_HOST_UNREACHABLE
+        1326, // ERROR_LOGON_FAILURE
+        1460, // ERROR_TIMEOUT
+    ];
+    let code = hresult as u32;
+    match code >> 16 {
+        // An error of Windows, or of its storage (STG_E_*: 5, 32 and 33 are
+        // the same ones there).
+        0x8007 => CODES.contains(&(code & 0xffff)),
+        0x8003 => matches!(code & 0xffff, 5 | 32 | 33),
+        _ => false,
+    }
 }
 
 /// A thumbnail's pixels, as the GPU will take them.
@@ -317,7 +361,7 @@ pub struct Drives {
     /// worker.
     pub classify: Box<dyn Fn(&Path) -> Drive + Send + Sync>,
     /// Runs network decodes with a timeout; a share that times out is
-    /// skipped for the rest of the session.
+    /// skipped for a while.
     pub network: Arc<Timed>,
 }
 
@@ -673,6 +717,12 @@ impl Thumbnailer {
         generation
     }
 
+    /// Shares that were too slow are asked again at the next request, not
+    /// only when their pause is over (but not while one still hangs).
+    pub fn retry(&self) {
+        self.shared.drives.network.retry();
+    }
+
     /// Drops every request still waiting.
     pub fn cancel(&self) -> u64 {
         self.submit(Vec::new())
@@ -951,7 +1001,7 @@ fn read(
         }
     };
     let image = if drive == Drive::Network {
-        // The share is the kind: one that hangs is skipped from then on.
+        // The share is the kind: one that hangs is skipped for a while.
         let kind = root_of(&request.path).to_string_lossy().into_owned();
         shared.drives.network.run(&kind, run)?
     } else {
@@ -1201,6 +1251,24 @@ mod tests {
     impl Decoder for Panics {
         fn decode(&self, path: &Path, _edge: u32) -> Result<Image, Error> {
             panic!("a decoder was called for {}", path.display());
+        }
+    }
+
+    #[test]
+    fn windows_errors_about_reading_are_told_apart() {
+        for e in [0x8007_0005u32, 0x8007_0020, 0x8007_0035, 0x8003_0005] {
+            assert!(is_unreadable(e as i32), "{e:x}");
+        }
+        // Not implemented, no provider made one, an unknown picture format,
+        // and what "not found" and "out of memory" are as Windows errors.
+        for e in [
+            0x8000_4001u32,
+            0x8004_b200,
+            0x8898_2f07,
+            0x8007_0002,
+            0x8007_000e,
+        ] {
+            assert!(!is_unreadable(e as i32), "{e:x}");
         }
     }
 
@@ -1533,14 +1601,17 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(1));
         // That share is now skipped at once; local files still work.
         t.submit(vec![req("net/2"), req("a")]);
-        let mut got: Vec<(PathBuf, bool)> = (0..2)
+        let mut got: Vec<(PathBuf, Option<Error>)> = (0..2)
             .map(|_| {
                 let d = answers.recv_timeout(WAIT).unwrap();
-                (d.request.path, d.result.is_ok())
+                (d.request.path, d.result.err())
             })
             .collect();
-        got.sort();
-        assert_eq!(got, [("a".into(), true), ("net/2".into(), false)]);
+        got.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            got,
+            [("a".into(), None), ("net/2".into(), Some(Error::Refused))]
+        );
         assert!(start.elapsed() < Duration::from_secs(1));
     }
 

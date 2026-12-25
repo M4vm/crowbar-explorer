@@ -101,7 +101,7 @@ impl Freedesktop {
             .programs()
             .and_then(|p| p.tool_for(path))
             .ok_or(Error::Unsupported)?;
-        let fail = |e: io::Error| Error::Decode(e.to_string());
+        let fail = |e: io::Error| Error::Unreadable(e.to_string());
         // Links resolved: what counts is where the file really is.
         let real = fs::canonicalize(path).map_err(fail)?;
         if !fs::metadata(&real).map_err(fail)?.is_file() {
@@ -161,10 +161,10 @@ impl Freedesktop {
     fn make(&self, path: &Path, edge: u32, cancelled: &dyn Fn() -> bool) -> Result<Image, Error> {
         let tool = self.tool_for(path)?;
         let programs = self.programs().ok_or(Error::Unsupported)?;
-        let gone = || Error::Decode("the file is gone".into());
+        let gone = || Error::Unreadable("the file is gone".into());
         let stat = Stat::of(path).ok_or_else(gone)?;
         // A file that cannot be opened is not a failure to remember.
-        open_regular(path).map_err(|e| Error::Decode(e.to_string()))?;
+        open_regular(path).map_err(|e| Error::Unreadable(e.to_string()))?;
         wait_until_settled(path, cancelled);
         if Stat::of(path) != Some(stat) {
             // Still being written: its next size is a new request.
@@ -620,8 +620,12 @@ impl Drop for LargeTurn {
 
 fn decode_picture(path: &Path, edge: u32) -> Result<(Image, Option<image::RgbaImage>), Error> {
     use image::ImageDecoder;
-    let fail = |e: image::ImageError| Error::Decode(e.to_string());
-    let io = |e: io::Error| Error::Decode(e.to_string());
+    let io = |e: io::Error| Error::Unreadable(e.to_string());
+    let fail = |e: image::ImageError| match e {
+        // Its end came too soon: damaged, however well it can be read.
+        image::ImageError::IoError(e) if e.kind() != io::ErrorKind::UnexpectedEof => io(e),
+        e => Error::Decode(e.to_string()),
+    };
     let file = open_regular(path).map_err(io)?;
     let len = file.metadata().map_err(io)?.len();
     let mut reader = image::ImageReader::new(BufReader::new(file))
@@ -1125,6 +1129,26 @@ mod tests {
         assert!(matches!(fdo.decode(&picture, 96), Err(Error::Decode(_))));
         assert!(texts(b"garbage").is_empty());
         assert!(texts(b"\x89PNG\r\n\x1a\n\x00\x00\xff\xfftEXt").is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_file_that_cannot_be_read_says_so() {
+        let dir = scratch("unreadable");
+        let fdo = Freedesktop::at(None, false);
+        let answer = |path: &Path| fdo.decode(path, 96);
+        let unreadable = |path: &Path| matches!(answer(path), Err(Error::Unreadable(_)));
+        assert!(unreadable(&dir.join("gone.jpg")));
+        // A folder in place of a picture: opened, but not read.
+        fs::create_dir(dir.join("folder.png")).unwrap();
+        assert!(unreadable(&dir.join("folder.png")));
+        // Cut short: that is about the picture.
+        save_png(&dir.join("p.png"), 300, 300, 255);
+        let whole = fs::read(dir.join("p.png")).unwrap();
+        fs::write(dir.join("p.png"), &whole[..whole.len() / 2]).unwrap();
+        let cut = answer(&dir.join("p.png"));
+        assert!(matches!(cut, Err(Error::Decode(_))), "{cut:?}");
         let _ = fs::remove_dir_all(dir);
     }
 

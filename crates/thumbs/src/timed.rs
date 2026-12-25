@@ -4,21 +4,29 @@
 //! The caller waits at most `timeout` once its job has started (time spent
 //! waiting in the queue does not count). A job that times out marks its
 //! `kind` (a file type, or a share) slow: later jobs of that kind are refused
-//! at once for the rest of the session. The thread stuck in it is replaced;
-//! after [`MAX_STUCK`] stuck threads the pool refuses everything.
+//! at once, until its thread is free again and a pause is over. Then one job
+//! tries the kind again; each time that takes too long, the next pause is
+//! longer. The thread stuck in a job is replaced; with [`MAX_STUCK`] stuck
+//! threads the pool refuses everything.
 //!
 //! Threads start when a job needs one, and use no processor time while they
 //! wait for the next.
 
 use crate::Error;
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Threads stuck in a job before the pool gives up.
 pub const MAX_STUCK: usize = 4;
+
+/// A kind that timed out is refused this long, and twice as long each time it
+/// does again...
+const FIRST_PAUSE: Duration = Duration::from_secs(30);
+/// ...up to this.
+const LONGEST_PAUSE: Duration = Duration::from_secs(600);
 
 /// How a pool thread sets up COM (Windows; elsewhere nothing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,8 +46,7 @@ pub struct Timed {
     jobs: Option<Sender<Job>>,
     shared: Arc<Shared>,
     timeout: Duration,
-    stuck: AtomicUsize,
-    slow: Mutex<HashSet<String>>,
+    first_pause: Duration,
 }
 
 /// What the pool and its threads share.
@@ -55,8 +62,37 @@ struct Count {
     threads: usize,
     /// Jobs queued or running, the stuck ones too.
     jobs: usize,
+    /// The pool's size.
+    size: usize,
+    /// Threads in a job that timed out.
+    stuck: usize,
+    /// The kinds that timed out.
+    slow: HashMap<String, Slow>,
+}
+
+impl Count {
     /// Threads there may be: the pool's size, and one for each replaced.
-    max: usize,
+    fn max(&self) -> usize {
+        self.size + self.stuck.min(MAX_STUCK - 1)
+    }
+
+    fn refuses(&self, kind: &str) -> bool {
+        self.stuck >= MAX_STUCK
+            || self
+                .slow
+                .get(kind)
+                .is_some_and(|s| s.busy > 0 || Instant::now() < s.until)
+    }
+}
+
+/// A kind that timed out.
+struct Slow {
+    /// Its jobs that are not over: stuck, or the one that tries it again.
+    busy: usize,
+    /// Refused until then.
+    until: Instant,
+    /// How long that pause was.
+    pause: Duration,
 }
 
 impl Shared {
@@ -66,11 +102,34 @@ impl Shared {
 }
 
 /// A job that is queued or running; over when dropped, also by a panic.
-struct Busy(Arc<Shared>);
+struct Busy {
+    shared: Arc<Shared>,
+    kind: String,
+    /// Whether it is one of [`Slow::busy`], and whether its thread is
+    /// counted as stuck. Read and written with [`Shared::count`] held.
+    state: Arc<JobState>,
+}
+
+#[derive(Default)]
+struct JobState {
+    slow: AtomicBool,
+    stuck: AtomicBool,
+    over: AtomicBool,
+}
 
 impl Drop for Busy {
     fn drop(&mut self) {
-        self.0.count().jobs -= 1;
+        let mut count = self.shared.count();
+        count.jobs -= 1;
+        self.state.over.store(true, Ordering::Relaxed);
+        if self.state.stuck.load(Ordering::Relaxed) {
+            count.stuck -= 1;
+        }
+        if self.state.slow.load(Ordering::Relaxed) {
+            if let Some(slow) = count.slow.get_mut(&self.kind) {
+                slow.busy -= 1;
+            }
+        }
     }
 }
 
@@ -92,12 +151,13 @@ impl Timed {
                 count: Mutex::new(Count {
                     threads: 0,
                     jobs: 0,
-                    max: threads.max(1),
+                    size: threads.max(1),
+                    stuck: 0,
+                    slow: HashMap::new(),
                 }),
             }),
             timeout,
-            stuck: AtomicUsize::new(0),
-            slow: Mutex::new(HashSet::new()),
+            first_pause: FIRST_PAUSE,
         })
     }
 
@@ -105,7 +165,7 @@ impl Timed {
     /// may be. Called after everything that changes that: a new job, and a
     /// thread to replace. False if there is no thread at all.
     fn start_threads(&self, count: &mut Count) -> bool {
-        while count.threads < count.jobs.min(count.max) {
+        while count.threads < count.jobs.min(count.max()) {
             let shared = Arc::clone(&self.shared);
             let apartment = self.apartment;
             let started = std::thread::Builder::new()
@@ -119,35 +179,50 @@ impl Timed {
         count.threads > 0
     }
 
-    fn slow(&self) -> MutexGuard<'_, HashSet<String>> {
-        self.slow.lock().unwrap_or_else(|e| e.into_inner())
+    /// Whether jobs of `kind` are refused now: it timed out, or too many
+    /// threads are stuck.
+    pub fn skipped(&self, kind: &str) -> bool {
+        self.shared.count().refuses(kind)
     }
 
-    /// Whether jobs of `kind` are refused: it timed out before, or the pool
-    /// gave up.
-    pub fn skipped(&self, kind: &str) -> bool {
-        self.stuck.load(Ordering::Relaxed) >= MAX_STUCK || self.slow().contains(kind)
+    /// Ends the pauses: a kind whose threads are free again is tried at the
+    /// next job.
+    pub fn retry(&self) {
+        let now = Instant::now();
+        for slow in self.shared.count().slow.values_mut() {
+            slow.until = now;
+        }
     }
 
     /// Runs `f` on a pool thread and returns its answer, or
     /// `Err(TimedOut)` when it has not finished `timeout` after starting.
-    /// Refused kinds get `Err(Unsupported)` without running.
+    /// Refused kinds get `Err(Refused)` without running.
     pub fn run<R: Send + 'static>(
         &self,
         kind: &str,
         f: impl FnOnce() -> R + Send + 'static,
     ) -> Result<R, Error> {
-        if self.skipped(kind) {
-            return Err(Error::Unsupported);
-        }
         let (started_tx, started) = crossbeam_channel::bounded(1);
         let (done_tx, done) = crossbeam_channel::bounded(1);
+        let state = Arc::new(JobState::default());
         let busy = {
             let mut count = self.shared.count();
+            if count.refuses(kind) {
+                return Err(Error::Refused);
+            }
+            if let Some(slow) = count.slow.get_mut(kind) {
+                // This job tries it again: the others are refused meanwhile.
+                slow.busy += 1;
+                state.slow.store(true, Ordering::Relaxed);
+            }
             count.jobs += 1;
             let any = self.start_threads(&mut count);
             drop(count);
-            let busy = Busy(Arc::clone(&self.shared));
+            let busy = Busy {
+                shared: Arc::clone(&self.shared),
+                kind: kind.to_owned(),
+                state: Arc::clone(&state),
+            };
             if !any {
                 return Err(Error::TimedOut); // nobody would ever start it
             }
@@ -160,8 +235,8 @@ impl Timed {
             drop(busy);
             let _ = done_tx.send(result);
         });
-        let jobs = self.jobs.as_ref().ok_or(Error::Unsupported)?;
-        jobs.send(job).map_err(|_| Error::Unsupported)?;
+        let jobs = self.jobs.as_ref().ok_or(Error::Refused)?;
+        jobs.send(job).map_err(|_| Error::Refused)?;
         if self.apartment == Apartment::Single {
             self.shared.bell.ring(1);
         }
@@ -171,18 +246,44 @@ impl Timed {
             return Err(Error::TimedOut);
         }
         match done.recv_timeout(self.timeout) {
-            Ok(r) => Ok(r),
-            Err(_) => {
-                self.slow().insert(kind.to_owned());
-                // That thread is stuck in the job: replace it.
-                if self.stuck.fetch_add(1, Ordering::Relaxed) + 1 < MAX_STUCK {
-                    let mut count = self.shared.count();
-                    count.max += 1;
-                    self.start_threads(&mut count);
+            Ok(r) => {
+                if state.slow.load(Ordering::Relaxed) {
+                    self.shared.count().slow.remove(kind); // it answers again
                 }
+                Ok(r)
+            }
+            Err(_) => {
+                self.timed_out(kind, &state);
                 Err(Error::TimedOut)
             }
         }
+    }
+
+    /// Notes that the job of `state` took too long, and replaces its thread.
+    fn timed_out(&self, kind: &str, state: &JobState) {
+        let mut count = self.shared.count();
+        let now = Instant::now();
+        let over = state.over.load(Ordering::Relaxed);
+        let first_pause = self.first_pause;
+        let slow = count.slow.entry(kind.to_owned()).or_insert(Slow {
+            busy: 0,
+            until: now,
+            pause: Duration::ZERO,
+        });
+        // Not longer for each of the jobs that were out together.
+        if now >= slow.until {
+            slow.pause = (slow.pause * 2).clamp(first_pause, LONGEST_PAUSE);
+            slow.until = now + slow.pause;
+        }
+        if over {
+            return; // it ended just now, or panicked
+        }
+        if !state.slow.swap(true, Ordering::Relaxed) {
+            slow.busy += 1;
+        }
+        state.stuck.store(true, Ordering::Relaxed);
+        count.stuck += 1;
+        self.start_threads(&mut count);
     }
 }
 
@@ -201,14 +302,23 @@ impl Drop for Timed {
 fn serve(shared: &Shared, apartment: Apartment) {
     let _com = imp::Com::init(apartment);
     // A job that panics is the caller's to notice (its answer never comes):
-    // the thread is counted on for the next one.
+    // the thread is counted on for the next one. False when this thread was
+    // replaced while it was stuck, and is one too many now.
     let run = |job: Job| {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        let mut count = shared.count();
+        let needed = count.threads <= count.max();
+        if !needed {
+            count.threads -= 1;
+        }
+        needed
     };
     match apartment {
         Apartment::Multi => {
             while let Ok(job) = shared.queue.recv() {
-                run(job);
+                if !run(job) {
+                    return;
+                }
             }
         }
         // Each ring is heard by one thread, and stays until one hears it. A
@@ -218,7 +328,11 @@ fn serve(shared: &Shared, apartment: Apartment) {
         Apartment::Single => loop {
             shared.bell.wait();
             match shared.queue.try_recv() {
-                Ok(job) => run(job),
+                Ok(job) => {
+                    if !run(job) {
+                        return;
+                    }
+                }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => return,
             }
@@ -402,10 +516,89 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(1));
         // Refused at once from now on, without running anything.
         let t = Instant::now();
-        assert_eq!(pool.run("slow", || ()), Err(Error::Unsupported));
+        assert_eq!(pool.run("slow", || ()), Err(Error::Refused));
         assert!(t.elapsed() < Duration::from_millis(50));
         // Other kinds still work: the stuck thread was replaced.
         assert_eq!(pool.run("fast", || 7), Ok(7));
+    }
+
+    /// Has a job of `kind` time out; its thread is stuck until the sender is
+    /// dropped.
+    fn stick(pool: &Timed, kind: &str) -> Sender<()> {
+        let (go_on, held) = crossbeam_channel::bounded::<()>(0);
+        let r = pool.run(kind, move || {
+            let _ = held.recv();
+        });
+        assert_eq!(r, Err(Error::TimedOut));
+        go_on
+    }
+
+    #[test]
+    fn a_slow_kind_is_tried_again_once_its_thread_is_free() {
+        for apartment in KINDS {
+            let mut pool = Timed::new("test", 1, Duration::from_millis(50), apartment);
+            Arc::get_mut(&mut pool).unwrap().first_pause = Duration::ZERO;
+            // The pause is over at once, but its thread never came back.
+            let stuck = stick(&pool, "share");
+            assert_eq!(pool.run("share", || 1), Err(Error::Refused));
+            assert_eq!(pool.shared.count().max(), 2);
+            drop(stuck);
+            until("stuck for ever", || pool.shared.count().stuck == 0);
+            // As many threads as at first, and it answers again.
+            until("a thread too many", || pool.shared.count().threads == 1);
+            assert_eq!(pool.run("share", || 1), Ok(1));
+            assert!(pool.shared.count().slow.is_empty());
+            // Stuck threads that came back do not add up to a pool given up.
+            for _ in 0..MAX_STUCK + 1 {
+                drop(stick(&pool, "share"));
+                until("stuck for ever", || pool.shared.count().stuck == 0);
+            }
+            assert_eq!(pool.run("txt", || 1), Ok(1));
+        }
+    }
+
+    #[test]
+    fn a_slow_kind_rests_longer_each_time_and_until_told_to_try() {
+        let pool = pool(2, Duration::from_millis(50));
+        let pause = || pool.shared.count().slow["share"].pause;
+        for times in 0..6 {
+            drop(stick(&pool, "share"));
+            until("stuck for ever", || pool.shared.count().stuck == 0);
+            assert_eq!(pause(), (FIRST_PAUSE * (1 << times)).min(LONGEST_PAUSE));
+            assert_eq!(pool.run("share", || 1), Err(Error::Refused));
+            pool.retry();
+        }
+        assert_eq!(pool.run("share", || 1), Ok(1));
+        assert!(!pool.skipped("share"));
+    }
+
+    #[test]
+    fn one_job_at_a_time_tries_a_slow_kind_again() {
+        let pool = pool(2, Duration::from_secs(20));
+        pool.shared.count().slow.insert(
+            "share".into(),
+            Slow {
+                busy: 0,
+                until: Instant::now(),
+                pause: FIRST_PAUSE,
+            },
+        );
+        let (tries, is_trying) = crossbeam_channel::bounded(1);
+        let (go_on, held) = crossbeam_channel::bounded::<()>(0);
+        std::thread::scope(|s| {
+            let p = &pool;
+            let first = s.spawn(move || {
+                p.run("share", move || {
+                    let _ = tries.send(());
+                    let _ = held.recv();
+                })
+            });
+            is_trying.recv().unwrap();
+            assert_eq!(pool.run("share", || ()), Err(Error::Refused));
+            drop(go_on);
+            assert_eq!(first.join().unwrap(), Ok(()));
+        });
+        assert_eq!(pool.run("share", || ()), Ok(()));
     }
 
     #[test]
@@ -438,7 +631,7 @@ mod tests {
             assert_eq!(r, Err(Error::TimedOut));
         }
         assert!(pool.skipped("anything"));
-        assert_eq!(pool.run("anything", || 1), Err(Error::Unsupported));
+        assert_eq!(pool.run("anything", || 1), Err(Error::Refused));
     }
 
     /// Waits until `is` holds; a test that would wait forever fails.

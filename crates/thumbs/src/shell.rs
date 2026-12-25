@@ -4,9 +4,9 @@
 //! Providers are third-party code that can be slow or hang, and many need a
 //! single-threaded apartment. So they run on a few STA threads of their own,
 //! and the caller waits [`TIMEOUT`] at most once the job has started. A
-//! provider that times out has its file type skipped for the rest of the
-//! session, and the thread stuck in it is replaced. After [`MAX_STUCK`]
-//! stuck threads the shell is not asked any more.
+//! provider that times out has its file type skipped for a while
+//! ([`crate::timed`]), and the thread stuck in it is replaced. With
+//! [`crate::timed::MAX_STUCK`] stuck threads the shell is not asked.
 //!
 //! Cloud-only files are asked with `SIIGBF_INCACHEONLY`: only what Windows'
 //! own thumbnail cache already has, never a download.
@@ -79,14 +79,15 @@ mod imp {
         // SAFETY: plain COM call; the bitmap it returns is ours to delete.
         // A failure is "no thumbnail for this file" (no provider, or not
         // in the cache): the app shows the type's icon instead.
-        let bitmap =
-            unsafe { item.GetImage(SIZE { cx: side, cy: side }, flags) }.map_err(|_| {
-                if cached_only {
-                    Error::Cloud
-                } else {
-                    Error::Unsupported
-                }
-            })?;
+        let bitmap = unsafe { item.GetImage(SIZE { cx: side, cy: side }, flags) }.map_err(|e| {
+            if cached_only {
+                Error::Cloud
+            } else if crate::is_unreadable(e.code().0) {
+                Error::Unreadable(e.message())
+            } else {
+                Error::Unsupported
+            }
+        })?;
         let image = pixels(bitmap);
         // SAFETY: the bitmap came from GetImage and is not used after this.
         let _ = unsafe { DeleteObject(HGDIOBJ(bitmap.0)) };

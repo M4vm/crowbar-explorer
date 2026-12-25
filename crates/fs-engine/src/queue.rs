@@ -27,7 +27,7 @@
 //! The queue runs on its own thread ("crowbar-copy"); callers only read
 //! snapshots ([`CopyQueue::jobs`]) and send controls, never wait.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -125,7 +125,8 @@ pub struct JobView {
     pub problem_count: usize,
     /// The sources with a problem somewhere in them, for a retry.
     pub failed_sources: Vec<PathBuf>,
-    /// What each source became in the destination (its final name).
+    /// What each source became in the destination (its final name), once
+    /// it is there: only what this job made itself.
     pub created: Vec<PathBuf>,
     /// The source of each of `created`, in the same order.
     pub created_from: Vec<PathBuf>,
@@ -217,8 +218,54 @@ impl CopyQueue {
 
     /// Queues copying (or moving) `sources` into the folder `dest`.
     pub fn add(&self, kind: Kind, sources: Vec<PathBuf>, dest: PathBuf) -> JobId {
+        self.push(kind, sources, dest, None)
+    }
+
+    /// Queues copying (or moving) each `(from, to)` to exactly that path: a
+    /// problem if it is taken. For taking a move back.
+    pub fn add_exact(&self, kind: Kind, pairs: Vec<(PathBuf, PathBuf)>) -> JobId {
+        let (sources, targets): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+        let dest = targets.first().and_then(|t: &PathBuf| t.parent());
+        let dest = dest.map(Path::to_path_buf).unwrap_or_default();
+        self.push(kind, sources, dest, Some(targets))
+    }
+
+    /// Queues what failed in job `id` again, and forgets the job: just the
+    /// files that failed, to where they belong, or whole sources if more
+    /// than single files did. None if there is no such job.
+    pub fn retry(&self, id: JobId) -> Option<JobId> {
+        let job = self.find(id)?;
+        let (files, sources) = {
+            let p = job.progress();
+            let all = p.failed_files.len() == p.problem_count;
+            (all.then(|| p.failed_files.clone()), p.failed.clone())
+        };
+        let new = match (files, &job.targets) {
+            (Some(files), _) => self.add_exact(job.kind, files),
+            (None, Some(targets)) => {
+                let pair = |i: usize| (job.sources[i].clone(), targets[i].clone());
+                self.add_exact(job.kind, sources.into_iter().map(pair).collect())
+            }
+            (None, None) => {
+                let sources = sources.iter().map(|&i| job.sources[i].clone()).collect();
+                self.add(job.kind, sources, job.dest.clone())
+            }
+        };
+        self.dismiss(id);
+        Some(new)
+    }
+
+    fn push(
+        &self,
+        kind: Kind,
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        targets: Option<Vec<PathBuf>>,
+    ) -> JobId {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let job = Arc::new(Job::new(id, kind, sources, dest));
+        let mut job = Job::new(id, kind, sources, dest);
+        job.targets = targets;
+        let job = Arc::new(job);
         lock(&self.shared.jobs).push(Arc::clone(&job));
         if let Some(tx) = &self.jobs_tx {
             let _ = tx.send(job);
@@ -317,8 +364,10 @@ struct Progress {
     problems: Vec<Problem>,
     problem_count: usize,
     failed: Vec<usize>,
-    created: Vec<PathBuf>,
-    created_from: Vec<PathBuf>,
+    /// Single files that could not be copied, and where they belong.
+    failed_files: Vec<(PathBuf, PathBuf)>,
+    /// What this job made or moved, by source.
+    created: BTreeMap<usize, PathBuf>,
 }
 
 struct Job {
@@ -326,6 +375,8 @@ struct Job {
     kind: Kind,
     sources: Vec<PathBuf>,
     dest: PathBuf,
+    /// The path each source goes to, if not a free name in `dest`.
+    targets: Option<Vec<PathBuf>>,
     control: Mutex<Control>,
     wake: Condvar,
     progress: Mutex<Progress>,
@@ -346,6 +397,7 @@ impl Job {
             kind,
             sources,
             dest,
+            targets: None,
             control: Mutex::new(Control {
                 paused: false,
                 cancelled: false,
@@ -361,8 +413,8 @@ impl Job {
                 problems: Vec::new(),
                 problem_count: 0,
                 failed: Vec::new(),
-                created: Vec::new(),
-                created_from: Vec::new(),
+                failed_files: Vec::new(),
+                created: BTreeMap::new(),
             }),
             files_done: AtomicU64::new(0),
             bytes_done: AtomicU64::new(0),
@@ -401,8 +453,8 @@ impl Job {
             problems: p.problems.clone(),
             problem_count: p.problem_count,
             failed_sources: p.failed.iter().map(|&i| self.sources[i].clone()).collect(),
-            created: p.created.clone(),
-            created_from: p.created_from.clone(),
+            created: p.created.values().cloned().collect(),
+            created_from: p.created.keys().map(|&i| self.sources[i].clone()).collect(),
             active,
         }
     }
@@ -500,6 +552,11 @@ impl Job {
         notify();
     }
 
+    /// The job made `to` from its source number `top`.
+    fn made(&self, top: usize, to: &Path) {
+        self.progress().created.insert(top, to.to_path_buf());
+    }
+
     fn top_failed(&self, top: usize) -> bool {
         self.progress().failed.contains(&top)
     }
@@ -513,6 +570,8 @@ struct Item {
     dir: bool,
     /// Which source it comes from.
     top: usize,
+    /// It is that source, not something in it.
+    is_top: bool,
 }
 
 fn run(job: &Job, shared: &Shared) {
@@ -528,7 +587,10 @@ fn run(job: &Job, shared: &Shared) {
         job.set_phase(Phase::Copying);
         notify();
         // Before the copying: a flush tells of errors since this was opened.
-        let disk = imp::Disk::of(&job.dest);
+        let disk = match &job.targets {
+            Some(targets) => imp::Disk::of(targets.iter().filter_map(|t| t.parent())),
+            None => imp::Disk::of([job.dest.as_path()]),
+        };
         let copied = copy_all(job, &items, &shared.verify, notify)?;
         if job.kind == Kind::Move && copied.contains(&true) {
             job.set_phase(Phase::Removing);
@@ -571,7 +633,9 @@ fn plan(job: &Job, notify: &Notify) -> Result<Vec<Item>, Stop> {
                 continue;
             }
         };
-        if meta.dir && imp::inside(&job.dest, source) {
+        let exact = job.targets.as_ref().map(|t| t[top].as_path());
+        let dest = exact.and_then(Path::parent).unwrap_or(&job.dest);
+        if meta.dir && imp::inside(dest, source) {
             let e = io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "a folder cannot go into itself",
@@ -580,14 +644,15 @@ fn plan(job: &Job, notify: &Notify) -> Result<Vec<Item>, Stop> {
             continue;
         }
         let same_folder = source.parent().is_some_and(|p| imp::same(p, &job.dest));
-        let to = free_name(&job.dest, name, meta.dir, same_folder, &taken);
+        let to = match exact {
+            Some(to) => to.to_path_buf(),
+            None => free_name(&job.dest, name, meta.dir, same_folder, &taken),
+        };
         if job.kind == Kind::Move {
             match imp::rename(source, &to) {
                 Ok(()) => {
                     job.files_done.fetch_add(1, Ordering::Relaxed);
-                    let mut p = job.progress();
-                    p.created.push(to);
-                    p.created_from.push(source.clone());
+                    job.made(top, &to);
                     continue;
                 }
                 Err(e) if imp::other_drive(&e) => {}
@@ -602,11 +667,6 @@ fn plan(job: &Job, notify: &Notify) -> Result<Vec<Item>, Stop> {
             job.problem(top, source, &e, notify);
             continue;
         }
-        {
-            let mut p = job.progress();
-            p.created.push(to.clone());
-            p.created_from.push(source.clone());
-        }
         taken.insert(imp::name_key(&to));
         count.add(&meta);
         items.push(Item {
@@ -615,6 +675,7 @@ fn plan(job: &Job, notify: &Notify) -> Result<Vec<Item>, Stop> {
             size: meta.size,
             dir: meta.dir,
             top,
+            is_top: true,
         });
         if meta.dir {
             walk(job, top, source, &to, &mut items, &mut count, notify)?;
@@ -683,6 +744,7 @@ fn walk(
                 size: meta.size,
                 dir,
                 top,
+                is_top: false,
             });
             if dir {
                 folders.push((f, t));
@@ -739,6 +801,9 @@ fn copy_items(
             Ok(()) => {
                 ok[i] = true;
                 dirs.push(i);
+                if item.is_top {
+                    job.made(item.top, &item.to);
+                }
             }
             Err(e) => {
                 not_made.insert(&item.to);
@@ -765,9 +830,14 @@ fn copy_items(
             Ok(()) => {}
             Err(_) if job.cancelled() => return Err(Stop),
             Err(e) => {
+                let file = (item.from.clone(), item.to.clone());
+                job.progress().failed_files.push(file);
                 job.problem(item.top, &item.from, &e, notify);
                 return Ok(());
             }
+        }
+        if item.is_top {
+            job.made(item.top, &item.to);
         }
         job.files_done.fetch_add(1, Ordering::Relaxed);
         if verify.load(Ordering::Relaxed) {
@@ -1116,32 +1186,51 @@ mod imp {
         Ok(file)
     }
 
-    /// The file system copies go to, for writing them out to the disk.
+    /// The file systems copies go to, for writing them out to the disk.
     pub struct Disk {
+        /// One open folder on each; None if one could not be opened.
         #[cfg(target_os = "linux")]
-        dest: Option<std::fs::File>,
+        folders: Option<Vec<std::fs::File>>,
     }
 
     impl Disk {
         #[cfg(target_os = "linux")]
-        pub fn of(dest: &Path) -> Self {
+        pub fn of<'a>(dests: impl IntoIterator<Item = &'a Path>) -> Self {
+            use std::os::unix::fs::MetadataExt;
+            let mut seen = std::collections::HashSet::new();
+            let mut folders = Vec::new();
+            let mut last = None;
+            for dest in dests {
+                if last.replace(dest) == Some(dest) {
+                    continue;
+                }
+                let opened = std::fs::File::open(dest).and_then(|f| Ok((f.metadata()?.dev(), f)));
+                match opened {
+                    Ok((dev, folder)) if seen.insert(dev) => folders.push(folder),
+                    Ok(_) => {}
+                    Err(_) => return Self { folders: None },
+                }
+            }
             Self {
-                dest: std::fs::File::open(dest).ok(),
+                folders: Some(folders),
             }
         }
 
         #[cfg(not(target_os = "linux"))]
-        pub fn of(_dest: &Path) -> Self {
+        pub fn of<'a>(_dests: impl IntoIterator<Item = &'a Path>) -> Self {
             Self {}
         }
 
         /// Waits until everything written there is on the disk; an error if
         /// something was not, since [`Self::of`]. `copies` one by one where
-        /// the folder itself cannot be opened.
+        /// a folder could not be opened.
         #[cfg(target_os = "linux")]
         pub fn flush<'a>(&self, copies: impl Iterator<Item = &'a Path>) -> io::Result<()> {
-            if let Some(dest) = &self.dest {
-                return Ok(rustix::fs::syncfs(dest)?);
+            if let Some(folders) = &self.folders {
+                for folder in folders {
+                    rustix::fs::syncfs(folder)?;
+                }
+                return Ok(());
             }
             for copy in copies {
                 std::fs::File::open(copy)?.sync_all()?;
@@ -1375,6 +1464,10 @@ mod tests {
             path.exists()
         }
 
+        pub fn clean_file(path: &Path) {
+            std::fs::remove_file(path).unwrap();
+        }
+
         pub fn clean(dir: &Path) {
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -1476,6 +1569,18 @@ mod tests {
                 write(&dir.join("keep.txt"), b"x");
                 dir
             })
+    }
+
+    /// A folder on another disk, or on this one if there is no other.
+    fn other_disk_or(root: &Path, tag: &str) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        if let Some(dir) = other_disk(tag) {
+            return dir;
+        }
+        let _ = tag;
+        let dir = root.join("other");
+        write(&dir.join("keep.txt"), b"x");
+        dir
     }
 
     #[cfg(target_os = "linux")]
@@ -1628,6 +1733,7 @@ mod tests {
             size: 1,
             dir: false,
             top,
+            is_top: false,
         };
         let items = [
             item("/s/a/1", 0),
@@ -1730,6 +1836,73 @@ mod tests {
         clean(&root);
     }
 
+    /// Taking a move back: each item to exactly where it was, to several
+    /// folders, or a problem if something is there.
+    #[test]
+    fn exact_moves_go_where_told_and_replace_nothing() {
+        let root = temp("exact");
+        let from = root.join("from");
+        let others = other_disk_or(&root, "exact");
+        write(&from.join("one.txt"), b"1");
+        write(&from.join("two (2)").join("in.txt"), b"2");
+        write(&from.join("three.txt"), b"3");
+        write(&others.join("three.txt"), b"theirs");
+        write(&root.join("b").join("x"), b"x");
+        let pairs = vec![
+            (from.join("one.txt"), others.join("uno.txt")),
+            (from.join("two (2)"), root.join("b").join("two")),
+            (from.join("three.txt"), others.join("three.txt")),
+        ];
+        let q = CopyQueue::start(|| {}).unwrap();
+        let job = wait(&q, q.add_exact(Kind::Move, pairs.clone()));
+        assert_eq!(read(&others.join("uno.txt")), b"1");
+        assert_eq!(read(&root.join("b").join("two").join("in.txt")), b"2");
+        assert!(!exists(&from.join("one.txt")) && !exists(&from.join("two (2)")));
+        // The taken one: both stay, and it is not among what was made.
+        assert_eq!(read(&others.join("three.txt")), b"theirs");
+        assert_eq!(read(&from.join("three.txt")), b"3");
+        assert_eq!(job.created, [pairs[0].1.clone(), pairs[1].1.clone()]);
+        assert_eq!(job.created_from, [pairs[0].0.clone(), pairs[1].0.clone()]);
+        assert_eq!(job.problem_count, 1);
+        // Again, once the place is free.
+        clean_file(&others.join("three.txt"));
+        let again = wait(&q, q.retry(job.id).unwrap());
+        assert!(again.problems.is_empty(), "{:?}", again.problems);
+        assert_eq!(read(&others.join("three.txt")), b"3");
+        assert_eq!(q.jobs().len(), 1, "the first job is forgotten");
+        clean(&others);
+        clean(&root);
+    }
+
+    /// Try again copies the file that failed into the folder already there.
+    #[cfg(unix)]
+    #[allow(clippy::disallowed_methods)] // Test setup.
+    #[test]
+    fn retrying_copies_only_what_failed() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path, m| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        let root = temp("retry");
+        let src = tree(&root);
+        let locked = src.join("sub").join("b.txt");
+        mode(&locked, 0o000);
+        if crate::is_root() {
+            return; // Root reads it all the same.
+        }
+        let dest = root.join("dest");
+        write(&dest.join("keep.txt"), b"x");
+        let q = CopyQueue::start(|| {}).unwrap();
+        let job = wait(&q, q.add(Kind::Copy, vec![src.clone()], dest.clone()));
+        assert_eq!(job.problem_count, 1);
+        mode(&locked, 0o644);
+        let again = wait(&q, q.retry(job.id).unwrap());
+        assert!(again.problems.is_empty(), "{:?}", again.problems);
+        assert_eq!(read(&dest.join("src").join("sub").join("b.txt")), b"beta");
+        assert!(!exists(&dest.join("src (2)")));
+        clean(&root);
+    }
+
     /// Search results: two folders and two files of one name, from
     /// different places.
     #[test]
@@ -1771,14 +1944,15 @@ mod tests {
         let job = Job::new(1, Kind::Copy, vec![src.clone()], dest.clone());
         let notify: Notify = Arc::new(|| {});
         let mut items = Vec::new();
+        let out = dest.join("src");
         let item = |from: PathBuf, to: PathBuf, dir| Item {
+            is_top: to == out,
             from,
             to,
             size: 0,
             dir,
             top: 0,
         };
-        let out = dest.join("src");
         items.push(item(src.clone(), out.clone(), true));
         items.push(item(src.join("a.txt"), out.join("a.txt"), false));
         items.push(item(src.join("sub"), out.join("sub"), true));
@@ -1786,6 +1960,8 @@ mod tests {
         let ok = copy_all(&job, &items, &AtomicBool::new(false), &notify);
         assert_eq!(ok.ok().unwrap(), [false; 4]);
         assert_eq!(job.view().problem_count, 1);
+        // Not this job's: undo must not touch it.
+        assert!(job.view().created.is_empty());
         assert!(!exists(&out.join("a.txt")) && !exists(&out.join("sub")));
         clean(&root);
     }

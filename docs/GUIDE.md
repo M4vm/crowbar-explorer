@@ -120,7 +120,7 @@ F2 rename, Del to Recycle Bin, Shift+Del permanently, Ctrl+Shift+N new folder
 
 ### Undo
 
-Ctrl+Z takes the last file operation back, Ctrl+Y (or Ctrl+Shift+Z) does it again; also at the top of Home ▾ ("Undo rename") and in the palette. Renames (also by rules) go back, moves return to their old folder and name, copies and new folders go to the Recycle Bin, deletes come back from it. One history for every tab, the last 100 steps. Not undoable: Shift+Del, and what you run from Windows' right-click menu (Windows does those)
+Ctrl+Z takes the last file operation back, Ctrl+Y (or Ctrl+Shift+Z) does it again; also at the top of Home ▾ ("Undo rename") and in the palette. Renames (also by rules) go back, moves return to their old folder and name (on Linux through the copy queue, also from another disk), copies and new folders go to the Recycle Bin, deletes come back from it. One history for every tab, the last 100 steps. A step that cannot be undone, tried twice, is skipped. Not undoable: Shift+Del, and what you run from Windows' right-click menu (Windows does those)
 
 ### Clipboard
 
@@ -136,7 +136,7 @@ Windows' own menu (Open with, Send to, Properties, your extensions); Shift for m
 
 ### Copy queue
 
-Pasting or dropping files to copy or move them puts the job in a queue docked at the bottom: progress, speed and time left; pause, resume or cancel each job; "Verify copies" reads each copy back from the disk and compares it. On Linux a move to another disk writes the copies out to it before it deletes the originals, so a slow USB stick is busy a little longer. Jobs run one after another. Nothing is overwritten: a name taken gets " (2)", a copy into its own folder " - Copy". When a paste ends, what it made is selected, unless you have selected something else since it began. Copies keep their dates, permissions, tags and links (on Linux a link is copied as a link; pipes, sockets and devices are listed as problems). Problems (a missing or locked file) are listed and the rest is copied; Retry hands the files that failed to Windows' copy. Folded, the queue is one line (the job running, its bar, speed and time left, Pause, Show queue); Show queue opens the list. Closing the app cancels a running job (files already copied stay; the one half copied is deleted)
+Pasting or dropping files to copy or move them puts the job in a queue docked at the bottom: progress, speed and time left; pause, resume or cancel each job; "Verify copies" reads each copy back from the disk and compares it. On Linux a move to another disk writes the copies out to it before it deletes the originals, so a slow USB stick is busy a little longer. Jobs run one after another. Nothing is overwritten: a name taken gets " (2)", a copy into its own folder " - Copy". When a paste ends, what it made is selected, unless you have selected something else since it began. Copies keep their dates, permissions, tags and links (on Linux a link is copied as a link; pipes, sockets and devices are listed as problems). Problems (a missing or locked file) are listed and the rest is copied; Retry hands the files that failed to Windows' copy; on Linux the queue copies just those again. Folded, the queue is one line (the job running, its bar, speed and time left, Pause, Show queue); Show queue opens the list. Closing the app cancels a running job (files already copied stay; the one half copied is deleted)
 
 ### Batch rename
 

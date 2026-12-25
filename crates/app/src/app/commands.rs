@@ -21,7 +21,7 @@ use crate::ui::rename::{validate, Rename, RenameEnd};
 use crate::ui::status::Notice;
 use crate::ui::table::Scroll;
 use crate::ui::trash::{Answer, Question};
-use crate::undo::{Action, Origin, Plan, Track};
+use crate::undo::{Action, Ended, Origin, Plan, Track};
 use crowbar_fs_engine::{archive, CopyKind, CopyPhase, FileOps, JobId, JobView, Op, OpEvent, OpId};
 use egui::{Event, Key, Modifiers};
 use std::ffi::OsString;
@@ -1634,7 +1634,7 @@ impl CrowbarApp {
                 Some(job) => self.queue_ended(job, w, now),
                 // Dismissed.
                 None => {
-                    self.history.finished(Track::Job(w.id), false);
+                    self.history.finished(Track::Job(w.id), Ended::Cancelled);
                 }
             }
         }
@@ -1650,7 +1650,12 @@ impl CrowbarApp {
         for (from, to) in job.created_from.iter().zip(&job.created) {
             self.history.made(track, Some(from.clone()), to.clone());
         }
-        if let Some(note) = self.history.finished(track, clean) {
+        let ended = match job.phase {
+            _ if clean => Ended::Done,
+            CopyPhase::Cancelled => Ended::Cancelled,
+            _ => Ended::Failed,
+        };
+        if let Some(note) = self.history.finished(track, ended) {
             self.notice = Some(Notice::new(note, now));
         }
         if let Some(sequence) = watch.clipboard {
@@ -1662,11 +1667,16 @@ impl CrowbarApp {
             same_path(folder, self.pane.folder.path()) && !self.pane.folder.is_results()
         });
         if let Some((folder, unless_touched)) = shown {
-            let names = job
+            // An undo may put items back in several folders.
+            let names: Vec<OsString> = job
                 .created
                 .iter()
+                .filter(|p| p.parent().is_some_and(|dir| same_path(dir, &folder)))
                 .filter_map(|p| p.file_name().map(OsString::from))
                 .collect();
+            if names.is_empty() {
+                return;
+            }
             self.pane.want = Some(WantSelect {
                 // Matches no operation of `self.ops`: ids start at 1.
                 op: 0,
@@ -1708,6 +1718,20 @@ impl CrowbarApp {
                 let Some(job) = jobs.iter().find(|j| j.id == id) else {
                     return;
                 };
+                // Windows' own copy can ask for administrator rights;
+                // elsewhere the queue copies what failed again.
+                if !cfg!(windows) {
+                    if let Some(new) = queue.retry(id) {
+                        let plan = Plan::job(job.kind == CopyKind::Move, &job.dest);
+                        self.history.track(Track::Job(new), Origin::New(plan));
+                        self.queue_watch.push(QueueWatch {
+                            id: new,
+                            select_in: None,
+                            clipboard: None,
+                        });
+                    }
+                    return;
+                }
                 let (sources, dest) = (job.failed_sources.clone(), job.dest.clone());
                 let op = match job.kind {
                     CopyKind::Copy => Op::Copy { sources, dest },
@@ -1748,8 +1772,34 @@ impl CrowbarApp {
             return;
         };
         let op = action.undo_op();
-        let id = self.submit_as(op, Some(Origin::Undo(action)));
-        self.want_select(id, false);
+        self.back_or_again(op, Some(Origin::Undo(action)));
+    }
+
+    /// Runs an undo or a redo, and selects what comes back. Moves go to the
+    /// copy queue where the engine only renames (off Windows), which fails
+    /// between disks.
+    fn back_or_again(&mut self, op: Op, origin: Option<Origin>) {
+        match (&self.copy_queue, op, origin) {
+            (Some(queue), Op::MoveTo { pairs }, Some(origin)) if !cfg!(windows) => {
+                let id = queue.add_exact(CopyKind::Move, pairs);
+                self.history.track(Track::Job(id), origin);
+                self.message = None;
+                let here = !self.pane.folder.is_results();
+                let shown = || {
+                    let folder = self.pane.folder.path().to_path_buf();
+                    (folder, self.pane.selection.stamp())
+                };
+                self.queue_watch.push(QueueWatch {
+                    id,
+                    select_in: here.then(shown),
+                    clipboard: None,
+                });
+            }
+            (_, op, origin) => {
+                let id = self.submit_as(op, origin);
+                self.want_select(id, false);
+            }
+        }
     }
 
     /// Ctrl+Y: does the last undone operation again.
@@ -1764,8 +1814,7 @@ impl CrowbarApp {
             return;
         }
         let origin = Plan::of(&op).map(Origin::Redo);
-        let id = self.submit_as(op, origin);
-        self.want_select(id, false);
+        self.back_or_again(op, origin);
     }
 
     /// "rename of “a.txt”": what the palette says Ctrl+Z and Ctrl+Y do.
@@ -1833,7 +1882,7 @@ impl CrowbarApp {
                     self.history.recycled(Track::Op(id), from, bin);
                 }
                 OpEvent::Finished { id, result } => {
-                    let note = self.history.finished(Track::Op(id), result.is_ok());
+                    let note = self.history.finished(Track::Op(id), Ended::of(&result));
                     self.finished(id, result, now);
                     if let Some(note) = note {
                         self.notice = Some(Notice::new(note, now));

@@ -19,7 +19,7 @@ use std::sync::atomic::Ordering;
 use rustix::fs::{AtFlags, Timespec, Timestamps, XattrFlags, CWD};
 use rustix::io::Errno;
 
-use super::{Job, Kind, Meta};
+use super::{Job, Kind, Meta, CHUNK};
 
 /// The most a list of attribute names, or one value, can take.
 const XATTR_MAX: usize = 64 * 1024;
@@ -37,7 +37,7 @@ pub fn metadata(path: &Path) -> io::Result<Meta> {
 
 /// Copies one file or link, counting bytes and stopping when paused or
 /// cancelled. Nothing stays of a copy that failed.
-pub fn copy_file(from: &Path, to: &Path, job: &Job) -> io::Result<()> {
+pub fn copy_file(from: &Path, to: &Path, buf: &mut Vec<u8>, job: &Job) -> io::Result<()> {
     let meta = std::fs::symlink_metadata(from)?;
     if meta.file_type().is_symlink() {
         return copy_link(from, to, &meta, job.kind);
@@ -67,7 +67,7 @@ pub fn copy_file(from: &Path, to: &Path, job: &Job) -> io::Result<()> {
         // Nobody else's to read until it has the original's permissions.
         .mode(0o600)
         .open(to)?;
-    let result = copy_contents(&mut src, &mut dst, job);
+    let result = copy_contents(&mut src, &mut dst, meta.len(), buf, job);
     if result.is_ok() {
         keep(&src, &meta, &dst, job.kind);
     } else {
@@ -77,20 +77,52 @@ pub fn copy_file(from: &Path, to: &Path, job: &Job) -> io::Result<()> {
     result
 }
 
-fn copy_contents(src: &mut File, dst: &mut File, job: &Job) -> io::Result<()> {
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        if job.gate().is_err() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+/// Copies what `src` (which says it has `size` bytes) holds, up to its end:
+/// shares the blocks where the file system can (btrfs, XFS), else has the
+/// kernel copy them; what neither takes is read into `buf` and written.
+fn copy_contents(
+    src: &mut File,
+    dst: &mut File,
+    size: u64,
+    buf: &mut Vec<u8>,
+    job: &Job,
+) -> io::Result<()> {
+    let gate = || {
+        job.gate()
+            .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "cancelled"))
+    };
+    let count = |n: u64| job.bytes_done.fetch_add(n, Ordering::Relaxed);
+    // Files that say 0 may hold something all the same (/proc), and only
+    // reading them tells: some kernels answer "0 bytes copied".
+    if size > 0 {
+        gate()?;
+        if rustix::fs::ioctl_ficlone(&*dst, &*src).is_ok() {
+            // All of it, as it was at one moment.
+            count(dst.metadata()?.len());
+            return Ok(());
         }
-        let n = match src.read(&mut buf) {
+        // The end, or a refusal (another disk, a special file, a full disk),
+        // whatever it is: reading and writing goes on from there, and meets
+        // the error again if it is a real one.
+        while let Ok(n) = rustix::fs::copy_file_range(&*src, None, &*dst, None, CHUNK) {
+            count(n as u64);
+            if n < CHUNK {
+                break;
+            }
+            gate()?;
+        }
+    }
+    buf.resize(CHUNK, 0);
+    loop {
+        gate()?;
+        let n = match src.read(buf) {
             Ok(0) => return Ok(()),
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
         dst.write_all(&buf[..n])?;
-        job.bytes_done.fetch_add(n as u64, Ordering::Relaxed);
+        count(n as u64);
     }
 }
 
@@ -198,4 +230,33 @@ fn copy_xattrs(src: &File, dst: &File) -> rustix::io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file that grew or shrank since its size was asked: all it holds now.
+    #[test]
+    fn files_changing_size_are_copied_to_their_end() {
+        let tag = format!("crowbar-queue-grown-{}", std::process::id());
+        let (from, to) = (
+            std::env::temp_dir().join(format!("{tag}-from")),
+            std::env::temp_dir().join(format!("{tag}-to")),
+        );
+        let job = Job::new(1, Kind::Copy, Vec::new(), PathBuf::new());
+        let bytes: Vec<u8> = (0..2 * CHUNK + 7).map(|b| (b * 7 % 251) as u8).collect();
+        std::fs::write(&from, &bytes).unwrap();
+        let mut buf = Vec::new();
+        for said in [0, 1, bytes.len() as u64, 1 << 40] {
+            let done = job.bytes_done.swap(0, Ordering::Relaxed);
+            assert!(said == 0 || done == bytes.len() as u64);
+            let mut src = File::open(&from).unwrap();
+            let mut dst = File::create(&to).unwrap();
+            copy_contents(&mut src, &mut dst, said, &mut buf, &job).unwrap();
+            assert!(std::fs::read(&to).unwrap() == bytes, "said {said}");
+        }
+        std::fs::remove_file(&from).unwrap();
+        std::fs::remove_file(&to).unwrap();
+    }
 }

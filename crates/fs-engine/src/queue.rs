@@ -6,7 +6,8 @@
 //!   threads at once (one, when either side is a spinning hard disk), large
 //!   ones one at a time. Windows copies each file (`CopyFileExW`:
 //!   attributes, times and alternate streams come along); on Linux files,
-//!   links and folders keep the same (`queue/linux.rs`).
+//!   links and folders keep the same, and copies on one btrfs or XFS disk
+//!   share their blocks with the originals (`queue/linux.rs`).
 //! - Nothing is overwritten: an item whose name is taken gets " (2)", and a
 //!   copy into its own folder gets " - Copy", as in Explorer.
 //! - Moving tries a rename first (same drive: instant). Across drives it
@@ -19,7 +20,8 @@
 //!   Dropping the queue (closing the app) cancels, and waits for that.
 //! - Checking ("verify") reads each copy back from the disk, not the cache
 //!   (`FILE_FLAG_NO_BUFFERING`; on Linux it is written out and dropped from
-//!   the cache first), and compares it with the original.
+//!   the cache first), and compares it with the original. (Where the two
+//!   share their blocks, that says those can be read.)
 //! - A file that fails is reported and skipped; the job goes on. Links to
 //!   folders (junctions, symbolic links) are not followed: on Linux the link
 //!   itself is copied, on Windows it is reported.
@@ -47,7 +49,8 @@ mod linux;
 pub const SMALL: u64 = 1 << 20;
 /// Threads copying small files.
 const SMALL_THREADS: usize = 4;
-/// Read size when checking copies (a multiple of any sector size).
+/// Bytes copied, or read when checking copies, between two looks at Pause and
+/// Cancel (a multiple of any sector size).
 const CHUNK: usize = 1 << 20;
 /// Problems kept per job (the count goes on).
 const MAX_PROBLEMS: usize = 200;
@@ -866,7 +869,8 @@ fn copy_items(
         .filter(|&i| !items[i].dir && items[i].size >= SMALL)
         .collect();
     let done: Vec<AtomicBool> = (0..items.len()).map(|_| AtomicBool::new(false)).collect();
-    let copy_one = |i: usize| -> Result<(), Stop> {
+    // `buf`: the copying thread's own, for all its files.
+    let copy_one = |i: usize, buf: &mut Vec<u8>| -> Result<(), Stop> {
         job.gate()?;
         let item = &items[i];
         // Its folder could not be made (whose problem says so).
@@ -874,7 +878,7 @@ fn copy_items(
             return Ok(());
         }
         job.progress().current = Some(item.from.clone());
-        match imp::copy_file(&item.from, &item.to, item.size, job) {
+        match imp::copy_file(&item.from, &item.to, buf, job) {
             Ok(()) => {}
             Err(_) if job.cancelled() => return Err(Stop),
             Err(e) => {
@@ -921,14 +925,13 @@ fn copy_items(
     let threads = if spinning { 1 } else { SMALL_THREADS };
     thread::scope(|s| {
         for _ in 0..threads.min(small.len()) {
-            s.spawn(|| loop {
-                let at = next.fetch_add(1, Ordering::Relaxed);
-                let Some(&i) = small.get(at) else {
-                    break;
-                };
-                if copy_one(i).is_err() {
-                    stopped.store(true, Ordering::Relaxed);
-                    break;
+            s.spawn(|| {
+                let mut buf = Vec::new();
+                while let Some(&i) = small.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if copy_one(i, &mut buf).is_err() {
+                        stopped.store(true, Ordering::Relaxed);
+                        break;
+                    }
                 }
             });
         }
@@ -936,8 +939,9 @@ fn copy_items(
     if stopped.load(Ordering::Relaxed) {
         return Err(Stop);
     }
+    let mut buf = Vec::new();
     for i in large {
-        copy_one(i)?;
+        copy_one(i, &mut buf)?;
     }
     for (i, d) in done.iter().enumerate() {
         if d.load(Ordering::Relaxed) {
@@ -1315,14 +1319,14 @@ mod imp {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn copy_file(from: &Path, to: &Path, _size: u64, job: &Job) -> io::Result<()> {
-        super::linux::copy_file(from, to, job)
+    pub fn copy_file(from: &Path, to: &Path, buf: &mut Vec<u8>, job: &Job) -> io::Result<()> {
+        super::linux::copy_file(from, to, buf, job)
     }
 
     /// Copies in chunks, counting bytes and stopping when paused or
     /// cancelled.
     #[cfg(not(any(windows, target_os = "linux")))]
-    pub fn copy_file(from: &Path, to: &Path, _size: u64, job: &Job) -> io::Result<()> {
+    pub fn copy_file(from: &Path, to: &Path, buf: &mut Vec<u8>, job: &Job) -> io::Result<()> {
         use std::io::{Read, Write};
         use std::sync::atomic::Ordering;
         let mut src = std::fs::File::open(from)?;
@@ -1330,12 +1334,12 @@ mod imp {
             .write(true)
             .create_new(true)
             .open(to)?;
-        let mut buf = vec![0u8; 1 << 20];
+        buf.resize(super::CHUNK, 0);
         let result = (|| loop {
             if job.gate().is_err() {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
             }
-            let n = src.read(&mut buf)?;
+            let n = src.read(buf)?;
             if n == 0 {
                 return dst.flush();
             }
@@ -1425,7 +1429,8 @@ mod win {
         }
     }
 
-    pub fn copy_file(from: &Path, to: &Path, _size: u64, job: &Job) -> io::Result<()> {
+    /// `_buf`: CopyFileExW has its own.
+    pub fn copy_file(from: &Path, to: &Path, _buf: &mut Vec<u8>, job: &Job) -> io::Result<()> {
         let (src, dst) = (wide(from), wide(to));
         // Skipping the cache (COPY_FILE_NO_BUFFERING) was slower on a hard
         // disk: 22.8 s against 17.4 s for 1 GB (docs/BENCHMARKS.md).
@@ -1767,6 +1772,54 @@ mod tests {
         assert_eq!((job.phase, job.problem_count), (Phase::Done, 1));
         assert_eq!(job.problems[0].path, src.join("pipe"));
         assert_eq!(read(&dest.join("src/sub/b.txt")), b"beta");
+        clean(&root);
+    }
+
+    /// The kernel copies, or shares the blocks; whatever it leaves is read and
+    /// written. Sizes around a step, and a buffer used before by a longer file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn copies_are_whole_whatever_the_size() {
+        let root = temp("sizes");
+        let src = root.join("src");
+        let sizes = [3 * CHUNK + 5, CHUNK + 1, CHUNK, CHUNK - 1, 4097, 1, 0];
+        for (i, &size) in sizes.iter().enumerate() {
+            let bytes: Vec<u8> = (0..size).map(|b| (b * 7 % 251 + i) as u8).collect();
+            write(&src.join(i.to_string()), &bytes);
+        }
+        let q = CopyQueue::start(|| {}).unwrap();
+        write(&root.join("dest").join("keep.txt"), b"x");
+        let job = wait(&q, q.add(Kind::Copy, vec![src.clone()], root.join("dest")));
+        assert_eq!(job.problem_count, 0, "{:?}", job.problems);
+        assert_eq!(job.bytes_done, sizes.iter().sum::<usize>() as u64);
+        for i in 0..sizes.len() {
+            let i = i.to_string();
+            let copy = root.join("dest").join("src").join(&i);
+            assert!(read(&copy) == read(&src.join(&i)), "file {i}");
+        }
+        clean(&root);
+    }
+
+    /// Files of /proc say 0 bytes, those of /sys 4096: what they hold only
+    /// reading tells.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn files_that_do_not_know_their_size_are_copied_whole() {
+        let root = temp("proc");
+        let q = CopyQueue::start(|| {}).unwrap();
+        for file in [
+            "/proc/version",
+            "/sys/kernel/mm/transparent_hugepage/enabled",
+        ] {
+            let file = Path::new(file);
+            if !exists(file) {
+                continue;
+            }
+            let job = wait(&q, q.add(Kind::Copy, vec![file.into()], root.clone()));
+            assert_eq!(job.problem_count, 0, "{:?}", job.problems);
+            let copy = read(&root.join(file.file_name().unwrap()));
+            assert!(!copy.is_empty() && copy == read(file), "{}", file.display());
+        }
         clean(&root);
     }
 

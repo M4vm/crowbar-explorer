@@ -291,11 +291,42 @@ After v1, in order:
   `$XDG_RUNTIME_DIR` on Linux. Claimed before the window opens, so several folders opened
   at once still make one window; another window takes over when the owner closes. Root and
   administrator windows stay apart. Tried by hand on Windows
-- **Next**: not decided. Open ideas:
+- **Next** (planned, not started; one branch a step, in this order):
+  - **Dragging out of archives** (refused now; Ctrl+C already unpacks). Always a copy
+    1. Drops inside Crowbar (the other pane, a folder row): unpacked straight into the
+       target folder with `archive::extract`, no temporary copy. `Dropped` gets an
+       "extract" case, `Purpose` a "to this folder" one
+    2. To other programs on Linux: a target may read the file list while the pointer
+       hovers, so the files must exist before the desktop gets the drag. Unpacked to the
+       temporary folder while the app holds the drag, then handed over; the label shows
+       progress. Small selections start at once, over about 100 MB only when the
+       pointer leaves the window
+    3. To other programs on Windows: paths in the temporary folder, unpacked on a worker
+       thread when the button is released, before the target gets the drop, with a
+       progress window and Cancel. Needs our own drag source and data object: the main
+       risk, so a prototype first
+
+    Temporary files stay after a drop (the target may still be reading them); the
+    one-day clean-up of `archive::temp_folder` takes them
+  - **Duplicate finder**
+    4. Search and hashing. The index finds files of 1 MB or more that share a size, most
+       reclaimable space first (a new pipe message, protocol 6: the service is updated
+       with the app). Drives without an index are walked, with a higher limit than the
+       size map's 2,000 named files a folder. Then `fs-engine/src/duplicates.rs`: the
+       first and last 64 KB hashed, and the whole file (SHA-256) only where those match;
+       off the UI thread, with progress and Stop. Attributes are checked before opening:
+       cloud-only files are never read. Links are skipped, hard links count as one file.
+       `crowbar-bench` timings on Linux and Windows
+    5. The view and deleting. Opened like the size map (a drive's or folder's right-click
+       menu, the palette): groups with paths, dates and reclaimable space; "Keep newest",
+       "Keep oldest", "Keep the ones in this folder". Nothing ticked at first; system and
+       program folders left out by default. One copy in each group always stays; files are
+       checked again just before deleting, and changed ones skipped. Deletes go to the
+       Recycle Bin, so undo works. To check first: what Windows does with files too big
+       for the bin, or on drives without one (never silently deleted for good). On btrfs
+       copies can share disk space: say "up to" for the space freed
+- **Open ideas**:
   - Archives with passwords: ask for it (they are refused now)
-  - **Duplicate finder**: files grouped by size from the index, then only those
-    hashed; deletes go to the Recycle Bin, so undo works. Must skip cloud-only
-    files (hashing would download them)
   - **Compare and sync the two panes**: mark what is missing, newer or different on
     each side, then send the chosen files to the copy queue
   - Undo for operations chosen in Windows' right-click menu

@@ -19,11 +19,12 @@
 //! - **Size**: past its share of the budget, a pack is compacted on a
 //!   background thread: the most recently used thumbnails are copied to a new
 //!   file until it is three quarters full, and the rest are dropped. The copy
-//!   runs without the lock; only records appended meanwhile are copied under
-//!   it.
+//!   runs without a lock; only records appended meanwhile are copied under
+//!   the pack's.
 //!
 //! Opening reads the index from disk: do it on a worker, not the UI thread.
-//! [`Cache::contains`] never touches the disk.
+//! [`Cache::contains`] never touches the disk, nor waits for a thread that
+//! does: the pack and what is known of it in memory have a lock each.
 
 use crate::{Pixels, Request, Thumb};
 use std::collections::HashMap;
@@ -31,7 +32,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::SystemTime;
 
 /// The sizes kept (longest side). Others (the preview pane's) are not cached.
@@ -262,8 +263,8 @@ fn payload_len(format: u8, width: u32, height: u32) -> usize {
     }
 }
 
+/// What is known of a pack in memory.
 struct Inner {
-    file: File,
     entries: HashMap<u128, Slot>,
     /// End of the pack: where the next record goes.
     len: u64,
@@ -281,9 +282,15 @@ struct Pack {
     pack: PathBuf,
     index: PathBuf,
     cap: u64,
+    /// The pack, open. Held while it is read, or written or replaced, so
+    /// that what [`Inner`] says of it stays true meanwhile. Taken before
+    /// `inner`.
+    file: RwLock<File>,
+    /// Never held while the disk is read or written: the UI thread takes it.
     inner: Mutex<Inner>,
     /// Held across taking an index snapshot and writing it, so snapshots
-    /// reach the disk in the order they were taken. Taken before `inner`.
+    /// reach the disk in the order they were taken. Taken before `inner`,
+    /// never with `file` held.
     saving: Mutex<()>,
     compacting: AtomicBool,
 }
@@ -315,8 +322,8 @@ impl Pack {
             pack,
             index,
             cap,
+            file: RwLock::new(file),
             inner: Mutex::new(Inner {
-                file,
                 entries,
                 len: end,
                 tick,
@@ -332,15 +339,21 @@ impl Pack {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// What is in the pack, copied to be worked on without the lock.
+    fn entries(inner: &Inner) -> Vec<(u128, Slot)> {
+        inner.entries.iter().map(|(&h, &s)| (h, s)).collect()
+    }
+
     fn get(&self, hash: u128) -> Option<Thumb> {
-        let mut inner = self.lock();
-        let slot = *inner.entries.get(&hash)?;
+        let file = self.file.read().unwrap_or_else(PoisonError::into_inner);
+        let slot = *self.lock().entries.get(&hash)?;
         let mut payload = vec![0u8; slot.len as usize];
         let mut header = [0u8; HEADER];
-        let read = read_at(&inner.file, &mut header, slot.offset)
-            .and_then(|()| read_at(&inner.file, &mut payload, slot.offset + HEADER as u64));
+        let read = read_at(&file, &mut header, slot.offset)
+            .and_then(|()| read_at(&file, &mut payload, slot.offset + HEADER as u64));
         let good = read.is_ok()
             && Header::parse(&header).is_some_and(|h| h.hash == hash && h.crc == crc32(&payload));
+        let mut inner = self.lock();
         if !good {
             inner.entries.remove(&hash);
             inner.unsaved += 1;
@@ -392,9 +405,10 @@ impl Pack {
         let mut record = Vec::with_capacity(HEADER + payload.len());
         record.extend_from_slice(&header.to_bytes());
         record.extend_from_slice(payload);
+        let file = self.file.write().unwrap_or_else(PoisonError::into_inner);
+        let offset = self.lock().len;
+        write_at(&file, &record, offset)?;
         let mut inner = self.lock();
-        let offset = inner.len;
-        write_at(&inner.file, &record, offset)?;
         inner.len += record.len() as u64;
         inner.tick += 1;
         let used = inner.tick;
@@ -413,6 +427,7 @@ impl Pack {
         let save = inner.unsaved >= SAVE_EVERY;
         let due = inner.len > inner.compact_at;
         drop(inner);
+        drop(file);
         if save {
             self.save()?;
         }
@@ -426,10 +441,10 @@ impl Pack {
         if inner.unsaved == 0 {
             return Ok(());
         }
-        let bytes = index_bytes(&inner);
+        let (entries, len, tick) = (Self::entries(&inner), inner.len, inner.tick);
         inner.unsaved = 0;
         drop(inner);
-        write_file(&self.index, &bytes)
+        write_file(&self.index, &index_bytes(&entries, len, tick))
     }
 
     /// Starts compaction on a background thread, unless one is running.
@@ -453,10 +468,15 @@ impl Pack {
     /// cap, in a new pack file that replaces the old one.
     fn compact(&self) -> io::Result<()> {
         let target = self.cap / 4 * 3;
-        // 1. Under the lock: what to keep, and where the pack ended.
+        let try_later = || {
+            let mut inner = self.lock();
+            inner.compact_at = inner.len + self.cap / 8;
+        };
+        // 1. What to keep, and where the pack ended.
         let (keep, snapshot_end) = {
             let inner = self.lock();
-            let mut all: Vec<(u128, Slot)> = inner.entries.iter().map(|(&h, &s)| (h, s)).collect();
+            let (mut all, end) = (Self::entries(&inner), inner.len);
+            drop(inner);
             all.sort_by_key(|(_, s)| std::cmp::Reverse(s.used));
             let mut total = 0u64;
             let keep: Vec<(u128, Slot)> = all
@@ -466,9 +486,9 @@ impl Pack {
                     total <= target
                 })
                 .collect();
-            (keep, inner.len)
+            (keep, end)
         };
-        // 2. Without the lock: copy them to a new file, oldest offset first.
+        // 2. Without a lock: copy them to a new file, oldest offset first.
         let mut tmp = self.pack.as_os_str().to_owned();
         tmp.push(".compact");
         let tmp = PathBuf::from(tmp);
@@ -496,25 +516,29 @@ impl Pack {
             Ok(x) => x,
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
-                let mut inner = self.lock();
-                inner.compact_at = inner.len + self.cap / 8;
+                try_later();
                 return Err(e);
             }
         };
-        // 3. Under the lock: records written meanwhile, then the swap.
-        let mut inner = self.lock();
+        // 3. With the pack locked: records written meanwhile, then the swap.
+        // Nothing changes `inner` meanwhile: that is done with the pack held.
+        let mut file = self.file.write().unwrap_or_else(PoisonError::into_inner);
+        let (entries, end, tick) = {
+            let inner = self.lock();
+            (inner.entries.clone(), inner.len, inner.tick)
+        };
         let tail = (|| {
             let new = OpenOptions::new().read(true).write(true).open(&tmp)?;
             let mut offset = snapshot_end;
             let mut buf = Vec::new();
-            while offset < inner.len {
+            while offset < end {
                 let mut header = [0u8; HEADER];
-                read_at(&inner.file, &mut header, offset)?;
+                read_at(&file, &mut header, offset)?;
                 let h = Header::parse(&header).ok_or_else(|| io::Error::other("bad record"))?;
                 buf.resize(HEADER + h.len as usize, 0);
-                read_at(&inner.file, &mut buf, offset)?;
+                read_at(&file, &mut buf, offset)?;
                 write_at(&new, &buf, at)?;
-                let used = inner.entries.get(&h.hash).map_or(inner.tick, |s| s.used);
+                let used = entries.get(&h.hash).map_or(tick, |s| s.used);
                 moved.insert(
                     h.hash,
                     Slot {
@@ -536,13 +560,13 @@ impl Pack {
             Ok(new) => new,
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
-                inner.compact_at = inner.len + self.cap / 8;
+                try_later();
                 return Err(e);
             }
         };
         // Keep the latest use counts for what was kept, and forget what a
         // failed read dropped meanwhile.
-        moved.retain(|hash, slot| match inner.entries.get(hash) {
+        moved.retain(|hash, slot| match entries.get(hash) {
             Some(s) => {
                 slot.used = slot.used.max(s.used);
                 true
@@ -551,23 +575,26 @@ impl Pack {
         });
         // Close the old pack before replacing it; the new handle follows its
         // file through the rename.
-        drop(std::mem::replace(&mut inner.file, new));
+        drop(std::mem::replace(&mut *file, new));
         if let Err(e) = std::fs::rename(&tmp, &self.pack) {
             // Back to the old pack, as if nothing happened.
             if let Ok(old) = OpenOptions::new().read(true).write(true).open(&self.pack) {
-                inner.file = old;
+                *file = old;
                 let _ = std::fs::remove_file(&tmp);
-                inner.compact_at = inner.len + self.cap / 8;
+                try_later();
                 return Err(e);
             }
             // The old pack cannot be opened either: carry on with the new one
             // under its temporary name for this session.
         }
-        inner.entries = moved;
+        let mut inner = self.lock();
+        let old = std::mem::replace(&mut inner.entries, moved);
         inner.len = at;
         inner.compact_at = self.cap;
         inner.unsaved += 1;
         drop(inner);
+        drop(file);
+        drop(old);
         self.save()
     }
 }
@@ -615,14 +642,14 @@ fn scan(
     Ok(offset)
 }
 
-fn index_bytes(inner: &Inner) -> Vec<u8> {
-    let mut b = Vec::with_capacity(INDEX_HEADER + inner.entries.len() * INDEX_RECORD + 4);
+fn index_bytes(entries: &[(u128, Slot)], len: u64, tick: u64) -> Vec<u8> {
+    let mut b = Vec::with_capacity(INDEX_HEADER + entries.len() * INDEX_RECORD + 4);
     b.extend_from_slice(&INDEX_MAGIC);
     b.extend_from_slice(&INDEX_VERSION.to_le_bytes());
-    b.extend_from_slice(&inner.len.to_le_bytes());
-    b.extend_from_slice(&inner.tick.to_le_bytes());
-    b.extend_from_slice(&(inner.entries.len() as u64).to_le_bytes());
-    for (hash, s) in &inner.entries {
+    b.extend_from_slice(&len.to_le_bytes());
+    b.extend_from_slice(&tick.to_le_bytes());
+    b.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+    for (hash, s) in entries {
         b.extend_from_slice(&hash.to_le_bytes());
         b.extend_from_slice(&s.offset.to_le_bytes());
         b.extend_from_slice(&s.len.to_le_bytes());
@@ -1068,6 +1095,79 @@ mod tests {
             }
         }
         assert!(c.bytes() <= cap);
+    }
+
+    /// While a worker reads or writes the pack, or it is replaced, the UI
+    /// thread still gets its answers.
+    #[test]
+    fn asking_what_is_cached_does_not_wait_for_the_disk() {
+        let dir = Scratch::new("nowait");
+        let c = Arc::new(Cache::open(&dir.0, DEFAULT_BYTES).unwrap());
+        c.put(&key("a"), &thumb(1, 8, 8)).unwrap();
+        // Held as during any use of the disk.
+        let pack = Arc::clone(c.pack(256).unwrap());
+        let disk = pack.file.write().unwrap();
+        let (done, answer) = crossbeam_channel::bounded(1);
+        let asked = Arc::clone(&c);
+        std::thread::spawn(move || {
+            let has = |name| asked.contains(&key(name));
+            let _ = done.send((has("a"), has("b"), asked.len()));
+        });
+        let got = answer.recv_timeout(std::time::Duration::from_secs(10));
+        drop(disk);
+        assert_eq!(got, Ok((true, false, 1)));
+    }
+
+    /// The longest the UI thread waits for the cache while workers read and
+    /// write it and it is compacted again and again. Set `TMPDIR` to a real
+    /// disk: `cargo test -p crowbar-thumbs --release -- --ignored ui_waits
+    /// --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn ui_waits() {
+        let dir = Scratch::new("uiwaits");
+        // 64 KB each, as at 256 px in BC7; about 800 fit.
+        let c = Arc::new(Cache::open(&dir.0, large(50 << 20)).unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let workers: Vec<_> = (0..5u32)
+            .map(|w| {
+                let (c, stop) = (Arc::clone(&c), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    let picture = thumb(w as u8, 128, 128);
+                    let mut n = 0u32;
+                    while !stop.load(Ordering::Relaxed) {
+                        if w < 3 {
+                            c.put(&key(&format!("{w}-{n}")), &picture).unwrap();
+                        } else {
+                            let _ = c.get(&key(&format!("{}-{}", w - 3, n)));
+                        }
+                        n += 1;
+                    }
+                    n
+                })
+            })
+            .collect();
+        let keys: Vec<Key> = (0..200).map(|i| key(&format!("0-{i}"))).collect();
+        let (mut waits, start) = (Vec::new(), std::time::Instant::now());
+        while start.elapsed().as_secs() < 10 {
+            // A screen of them, then the rest of a frame.
+            let t = std::time::Instant::now();
+            for k in &keys {
+                std::hint::black_box(c.contains(k));
+            }
+            waits.push(t.elapsed());
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        stop.store(true, Ordering::Relaxed);
+        let done: Vec<u32> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        waits.sort();
+        let at = |part: usize| waits[(waits.len() - 1) * part / 1000];
+        println!(
+            "200 lookups: median {:?}, 99% {:?}, longest {:?}; written and read: {done:?}",
+            at(500),
+            at(990),
+            at(1000)
+        );
     }
 
     #[test]

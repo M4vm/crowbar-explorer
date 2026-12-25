@@ -276,7 +276,12 @@ fn std_list(dir: &Path, shares: &[OsString], sink: &mut Sink<'_>) -> io::Result<
             continue;
         }
         // On Windows this comes from the directory listing itself, no extra syscall.
-        let meta = item.metadata()?;
+        let meta = match item.metadata() {
+            Ok(meta) => meta,
+            // Deleted since its name was read: the rest is still there.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
         let flags = std_flags(&name, &meta);
         let entry = Entry {
             name,
@@ -462,6 +467,38 @@ mod tests {
                 None => reference = Some(got),
                 // Every field must match, not just the names.
                 Some(r) => assert_eq!(r, &got, "{} differs from the reference", lister.name()),
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A busy folder: what is deleted while it is listed is left out, and does
+    /// not end the listing.
+    #[test]
+    fn a_file_deleted_while_listing_is_left_out() {
+        let dir = temp_dir("deleted");
+        for i in 0..BATCH_SIZE * 2 {
+            fs::write(dir.join(format!("{i}")), b"").unwrap();
+        }
+        for lister in listers() {
+            let mut got = Vec::new();
+            let result = lister.list(&dir, &mut |batch| {
+                if got.is_empty() {
+                    // Every other one the first batch does not have.
+                    let later = |e: &fs::DirEntry| batch.iter().all(|b| b.name != e.file_name());
+                    let files = fs::read_dir(&dir).unwrap().map(Result::unwrap);
+                    for file in files.filter(later).step_by(2) {
+                        fs::remove_file(file.path()).unwrap();
+                    }
+                }
+                got.extend(batch);
+                ControlFlow::Continue(())
+            });
+            assert!(result.is_ok(), "{}: {result:?}", lister.name());
+            let left = fs::read_dir(&dir).unwrap().map(Result::unwrap);
+            for file in left {
+                let name = file.file_name();
+                assert!(got.iter().any(|e| e.name == name), "{name:?} is missing");
             }
         }
         fs::remove_dir_all(&dir).unwrap();

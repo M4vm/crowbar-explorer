@@ -634,11 +634,14 @@ impl FolderModel {
         self.badges.get(name).copied()
     }
 
-    /// Whether `entry`'s size is known: a file's is, a folder's once its
+    /// Whether `entry`'s size is known: a file's is (but where only the names
+    /// may be read, which leaves out the date as well), a folder's once its
     /// total has come, a link's to a folder never.
     pub fn size_known(&self, entry: &Entry) -> bool {
-        !entry.is_dir
-            || (self.sizes.is_some() && !entry.link && !self.unsized_folders.contains(&entry.name))
+        if !entry.is_dir {
+            return entry.size > 0 || entry.modified.is_some();
+        }
+        self.sizes.is_some() && !entry.link && !self.unsized_folders.contains(&entry.name)
     }
 
     /// The folder sizes applied, if any.
@@ -896,6 +899,23 @@ mod tests {
         );
         assert_eq!(root_name(Path::new(r"C:\Windows")), "C:");
         assert_eq!(root_name(Path::new(r"\\?\D:\x")), "D:");
+    }
+
+    #[test]
+    fn a_files_size_is_known_unless_only_its_name_is() {
+        let m = model();
+        let name_only = entry("a");
+        let empty = Entry {
+            modified: Some(std::time::SystemTime::UNIX_EPOCH),
+            ..entry("b")
+        };
+        // In an archive, say, which keeps no dates.
+        let undated = Entry {
+            size: 5,
+            ..entry("c")
+        };
+        let known = [&name_only, &empty, &undated].map(|e| m.size_known(e));
+        assert_eq!(known, [false, true, true]);
     }
 
     #[test]

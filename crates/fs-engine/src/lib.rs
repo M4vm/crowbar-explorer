@@ -296,6 +296,8 @@ fn std_list(
     let mut batcher = Batcher::new(sink);
     // Links into network shares, asked about when all else is listed.
     let (mut waiting, mut asked) = (Vec::new(), Vec::new());
+    // In a walk: why the details of an item could not be read.
+    let mut unread = None;
     for item in std::fs::read_dir(dir)? {
         let item = item?;
         let name = item.file_name();
@@ -310,7 +312,17 @@ fn std_list(
             Ok(meta) => meta,
             // Deleted since its name was read: the rest is still there.
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
+            // In a folder whose names may be read but nothing more (`r--`),
+            // or damaged: there all the same.
+            Err(e) => {
+                if links.is_none() {
+                    unread.get_or_insert(e);
+                }
+                if batcher.push(unknown(&item, name)).is_break() {
+                    return Ok(());
+                }
+                continue;
+            }
         };
         let flags = std_flags(&name, &meta);
         let mut entry = Entry {
@@ -351,7 +363,7 @@ fn std_list(
         }
     }
     batcher.finish();
-    Ok(())
+    unread.map_or(Ok(()), Err)
 }
 
 /// A link that leads to a folder counts as one.
@@ -525,6 +537,39 @@ mod tests {
         std::os::unix::fs::symlink("../real", dir.join("real/back")).unwrap();
         let by_link = StdLister.list_all(&dir.join("to folder")).unwrap();
         assert!(by_link.iter().all(|e| e.is_dir), "{by_link:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Of a folder with mode `r--` the names show; adding up its sizes fails.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn names_show_where_nothing_else_may_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        if is_root() {
+            return; // may read everything
+        }
+        let dir = temp_dir("namesonly");
+        fs::create_dir(dir.join("sub")).unwrap();
+        fs::write(dir.join("file"), b"hello").unwrap();
+        std::os::unix::fs::symlink("sub", dir.join("link")).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o400)).unwrap();
+        let listed = StdLister.list_all(&dir);
+        let mut in_walk = 0;
+        let walked = StdLister.list_in_walk(&dir, &mut |batch| {
+            in_walk += batch.len();
+            ControlFlow::Continue(())
+        });
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut got = listed.unwrap();
+        got.sort_by(|a, b| a.name.cmp(&b.name));
+        let seen: Vec<_> = got
+            .iter()
+            .map(|e| (e.name.to_str().unwrap(), e.is_dir, e.link, e.modified))
+            .collect();
+        let (file, link) = (("file", false, false, None), ("link", false, true, None));
+        assert_eq!(seen, [file, link, ("sub", true, false, None)]);
+        assert_eq!(in_walk, 3);
+        assert_eq!(walked.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         fs::remove_dir_all(&dir).unwrap();
     }
 

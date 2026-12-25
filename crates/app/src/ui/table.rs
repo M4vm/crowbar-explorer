@@ -467,7 +467,7 @@ pub fn show(
                                 ui.label(figure(format::total(entry.size)));
                             });
                         }
-                        None if entry.is_dir => {}
+                        None if entry.is_dir || !folder.size_known(entry) => {}
                         None => {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(figure(format::total(entry.size)));

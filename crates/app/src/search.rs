@@ -24,6 +24,8 @@ use crowbar_index::filter::Parsed;
 #[cfg(target_os = "linux")]
 use crowbar_index::local::{LocalEngine, Miss};
 use crowbar_index::proto::VolumeStatus;
+#[cfg(any(windows, test))]
+use crowbar_index::remote::{Client, ConnectError};
 #[cfg(not(target_os = "linux"))]
 use crowbar_index::Engine;
 use crowbar_index::Query;
@@ -139,8 +141,12 @@ struct Inner {
     /// Running as administrator: without the helper, index in this process.
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     elevated: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     hub: Mutex<Option<Arc<hub::Hub>>>,
+    /// Ends the thread that connects to the helper when it is replaced or
+    /// dropped. Held while what that thread found out is put in place.
+    #[cfg(any(windows, test))]
+    connecting: Mutex<Option<Sender<()>>>,
 }
 
 /// The Linux index in this process, turned on and off by the user.
@@ -173,6 +179,11 @@ impl Local {
     }
 }
 
+#[cfg(any(windows, test))]
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl Inner {
     fn new(source: Source, lister: Arc<dyn Lister>, notify: Notify) -> Self {
         Self {
@@ -185,8 +196,10 @@ impl Inner {
             #[cfg(target_os = "linux")]
             local: Local::default(),
             elevated: false,
-            #[cfg(windows)]
+            #[cfg(any(windows, test))]
             hub: Mutex::new(None),
+            #[cfg(any(windows, test))]
+            connecting: Mutex::new(None),
         }
     }
 
@@ -279,14 +292,90 @@ impl Inner {
     }
 
     /// The helper is not there (`why`): index in this process when elevated,
-    /// else walk folders.
-    #[cfg(windows)]
-    fn no_helper(self: &Arc<Self>, why: NoIndex) {
+    /// else walk folders. Returns whether to go on looking for it.
+    #[cfg(any(windows, test))]
+    fn no_helper(self: &Arc<Self>, why: NoIndex) -> bool {
+        #[cfg(windows)]
         if self.elevated {
             self.start_engine();
-        } else {
-            self.set_source(Source::Walk(why));
+            return false;
         }
+        // Another version stays one until it is updated.
+        let go_on = !matches!(why, NoIndex::Version { .. });
+        self.set_source(Source::Walk(why));
+        go_on
+    }
+
+    /// Connects to the helper with `dial`, on a thread of its own, and again
+    /// whenever the connection is lost. Replaces the connection before.
+    #[cfg(any(windows, test))]
+    fn connect_helper(
+        self: &Arc<Self>,
+        dial: impl FnMut() -> Result<Client, ConnectError> + Send + 'static,
+    ) {
+        use crossbeam_channel::RecvTimeoutError::Timeout;
+        let (go_on, stop) = crossbeam_channel::bounded(0);
+        {
+            let mut connecting = lock(&self.connecting);
+            *connecting = Some(go_on);
+            if let Some(old) = lock(&self.hub).take() {
+                old.close();
+            }
+            self.set_source(Source::Starting);
+        }
+        let inner = Arc::downgrade(self);
+        let mut first = true;
+        let spawned = std::thread::Builder::new()
+            .name("crowbar-helper-read".into())
+            .spawn(move || {
+                hub::keep(
+                    dial,
+                    |news| {
+                        let first = std::mem::take(&mut first);
+                        let inner = inner.upgrade();
+                        inner.is_some_and(|i| i.helper_news(news, &stop, first))
+                    },
+                    |pause| stop.recv_timeout(pause) == Err(Timeout),
+                )
+            });
+        if let Err(e) = spawned {
+            self.set_source(Source::Walk(NoIndex::Failed(e.to_string())));
+        }
+    }
+
+    /// Puts in place what the thread that holds `stop` found out; `first`:
+    /// its first word. False once it is not wanted any more.
+    #[cfg(any(windows, test))]
+    fn helper_news(self: &Arc<Self>, news: hub::News, stop: &Receiver<()>, first: bool) -> bool {
+        let connecting = lock(&self.connecting);
+        if stop.try_recv() == Err(crossbeam_channel::TryRecvError::Disconnected) {
+            return false;
+        }
+        match news {
+            hub::News::Connected(hub) => {
+                *lock(&self.hub) = Some(hub);
+                self.set_source(Source::Helper);
+            }
+            hub::News::Volumes(volumes) => self.set_volumes(volumes),
+            hub::News::Lost(why) => {
+                *lock(&self.hub) = None;
+                self.set_volumes(Vec::new());
+                self.set_source(Source::Walk(NoIndex::Failed(why)));
+            }
+            hub::News::Failed(e) => {
+                let why = match e {
+                    ConnectError::Version { helper } => NoIndex::Version { helper },
+                    // What the first try or the loss said still holds.
+                    _ if !first => return true,
+                    ConnectError::NotRunning(_) => NoIndex::NotRunning,
+                    e => NoIndex::Failed(e.to_string()),
+                };
+                // Starting the index here must not hold up the UI's thread.
+                drop(connecting);
+                return self.no_helper(why);
+            }
+        }
+        true
     }
 }
 
@@ -362,20 +451,12 @@ impl Searcher {
         }
     }
 
-    /// Looks for the helper (again, after installing it).
+    /// Looks for the helper (again, after installing it), and keeps looking
+    /// whenever it is not there.
     pub fn connect(&self) {
         #[cfg(windows)]
-        {
-            self.inner.set_source(Source::Starting);
-            let inner = Arc::clone(&self.inner);
-            let spawned = std::thread::Builder::new()
-                .name("crowbar-search-connect".into())
-                .spawn(move || hub::connect(&inner));
-            if let Err(e) = spawned {
-                self.inner
-                    .set_source(Source::Walk(NoIndex::Failed(e.to_string())));
-            }
-        }
+        self.inner
+            .connect_helper(|| Client::connect(std::time::Duration::from_secs(2)));
         #[cfg(not(windows))]
         self.inner.set_source(Source::Walk(NoIndex::Unsupported));
     }
@@ -510,15 +591,12 @@ impl Drop for Searcher {
         if let Some(engine) = self.inner.local.set(None) {
             engine.shutdown();
         }
-        #[cfg(windows)]
-        if let Some(hub) = self
-            .inner
-            .hub
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
+        #[cfg(any(windows, test))]
         {
-            hub.close();
+            *lock(&self.inner.connecting) = None;
+            if let Some(hub) = lock(&self.inner.hub).take() {
+                hub.close();
+            }
         }
     }
 }
@@ -1636,6 +1714,51 @@ mod tests {
         assert!(result.unwrap_err().contains("command palette"));
         assert_eq!(sizes(&disk).total, 4);
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// The helper's service restarts while the app runs.
+    #[test]
+    #[cfg(unix)]
+    fn a_helper_that_comes_back_is_used_again() {
+        use crowbar_index::proto::Response;
+        let lister: Arc<dyn Lister> = Arc::from(crowbar_fs_engine::default_lister());
+        let searcher = Searcher {
+            inner: Arc::new(Inner::new(Source::Starting, lister, Arc::new(|| {}))),
+        };
+        let wait = |wanted: &dyn Fn(Source) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !wanted(searcher.source()) {
+                assert!(Instant::now() < deadline, "{:?}", searcher.source());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let (helpers, connected) = crossbeam_channel::unbounded();
+        let dial = move || {
+            let (client, helper) = hub::tests::Helper::dial();
+            helper.say(&Response::Status(Vec::new()));
+            let _ = helpers.send(helper);
+            Ok(client)
+        };
+        searcher.inner.connect_helper(dial.clone());
+        wait(&|s| s == Source::Helper);
+        let helper = connected.recv().unwrap();
+        helper.leave();
+        wait(&|s| matches!(s, Source::Walk(NoIndex::Failed(_))));
+        wait(&|s| s == Source::Helper);
+        connected.recv().unwrap();
+        // Asked for again (it was installed anew): the thread before ends.
+        searcher.inner.connect_helper(dial);
+        wait(&|s| s == Source::Helper);
+        let last = connected.recv().unwrap();
+        // Another version is not asked again and again.
+        last.leave();
+        let (asked, answers) = crossbeam_channel::unbounded();
+        searcher.inner.connect_helper(move || {
+            let _ = asked.send(());
+            Err(ConnectError::Version { helper: 99 })
+        });
+        wait(&|s| s == Source::Walk(NoIndex::Version { helper: 99 }));
+        assert_eq!(answers.iter().count(), 1);
     }
 
     /// Against a running helper (`crowbar-helper run`): the app's own

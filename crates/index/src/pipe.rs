@@ -52,7 +52,9 @@ use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 /// What a client may do: read, write data, read attributes and the owner.
 /// Not `FILE_CREATE_PIPE_INSTANCE`.
 const CLIENT_ACCESS: u32 = FILE_GENERIC_READ.0 | FILE_WRITE_DATA.0;
-const MAX_INSTANCES: u32 = 16;
+/// One for each client, the one being refused, and the next to come in on:
+/// making one more fails, which would end the helper.
+const MAX_INSTANCES: u32 = crate::remote::MAX_CLIENTS as u32 + 2;
 const BUFFER: u32 = 64 * 1024;
 const SYSTEM_SID: &str = "S-1-5-18";
 const ADMINS_SID: &str = "S-1-5-32-544";

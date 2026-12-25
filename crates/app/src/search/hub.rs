@@ -9,7 +9,7 @@ use super::{entry_of, Found, Job};
 use crossbeam_channel::Sender;
 use crowbar_index::map::MapItem;
 use crowbar_index::proto::{FolderSize, RecentChange, Request, Response, Scope, VolumeStatus};
-use crowbar_index::remote::Client;
+use crowbar_index::remote::{Client, ConnectError};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -19,6 +19,9 @@ use std::time::Duration;
 const STATUS_EVERY: Duration = Duration::from_secs(3);
 /// How long a folder-sizes answer may take before it is given up.
 const SIZES_TIMEOUT: Duration = Duration::from_secs(5);
+/// The pauses between tries to connect.
+const FIRST_PAUSE: Duration = Duration::from_secs(1);
+const LAST_PAUSE: Duration = Duration::from_secs(60);
 const ODD: &str = "the index helper answered something else";
 
 pub struct Hub {
@@ -262,53 +265,70 @@ impl Hub {
     }
 }
 
-/// Connects (on a background thread) and starts the hub, or records why not.
-#[cfg(windows)]
-pub fn connect(inner: &Arc<super::Inner>) {
-    use super::{NoIndex, Source};
-    use crowbar_index::remote::ConnectError;
-    let client = match Client::connect(Duration::from_secs(2)) {
-        Ok(c) => Arc::new(c),
-        Err(ConnectError::NotRunning(_)) => return inner.no_helper(NoIndex::NotRunning),
-        Err(ConnectError::Version { helper }) => {
-            return inner.no_helper(NoIndex::Version { helper })
-        }
-        Err(e) => return inner.no_helper(NoIndex::Failed(e.to_string())),
-    };
-    let hub = match Hub::start(Arc::clone(&client)) {
-        Ok(hub) => hub,
-        Err(e) => return inner.no_helper(NoIndex::Failed(e.to_string())),
-    };
-    let weak = (Arc::downgrade(inner), Arc::downgrade(&hub));
-    *inner.hub.lock().unwrap_or_else(PoisonError::into_inner) = Some(hub);
-    inner.set_source(Source::Helper);
-    let _ = std::thread::Builder::new()
-        .name("crowbar-helper-read".into())
-        .spawn(move || loop {
-            let response = client.recv();
-            let (Some(inner), Some(hub)) = (weak.0.upgrade(), weak.1.upgrade()) else {
-                return;
-            };
-            match response {
-                Ok(response) => {
-                    if let Some(volumes) = hub.answer(response) {
-                        inner.set_volumes(volumes);
+/// What [`keep`] tells.
+pub enum News {
+    Connected(Arc<Hub>),
+    /// The drives' status.
+    Volumes(Vec<VolumeStatus>),
+    /// The connection ended, and why. What was asked has been answered.
+    Lost(String),
+    /// One try to connect failed.
+    Failed(ConnectError),
+}
+
+/// Stays connected to the helper: over and over connects with `dial`, reads
+/// the answers until the connection ends, and lets a pause go by that grows
+/// from [`FIRST_PAUSE`] to [`LAST_PAUSE`] until a connection works. Ends when
+/// `tell` or `pause` says false.
+pub fn keep(
+    mut dial: impl FnMut() -> Result<Client, ConnectError>,
+    mut tell: impl FnMut(News) -> bool,
+    mut pause: impl FnMut(Duration) -> bool,
+) {
+    let mut wait = FIRST_PAUSE;
+    loop {
+        let connected = dial().and_then(|client| {
+            let client = Arc::new(client);
+            let hub = Hub::start(Arc::clone(&client)).map_err(ConnectError::Other)?;
+            Ok((client, hub))
+        });
+        let go_on = match connected {
+            Ok((client, hub)) => {
+                let mut go_on = tell(News::Connected(Arc::clone(&hub)));
+                while go_on {
+                    match client.recv() {
+                        Ok(response) => {
+                            if let Some(volumes) = hub.answer(response) {
+                                // It works, so the next loss is a new one.
+                                wait = FIRST_PAUSE;
+                                go_on = tell(News::Volumes(volumes));
+                            }
+                        }
+                        Err(e) => {
+                            let why = format!("the index helper stopped answering ({e})");
+                            hub.lost(&why);
+                            go_on = tell(News::Lost(why));
+                            break;
+                        }
                     }
                 }
-                Err(e) => {
-                    let lost = format!("the index helper stopped answering ({e})");
-                    hub.lost(&lost);
-                    *inner.hub.lock().unwrap_or_else(PoisonError::into_inner) = None;
-                    inner.set_volumes(Vec::new());
-                    inner.set_source(Source::Walk(NoIndex::Failed(lost)));
-                    return;
+                if !go_on {
+                    hub.lost("the index helper is not connected");
+                    hub.close();
                 }
+                go_on
             }
-        });
+            Err(e) => tell(News::Failed(e)),
+        };
+        if !go_on || !pause(wait) {
+            return;
+        }
+        wait = (wait * 2).min(LAST_PAUSE);
+    }
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub mod tests {
     use super::super::Scope as Where;
     use super::*;
     use crossbeam_channel::Receiver;
@@ -316,11 +336,11 @@ mod tests {
     use std::os::unix::net::UnixStream;
 
     /// The helper's end of a connection, played by the test.
-    struct Helper(UnixStream);
+    pub struct Helper(UnixStream);
 
     impl Helper {
-        /// A hub and the helper it is connected to, after the hello.
-        fn new() -> (Arc<Hub>, Arc<Client>, Helper) {
+        /// A client, and the helper it said hello to.
+        pub fn dial() -> (Client, Helper) {
             let (ours, theirs) = UnixStream::pair().unwrap();
             theirs
                 .set_read_timeout(Some(Duration::from_secs(20)))
@@ -330,8 +350,20 @@ mod tests {
             helper.say(&Response::Hello {
                 version: PROTOCOL_VERSION,
             });
-            let client = Arc::new(Client::over(ours).unwrap());
+            let client = Client::over(ours, Duration::from_secs(20)).unwrap();
             assert!(matches!(helper.read(), Request::Hello { .. }));
+            (client, helper)
+        }
+
+        /// Ends its side; what it said can still be read.
+        pub fn leave(&self) {
+            self.0.shutdown(std::net::Shutdown::Write).unwrap();
+        }
+
+        /// A hub and the helper it is connected to, after the hello.
+        fn new() -> (Arc<Hub>, Arc<Client>, Helper) {
+            let (client, helper) = Helper::dial();
+            let client = Arc::new(client);
             let hub = Hub::start(Arc::clone(&client)).unwrap();
             (hub, client, helper)
         }
@@ -357,7 +389,7 @@ mod tests {
             }
         }
 
-        fn say(&self, response: &Response) {
+        pub fn say(&self, response: &Response) {
             write_frame(&mut &self.0, &response.encode()).unwrap();
         }
     }
@@ -466,5 +498,49 @@ mod tests {
         let (_c, late) = start(&hub, "c");
         assert_eq!(end(&late), Err("gone".into()));
         assert_eq!(hub.recent(8), Err("gone".into()));
+    }
+
+    #[test]
+    fn it_connects_again_after_pauses_that_grow() {
+        let gone = || {
+            let gone = std::io::Error::from(std::io::ErrorKind::NotFound);
+            Err(ConnectError::NotRunning(gone))
+        };
+        let mut helpers = Vec::new();
+        let mut tries = 0;
+        let mut told = Vec::new();
+        let mut pauses = Vec::new();
+        keep(
+            || {
+                tries += 1;
+                // Not there, there twice (the second time it says nothing
+                // before it leaves), and away for good.
+                if ![4, 5].contains(&tries) {
+                    return gone();
+                }
+                let (client, helper) = Helper::dial();
+                if tries == 4 {
+                    helper.say(&Response::Status(Vec::new()));
+                }
+                helper.leave();
+                helpers.push(helper);
+                Ok(client)
+            },
+            |news| {
+                told.push(match news {
+                    News::Connected(_) => 'c',
+                    News::Volumes(_) => 'v',
+                    News::Lost(_) => 'l',
+                    News::Failed(_) => 'f',
+                });
+                true
+            },
+            |pause| {
+                pauses.push(pause.as_secs());
+                pauses.len() < 13
+            },
+        );
+        assert_eq!(told.iter().collect::<String>(), "fffcvlclffffffff");
+        assert_eq!(pauses, [1, 2, 4, 1, 2, 4, 8, 16, 32, 60, 60, 60, 60]);
     }
 }

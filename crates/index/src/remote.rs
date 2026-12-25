@@ -28,6 +28,10 @@ use std::time::{Duration, Instant};
 
 /// Results per `Hits` frame, in bytes (about 2,500 typical paths).
 pub const BATCH_BYTES: usize = 256 * 1024;
+/// Clients at once; more are refused.
+pub const MAX_CLIENTS: usize = 16;
+/// How long the other end may take to say hello.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Searches of one client that may wait for their turn; more are refused.
 const MAX_WAITING: usize = 64;
 
@@ -126,12 +130,21 @@ pub fn serve<L: Listener + 'static>(engine: Arc<Engine>, server: Arc<L>) -> io::
     let mut sessions: Vec<(Weak<L::Link>, JoinHandle<()>)> = Vec::new();
     while let Some(pipe) = server.accept()? {
         sessions.retain(|(_, thread)| !thread.is_finished());
+        if sessions.len() >= MAX_CLIENTS {
+            // Short enough never to wait for the client to read it.
+            let refusal = Response::Error {
+                id: 0,
+                message: "too many windows are connected to the index helper".into(),
+            };
+            let _ = write_frame(&mut Stream(&pipe), &refusal.encode());
+            continue;
+        }
         let pipe = Arc::new(pipe);
         let (p, e, s) = (Arc::clone(&pipe), Arc::clone(&engine), Arc::clone(&server));
         let spawned = std::thread::Builder::new()
             .name("crowbar-client".into())
             .spawn(move || {
-                let _ = session(&e, &*p, &|| s.check(&p));
+                let _ = session(&e, &*p, &|| s.check(&p), HELLO_TIMEOUT);
             });
         // Out of threads: drop this client, keep serving the others.
         if let Ok(thread) = spawned {
@@ -157,9 +170,16 @@ struct Job {
 }
 
 /// One client, from `Hello` until it leaves or the connection is cancelled.
-/// `check` says whether it may ask anything.
-fn session(engine: &Engine, pipe: &dyn Link, check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
-    let first = Request::decode(&read_frame(&mut Stream(pipe), MAX_REQUEST)?)?;
+/// `check` says whether it may ask anything; `hello` is how long it may take
+/// to say so.
+fn session(
+    engine: &Engine,
+    pipe: &dyn Link,
+    check: &dyn Fn() -> io::Result<()>,
+    hello: Duration,
+) -> io::Result<()> {
+    let first = within(pipe, hello, || read_frame(&mut Stream(pipe), MAX_REQUEST))?;
+    let first = Request::decode(&first)?;
     check()?;
     let Request::Hello { version } = first else {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "no Hello first"));
@@ -283,6 +303,34 @@ fn session(engine: &Engine, pipe: &dyn Link, check: &dyn Fn() -> io::Result<()>)
     })
 }
 
+/// Runs `talk` on `link`, and ends the connection if that takes longer than
+/// `time`.
+fn within<T>(
+    link: &dyn Link,
+    time: Duration,
+    talk: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    std::thread::scope(|scope| {
+        let (done, wait) = crossbeam_channel::bounded::<()>(0);
+        let timer = std::thread::Builder::new()
+            .name("crowbar-hello".into())
+            .spawn_scoped(scope, move || {
+                let late = wait.recv_timeout(time).is_err_and(|e| e.is_timeout());
+                if late {
+                    link.cancel();
+                }
+                late
+            })?;
+        let result = talk();
+        drop(done);
+        if timer.join().unwrap_or(false) {
+            let late = "the other end said nothing in time";
+            return Err(io::Error::new(io::ErrorKind::TimedOut, late));
+        }
+        result
+    })
+}
+
 /// Ends the connection when dropped.
 struct Close<'a>(&'a dyn Link);
 
@@ -396,11 +444,12 @@ impl Client {
             io::ErrorKind::NotFound => ConnectError::NotRunning(e),
             _ => ConnectError::Other(e),
         })?;
-        Self::over(pipe)
+        Self::over(pipe, HELLO_TIMEOUT)
     }
 
-    /// Says hello to the helper at the other end of `link`.
-    pub fn over(link: impl Link + 'static) -> Result<Self, ConnectError> {
+    /// Says hello to the helper at the other end of `link`, which has
+    /// `timeout` to answer.
+    pub fn over(link: impl Link + 'static, timeout: Duration) -> Result<Self, ConnectError> {
         let client = Self {
             pipe: Box::new(link),
             out: Mutex::new(()),
@@ -408,10 +457,14 @@ impl Client {
         let hello = Request::Hello {
             version: PROTOCOL_VERSION,
         };
-        client.send(&hello).map_err(ConnectError::Other)?;
-        match client.recv().map_err(ConnectError::Other)? {
+        let answer = within(&*client.pipe, timeout, || {
+            client.send(&hello)?;
+            client.recv()
+        });
+        match answer.map_err(ConnectError::Other)? {
             Response::Hello { version } if version == PROTOCOL_VERSION => Ok(client),
             Response::Hello { version } => Err(ConnectError::Version { helper: version }),
+            Response::Error { message, .. } => Err(ConnectError::Other(io::Error::other(message))),
             other => Err(ConnectError::Other(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{other:?} instead of Hello"),
@@ -566,7 +619,7 @@ mod tests {
 
     impl Helper {
         fn client(&self) -> Client {
-            Client::over(self.connect()).unwrap()
+            Client::over(self.connect(), Duration::from_secs(20)).unwrap()
         }
     }
 
@@ -876,6 +929,40 @@ mod tests {
             }
         );
         assert!(read_frame(&mut Stream(&pipe), MAX_RESPONSE).is_err());
+    }
+
+    #[test]
+    fn one_client_too_many_is_refused_and_the_others_stay() {
+        let helper = Helper::start(engine(0));
+        let mut clients: Vec<Client> = (0..MAX_CLIENTS).map(|_| helper.client()).collect();
+        for _ in 0..3 {
+            let refused = Client::over(helper.connect(), Duration::from_secs(20));
+            assert!(matches!(refused, Err(ConnectError::Other(_))));
+        }
+        for c in &clients {
+            assert_eq!(search(c, 1, "note", None, 10).unwrap().0, 2);
+        }
+        // One leaves: there is room again, as soon as the helper noticed.
+        clients.pop();
+        let until = Instant::now() + Duration::from_secs(20);
+        while Client::over(helper.connect(), Duration::from_secs(20)).is_err() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_end_that_says_nothing_is_not_waited_for() {
+        let short = Duration::from_millis(30);
+        let (link, _silent) = UnixStream::pair().unwrap();
+        let ended = session(&engine(0), &link, &|| Ok(()), short).unwrap_err();
+        assert_eq!(ended.kind(), io::ErrorKind::TimedOut);
+        let (link, _silent) = UnixStream::pair().unwrap();
+        match Client::over(link, short) {
+            Err(ConnectError::Other(e)) => assert_eq!(e.kind(), io::ErrorKind::TimedOut),
+            other => panic!("{:?}", other.err()),
+        }
     }
 
     #[test]

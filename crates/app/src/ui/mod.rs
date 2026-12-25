@@ -10,6 +10,7 @@ mod filter_deck;
 mod filter_hints;
 pub mod grid;
 pub mod launch;
+mod long_list;
 pub mod locks;
 pub mod marquee;
 pub mod nav_pane;

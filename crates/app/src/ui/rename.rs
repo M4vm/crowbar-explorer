@@ -242,7 +242,7 @@ mod tests {
             columns: 1,
             table: None,
         });
-        let offset = |o: f32, row| match Scroll::Offset(o).with_row(row, last) {
+        let offset = |o: f64, row| match Scroll::Offset(o).with_row(row, last) {
             Scroll::Offset(o) => Some(o),
             _ => None,
         };

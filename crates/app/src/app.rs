@@ -850,19 +850,20 @@ impl CrowbarApp {
     /// `new` replaces the shown list, so items added or removed above the
     /// view do not shift it. `None` keeps the offset: at the very top (new
     /// items there should show), or when that item is gone.
-    fn anchored_offset(&self, new: &FolderModel) -> Option<f32> {
+    fn anchored_offset(&self, new: &FolderModel) -> Option<f64> {
         let view = self
             .pane
             .viewport
             .filter(|v| v.offset > 0.0 && v.stride > 0.0)?;
         let columns = view.columns.max(1);
-        let line = (view.offset / view.stride) as usize;
-        let within = view.offset - line as f32 * view.stride;
+        let stride = f64::from(view.stride);
+        let line = (view.offset / stride) as usize;
+        let within = view.offset - line as f64 * stride;
         let row = line * columns;
         let flat = (row < self.pane.folder.len()).then(|| self.pane.folder.flat(row))?;
         let name = self.pane.folder.flat_name(flat)?;
         let new_line = new.row_of(find_flat(new, name, flat)?) / columns;
-        (new_line != line).then_some(new_line as f32 * view.stride + within)
+        (new_line != line).then_some(new_line as f64 * stride + within)
     }
 
     /// Notes whether the pane swapped in is on screen. A hidden one that
@@ -1081,7 +1082,7 @@ impl CrowbarApp {
         let first_shown = self
             .pane
             .viewport
-            .map(|v| (v.offset / v.stride.max(1.0)).ceil() as usize * v.columns.max(1));
+            .map(|v| (v.offset / f64::from(v.stride.max(1.0))).ceil() as usize * v.columns.max(1));
         let keep = self
             .pane
             .selection
@@ -2128,11 +2129,10 @@ impl CrowbarApp {
             self.pane.marquee = None;
             return;
         };
-        let area = egui::Rect::from_two_pos(marquee.start, space.to_content(pointer));
         self.pane.selection = crate::selection::Selection::boxed(
             &marquee.base,
             &self.pane.folder,
-            space.items_in(area),
+            space.items_in(marquee.start, space.to_content(pointer)),
             marquee.mods,
         );
         let visuals = ui.visuals();
@@ -2154,7 +2154,7 @@ impl CrowbarApp {
         let step = space.edge_scroll(pointer.y) * dt * 60.0;
         if step != 0.0 {
             if let Some(v) = self.pane.viewport {
-                self.pane.scroll = Scroll::Offset((v.offset + step).max(0.0));
+                self.pane.scroll = Scroll::Offset((v.offset + f64::from(step)).max(0.0));
             }
         }
         // Keep drawing while the button is held: the box follows the pointer

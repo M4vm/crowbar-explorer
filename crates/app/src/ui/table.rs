@@ -5,9 +5,11 @@ use crate::format;
 use crate::selection::{Mods, Selection};
 use crate::sort::{self, SortKey};
 use crate::ui::grid;
+use crate::ui::long_list;
 use crate::ui::rename::{Rename, RenameEnd};
 use crate::ui::Art;
 use crowbar_fs_engine::Entry;
+use egui::scroll_area::ScrollBarVisibility;
 use egui::{Align, Color32, Layout, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use egui_extras::{Column, TableBuilder};
 
@@ -169,8 +171,9 @@ pub struct Marks<'a> {
 /// The body's scroll position, as drawn.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Viewport {
-    /// Scroll offset of the body, in points.
-    pub offset: f32,
+    /// Scroll offset of the body, in points. Exact in the longest lists: an
+    /// `f32` is not (see [`crate::ui::long_list`]).
+    pub offset: f64,
     /// Visible height of the body, in points.
     pub height: f32,
     /// Distance between the tops of two rows, in points.
@@ -185,13 +188,14 @@ pub struct Viewport {
 impl Viewport {
     /// The offset that shows `row` while scrolling as little as possible, or
     /// `None` if it is already fully visible.
-    pub fn offset_to_show(&self, row: usize) -> Option<f32> {
-        let top = (row / self.columns.max(1)) as f32 * self.stride;
-        let bottom = top + self.stride;
+    pub fn offset_to_show(&self, row: usize) -> Option<f64> {
+        let (stride, height) = (f64::from(self.stride), f64::from(self.height));
+        let top = (row / self.columns.max(1)) as f64 * stride;
+        let bottom = top + stride;
         if top < self.offset {
             Some(top)
-        } else if bottom > self.offset + self.height {
-            Some(bottom - self.height)
+        } else if bottom > self.offset + height {
+            Some(bottom - height)
         } else {
             None
         }
@@ -205,7 +209,7 @@ pub enum Scroll {
     /// A new folder was opened.
     Top,
     /// This exact offset, in points (a refresh keeps the same rows in view).
-    Offset(f32),
+    Offset(f64),
     /// Just enough to show this display row (the keyboard moved the focus).
     Row(usize),
     /// This display row at the top (the view changed: keep the same items).
@@ -279,6 +283,9 @@ pub fn show(
     ui.visuals_mut().table.row_stroke = Stroke::NONE;
     // Column edges show only under the pointer, where they can be dragged.
     ui.visuals_mut().widgets.noninteractive.bg_stroke.color = Color32::TRANSPARENT;
+    let style = &ui.visuals().table;
+    let margin = style.cell_margin;
+    let stride = row_height + margin.sum().y + style.row_stroke.width;
     let lines = ui.painter().clone();
     let accent = crate::theme::accent(&visuals);
     let muted = crate::theme::muted(&visuals);
@@ -301,31 +308,42 @@ pub fn show(
     let budget = ui.available_width() - ui.spacing().item_spacing.x * columns.len() as f32 - 8.0;
     let limits = column_limits(&kinds, budget, last_widths.as_deref());
     let ctx = ui.ctx().clone();
-    let mut table = TableBuilder::new(ui);
     // Each set of columns is a table of its own to egui, with its own scroll
     // position. When the width changes the set (the preview pane narrows when
     // something is selected), the new one goes on where the old one was.
     let shown = (results, columns.len());
-    if let Some(v) = last {
-        if v.table.is_some_and(|t| t.0 == results && t != shown) {
-            table = table.vertical_scroll_offset(v.offset);
-        }
-    }
+    let mut jump = last
+        .filter(|v| v.table.is_some_and(|t| t.0 == results && t != shown))
+        .map(|v| v.offset);
+    let mut to_row = None;
     match scroll {
         Scroll::Keep => {}
-        Scroll::Top => table = table.vertical_scroll_offset(0.0),
-        Scroll::Offset(offset) => table = table.vertical_scroll_offset(offset),
-        Scroll::Anchor(row) => table = table.scroll_to_row(row, Some(Align::TOP)),
+        Scroll::Top => jump = Some(0.0),
+        Scroll::Offset(offset) => jump = Some(offset),
+        Scroll::Anchor(row) => to_row = Some((row, Some(Align::TOP))),
         // Set the offset directly. egui's animated scroll_to_row overshoots
         // when asked again before its animation ends (key repeat, typing).
         Scroll::Row(row) => match last.filter(|v| v.columns == 1) {
-            Some(v) => {
-                if let Some(offset) = v.offset_to_show(row) {
-                    table = table.vertical_scroll_offset(offset);
-                }
-            }
-            None => table = table.scroll_to_row(row, None),
+            Some(v) => jump = v.offset_to_show(row).or(jump),
+            None => to_row = Some((row, None)),
         },
+    }
+    let list_id = width_id.with("list");
+    let mut part = long_list::part(ui, list_id, folder.len(), stride, jump);
+    if let Some((row, _)) = to_row.filter(|_| part.long) {
+        // egui finds only the rows of the part it is given.
+        let top = row as f64 * f64::from(stride);
+        part = long_list::part(ui, list_id, folder.len(), stride, Some(top));
+    }
+    let mut table = TableBuilder::new(ui);
+    if let Some((row, align)) = to_row.filter(|_| !part.long) {
+        table = table.scroll_to_row(row, align);
+    }
+    if let Some(offset) = part.offset {
+        table = table.vertical_scroll_offset(offset);
+    }
+    if part.long {
+        table = table.scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden);
     }
     table = table
         .id_salt(salt)
@@ -356,7 +374,7 @@ pub fn show(
             None => Column::remainder().at_least(min_width(column)).clip(true),
         });
     }
-    table
+    let body = table
         .header(row_height, |mut header| {
             for &(column, title) in &columns {
                 let (_, response) = header.col(|ui| {
@@ -374,8 +392,8 @@ pub fn show(
             let body_clip = body.ui_mut().clip_rect();
             let widths = body.widths().to_vec();
             ctx.data_mut(|d| d.insert_temp(width_id, widths));
-            body.rows(row_height, folder.len(), |mut row| {
-                let index = row.index();
+            body.rows(row_height, part.lines, |mut row| {
+                let index = part.base + row.index();
                 let Some((flat, entry)) = folder.row(index) else {
                     return;
                 };
@@ -389,7 +407,11 @@ pub fn show(
                 let dimmed = entry.hidden || marks.cut.is_some_and(|cut| cut.contains(flat));
                 // The focus ring only where the fill does not already show it.
                 let ringed = focus == Some(flat) && !selection.contains(flat);
+                // Where the row is now: its response has the last frame's
+                // place, and none for a row that was not drawn then.
+                let place = std::cell::Cell::new(Rect::NOTHING);
                 let edges = |ui: &Ui, first: bool, last: bool| {
+                    place.set(place.get().union(ui.max_rect() + margin));
                     if ringed {
                         paint_focus_edges(ui, focus_stroke, first, last);
                     }
@@ -477,7 +499,7 @@ pub fn show(
                 });
                 let response = row.response();
                 // The first row actually laid out tells where the body is.
-                let rect = response.rect;
+                let rect = place.get();
                 let body = lines.with_clip_rect(body_clip);
                 body.hline(rect.x_range(), rect.bottom() - 0.5, row_line);
                 if selected {
@@ -490,23 +512,34 @@ pub fn show(
                 }
                 if out.space.is_none() && rect.is_finite() {
                     out.space = Some(crate::ui::marquee::Space {
-                        origin: Pos2::new(rect.left(), rect.top() - index as f32 * rect.height()),
+                        origin: rect.left_top(),
+                        above: index as f64 * f64::from(stride),
                         clip: body_clip,
-                        kind: crate::ui::marquee::Kind::Rows {
-                            stride: rect.height(),
-                        },
+                        kind: crate::ui::marquee::Kind::Rows { stride },
                         items: folder.len(),
                     });
                 }
                 if out.viewport.is_none() && rect.is_finite() {
                     let clip = body_clip;
                     out.viewport = Some(Viewport {
-                        offset: index as f32 * rect.height() + (clip.top() - rect.top()),
+                        offset: index as f64 * f64::from(stride)
+                            + f64::from(clip.top() - rect.top()),
                         height: clip.height(),
-                        stride: rect.height(),
+                        stride,
                         columns: 1,
                         table: Some(shown),
                     });
+                }
+                if entry.is_dir && rect.is_finite() {
+                    out.folder_rows.push((flat, rect));
+                }
+                if focus == Some(flat) && rect.is_finite() {
+                    out.focus_rect = Some(rect);
+                }
+                // egui knows a row by its place in the part: what it says of
+                // it now was another row's.
+                if part.moved {
+                    return;
                 }
                 // The rename field takes its own clicks.
                 if response.clicked() && renaming.is_none() {
@@ -529,14 +562,9 @@ pub fn show(
                         out.box_start = true;
                     }
                 }
-                if entry.is_dir && rect.is_finite() {
-                    out.folder_rows.push((flat, rect));
-                }
-                if focus == Some(flat) && rect.is_finite() {
-                    out.focus_rect = Some(rect);
-                }
             });
         });
+    part.scrolled(ui, body.state.unclamped_offset().y, body.inner_rect);
     if first_drawn < last_drawn {
         out.visible = first_drawn..last_drawn;
     }

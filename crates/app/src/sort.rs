@@ -13,7 +13,7 @@
 //! stands in (`push_natural_key`). Either way comparing keys is a byte compare.
 
 use crate::format;
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use crowbar_fs_engine::Entry;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -101,6 +101,10 @@ pub fn invert(order: &[u32]) -> Arc<[u32]> {
     rows.into()
 }
 
+/// How long the name keys of the last sorted folder are kept for the next sort.
+/// Making them again on all threads is quick, so there is little use in more.
+const KEEP_KEYS: Duration = Duration::from_secs(10);
+
 /// The sort thread. Dropping it ends the thread once its current sort is done.
 pub struct SortWorker {
     requests: Sender<SortRequest>,
@@ -117,7 +121,7 @@ impl SortWorker {
             .spawn(move || {
                 let mut cache = NameKeyCache::default();
                 // Ends when the SortWorker (the sender) is dropped.
-                while let Ok(first) = req_rx.recv() {
+                while let Some(first) = next_request(&req_rx, &mut cache, KEEP_KEYS) {
                     let mut queue = vec![first];
                     queue.extend(req_rx.try_iter());
                     for req in newest_per_folder(queue) {
@@ -152,6 +156,44 @@ impl SortWorker {
     /// Every finished result since the last call (for any model). Never blocks.
     pub fn try_results(&self) -> impl Iterator<Item = SortResult> + '_ {
         self.results.try_iter()
+    }
+}
+
+/// Waits for the next request; `None` once the [`SortWorker`] is gone. If none
+/// comes for `keep`, the name keys are freed: one timed wait after a sort, so an
+/// idle thread is not woken again.
+fn next_request(
+    requests: &Receiver<SortRequest>,
+    cache: &mut NameKeyCache,
+    keep: Duration,
+) -> Option<SortRequest> {
+    if cache.keys.len() > 0 {
+        match requests.recv_timeout(keep) {
+            Ok(req) => return Some(req),
+            Err(RecvTimeoutError::Disconnected) => return None,
+            Err(RecvTimeoutError::Timeout) => {
+                let large = cache.keys.bytes.capacity() > 1 << 20;
+                *cache = NameKeyCache::default();
+                if large {
+                    give_back_memory();
+                }
+            }
+        }
+    }
+    requests.recv().ok()
+}
+
+/// Sorting a huge folder leaves free memory behind that glibc would keep, in
+/// every thread that took part.
+fn give_back_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: glibc's own function, declared as in malloc.h; it frees unused
+        // pages and is safe to call at any time.
+        unsafe { malloc_trim(0) };
     }
 }
 
@@ -785,6 +827,42 @@ mod tests {
         for (i, entry) in entries.iter().enumerate() {
             assert_eq!(cache.keys.get(i), name_key(&entry.name));
         }
+    }
+
+    #[test]
+    fn keys_are_freed_when_no_sort_follows() {
+        let chunks: Vec<Arc<[Entry]>> = vec![sample().into()];
+        let alive = Arc::new(());
+        let req = || SortRequest {
+            folder_id: 1,
+            generation: 1,
+            chunks: chunks.clone(),
+            key: SortKey::default(),
+            alive: Arc::downgrade(&alive),
+        };
+        let (requests, waiting) = crossbeam_channel::unbounded();
+        let mut cache = NameKeyCache::default();
+        let before = sort_order(&chunks, SortKey::default(), 1, &mut cache);
+
+        // A request in time finds the keys still there.
+        requests.send(req()).unwrap();
+        assert!(next_request(&waiting, &mut cache, Duration::from_secs(60)).is_some());
+        assert_eq!(cache.keys.len(), 5);
+
+        // One that comes late does not, and is answered all the same.
+        let late = req();
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            requests.send(late).unwrap();
+        });
+        assert!(next_request(&waiting, &mut cache, Duration::from_millis(1)).is_some());
+        assert_eq!((cache.keys.len(), cache.keys.bytes.capacity()), (0, 0));
+        let again = sort_order(&chunks, SortKey::default(), 1, &mut cache);
+        assert_eq!(again, before);
+
+        // The worker is gone: no waiting for the time to pass.
+        sender.join().unwrap();
+        assert!(next_request(&waiting, &mut cache, Duration::from_secs(60)).is_none());
     }
 
     #[test]

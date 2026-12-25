@@ -83,6 +83,11 @@ $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
 $shot = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
 [System.Drawing.Graphics]::FromImage($shot).CopyFromScreen(0, 0, 0, 0, $shot.Size)
 $shot.Save("$env:RUNNER_TEMP\windows-app.png")
+# Uninstalling with it open removes nothing.
+Start-Process "$machine\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait
+Start-Sleep 5
+Check ((Test-Path "$machine\crowbar.exe") -and (Test-Path "$machine\unins000.exe")) "machine: an uninstall with the app open removes nothing"
+Check ((Service).Status -eq 'Running') "machine: and leaves the service running"
 Stop-Process -Id $app.Id
 SetExplorer $machine 'machine'
 # Installing again over it (an update) keeps the service.

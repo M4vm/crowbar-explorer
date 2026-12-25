@@ -143,6 +143,8 @@ fn main() -> anyhow::Result<()> {
             }
         }
     }
+    #[cfg(windows)]
+    tell_uninstaller();
     // The settings: read unless benchmarking (runs stay comparable), kept
     // unless a flag set one for this run only.
     let settings_load = (!args.scroll_bench)
@@ -405,7 +407,10 @@ fn for_explorer(arg: &std::ffi::OsStr) -> bool {
 #[cfg_attr(not(windows), allow(dead_code))] // Tested everywhere, used on Windows.
 fn explorer_command_line(args: &[OsString]) -> Vec<OsString> {
     let quote = |s: &str| {
-        if s.contains(' ') && !s.starts_with('"') {
+        // Explorer splits its line at commas too; more switches may follow
+        // one (`/root,C:\,/select,C:\x`).
+        let comma = s.contains(',') && !s.contains(",/");
+        if (s.contains(' ') || comma) && !s.starts_with('"') {
             format!("\"{s}\"")
         } else {
             s.to_owned()
@@ -514,6 +519,16 @@ fn use_parent_console() {
         // SAFETY: no pointers; fails harmlessly without a parent console.
         let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     }
+}
+
+/// Lets the uninstaller know that a Crowbar is open, whose files it could not
+/// remove (packaging/windows/crowbar.iss looks for this name).
+#[cfg(windows)]
+fn tell_uninstaller() {
+    use windows::Win32::System::Threading::CreateMutexW;
+    // SAFETY: a constant name and no attributes. The handle is left open:
+    // Windows closes it with the process, which is what it tells of.
+    let _ = unsafe { CreateMutexW(None, false, windows::core::w!("CrowbarExplorerIsOpen")) };
 }
 
 /// Reads Segoe UI from the Windows fonts folder (not bundled: it is a system font).
@@ -695,6 +710,14 @@ mod tests {
         assert_eq!(
             line(r"/select,C:\x.txt"),
             [OsString::from(r"/select,C:\x.txt")]
+        );
+        assert_eq!(
+            line(r"/select,C:\a,b.txt"),
+            [OsString::from(r#"/select,"C:\a,b.txt""#)]
+        );
+        assert_eq!(
+            line(r"/root,C:\,/select,C:\x"),
+            [OsString::from(r"/root,C:\,/select,C:\x")]
         );
         assert_eq!(
             line("shell:My Music"),

@@ -652,7 +652,7 @@ fn wait_and_relist(
     start: Instant,
 ) -> Result<(Duration, Duration), String> {
     match watcher.events().recv_timeout(WATCH_TIMEOUT) {
-        Ok(WatchEvent::Changed) => {}
+        Ok(WatchEvent::Changed(_)) => {}
         Ok(WatchEvent::Stopped(e)) => return Err(format!("watching stopped: {e}")),
         Ok(other) => return Err(format!("unexpected event {other:?}")),
         Err(_) => return Err(format!("no event within {WATCH_TIMEOUT:?}")),
@@ -668,7 +668,12 @@ fn wait_and_relist(
 
 /// Drains events until none has come for `WATCH_SETTLE`.
 fn settle(watcher: &crowbar_fs_engine::Watcher) {
-    while watcher.events().recv_timeout(WATCH_SETTLE).is_ok() {}
+    loop {
+        watcher.rearm();
+        if watcher.events().recv_timeout(WATCH_SETTLE).is_err() {
+            return;
+        }
+    }
 }
 
 /// Lists `dir`: how many entries, and whether one is called `name`.

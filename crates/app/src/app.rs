@@ -643,7 +643,7 @@ impl CrowbarApp {
     /// Ends the search: the folder comes back as it was, then refreshes.
     /// Returns whether results were shown (and the folder came back).
     fn end_search(&mut self, ctx: &egui::Context) -> bool {
-        self.pane.query = None;
+        let searched = self.pane.query.take().is_some();
         self.pane.search_box.clear();
         if self
             .pane
@@ -654,6 +654,10 @@ impl CrowbarApp {
             self.pane.pending = None;
         }
         let Some((folder, selection)) = self.pane.saved.take() else {
+            if searched {
+                // Changes were let go by while the search was on its way.
+                self.pane.refresh.changed(Instant::now());
+            }
             return false;
         };
         self.pane.folder = folder;
@@ -778,6 +782,9 @@ impl CrowbarApp {
         // place, so the wait shows (a refresh would list it out of sight).
         let failed = matches!(self.pane.folder.state(), LoadState::Failed(_));
         if failed && self.pane.folder.count() == 0 && self.pane.query.is_none() {
+            if let Some(watcher) = &self.pane.watcher {
+                watcher.rearm();
+            }
             let path = self.pane.folder.path().to_path_buf();
             self.pane.folder = open_folder(ctx, &self.lister, path, self.pane.folder.sort_key());
             self.pane.pending = None;
@@ -799,8 +806,10 @@ impl CrowbarApp {
                 WatchEvent::Started => self.pane.watch = WatchStatus::Watching,
                 // While searching, the folder put aside refreshes when it
                 // comes back; a change there must not re-run the search.
-                WatchEvent::Changed if self.pane.query.is_none() => self.pane.refresh.changed(now),
-                WatchEvent::Changed => {}
+                WatchEvent::Changed(at) if self.pane.query.is_none() => {
+                    self.pane.refresh.changed(at)
+                }
+                WatchEvent::Changed(_) => {}
                 WatchEvent::Stopped(e) => {
                     self.pane.watch = WatchStatus::Off(e.to_string());
                     self.pane.watcher = None;
@@ -871,6 +880,9 @@ impl CrowbarApp {
             self.pane.pending = Some(match &self.pane.query {
                 Some((text, scope)) => self.start_search(ctx, text, scope),
                 None => {
+                    if let Some(watcher) = &self.pane.watcher {
+                        watcher.rearm();
+                    }
                     let path = self.pane.folder.path().to_path_buf();
                     open_folder(ctx, &self.lister, path, self.pane.folder.sort_key())
                 }

@@ -20,12 +20,16 @@ smaller ones in D). Decided on the way:
   half typed.
 - **C2**: saved indexes of 1.14 and before are not used, as they can hold files without a path:
   each drive is read once more after the update.
-- **C9**: a USB disk that comes later is not indexed. Following a volume keeps it open, and
-  Windows then refuses to remove the disk safely. The cure is to let go of it when Windows asks
-  (`DBT_DEVICEQUERYREMOVE`), also for those there at the start.
+- **C9**: USB disks that come later are indexed too, on the branch `fix/usb-disks`. Following a
+  volume keeps it open, and Windows then refuses to remove the disk safely, so the index lets go
+  of it when Windows asks (`index/src/removal.rs`), also of those there at the start. To try on
+  Windows: that a volume's handle gets that notice in a service.
 
 Found on the way, open (all *read*):
 
+- Windows: a tab that shows a folder of a USB disk keeps that folder open
+  (`fs-engine/src/watch.rs:205`), so Windows probably refuses to remove the disk safely until
+  the tab is elsewhere. The notice of `index/src/removal.rs` would do here as well.
 - Linux: a folder deleted and made again within 0.3 s (`rm -rf target && cargo build`) is not
   watched or read again, so what is in it can be up to 20 min old (`local/mod.rs`, `follow`).
 - Linux: a search by walking has no time limit on a dead share, and a link that leads to a

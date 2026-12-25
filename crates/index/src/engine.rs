@@ -11,11 +11,12 @@ use crate::journal::{follow_shared, read, Follower, Notify, Shared};
 use crate::map::MapItem;
 use crate::mft::{read_volume_until, DEFAULT_BUFFER};
 use crate::proto::{FolderSize, Item, RecentChange, Scope, VolumeState, VolumeStatus};
+use crate::removal::Removal;
 use crate::{load, search, FollowEvent, Query, VolumeIndex};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,9 @@ pub const SAVE_EVERY: Duration = Duration::from_secs(10 * 60);
 pub const MAX_SIZE_BYTES: usize = crate::proto::MAX_RESPONSE / 2;
 /// How often a volume thread looks at the stop flag while idle.
 const TICK: Duration = Duration::from_millis(250);
+/// How long Windows is kept waiting for a drive to be let go of when it is to
+/// be removed. It takes [`TICK`] and a batch, or a save.
+const LET_GO: Duration = Duration::from_secs(10);
 
 /// How long the engine waits for what; tests wait less.
 #[derive(Clone, Copy)]
@@ -104,7 +108,13 @@ trait Drive: Send + Sync {
     fn sizes(&self, index: &Shared, stop: &AtomicBool) -> io::Result<()>;
     /// Follows the volume's changes from where `index` stands.
     fn follow(&self, index: Shared, notify: Notify) -> io::Result<Follower>;
+    /// Calls `tell` when the drive is to be removed, until the result is
+    /// dropped. `None` if nothing will be told.
+    fn watch(&self, root: &str, tell: Tell) -> Option<Watch>;
 }
+
+type Tell = Box<dyn Fn(Removal) + Send + Sync>;
+type Watch = Box<dyn std::any::Any>;
 
 /// The drives Windows has.
 struct Ntfs;
@@ -120,6 +130,16 @@ impl Drive for Ntfs {
 
     fn follow(&self, index: Shared, notify: Notify) -> io::Result<Follower> {
         follow_shared(index, notify)
+    }
+
+    #[cfg(windows)]
+    fn watch(&self, root: &str, tell: Tell) -> Option<Watch> {
+        Some(Box::new(crate::removal::Watch::new(root, tell).ok()?))
+    }
+
+    #[cfg(not(windows))]
+    fn watch(&self, _root: &str, _tell: Tell) -> Option<Watch> {
+        None
     }
 }
 
@@ -167,10 +187,29 @@ struct Volume {
     resting: AtomicBool,
     /// The drive was gone and is there again: no need to wait any longer.
     back: AtomicBool,
+    /// It came while the engine ran. What is saved for its letter can be
+    /// another disk's.
+    late: bool,
+    /// Gives up what is being read of the drive: the engine stops, or the
+    /// drive is to be removed.
+    stop: AtomicBool,
+    hold: Mutex<Hold>,
+    let_go: Condvar,
+}
+
+/// Who has the drive.
+#[derive(Default)]
+struct Hold {
+    /// Its thread has it open.
+    open: bool,
+    /// It is to be removed, and must not be opened.
+    asked: bool,
+    /// It has been.
+    gone: bool,
 }
 
 impl Volume {
-    fn new(root: String, file: Option<PathBuf>) -> Self {
+    fn new(root: String, file: Option<PathBuf>, late: bool) -> Self {
         Self {
             root,
             file,
@@ -178,6 +217,54 @@ impl Volume {
             status: Mutex::new(Status::new(VolumeState::Loading)),
             resting: AtomicBool::new(false),
             back: AtomicBool::new(false),
+            late,
+            stop: AtomicBool::new(false),
+            hold: Mutex::default(),
+            let_go: Condvar::new(),
+        }
+    }
+
+    fn hold(&self) -> MutexGuard<'_, Hold> {
+        self.hold.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_asked(&self) -> bool {
+        self.hold().asked
+    }
+
+    fn is_gone(&self) -> bool {
+        self.hold().gone
+    }
+
+    /// Its thread has nothing open on the drive any more.
+    fn released(&self) {
+        self.hold().open = false;
+        self.let_go.notify_all();
+    }
+
+    /// Windows says something about removing the drive. When it is asked for,
+    /// returns once the drive's thread let go of it, or after [`LET_GO`].
+    fn removal(&self, what: Removal, signal: &Signal) {
+        {
+            let mut hold = self.hold();
+            match what {
+                Removal::Asked | Removal::Gone => {
+                    hold.asked = true;
+                    hold.gone |= what == Removal::Gone;
+                    self.stop.store(true, Ordering::Relaxed);
+                }
+                Removal::Refused if hold.asked && !hold.gone => {
+                    self.back.store(true, Ordering::Relaxed);
+                }
+                Removal::Refused => return,
+            }
+        }
+        signal.wake();
+        if what == Removal::Asked {
+            let hold = self.hold();
+            let _ = self
+                .let_go
+                .wait_timeout_while(hold, LET_GO, |hold| hold.open);
         }
     }
 
@@ -221,6 +308,8 @@ struct Inner {
     notify: Notify,
     times: Times,
     signal: Signal,
+    /// Somebody looks for new drives ([`Engine::watch_drives`]).
+    looking: AtomicBool,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -232,14 +321,18 @@ impl Inner {
             .clone()
     }
 
-    /// Starts indexing the drive at `root`.
-    fn add(self: &Arc<Self>, root: String) {
+    /// Starts indexing the drive at `root`; `late`: it came just now.
+    fn add(self: &Arc<Self>, root: String, late: bool) {
         let file = self.dir.as_ref().map(|d| crate::index_file(d, &root));
-        let volume = Arc::new(Volume::new(root, file));
+        let volume = Arc::new(Volume::new(root, file, late));
         self.volumes
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .push(Arc::clone(&volume));
+        // Stopped just now: that may have missed this one.
+        if self.signal.stopped() {
+            volume.stop.store(true, Ordering::Relaxed);
+        }
         let (inner, v) = (Arc::clone(self), Arc::clone(&volume));
         if let Err(e) = self.spawn("crowbar-volume", move || run_volume(&inner, &v)) {
             volume.set(VolumeState::Stopped, e.to_string(), &self.notify);
@@ -248,19 +341,65 @@ impl Inner {
 
     fn spawn(&self, name: &str, run: impl FnOnce() + Send + 'static) -> io::Result<()> {
         let thread = std::thread::Builder::new().name(name.into()).spawn(run)?;
-        self.threads
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(thread);
+        let mut threads = self.threads.lock().unwrap_or_else(PoisonError::into_inner);
+        // Those of drives that were removed.
+        threads.retain(|t| !t.is_finished());
+        threads.push(thread);
         Ok(())
+    }
+
+    /// Opens the drive to its thread, and has it told when the drive is to be
+    /// removed. False if it is to be removed now.
+    fn take_up(self: &Arc<Self>, volume: &Arc<Volume>, watch: &mut Option<Watch>) -> bool {
+        // Ending it waits for what it is telling, which waits for this thread
+        // only while that has the drive open.
+        *watch = None;
+        let (inner, told) = (Arc::downgrade(self), Arc::clone(volume));
+        *watch = self.drive.watch(
+            &volume.root,
+            Box::new(move |what| {
+                if let Some(inner) = inner.upgrade() {
+                    told.removal(what, &inner.signal);
+                }
+            }),
+        );
+        let mut hold = volume.hold();
+        hold.open = !hold.asked;
+        hold.open
+    }
+
+    /// The drive is to be removed, and its thread has let go of it: waits for
+    /// what comes of that. False if it was removed.
+    fn away(&self, volume: &Volume) -> bool {
+        volume.set(
+            VolumeState::Stopped,
+            "the drive is being removed",
+            &self.notify,
+        );
+        // Not told how it ended: tried again after a while.
+        self.signal.wait(self.times.look, || {
+            volume.back.load(Ordering::Relaxed) || volume.is_gone()
+        });
+        if volume.is_gone() && self.looking.load(Ordering::Relaxed) {
+            return false;
+        }
+        volume.back.store(false, Ordering::Relaxed);
+        let mut hold = volume.hold();
+        (hold.asked, hold.gone) = (false, false);
+        volume.stop.store(false, Ordering::Relaxed);
+        if self.signal.stopped() {
+            volume.stop.store(true, Ordering::Relaxed);
+        }
+        true
     }
 
     /// Waits before a drive that failed is tried again; true if it was gone
     /// and came back meanwhile.
     fn rest(&self, volume: &Volume, time: Duration) -> bool {
         volume.resting.store(true, Ordering::Relaxed);
-        self.signal
-            .wait(time, || volume.back.load(Ordering::Relaxed));
+        self.signal.wait(time, || {
+            volume.back.load(Ordering::Relaxed) || volume.is_asked()
+        });
         volume.resting.store(false, Ordering::Relaxed);
         volume.back.swap(false, Ordering::Relaxed)
     }
@@ -277,7 +416,7 @@ impl Inner {
         let found = find(&known);
         for root in &found {
             match volumes.iter().find(|v| v.root.eq_ignore_ascii_case(root)) {
-                None => self.add(root.clone()),
+                None => self.add(root.clone(), true),
                 Some(volume) if !there.contains(root) => {
                     volume.back.store(true, Ordering::Relaxed);
                     self.signal.wake();
@@ -316,10 +455,11 @@ impl Engine {
             notify,
             times,
             signal: Signal::default(),
+            looking: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
         });
         for root in roots {
-            inner.add(root);
+            inner.add(root, false);
         }
         Self { inner }
     }
@@ -330,7 +470,7 @@ impl Engine {
     pub fn watch_drives(&self, find: impl Fn(&[String]) -> Vec<String> + Send + 'static) {
         let inner = Arc::clone(&self.inner);
         // Without a thread to spare, the drives there are now have to do.
-        let _ = self.inner.spawn("crowbar-drives", move || {
+        let looking = self.inner.spawn("crowbar-drives", move || {
             let mut there = Vec::new();
             loop {
                 inner.signal.wait(inner.times.look, || false);
@@ -340,13 +480,14 @@ impl Engine {
                 inner.look(&find, &mut there);
             }
         });
+        self.inner.looking.store(looking.is_ok(), Ordering::Relaxed);
     }
 
     /// Indexes that are already built, not followed or saved (tests, tools).
     pub fn with_indexes(indexes: Vec<VolumeIndex>) -> Self {
         let engine = Self::start(None, Vec::new(), || {});
         let volumes = indexes.into_iter().map(|ix| {
-            let volume = Volume::new(ix.root().to_owned(), None);
+            let volume = Volume::new(ix.root().to_owned(), None, false);
             *volume.status.lock().unwrap_or_else(PoisonError::into_inner) =
                 Status::new(VolumeState::Ready);
             *volume.index.write().unwrap_or_else(PoisonError::into_inner) =
@@ -531,6 +672,9 @@ impl Engine {
     /// drive that is still being read is given up and not saved.
     pub fn shutdown(&self) {
         self.inner.signal.stop.store(true, Ordering::Relaxed);
+        for volume in self.inner.volumes() {
+            volume.stop.store(true, Ordering::Relaxed);
+        }
         self.inner.signal.wake();
         // Again and again: the last look for drives may have started another.
         loop {
@@ -618,8 +762,13 @@ impl Drop for Engine {
     }
 }
 
-/// The index of `volume`, loaded or read, and how; `None` once told to stop.
-fn open(engine: &Inner, volume: &Volume) -> Option<(VolumeIndex, &'static str, Duration)> {
+/// The index of `volume`, loaded or read, and how; `None` once told to stop,
+/// or if the drive was removed.
+fn open(
+    engine: &Arc<Inner>,
+    volume: &Arc<Volume>,
+    watch: &mut Option<Watch>,
+) -> Option<(VolumeIndex, &'static str, Duration)> {
     let start = Instant::now();
     match volume.file.as_deref().map(load) {
         Some(Ok(ix)) if ix.root().eq_ignore_ascii_case(&volume.root) => {
@@ -633,11 +782,23 @@ fn open(engine: &Inner, volume: &Volume) -> Option<(VolumeIndex, &'static str, D
     }
     let mut pause = Pause::default();
     while !engine.signal.stopped() {
+        if volume.is_asked() {
+            if !engine.away(volume) {
+                return None;
+            }
+            volume.set(VolumeState::Loading, "reading the drive", &engine.notify);
+        }
+        if !engine.take_up(volume, watch) {
+            continue;
+        }
         let start = Instant::now();
-        match engine.drive.read(&volume.root, &engine.signal.stop) {
+        let result = engine.drive.read(&volume.root, &volume.stop);
+        volume.released();
+        match result {
             Ok(ix) => return Some((ix, "read", start.elapsed())),
             // Not all of it: nothing to keep or to save.
             Err(_) if engine.signal.stopped() => return None,
+            Err(_) if volume.is_asked() => continue,
             Err(e) => volume.set(VolumeState::Stopped, e.to_string(), &engine.notify),
         }
         if engine.rest(volume, pause.next(&engine.times, Duration::ZERO)) {
@@ -648,14 +809,48 @@ fn open(engine: &Inner, volume: &Volume) -> Option<(VolumeIndex, &'static str, D
     None
 }
 
-fn run_volume(engine: &Inner, volume: &Volume) {
+/// A volume's thread. A drive that was removed is forgotten at the end: the
+/// next look for drives finds it when it is back.
+fn run_volume(engine: &Arc<Inner>, volume: &Arc<Volume>) {
+    let mut watch = None;
+    keep_volume(engine, volume, &mut watch);
+    volume.released();
+    drop(watch);
+    if volume.is_gone() && !engine.signal.stopped() {
+        engine
+            .volumes
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|v| !Arc::ptr_eq(v, volume));
+        (engine.notify)();
+    }
+}
+
+/// Stops following, and tells whether that had changed the index.
+fn end(follower: Follower) -> bool {
+    let events = follower.events().clone();
+    follower.end();
+    let changed = events
+        .try_iter()
+        .any(|e| matches!(e, FollowEvent::Applied { .. } | FollowEvent::Rebuilt { .. }));
+    changed
+}
+
+/// Opens the index of `volume` and keeps it current until told to stop, or
+/// until the drive is removed.
+fn keep_volume(engine: &Arc<Inner>, volume: &Arc<Volume>, watch: &mut Option<Watch>) {
     let (times, notify) = (&engine.times, &engine.notify);
-    let Some((index, how, took)) = open(engine, volume) else {
+    let Some((index, how, took)) = open(engine, volume, watch) else {
         return;
     };
     let opened = format!("{how} in {:.1} s", took.as_secs_f64());
     let shared = Arc::new(RwLock::new(index));
-    *volume.index.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&shared));
+    let show =
+        || *volume.index.write().unwrap_or_else(PoisonError::into_inner) = Some(shared.clone());
+    // Another disk with that letter: its journal tells, and it is read anew.
+    if !(volume.late && how == "loaded") {
+        show();
+    }
     // A fresh read is saved at once, so the next start loads it.
     let mut dirty = how == "read";
     let mut last_save: Option<Instant> = None;
@@ -676,25 +871,45 @@ fn run_volume(engine: &Inner, volume: &Volume) {
     let mut next_try = begun;
     let mut pause = Pause::default();
     while !engine.signal.stopped() {
+        if volume.is_asked() {
+            if let Some(f) = follower.take() {
+                dirty |= end(f);
+            }
+            volume.released();
+            if dirty {
+                // It may be away for long.
+                dirty = !save(volume, &shared, notify);
+                last_save = Some(Instant::now());
+            }
+            if !engine.away(volume) {
+                return;
+            }
+            (pause, next_try) = (Pause::default(), Instant::now());
+            starting = true;
+            continue;
+        }
         let now = Instant::now();
         if sizes_at.is_some_and(|at| now >= at) {
             // Nobody else may write to the index meanwhile. What changes on
             // the drive waits in the journal.
             if let Some(f) = follower.take() {
-                let events = f.events().clone();
-                f.end();
-                dirty |= events.try_iter().any(|e| {
-                    matches!(e, FollowEvent::Applied { .. } | FollowEvent::Rebuilt { .. })
-                });
+                dirty |= end(f);
+                volume.released();
                 next_try = now;
             }
-            let no_sizes = match engine.drive.sizes(&shared, &engine.signal.stop) {
+            if !engine.take_up(volume, watch) {
+                continue;
+            }
+            let result = engine.drive.sizes(&shared, &volume.stop);
+            volume.released();
+            let no_sizes = match result {
                 Ok(()) => {
                     (sizes_at, sizes_pause) = (None, Pause::default());
                     dirty = true;
                     None
                 }
                 Err(_) if engine.signal.stopped() => break,
+                Err(_) if volume.is_asked() => continue,
                 Err(e) => {
                     let wait = sizes_pause.next(times, Duration::ZERO);
                     sizes_at = Some(Instant::now() + wait);
@@ -728,10 +943,15 @@ fn run_volume(engine: &Inner, volume: &Volume) {
                 let detail = format!("{opened}, catching up");
                 volume.set(VolumeState::Loading, detail, notify);
             }
+            if !engine.take_up(volume, watch) {
+                starting = true;
+                continue;
+            }
             begun = Instant::now();
             match engine.drive.follow(Arc::clone(&shared), Arc::clone(notify)) {
                 Ok(f) => follower = Some(f),
                 Err(e) => {
+                    volume.released();
                     next_try = begun + pause.next(times, Duration::ZERO);
                     volume.set(VolumeState::Stopped, e.to_string(), notify);
                 }
@@ -740,6 +960,7 @@ fn run_volume(engine: &Inner, volume: &Volume) {
         };
         let stopped = match following.events().recv_timeout(TICK) {
             Ok(FollowEvent::CaughtUp { took, .. }) => {
+                show();
                 let detail = format!("{opened}, caught up in {} ms", took.as_millis());
                 volume.set(VolumeState::Ready, detail, notify);
                 continue;
@@ -753,6 +974,7 @@ fn run_volume(engine: &Inner, volume: &Volume) {
                 continue;
             }
             Ok(FollowEvent::Rebuilt { took }) => {
+                show();
                 dirty = true;
                 sizes_at = if read(&shared).has_sizes() {
                     volume.change(notify, |s| s.no_sizes = None);
@@ -768,12 +990,17 @@ fn run_volume(engine: &Inner, volume: &Volume) {
             Ok(FollowEvent::Stopped(e)) => e.to_string(),
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => "its thread ended".into(),
         };
-        follower = None;
+        if let Some(f) = follower.take() {
+            f.end();
+        }
+        volume.released();
         next_try = Instant::now() + pause.next(times, begun.elapsed());
         let detail = format!("not following changes: {stopped}");
         volume.set(VolumeState::Stopped, detail, notify);
     }
-    drop(follower);
+    if let Some(f) = follower.take() {
+        dirty |= end(f);
+    }
     // Without sizes too, if it was stopped while it read them: the next start
     // reads them then.
     if dirty {
@@ -1071,6 +1298,10 @@ mod tests {
             fn follow(&self, _index: Shared, _notify: Notify) -> io::Result<Follower> {
                 panic!("nothing to follow")
             }
+
+            fn watch(&self, _root: &str, _tell: Tell) -> Option<Watch> {
+                None
+            }
         }
         let dir = Temp::new("stop");
         let (tx, begun) = crossbeam_channel::unbounded();
@@ -1103,6 +1334,10 @@ mod tests {
         follows: Arc<Mutex<Vec<String>>>,
         /// Keeps the followers' events open.
         open: Arc<Mutex<Vec<crossbeam_channel::Sender<FollowEvent>>>>,
+        /// Tells the engine of the drive's removal.
+        tell: Arc<Mutex<Option<Tell>>>,
+        /// Followers find another disk: they say so, and no more.
+        other_disk: bool,
     }
 
     /// Takes one from `left`; false if there was none.
@@ -1143,6 +1378,8 @@ mod tests {
             let (tx, rx) = crossbeam_channel::unbounded();
             let event = if take(&self.bad_follows) {
                 FollowEvent::Stopped(io::Error::other("gone"))
+            } else if self.other_disk {
+                FollowEvent::Rebuilding("another journal".into())
             } else {
                 FollowEvent::CaughtUp {
                     changes: 0,
@@ -1152,6 +1389,11 @@ mod tests {
             tx.send(event).unwrap();
             self.open.lock().unwrap().push(tx);
             Ok(Follower::fake(index, rx))
+        }
+
+        fn watch(&self, _root: &str, tell: Tell) -> Option<Watch> {
+            *self.tell.lock().unwrap() = Some(tell);
+            Some(Box::new(()))
         }
     }
 
@@ -1398,5 +1640,120 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(e.status()[0].state, VolumeState::Stopped);
+    }
+
+    impl Fake {
+        fn says(&self, what: Removal) {
+            self.tell.lock().unwrap().as_ref().unwrap()(what);
+        }
+
+        /// Whether a follower still runs: its events are listened to.
+        fn is_followed(&self) -> bool {
+            let caught_up = || FollowEvent::CaughtUp {
+                changes: 0,
+                took: Duration::ZERO,
+            };
+            let open = self.open.lock().unwrap();
+            open.last().is_some_and(|f| f.send(caught_up()).is_ok())
+        }
+    }
+
+    const LOOKS: Times = Times { look: SOON, ..ONCE };
+
+    #[test]
+    fn a_drive_to_be_removed_is_let_go_of_and_kept_if_it_stays() {
+        let (fake, dir) = (Fake::default(), Temp::new("stays"));
+        let e = start(&fake, ONCE, &dir.0);
+        until("ready", || e.status()[0].state == VolumeState::Ready);
+        assert!(fake.is_followed());
+        fake.says(Removal::Asked);
+        // Let go of by the time Windows gets its answer.
+        assert!(!fake.is_followed());
+        until("said", || e.status()[0].state == VolumeState::Stopped);
+        assert_eq!(fake.follows.lock().unwrap().len(), 1);
+        fake.says(Removal::Refused);
+        until("ready again", || {
+            e.status()[0].state == VolumeState::Ready && fake.is_followed()
+        });
+        // It goes on from where it was.
+        assert_eq!(fake.reads.lock().unwrap().len(), 1);
+        // Said without having asked: nothing to do.
+        fake.says(Removal::Refused);
+        assert!(fake.is_followed());
+        assert_eq!(fake.follows.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_drive_is_let_go_of_while_it_is_read() {
+        let (mut fake, dir) = (Fake::default(), Temp::new("reading"));
+        fake.slow_sizes = true;
+        let e = start(&fake, ONCE, &dir.0);
+        until("sizes", || !fake.sizes.lock().unwrap().is_empty());
+        fake.says(Removal::Asked);
+        assert!(!e.inner.volumes()[0].hold().open);
+        fake.says(Removal::Refused);
+        until("sizes again", || fake.sizes.lock().unwrap().len() == 2);
+        // And the engine still stops while it reads.
+        e.shutdown();
+    }
+
+    #[test]
+    fn a_removed_drive_is_forgotten_until_it_is_back() {
+        let (fake, dir) = (Fake::default(), Temp::new("removed"));
+        let e = start(&fake, LOOKS, &dir.0);
+        let there = Arc::new(AtomicBool::new(true));
+        let plugged = Arc::clone(&there);
+        e.watch_drives(move |known| {
+            let there = plugged.load(Ordering::Relaxed) && known.is_empty();
+            if there {
+                vec![r"C:\".into()]
+            } else {
+                Vec::new()
+            }
+        });
+        until("ready", || e.status()[0].state == VolumeState::Ready);
+        there.store(false, Ordering::Relaxed);
+        fake.says(Removal::Asked);
+        fake.says(Removal::Gone);
+        until("forgotten", || e.status().is_empty());
+        there.store(true, Ordering::Relaxed);
+        until("back", || {
+            states(&e) == [(r"C:\".into(), VolumeState::Ready)]
+        });
+        // From what was saved.
+        assert_eq!(fake.reads.lock().unwrap().len(), 1);
+        assert_eq!(e.status()[0].records, 1);
+    }
+
+    #[test]
+    fn another_disk_with_the_same_letter_does_not_show_the_first_ones_files() {
+        let dir = Temp::new("letter");
+        let fake = Fake::default();
+        let e = start(&fake, ONCE, &dir.0);
+        until("ready", || e.status()[0].state == VolumeState::Ready);
+        drop(e);
+        let other = Fake {
+            other_disk: true,
+            ..Fake::default()
+        };
+        let e = Engine::start_on(
+            Box::new(other.clone()),
+            LOOKS,
+            Some(&dir.0),
+            Vec::new(),
+            Arc::new(|| {}),
+        );
+        e.watch_drives(|known| match known {
+            [] => vec![r"C:\".into()],
+            _ => Vec::new(),
+        });
+        until("reading", || {
+            states(&e) == [(r"C:\".into(), VolumeState::Rebuilding)]
+        });
+        assert_eq!(e.status()[0].records, 0);
+        let took = Duration::ZERO;
+        let events = other.open.lock().unwrap()[0].clone();
+        events.send(FollowEvent::Rebuilt { took }).unwrap();
+        until("shown", || e.status()[0].records == 1);
     }
 }

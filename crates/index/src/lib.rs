@@ -39,6 +39,7 @@ pub mod pipe;
 pub mod proto;
 mod record;
 pub mod remote;
+mod removal;
 mod search;
 mod sizes;
 mod store;

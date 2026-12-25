@@ -79,6 +79,11 @@ pub fn run(options: &RunOptions, log: &(dyn Fn(&str) + Sync), ready: impl FnOnce
                         ));
                     }
                 }
+                for v in &last {
+                    if !now.iter().any(|n| n.root == v.root) {
+                        log(&format!("{} removed", v.root));
+                    }
+                }
                 last = now;
             }
         });

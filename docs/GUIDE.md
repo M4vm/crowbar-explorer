@@ -257,9 +257,9 @@ Windows account can ask it anything, and only for names, sizes and dates.
   The first start reads each drive: 5 s for 2.4M files on an SSD when Windows
   has the MFT cached, 30 s right after a reboot, longer on a hard disk (74 s for
   1M files here). Later starts load the saved index in under a second.
-  A drive that comes or is unlocked later is noticed within a minute. Not a
-  USB disk: the index would keep it open, and Windows could not remove it
-  safely. One that is there when the service starts is indexed.
+  A drive that is plugged in or unlocked later is noticed within a minute,
+  USB disks too. When Windows is asked to remove one safely, the index lets go
+  of it; its files are found again once it is back. USB sticks are not indexed.
 - **Check it:** `crowbar-helper status` and `crowbar-helper search <text>`.
 - **Remove it**, from an administrator terminal:
   `"C:\Program Files\Crowbar Explorer\crowbar-helper.exe" uninstall`

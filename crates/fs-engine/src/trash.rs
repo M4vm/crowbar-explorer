@@ -42,16 +42,15 @@ pub fn trash(item: &Path) -> io::Result<PathBuf> {
 /// Puts a trashed item (`bin`, in a trash's `files/`) back at `to`, and
 /// removes its `.trashinfo`. Refuses if `to` is taken.
 pub fn restore(bin: &Path, to: &Path) -> io::Result<()> {
-    if fs::symlink_metadata(to).is_ok() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("{} is taken", to.display()),
-        ));
-    }
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::rename(bin, to)?;
+    crate::queue::rename_no_replace(bin, to).map_err(|e| match e.kind() {
+        io::ErrorKind::AlreadyExists => {
+            io::Error::new(e.kind(), format!("{} is taken", to.display()))
+        }
+        _ => e,
+    })?;
     forget(bin);
     Ok(())
 }
@@ -309,12 +308,14 @@ pub(crate) fn trash_in(item: &Path, root: &Path) -> io::Result<PathBuf> {
         };
         let moved = file
             .write_all(record.as_bytes())
-            .and_then(|()| fs::rename(&absolute, &target));
-        if let Err(e) = moved {
-            let _ = fs::remove_file(&info_path);
+            .and_then(|()| crate::queue::rename_no_replace(&absolute, &target));
+        let Err(e) = moved else {
+            return Ok(target);
+        };
+        let _ = fs::remove_file(&info_path);
+        if e.kind() != io::ErrorKind::AlreadyExists {
             return Err(e);
         }
-        return Ok(target);
     }
     Err(io::Error::other("no free name in the trash"))
 }

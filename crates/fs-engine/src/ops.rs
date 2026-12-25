@@ -858,7 +858,7 @@ mod portable {
             Op::Move { sources, dest } => {
                 for source in sources {
                     let target = into(dest, source)?;
-                    fs::rename(source, &target)?;
+                    crate::queue::rename_no_replace(source, &target)?;
                     created(Some(source), target);
                 }
             }
@@ -868,10 +868,7 @@ mod portable {
                     if fs::symlink_metadata(from).is_err() {
                         continue; // gone already
                     }
-                    if to.exists() {
-                        return Err(io::ErrorKind::AlreadyExists.into());
-                    }
-                    fs::rename(from, to)?;
+                    crate::queue::rename_no_replace(from, to)?;
                     created(Some(from), to.clone());
                 }
             }
@@ -934,23 +931,22 @@ mod portable {
             }
             Op::Rename { item, new_name } => {
                 let target = item.with_file_name(new_name);
-                if target.exists() {
-                    return Err(io::ErrorKind::AlreadyExists.into());
-                }
-                fs::rename(item, &target)?;
+                crate::queue::rename_no_replace(item, &target)?;
                 created(Some(item), target);
             }
             Op::NewFolder { parent, name } => {
                 // Like the shell: a taken name becomes "name (2)", "name (3)"...
                 let mut target = parent.join(name);
                 let mut n = 2;
-                while target.exists() {
+                while let Err(e) = fs::create_dir(&target) {
+                    if e.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(e);
+                    }
                     let mut numbered = name.clone();
                     numbered.push(format!(" ({n})"));
                     target = parent.join(numbered);
                     n += 1;
                 }
-                fs::create_dir(&target)?;
                 created(None, target);
             }
             Op::NewFile {
@@ -1216,7 +1212,8 @@ mod portable {
             .file_name()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
         let target = dest.join(name);
-        if target.exists() {
+        // A broken link is something too: a copy would be written through it.
+        if fs::symlink_metadata(&target).is_ok() {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         Ok(target)
@@ -1398,6 +1395,52 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    /// A broken link has its name too: nothing replaces it or writes to
+    /// where it leads.
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_link_is_not_replaced() {
+        let s = Scratch::new("brokenlink");
+        let (file, link) = (s.0.join("a.txt"), s.0.join("link"));
+        let below = s.0.join("sub").join("link");
+        fs::create_dir(s.0.join("sub")).unwrap();
+        write(&file, "alpha");
+        write(&below, "beta");
+        std::os::unix::fs::symlink("nowhere", &link).unwrap();
+        let mut ops = quiet_ops();
+        let into = |from: &Path| (vec![from.to_path_buf()], s.0.clone());
+        let (sources, dest) = into(&below);
+        let taken = [
+            Op::Rename {
+                item: file.clone(),
+                new_name: "link".into(),
+            },
+            Op::MoveTo {
+                pairs: vec![(file.clone(), link.clone())],
+            },
+            Op::Renames {
+                pairs: vec![(file.clone(), link.clone())],
+            },
+            Op::Move {
+                sources: sources.clone(),
+                dest: dest.clone(),
+            },
+            Op::Copy { sources, dest },
+        ];
+        for op in taken {
+            let (created, result) = run(&mut ops, op.clone());
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            assert!(created.is_empty(), "{op:?}");
+            assert_eq!(fs::read_link(&link).unwrap(), Path::new("nowhere"));
+        }
+        assert!(file.exists() && below.exists() && !s.0.join("nowhere").exists());
+        let new = Op::NewFolder {
+            parent: s.0.clone(),
+            name: "link".into(),
+        };
+        assert_eq!(names(&run(&mut ops, new).0), ["link (2)"]);
     }
 
     #[test]

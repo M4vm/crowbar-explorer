@@ -1304,11 +1304,32 @@ mod imp {
     /// Renames without replacing anything.
     #[cfg(not(windows))]
     pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+        // At once: between a look and a plain rename, another program could
+        // make the name. Some file systems (network shares) and old kernels
+        // cannot, and refuse: there it is looked first.
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{renameat_with, RenameFlags, CWD};
+            use rustix::io::Errno;
+            match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+                Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {}
+                Err(Errno::EXIST) => return Err(taken()),
+                done => return Ok(done?),
+            }
+        }
+        look_then_rename(from, to)
+    }
+
+    #[cfg(not(windows))]
+    fn taken() -> io::Error {
+        io::Error::new(io::ErrorKind::AlreadyExists, "the name is taken")
+    }
+
+    /// For file systems that cannot do both at once.
+    #[cfg(not(windows))]
+    pub fn look_then_rename(from: &Path, to: &Path) -> io::Result<()> {
         if exists(to) {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "the name is taken",
-            ));
+            return Err(taken());
         }
         std::fs::rename(from, to)
     }
@@ -1607,6 +1628,32 @@ mod tests {
         assert!(job.problems.is_empty(), "{:?}", job.problems);
         assert!(!exists(&src));
         assert_eq!(read(&dest.join("src").join("sub").join("b.txt")), b"beta");
+        clean(&root);
+    }
+
+    /// At once where the file system can, and by looking first where not.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::disallowed_methods)] // Test setup and checks.
+    #[test]
+    fn renames_never_replace() {
+        let root = temp("noreplace");
+        let at = |name: &str| root.join(name);
+        write(&at("taken"), b"old");
+        std::os::unix::fs::symlink("nowhere", at("broken")).unwrap();
+        for rename in [imp::rename, imp::look_then_rename] {
+            write(&at("a"), b"new");
+            for to in ["taken", "broken"] {
+                let e = rename(&at("a"), &at(to)).unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+            }
+            rename(&at("a"), &at("b")).unwrap();
+            assert_eq!(read(&at("b")), b"new");
+            clean_file(&at("b"));
+            // What the callers go by is told apart.
+            let e = rename(&at("gone"), &at("b")).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        }
+        assert_eq!(read(&at("taken")), b"old");
         clean(&root);
     }
 

@@ -20,7 +20,7 @@
 
 #[cfg(target_os = "linux")]
 use crate::programs::{Fail, Programs, Tool};
-use crate::{thumb_size, Decoder, Error, Image, MAX_PIXELS};
+use crate::{thumb_size, Decoder, Error, Image};
 use crowbar_fs_engine::open_regular;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Write};
@@ -46,6 +46,12 @@ const PICTURES: [&str; 14] = [
 /// Shared cache PNGs larger than this are not read (a 1024 px RGBA PNG is
 /// at most about 4 MB).
 const MAX_SHARED: u64 = 8 << 20;
+/// Nor are longer sides than this decoded.
+const MAX_SHARED_SIDE: u32 = 4096;
+
+/// Pictures that take more memory than this decoded are refused: a file of a
+/// few megabytes can hold gigabytes. A 200 megapixel photo (600 MB) fits.
+const MAX_DECODED: u64 = 600 << 20;
 
 /// The decoder used off Windows.
 pub struct Freedesktop {
@@ -420,8 +426,13 @@ fn read_shared(file: &Path, uri: &str, stat: &Stat) -> Option<image::RgbaImage> 
     if !is_current(&texts(&bytes), uri, stat) {
         return None;
     }
-    let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok()?;
-    Some(image.into_rgba8())
+    let mut reader =
+        image::ImageReader::with_format(io::Cursor::new(bytes), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SHARED_SIDE);
+    limits.max_image_height = Some(MAX_SHARED_SIDE);
+    reader.limits(limits);
+    Some(reader.decode().ok()?.into_rgba8())
 }
 
 /// Whether a thumbnail's text chunks say it is of `uri` as it is now.
@@ -571,8 +582,10 @@ fn create_private(path: &Path) -> io::Result<File> {
 /// A picture decoded and scaled for `edge`: the thumbnail (premultiplied)
 /// and, when it was scaled from something larger, the same picture with
 /// straight alpha for the shared cache.
-/// Pictures over this many pixels (about 80 MB decoded) take a turn.
+/// Pictures over this many pixels take a turn...
 const LARGE_PIXELS: u64 = 20_000_000;
+/// ...and those that take this much memory decoded.
+const LARGE_BYTES: u64 = 4 * LARGE_PIXELS;
 /// How many large pictures are decoded at once.
 const LARGE_AT_ONCE: usize = 2;
 
@@ -608,16 +621,33 @@ impl Drop for LargeTurn {
 fn decode_picture(path: &Path, edge: u32) -> Result<(Image, Option<image::RgbaImage>), Error> {
     use image::ImageDecoder;
     let fail = |e: image::ImageError| Error::Decode(e.to_string());
-    let file = open_regular(path).map_err(|e| Error::Decode(e.to_string()))?;
-    let reader = image::ImageReader::new(BufReader::new(file))
+    let io = |e: io::Error| Error::Decode(e.to_string());
+    let file = open_regular(path).map_err(io)?;
+    let len = file.metadata().map_err(io)?.len();
+    let mut reader = image::ImageReader::new(BufReader::new(file))
         .with_guessed_format()
-        .map_err(|e| Error::Decode(e.to_string()))?;
+        .map_err(io)?;
+    // This decoder reads the whole file into memory first.
+    if reader.format() == Some(image::ImageFormat::Jpeg) && len > MAX_DECODED {
+        return Err(Error::Decode("the file is too large".into()));
+    }
+    // What a decoder needs besides the picture, where it can be limited.
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_DECODED);
+    reader.limits(limits);
     let mut decoder = reader.into_decoder().map_err(fail)?;
     let (w, h) = decoder.dimensions();
     if w == 0 || h == 0 {
         return Err(Error::Decode(format!("empty picture ({w} x {h})")));
     }
-    if w as u64 * h as u64 > MAX_PIXELS {
+    // Not by its pixels: one takes between 1 and 16 bytes.
+    let pixels = w as u64 * h as u64;
+    let mut bytes = decoder.total_bytes();
+    if decoder.color_type().has_alpha() {
+        // It is made RGBA below.
+        bytes = bytes.max(pixels * 4);
+    }
+    if bytes > MAX_DECODED {
         return Err(Error::TooLarge(w, h));
     }
     let orientation = decoder
@@ -625,7 +655,7 @@ fn decode_picture(path: &Path, edge: u32) -> Result<(Image, Option<image::RgbaIm
         .unwrap_or(image::metadata::Orientation::NoTransforms);
     // The whole picture is decoded before it is shrunk: a few large ones at
     // a time, so a folder of 45 MP photos never holds a picture per worker.
-    let _turn = (w as u64 * h as u64 > LARGE_PIXELS).then(LargeTurn::take);
+    let _turn = (pixels > LARGE_PIXELS || bytes > LARGE_BYTES).then(LargeTurn::take);
     let picture = image::DynamicImage::from_decoder(decoder).map_err(fail)?;
     let (tw, th) = thumb_size(w, h, edge);
     let scaled = (tw, th) != (w, h);
@@ -739,8 +769,12 @@ mod tests {
         dir
     }
 
+    /// Held by the tests that take a [`LargeTurn`]: one counts them all.
+    static TURNS: Mutex<()> = Mutex::new(());
+
     #[test]
     fn no_more_than_two_large_pictures_decode_at_once() {
+        let _alone = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
         use std::sync::atomic::AtomicUsize;
         static NOW: AtomicUsize = AtomicUsize::new(0);
         static MOST: AtomicUsize = AtomicUsize::new(0);
@@ -966,6 +1000,54 @@ mod tests {
         assert_eq!(
             got.recv_timeout(std::time::Duration::from_secs(10)),
             Ok(([true, true], None))
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The start of a PNG that says it is `w` x `h`: no pixels in it.
+    fn png_header(w: u32, h: u32, color: png::ColorType, depth: png::BitDepth) -> Vec<u8> {
+        let mut file = Vec::new();
+        let mut png = png::Encoder::new(&mut file, w, h);
+        png.set_color(color);
+        png.set_depth(depth);
+        let mut writer = png.write_header().unwrap();
+        writer.write_chunk(png::chunk::IDAT, &[]).unwrap();
+        drop(writer);
+        file
+    }
+
+    /// What a picture takes in memory counts, not how many pixels it has.
+    #[test]
+    fn pictures_too_large_for_memory_are_refused() {
+        let _alone = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+        use png::{BitDepth, ColorType};
+        let dir = scratch("huge");
+        let file = dir.join("a.png");
+        let decode = |w, h, color, depth| {
+            fs::write(&file, png_header(w, h, color, depth)).unwrap();
+            decode_picture(&file, 128).map(|_| ())
+        };
+        // 144 MP: 1.1 GB with 8 bytes each, 576 MB as RGBA.
+        let deep = decode(12_000, 12_000, ColorType::Rgba, BitDepth::Sixteen);
+        assert_eq!(deep, Err(Error::TooLarge(12_000, 12_000)));
+        // 2 bytes each, but made RGBA to be shrunk.
+        let grey = decode(20_000, 10_000, ColorType::GrayscaleAlpha, BitDepth::Eight);
+        assert_eq!(grey, Err(Error::TooLarge(20_000, 10_000)));
+        // Refused only for want of its pixels.
+        let small = decode(300, 200, ColorType::Rgba, BitDepth::Sixteen);
+        assert!(matches!(small, Err(Error::Decode(_))), "{small:?}");
+        // So is a 200 MP photo: it would fit.
+        let photo = decode(16_320, 12_240, ColorType::Rgb, BitDepth::Eight);
+        assert!(matches!(photo, Err(Error::Decode(_))), "{photo:?}");
+
+        // A JPEG would be read whole. This one takes no room on the disk.
+        let long = dir.join("long.jpg");
+        fs::write(&long, b"\xff\xd8\xff\xe0").unwrap();
+        let sparse = fs::OpenOptions::new().write(true).open(&long).unwrap();
+        sparse.set_len(MAX_DECODED + 1).unwrap();
+        assert_eq!(
+            decode_picture(&long, 128).map(|_| ()),
+            Err(Error::Decode("the file is too large".into()))
         );
         let _ = fs::remove_dir_all(dir);
     }

@@ -219,7 +219,8 @@ pub trait Decoder: Send + Sync + 'static {
 }
 
 /// Pictures larger than this many pixels are refused (a damaged or hostile
-/// header can claim 100,000 x 100,000).
+/// header can claim 100,000 x 100,000). Off Windows by the memory they take
+/// ([`freedesktop`]).
 pub const MAX_PIXELS: u64 = 1 << 30;
 
 /// The size of a thumbnail with longest side `edge`, aspect kept, at least 1x1.

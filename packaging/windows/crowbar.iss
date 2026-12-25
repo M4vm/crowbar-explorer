@@ -80,8 +80,9 @@ Filename: "{app}\crowbar.exe"; Description: "Open {#AppName}"; Flags: nowait pos
 ; keys stay; their Crowbar offers to fix them, if any is left.
 Filename: "{app}\crowbar.exe"; Parameters: "--unset-explorer"; Flags: runhidden waituntilterminated; RunOnceId: "UnsetExplorer"
 ; Stops and removes the service and its index in ProgramData (nothing if
-; there is none). Only an administrator install can have one.
-Filename: "{app}\crowbar-helper.exe"; Parameters: "uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveIndexService"; Check: IsAdminInstallMode
+; there is none). Only an administrator install can have one. The helper
+; itself is a file of this install: deleted with the others, not by it.
+Filename: "{app}\crowbar-helper.exe"; Parameters: "uninstall --keep-exe"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveIndexService"; Check: IsAdminInstallMode
 
 [Code]
 const

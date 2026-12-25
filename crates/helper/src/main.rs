@@ -4,7 +4,8 @@
 //! ```text
 //! crowbar-helper install [--user SID]     (admin) copy to Program Files, create and start the service
 //!                                         for SID, or the account signed in to this desktop
-//! crowbar-helper uninstall                (admin) stop and remove the service, its copy and its index
+//! crowbar-helper uninstall [--keep-exe]   (admin) stop and remove the service, its copy and its index;
+//!                                         --keep-exe: but not the exe that runs this
 //! crowbar-helper run [--user SID] [--index-dir DIR | --memory] [--drives C:,E:]
 //!                                         (admin) the same work in this console; Ctrl+C stops
 //! crowbar-helper status                   ask the running helper how its drives are doing
@@ -46,7 +47,7 @@ mod imp {
     use std::time::{Duration, Instant};
 
     const USAGE: &str =
-        "usage: crowbar-helper install [--user SID] | uninstall | run [--user SID] \
+        "usage: crowbar-helper install [--user SID] | uninstall [--keep-exe] | run [--user SID] \
                          [--index-dir DIR | --memory] [--drives C:,E:] | status | search TEXT... \
                          [--in FOLDER] [--limit N] | recent [--limit N]";
 
@@ -57,7 +58,7 @@ mod imp {
         };
         match command.as_str() {
             "install" => crate::install::install(&install_user(rest)?),
-            "uninstall" => crate::install::uninstall(),
+            "uninstall" => crate::install::uninstall(rest.iter().any(|a| a == "--keep-exe")),
             "run" => run(rest),
             "service" => crate::service::dispatch(),
             "status" => status(),

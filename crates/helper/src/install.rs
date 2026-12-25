@@ -144,7 +144,9 @@ pub fn install(user: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn uninstall() -> Result<()> {
+/// Removes the service, its data and its exe. With `keep_exe` this exe itself
+/// is left to the caller: the uninstaller deletes it once we have ended.
+pub fn uninstall(keep_exe: bool) -> Result<()> {
     let scm = Sc::manager(SC_MANAGER_CONNECT)?;
     match scm.service(SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE.0)? {
         Some(service) => {
@@ -167,21 +169,34 @@ pub fn uninstall() -> Result<()> {
     println!("Removed {}", data.display());
     let exe = program_dir().join(EXE);
     if exe.exists() {
-        if is_current_exe(&exe) {
-            let wide = HSTRING::from(exe.as_os_str());
-            // SAFETY: the path is NUL-terminated; a null target means delete.
-            unsafe { MoveFileExW(&wide, PCWSTR::null(), MOVEFILE_DELAY_UNTIL_REBOOT) }
-                .context("scheduling the helper's removal")?;
+        if !is_current_exe(&exe) {
+            std::fs::remove_file(&exe).with_context(|| format!("removing {}", exe.display()))?;
+            println!("Removed {}", exe.display());
+        } else if !keep_exe {
+            remove_at_restart(&exe)?;
             println!(
                 "{} is running now; it is removed at the next restart",
                 exe.display()
             );
-        } else {
-            std::fs::remove_file(&exe).with_context(|| format!("removing {}", exe.display()))?;
-            println!("Removed {}", exe.display());
         }
     }
     let _ = std::fs::remove_dir(program_dir()); // only if nothing else is there
+    Ok(())
+}
+
+/// Deletes the running exe at the next restart. It gets a name of its own
+/// first: an exe installed under the old name before then must stay.
+fn remove_at_restart(exe: &Path) -> Result<()> {
+    let old = exe.with_file_name(format!("{EXE}.{}.old", std::process::id()));
+    std::fs::rename(exe, &old).with_context(|| format!("renaming {}", exe.display()))?;
+    let wide = HSTRING::from(old.as_os_str());
+    // SAFETY: the path is NUL-terminated; a null target means delete.
+    unsafe { MoveFileExW(&wide, PCWSTR::null(), MOVEFILE_DELAY_UNTIL_REBOOT) }
+        .context("scheduling the helper's removal")?;
+    // Then the folder; Windows leaves it if something is in it by then.
+    let wide = HSTRING::from(program_dir().as_os_str());
+    // SAFETY: as above.
+    let _ = unsafe { MoveFileExW(&wide, PCWSTR::null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
     Ok(())
 }
 

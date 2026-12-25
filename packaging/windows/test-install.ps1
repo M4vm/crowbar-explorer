@@ -86,6 +86,8 @@ Check ((Service).Status -eq 'Running') "machine: the service runs again after an
 Uninstall $machine
 Check (-not (Service)) "machine: service removed"
 Check (-not (Test-Path $machine)) "machine: folder removed"
+$pending = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager').PendingFileRenameOperations
+Check (-not ($pending -like '*\crowbar-helper.exe')) "machine: no deletion waits for a restart (it would take a new install's helper)"
 Check (-not (Test-Path "$env:ProgramData\Crowbar Explorer")) "machine: index data removed"
 ExplorerKeysGone 'machine uninstall'
 Write-Host "All install checks passed"

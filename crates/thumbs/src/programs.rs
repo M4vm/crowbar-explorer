@@ -18,7 +18,7 @@
 
 use crowbar_fs_engine::apps::{self, MimeDb};
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
@@ -244,7 +244,8 @@ fn is_video(kind: &str) -> bool {
 /// 188 bytes (or every 192, after a 4-byte time code).
 fn is_mpeg_stream(path: &Path) -> bool {
     let mut head = Vec::new();
-    let read = File::open(path).and_then(|f| f.take(200).read_to_end(&mut head));
+    let read =
+        crowbar_fs_engine::open_regular(path).and_then(|f| f.take(200).read_to_end(&mut head));
     let sync = |at: usize| head.get(at) == Some(&0x47);
     read.is_ok() && ((sync(0) && sync(188)) || (sync(4) && sync(196)))
 }

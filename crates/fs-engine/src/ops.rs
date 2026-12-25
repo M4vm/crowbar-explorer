@@ -1011,7 +1011,7 @@ mod portable {
         template: Option<&Path>,
     ) -> io::Result<PathBuf> {
         // Opened first: without it no file is made.
-        let mut source = template.map(fs::File::open).transpose()?;
+        let mut source = template.map(crate::open_regular).transpose()?;
         let mut target = parent.join(name);
         let mut n = 2;
         let mut file = loop {
@@ -1150,12 +1150,8 @@ mod portable {
         if name.ends_with(".so") || name.contains(".so.") {
             return false;
         }
-        // A regular file only: opening a pipe would wait for a writer.
-        if !fs::metadata(item).is_ok_and(|m| m.is_file()) {
-            return false;
-        }
         let mut head = [0u8; 18];
-        let read = fs::File::open(item).and_then(|mut f| f.read_exact(&mut head));
+        let read = crate::open_regular(item).and_then(|mut f| f.read_exact(&mut head));
         if read.is_err() || !head.starts_with(b"\x7fELF") {
             return false;
         }
@@ -1173,11 +1169,12 @@ mod portable {
     fn is_script(item: &Path) -> bool {
         use std::io::Read;
         use std::os::unix::fs::PermissionsExt;
-        // A regular file only, as in `is_program`.
-        let runs =
-            fs::metadata(item).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+        let runs = |f: &fs::File| {
+            f.metadata()
+                .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+        };
         let mut head = [0u8; 2];
-        runs && fs::File::open(item).is_ok_and(|mut f| f.read_exact(&mut head).is_ok())
+        crate::open_regular(item).is_ok_and(|mut f| runs(&f) && f.read_exact(&mut head).is_ok())
             && head == *b"#!"
     }
 

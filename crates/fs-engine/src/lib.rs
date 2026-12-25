@@ -46,6 +46,31 @@ pub fn is_root() -> bool {
     }
 }
 
+/// Opens the regular file at `path` for reading; a link is followed.
+///
+/// Every file of the user's is opened with this. On Linux opening a named
+/// pipe waits until a program writes to it, perhaps forever, and opening a
+/// device can do something: `O_NONBLOCK` does not wait, and what was opened
+/// is asked, not the path before it, which may be something else by then.
+pub fn open_regular(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options.open(path)?;
+    #[cfg(target_os = "linux")]
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 #[cfg(target_os = "linux")]
 pub mod accent;
 pub mod apps;
@@ -321,6 +346,39 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A pipe nobody writes to is refused, by a link too; not waited for.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_regular_files_are_opened() {
+        use std::io::Read;
+        let dir = temp_dir("regular");
+        fs::write(dir.join("a.txt"), b"hello").unwrap();
+        let pipe = dir.join("pipe");
+        let mode = rustix::fs::Mode::from_raw_mode(0o600);
+        let fifo = rustix::fs::FileType::Fifo;
+        rustix::fs::mknodat(rustix::fs::CWD, &pipe, fifo, mode, 0).unwrap();
+        std::os::unix::fs::symlink("pipe", dir.join("to pipe")).unwrap();
+        std::os::unix::fs::symlink("a.txt", dir.join("to file")).unwrap();
+
+        let (done, opened) = crossbeam_channel::bounded(1);
+        let at = dir.clone();
+        std::thread::spawn(move || {
+            let open = |name: &str| {
+                let mut text = String::new();
+                open_regular(&at.join(name))?.read_to_string(&mut text)?;
+                Ok::<_, io::Error>(text)
+            };
+            let names = ["a.txt", "to file", "pipe", "to pipe", "."];
+            let _ = done.send(names.map(|n| open(n).map_err(|e| e.kind())));
+        });
+        let not = || Err(io::ErrorKind::InvalidInput);
+        assert_eq!(
+            opened.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok([Ok("hello".into()), Ok("hello".into()), not(), not(), not()])
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

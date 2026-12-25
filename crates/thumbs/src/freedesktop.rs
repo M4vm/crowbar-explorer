@@ -21,6 +21,7 @@
 #[cfg(target_os = "linux")]
 use crate::programs::{Fail, Programs, Tool};
 use crate::{thumb_size, Decoder, Error, Image, MAX_PIXELS};
+use crowbar_fs_engine::open_regular;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -157,7 +158,7 @@ impl Freedesktop {
         let gone = || Error::Decode("the file is gone".into());
         let stat = Stat::of(path).ok_or_else(gone)?;
         // A file that cannot be opened is not a failure to remember.
-        File::open(path).map_err(|e| Error::Decode(e.to_string()))?;
+        open_regular(path).map_err(|e| Error::Decode(e.to_string()))?;
         wait_until_settled(path, cancelled);
         if Stat::of(path) != Some(stat) {
             // Still being written: its next size is a new request.
@@ -607,7 +608,7 @@ impl Drop for LargeTurn {
 fn decode_picture(path: &Path, edge: u32) -> Result<(Image, Option<image::RgbaImage>), Error> {
     use image::ImageDecoder;
     let fail = |e: image::ImageError| Error::Decode(e.to_string());
-    let file = File::open(path).map_err(|e| Error::Decode(e.to_string()))?;
+    let file = open_regular(path).map_err(|e| Error::Decode(e.to_string()))?;
     let reader = image::ImageReader::new(BufReader::new(file))
         .with_guessed_format()
         .map_err(|e| Error::Decode(e.to_string()))?;
@@ -936,6 +937,36 @@ mod tests {
         assert_eq!(&image.rgba[..4], &[255, 0, 255, 255]);
         assert!(!shared.exists(), "nothing worth sharing");
         assert_eq!(fdo.decode(&picture, 32).map(|i| i.width), Ok(32));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Named pipes with the names of pictures and videos: no worker waits
+    /// for somebody to write to them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pipes_are_not_waited_for() {
+        let dir = scratch("pipes");
+        let (photo, video) = (dir.join("photo.jpg"), dir.join("clip.ts"));
+        let made = std::process::Command::new("mkfifo")
+            .args([&photo, &video])
+            .status();
+        assert!(made.unwrap().success());
+        let mut fdo = Freedesktop::at(None, false);
+        // Knows `.ts` as a video type: its first bytes are looked at.
+        fs::create_dir_all(dir.join("mime")).unwrap();
+        fs::write(dir.join("mime/globs2"), "50:video/mp2t:*.ts\n").unwrap();
+        let programs = Programs::bare(std::slice::from_ref(&dir), crate::programs::TIMEOUT);
+        fdo.programs = std::sync::OnceLock::from(Some(programs));
+
+        let (done, got) = crossbeam_channel::bounded(1);
+        std::thread::spawn(move || {
+            let made = [&photo, &video].map(|p| fdo.decode(p, 96).is_err());
+            let _ = done.send((made, crate::picture_size(&photo)));
+        });
+        assert_eq!(
+            got.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(([true, true], None))
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

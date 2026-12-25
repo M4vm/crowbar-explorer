@@ -874,17 +874,20 @@ fn warm(path: &Path, max: u64) -> bool {
     if wic::check(path).is_err() {
         return false;
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
     #[cfg(windows)]
-    {
+    let opened = {
         use std::os::windows::fs::OpenOptionsExt;
         // Larger read-ahead. std shares the file for reading, writing and
         // deleting, so the user's own programs are never locked out.
         const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
-        options.custom_flags(FILE_FLAG_SEQUENTIAL_SCAN);
-    }
-    let Ok(mut file) = options.open(path) else {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+            .open(path)
+    };
+    #[cfg(not(windows))]
+    let opened = crowbar_fs_engine::open_regular(path);
+    let Ok(mut file) = opened else {
         return false;
     };
     if file
@@ -1057,7 +1060,8 @@ fn finish(
 /// Reads the disk: call it from a background thread.
 #[cfg(not(windows))]
 pub fn picture_size(path: &Path) -> Option<(u32, u32)> {
-    let reader = image::ImageReader::open(path).ok()?;
+    let file = crowbar_fs_engine::open_regular(path).ok()?;
+    let reader = image::ImageReader::new(std::io::BufReader::new(file));
     reader.with_guessed_format().ok()?.into_dimensions().ok()
 }
 

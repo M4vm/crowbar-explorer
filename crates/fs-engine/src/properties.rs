@@ -8,7 +8,7 @@
 use rustix::fs::{AtFlags, Mode, OFlags, XattrFlags, CWD};
 use rustix::io::Errno;
 use rustix::process::{Gid, Uid};
-use std::fs::{File, Permissions};
+use std::fs::Permissions;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
@@ -276,14 +276,7 @@ impl Sum {
 /// counts the bytes done. [`io::ErrorKind::Interrupted`] once `stop` is set.
 pub fn checksum(path: &Path, sum: Sum, stop: &AtomicBool, read: &AtomicU64) -> io::Result<String> {
     use sha2::Digest;
-    // Opening a pipe would wait for a writer.
-    if !std::fs::metadata(path)?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
-    }
-    let mut file = File::open(path)?;
+    let mut file = crate::open_regular(path)?;
     let mut each = |take: &mut dyn FnMut(&[u8])| -> io::Result<()> {
         let mut buffer = vec![0u8; 1 << 20];
         loop {

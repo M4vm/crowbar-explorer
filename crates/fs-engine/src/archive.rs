@@ -550,7 +550,8 @@ fn zip_error(e: zip::result::ZipError) -> io::Error {
 
 #[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
 fn open(archive: &Path) -> io::Result<BufReader<File>> {
-    Ok(BufReader::with_capacity(256 * 1024, File::open(archive)?))
+    let file = crate::open_regular(archive)?;
+    Ok(BufReader::with_capacity(256 * 1024, file))
 }
 
 fn read_index(archive: &Path, kind: Kind) -> io::Result<Index> {
@@ -1368,7 +1369,7 @@ fn write_rar_file(
 /// Copies `from` to the new file `to`; returns where it is.
 #[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
 fn copy_new(from: &Path, to: &Path, modified: Option<SystemTime>) -> io::Result<PathBuf> {
-    let mut source = File::open(from)?;
+    let mut source = crate::open_regular(from)?;
     write_file(
         &mut source,
         to,
@@ -1755,7 +1756,7 @@ fn write_zip(
                 .map_err(to_io)?,
             ZipKind::File => {
                 writer.start_file(&item.name, options).map_err(to_io)?;
-                let mut source = File::open(&item.path)?;
+                let mut source = crate::open_regular(&item.path)?;
                 loop {
                     let n = source.read(&mut buf)?;
                     if n == 0 {

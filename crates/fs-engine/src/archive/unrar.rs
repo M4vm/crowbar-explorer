@@ -102,7 +102,7 @@ extern "C" fn callback(
 impl Rar {
     pub fn open(path: &Path, mode: Mode) -> io::Result<Rar> {
         #[allow(clippy::disallowed_methods)] // Off the UI thread (see `archive`).
-        let file = File::open(path)?;
+        let file = crate::open_regular(path)?;
         // UnRAR takes UTF-8 paths only. Another goes in by its descriptor;
         // the further parts of a split archive are then not found.
         let name = match path.to_str() {

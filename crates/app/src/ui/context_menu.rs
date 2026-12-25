@@ -78,6 +78,8 @@ pub struct Menu {
     pub trash: bool,
     /// The items are directly in the trash: "Restore".
     pub put_back: bool,
+    /// Drawn before: scrolled, it stays where it is.
+    pub drawn: bool,
 }
 
 impl Menu {
@@ -100,6 +102,7 @@ impl Menu {
             submenu: None,
             trash: false,
             put_back: false,
+            drawn: false,
         }
     }
 }
@@ -289,16 +292,20 @@ fn push_pin(rows: &mut Vec<Row>, pinned: Option<bool>) {
 pub fn show(ctx: &Context, menu: &mut Menu) -> Shown {
     let rows = rows(menu);
     let mut drawn = Drawn::default();
+    // Higher than the window, a menu scrolls.
+    let room =
+        ctx.content_rect().height() - Frame::menu(&ctx.global_style()).total_margin().sum().y;
+    let opened = !std::mem::replace(&mut menu.drawn, true);
     let area = Area::new(Id::unique("crowbar context menu"))
         .order(Order::Foreground)
         .fixed_pos(menu.at)
         .constrain(true)
         .show(ctx, |ui| {
             Frame::menu(ui.style()).show(ui, |ui| {
-                // Rows as wide as the menu: a submenu opens beside it.
-                ui.with_layout(wide(), |ui| draw_rows(ui, &rows, &mut drawn));
+                scrolled(ui, room, opened, |ui| draw_rows(ui, &rows, &mut drawn));
             });
         });
+    let before = menu.submenu;
     if drawn.sub_hovered.is_some() {
         menu.submenu = drawn.sub_hovered;
     } else if drawn.other_hovered {
@@ -316,11 +323,11 @@ pub fn show(ctx: &Context, menu: &mut Menu) -> Shown {
             .show(ctx, |ui| {
                 Frame::menu(ui.style())
                     .show(ui, |ui| {
-                        ui.with_layout(wide(), |ui| match which {
+                        let height = room.min(SUB_HEIGHT);
+                        scrolled(ui, height, before != open, |ui| match which {
                             Sub::OpenWith => draw_apps(ui, &menu.open_with),
                             Sub::NewFile => draw_new_files(ui, &menu.templates),
                         })
-                        .inner
                     })
                     .inner
             });
@@ -358,9 +365,19 @@ struct Drawn {
     other_hovered: bool,
 }
 
-/// Every row over the menu's whole width.
-fn wide() -> egui::Layout {
-    egui::Layout::top_down_justified(egui::Align::LEFT)
+/// The most a submenu is high, however many programs it lists.
+const SUB_HEIGHT: f32 = 460.0;
+
+/// A menu's rows: at most `height` of them seen at once, from the top when
+/// just `opened`, and every one over the menu's whole width (a submenu opens
+/// beside it).
+fn scrolled<R>(ui: &mut Ui, height: f32, opened: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let wide = egui::Layout::top_down_justified(egui::Align::LEFT);
+    let mut area = crate::ui::list_area(height);
+    if opened {
+        area = area.vertical_scroll_offset(0.0);
+    }
+    area.show(ui, |ui| ui.with_layout(wide, add).inner).inner
 }
 
 fn menu_spacing(ui: &mut Ui) {
@@ -427,18 +444,13 @@ fn draw_apps(ui: &mut Ui, open_with: &OpenWith) -> Option<Pick> {
         }
         OpenWith::Ready(apps) => {
             let mut picked = None;
-            egui::ScrollArea::vertical()
-                .max_height(420.0)
-                .show(ui, |ui| {
-                    for (i, (name, default)) in apps.iter().enumerate() {
-                        let keys = if *default { "default" } else { "" };
-                        let button =
-                            egui::Button::new(name.as_str()).shortcut_text(keys_text(keys));
-                        if ui.add(button).clicked() {
-                            picked = Some(Pick::OpenWith(i));
-                        }
-                    }
-                });
+            for (i, (name, default)) in apps.iter().enumerate() {
+                let keys = if *default { "default" } else { "" };
+                let button = egui::Button::new(name.as_str()).shortcut_text(keys_text(keys));
+                if ui.add(button).clicked() {
+                    picked = Some(Pick::OpenWith(i));
+                }
+            }
             picked
         }
     }
@@ -455,15 +467,11 @@ fn draw_new_files(ui: &mut Ui, templates: &[String]) -> Option<Pick> {
     }
     if !templates.is_empty() {
         ui.add(egui::Separator::default().spacing(10.0));
-        egui::ScrollArea::vertical()
-            .max_height(420.0)
-            .show(ui, |ui| {
-                for (i, name) in templates.iter().enumerate() {
-                    if ui.button(name.as_str()).clicked() {
-                        picked = Some(Pick::FromTemplate(i));
-                    }
-                }
-            });
+        for (i, name) in templates.iter().enumerate() {
+            if ui.button(name.as_str()).clicked() {
+                picked = Some(Pick::FromTemplate(i));
+            }
+        }
     }
     picked
 }
@@ -683,6 +691,128 @@ mod tests {
             );
             assert_eq!(frame(vec![button(true)], &mut m), Shown::Open);
             assert_eq!(frame(vec![button(false)], &mut m), Shown::Picked(want));
+        }
+    }
+
+    /// Draws `m` in a window `height` high, frame by frame.
+    fn frames(height: f32) -> impl FnMut(&mut Menu, Vec<egui::Event>) -> (Shown, Context) {
+        let ctx = Context::default();
+        let mut time = 0.0;
+        move |m, events| {
+            time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, height))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut shown = Shown::Open;
+            let mut out = ctx.run_ui(input, |ui| shown = show(ui.ctx(), m));
+            out.textures_delta.clear();
+            (shown, ctx.clone())
+        }
+    }
+
+    fn wheel_down() -> egui::Event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -2_000.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn click(at: Pos2) -> [Vec<egui::Event>; 3] {
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let over = vec![egui::Event::PointerMoved(at)];
+        [over, vec![button(true)], vec![button(false)]]
+    }
+
+    #[test]
+    fn a_menu_higher_than_the_window_scrolls_to_its_last_row() {
+        let main = Id::unique("crowbar context menu");
+        // Rows, opened again: from the top each time.
+        for height in [320.0, 1_000.0] {
+            let mut frame = frames(height);
+            for _ in 0..2 {
+                let mut m = Menu {
+                    at: Pos2::new(50.0, 200.0),
+                    extended: true,
+                    other_pane: true,
+                    who_uses: true,
+                    compress: true,
+                    archives: true,
+                    ..menu(true)
+                };
+                let mut area = Rect::NOTHING;
+                for _ in 0..4 {
+                    let (_, ctx) = frame(&mut m, Vec::new());
+                    area = ctx.memory(|mem| mem.area_rect(main)).expect("drawn");
+                }
+                assert!(area.top() >= 0.0 && area.bottom() <= height, "{area:?}");
+                if height > 500.0 {
+                    assert!(area.height() > 430.0, "all of it fits: {area:?}");
+                }
+                let first = area.left_top() + egui::vec2(60.0, 20.0);
+                let last = area.left_bottom() + egui::vec2(60.0, -20.0);
+                frame(&mut m, vec![egui::Event::PointerMoved(last), wheel_down()]);
+                for _ in 0..40 {
+                    frame(&mut m, Vec::new());
+                }
+                let picked = click(last).map(|events| frame(&mut m, events).0);
+                assert_eq!(picked[2], Shown::Picked(Pick::Properties), "{height}");
+                m.drawn = false;
+                for _ in 0..3 {
+                    frame(&mut m, Vec::new());
+                }
+                let picked = click(first).map(|events| frame(&mut m, events).0);
+                assert_eq!(picked[2], Shown::Picked(Pick::Open), "{height}");
+            }
+        }
+    }
+
+    /// The programs come in while the submenu is open: it grows with them,
+    /// and the last of many is reached.
+    #[test]
+    fn open_with_fits_the_window_and_scrolls() {
+        for height in [320.0, 700.0] {
+            let mut frame = frames(height);
+            let mut m = Menu {
+                open_with: OpenWith::Loading,
+                ..menu(true)
+            };
+            frame(&mut m, Vec::new());
+            frame(&mut m, Vec::new());
+            // Down the menu until the submenu opens.
+            let mut y = 0.0;
+            while m.submenu.is_none() && y < height {
+                y += 4.0;
+                frame(&mut m, vec![egui::Event::PointerMoved(Pos2::new(40.0, y))]);
+            }
+            assert_eq!(m.submenu, Some(Sub::OpenWith));
+            frame(&mut m, Vec::new());
+            m.open_with = OpenWith::Ready((0..40).map(|i| (format!("App {i}"), i == 0)).collect());
+            let sub = Id::unique(("crowbar submenu", Sub::OpenWith.name()));
+            let mut area = Rect::NOTHING;
+            for _ in 0..4 {
+                let (_, ctx) = frame(&mut m, Vec::new());
+                area = ctx.memory(|mem| mem.area_rect(sub)).expect("drawn");
+            }
+            assert!(area.top() >= 0.0 && area.bottom() <= height, "{area:?}");
+            assert!(area.height() > 300.0, "{area:?}");
+            let last = area.left_bottom() + egui::vec2(60.0, -20.0);
+            frame(&mut m, vec![egui::Event::PointerMoved(last), wheel_down()]);
+            for _ in 0..40 {
+                frame(&mut m, Vec::new());
+            }
+            let picked = click(last).map(|events| frame(&mut m, events).0);
+            assert_eq!(picked[2], Shown::Picked(Pick::OpenWith(39)), "{height}");
         }
     }
 

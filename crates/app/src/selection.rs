@@ -147,6 +147,7 @@ impl Selection {
     /// matching items by name since flat indices differ between listings.
     /// Selected items that are gone are dropped. If the focused item is gone,
     /// the focus stays on the same display row (clamped), without selecting it.
+    /// If the item Shift ranges start from is gone, they start from the focus.
     ///
     /// Runs on the UI thread, so it avoids hashing every name: a re-listing
     /// returns the surviving entries in the same relative order (NTFS lists in
@@ -193,6 +194,9 @@ impl Selection {
             if let (Some(row), Some(last)) = (row, new.len().checked_sub(1)) {
                 out.focus = Some(new.flat(row.min(last)));
             }
+        }
+        if self.anchor.is_some() && out.anchor.is_none() {
+            out.anchor = out.focus;
         }
         out
     }
@@ -276,22 +280,23 @@ impl Selection {
         self.anchor = Some(flat);
     }
 
-    /// Selects the display rows between the anchor and `row`. Without `add`
-    /// the range replaces the selection.
+    /// Selects the display rows between the anchor and `row`. With no anchor
+    /// in sight the range starts at the focus (else at the top). Without
+    /// `add` the range replaces the selection.
     fn extend(&mut self, rows: &dyn Rows, row: usize, add: bool) {
         let anchor_row = self
             .anchor
             .filter(|&flat| rows.shows(flat))
-            .map_or(0, |flat| rows.row_of(flat));
+            .map(|flat| rows.row_of(flat))
+            .or_else(|| self.focus_row(rows))
+            .unwrap_or(0);
         if !add {
             self.clear();
         }
         for r in anchor_row.min(row)..=anchor_row.max(row) {
             self.set(rows.flat(r), true);
         }
-        if self.anchor.is_none() {
-            self.anchor = Some(rows.flat(anchor_row));
-        }
+        self.anchor = Some(rows.flat(anchor_row));
     }
 
     fn set(&mut self, flat: usize, on: bool) {
@@ -451,6 +456,47 @@ mod tests {
             },
         );
         assert_eq!(s.flats().collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    /// Del, then Shift+Down: from where the deleted item was, not from the
+    /// top of the list.
+    #[test]
+    fn ranges_start_at_the_focus_once_the_anchor_is_gone() {
+        let old = Table::new(&["a", "b", "c", "d", "e", "f"], &[0, 1, 2, 3, 4, 5]);
+        let new = Table::new(&["a", "b", "c", "e", "f"], &[0, 1, 2, 3, 4]);
+        let mut s = Selection::default();
+        s.click(&old, 3, Mods::default());
+        let mut s = s.carry_over(&old, &new);
+        assert_eq!((s.count(), s.focus()), (0, Some(3)));
+        s.move_to(&new, 4, SHIFT);
+        assert_eq!(s.flats().collect::<Vec<_>>(), [3, 4]);
+        // The start stays: one more up takes "f" out and "c" in.
+        s.move_to(&new, 2, SHIFT);
+        assert_eq!(s.flats().collect::<Vec<_>>(), [2, 3]);
+
+        // The start of a range is gone, its end is not.
+        let mut s = Selection::default();
+        s.click(&old, 3, Mods::default());
+        s.click(&old, 5, SHIFT);
+        let mut s = s.carry_over(&old, &new);
+        assert_eq!((s.count(), s.focus()), (2, Some(4)));
+        s.click(&new, 3, SHIFT);
+        assert_eq!(s.flats().collect::<Vec<_>>(), [3, 4]);
+    }
+
+    /// No item was ever clicked: Ctrl+A, then Ctrl+Down, then Shift+Down.
+    #[test]
+    fn ranges_without_an_anchor_start_at_the_focus() {
+        let t = Table::new(&["a", "b", "c", "d"], &[0, 1, 2, 3]);
+        let mut s = Selection::default();
+        s.select_rows(&t);
+        s.move_to(&t, 2, CTRL);
+        s.move_to(&t, 3, SHIFT);
+        assert_eq!(s.flats().collect::<Vec<_>>(), [2, 3]);
+        // Nothing to start from at all: the top, as in Explorer.
+        let mut s = Selection::default();
+        s.click(&t, 1, SHIFT);
+        assert_eq!(s.flats().collect::<Vec<_>>(), [0, 1]);
     }
 
     /// Display order given as flat indices; names indexed by flat index.

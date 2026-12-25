@@ -40,6 +40,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Install and uninstall
         shell: pwsh
+        timeout-minutes: 15
         run: packaging\windows\test-install.ps1 "target\installer\CrowbarExplorer-$env:APP_VERSION-setup-x64.exe"
       - uses: actions/upload-artifact@v7
         with:

@@ -50,9 +50,12 @@ function WhereItHangs {
     Get-Content $report, "$env:RUNNER_TEMP\helper-hangs.log" | Write-Host
 }
 
-# Asked to stop, the service does so soon, whatever it is at.
+# The service answers, and stops soon after it is asked to, whatever it is at.
 function StopsSoon($what) {
-    & "$machine\crowbar-helper.exe" status | Write-Host
+    $status = Start-Process "$machine\crowbar-helper.exe" -ArgumentList 'status' -NoNewWindow -PassThru
+    $answers = $status.WaitForExit(20000)
+    if (-not $answers) { WhereItHangs }
+    Check $answers "machine: the service answers $what"
     $clock = [Diagnostics.Stopwatch]::StartNew()
     sc.exe stop CrowbarIndex | Out-Null
     while ((Service).Status -ne 'Stopped' -and $clock.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 100 }

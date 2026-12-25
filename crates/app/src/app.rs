@@ -952,8 +952,8 @@ impl CrowbarApp {
             ui.input_mut(|i| i.consume_key(mods, key))
         };
         // The command palette: Ctrl+P (or Ctrl+Shift+P), from anywhere but
-        // a rename; again to close it.
-        if self.pane.rename.is_none() {
+        // a rename or a dialog; again to close it.
+        if self.pane.rename.is_none() && !self.dialog_open() {
             let palette = pressed(ui, Modifiers::COMMAND | Modifiers::SHIFT, Key::P)
                 || pressed(ui, Modifiers::COMMAND, Key::P);
             if palette {
@@ -965,13 +965,7 @@ impl CrowbarApp {
                 return None;
             }
         }
-        if self.palette.is_open()
-            || self.locks.is_some()
-            || self.batch_rename.is_some()
-            || self.explorer_switch.asking
-            || self.trash_question.is_some()
-            || !self.launches.is_empty()
-        {
+        if self.palette.is_open() || self.dialog_open() {
             return None;
         }
         // Search: Ctrl+F or Ctrl+E, also from inside the search box.
@@ -1235,13 +1229,8 @@ impl eframe::App for CrowbarApp {
         // Tabs and panes: not while a window over the list or a rename
         // has the keys.
         let busy = self.palette.is_open()
-            || self.locks.is_some()
-            || self.batch_rename.is_some()
-            || self.explorer_switch.asking
             || self.app_menu.is_some()
-            || self.properties_open()
-            || self.trash_question.is_some()
-            || !self.launches.is_empty()
+            || self.dialog_open()
             || self.pane.rename.is_some();
         if !busy {
             if let Some(key) = pane::tab_key(ui) {

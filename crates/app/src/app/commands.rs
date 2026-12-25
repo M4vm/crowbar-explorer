@@ -111,11 +111,17 @@ impl CrowbarApp {
             || self.pane.search_box.has_focus()
             || self.pane.filter.has_focus()
             || self.palette.is_open()
-            // A window over the list has the keys.
-            || self.locks.is_some()
-            || self.batch_rename.is_some()
             // The app's own right-click menu is open.
             || self.app_menu.is_some()
+            || self.dialog_open()
+    }
+
+    /// A dialog is over the window and has the keys: none may reach the
+    /// list, the tabs or a command. Every dialog belongs here.
+    pub(super) fn dialog_open(&self) -> bool {
+        self.locks.is_some()
+            || self.batch_rename.is_some()
+            || self.explorer_switch.asking
             || self.properties_open()
             || self.trash_question.is_some()
             || !self.launches.is_empty()

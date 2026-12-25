@@ -4,6 +4,7 @@
 #   crowbar-explorer-uninstall           the program; your settings stay
 #   crowbar-explorer-uninstall --purge   also your settings, tabs and saved
 #                                        searches (~/.local/share/crowbar-explorer)
+#                                        and the cache (~/.cache/crowbar-explorer)
 set -eu
 
 # This script lives in <prefix>/lib/crowbar-explorer (reached through a link).
@@ -33,7 +34,8 @@ command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t 
 
 if [ "$purge" = yes ]; then
     data="${XDG_DATA_HOME:-${HOME:?}/.local/share}/crowbar-explorer"
-    rm -rf "$data"
-    echo "Removed $data"
+    cache="${XDG_CACHE_HOME:-${HOME:?}/.cache}/crowbar-explorer"
+    rm -rf "$data" "$cache"
+    echo "Removed $data and $cache"
 fi
 echo "Uninstalled Crowbar Explorer from $prefix"

@@ -28,7 +28,7 @@ From [Releases](https://github.com/M4vm/crowbar-explorer/releases):
   `sudo dnf remove crowbar-explorer` to uninstall.
 - **Other Linux**: unpack `crowbar-explorer-<version>-linux-x86_64.tar.gz`, run
   `./install.sh` (into `~/.local`) or `sudo ./install.sh --system` (into `/usr/local`);
-  `crowbar-explorer-uninstall` removes it (`--purge` also your settings, kept in
+  `crowbar-explorer-uninstall` removes it (`--purge` also the thumbnail cache and your settings, kept in
   `~/.local/share/crowbar-explorer`). Linux lacks the Windows-only parts: the shell's
   right-click menu (the app has its own) and Windows' fonts.
 

@@ -7,8 +7,10 @@
 
 use crate::journal::{read, Shared};
 use crate::map::MapItem;
+use crate::mft::read_volume_sized_until;
 use crate::proto::{FolderSize, Item, RecentChange, Scope, VolumeState, VolumeStatus};
-use crate::{follow, load, read_volume_sized, search, FollowEvent, Query, VolumeIndex};
+use crate::{follow, load, search, FollowEvent, Query, VolumeIndex};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -24,6 +26,21 @@ pub const MAX_SIZE_BYTES: usize = crate::proto::MAX_RESPONSE / 2;
 const TICK: Duration = Duration::from_millis(250);
 
 type Notify = Arc<dyn Fn() + Send + Sync>;
+
+/// What a volume's thread asks of the drive; tests put their own here.
+trait Drive: Send + Sync {
+    /// Reads the volume at `root`; fails once `stop` is set.
+    fn read(&self, root: &str, stop: &AtomicBool) -> io::Result<VolumeIndex>;
+}
+
+/// The drives Windows has.
+struct Ntfs;
+
+impl Drive for Ntfs {
+    fn read(&self, root: &str, stop: &AtomicBool) -> io::Result<VolumeIndex> {
+        read_volume_sized_until(root, stop)
+    }
+}
 
 struct Volume {
     root: String,
@@ -73,7 +90,15 @@ impl Engine {
         roots: Vec<String>,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        let notify: Notify = Arc::new(notify);
+        Self::start_on(Arc::new(Ntfs), dir, roots, Arc::new(notify))
+    }
+
+    fn start_on(
+        drive: Arc<dyn Drive>,
+        dir: Option<&Path>,
+        roots: Vec<String>,
+        notify: Notify,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let mut volumes = Vec::new();
         let mut threads = Vec::new();
@@ -81,9 +106,10 @@ impl Engine {
             let file = dir.map(|d| crate::index_file(d, &root));
             let volume = Arc::new(Volume::new(root, file));
             let (v, s, n) = (Arc::clone(&volume), Arc::clone(&stop), Arc::clone(&notify));
+            let d = Arc::clone(&drive);
             let spawned = std::thread::Builder::new()
                 .name("crowbar-volume".into())
-                .spawn(move || run_volume(&v, &s, &n));
+                .spawn(move || run_volume(&v, &*d, &s, &n));
             match spawned {
                 Ok(handle) => threads.push(handle),
                 Err(e) => volume.set(VolumeState::Stopped, e.to_string(), &notify),
@@ -280,7 +306,8 @@ impl Engine {
         all
     }
 
-    /// Stops following and saves every changed index, waiting for that.
+    /// Stops following and saves every changed index, waiting for that. A
+    /// drive that is still being read is given up and not saved.
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Relaxed);
         let threads =
@@ -363,13 +390,13 @@ impl Drop for Engine {
     }
 }
 
-fn run_volume(volume: &Volume, stop: &AtomicBool, notify: &Notify) {
+fn run_volume(volume: &Volume, drive: &dyn Drive, stop: &AtomicBool, notify: &Notify) {
     let start = Instant::now();
     let (index, how) = match volume.file.as_deref().map(load) {
         Some(Ok(ix)) if ix.root().eq_ignore_ascii_case(&volume.root) => (ix, "loaded"),
         loaded => {
             if let Some(Err(e)) = &loaded {
-                if e.kind() != std::io::ErrorKind::NotFound {
+                if e.kind() != io::ErrorKind::NotFound {
                     volume.set(
                         VolumeState::Loading,
                         format!("reading the drive ({e})"),
@@ -377,8 +404,10 @@ fn run_volume(volume: &Volume, stop: &AtomicBool, notify: &Notify) {
                     );
                 }
             }
-            match read_volume_sized(&volume.root) {
+            match drive.read(&volume.root, stop) {
                 Ok(ix) => (ix, "read"),
+                // Not all of it: nothing to keep or to save.
+                Err(_) if stop.load(Ordering::Relaxed) => return,
                 Err(e) => return volume.set(VolumeState::Stopped, e.to_string(), notify),
             }
         }
@@ -683,6 +712,55 @@ mod tests {
             (VolumeState::Ready, 3)
         );
         assert!(status[1].memory > 0);
+    }
+
+    /// A new folder of its own, deleted on drop.
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("crowbar-engine-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn shutdown_gives_up_a_read_and_saves_nothing_of_it() {
+        /// Reads until told to stop, saying once that it began.
+        struct Slow(crossbeam_channel::Sender<()>);
+        impl Drive for Slow {
+            fn read(&self, _root: &str, stop: &AtomicBool) -> io::Result<VolumeIndex> {
+                self.0.send(()).unwrap();
+                let begun = Instant::now();
+                while !stop.load(Ordering::Relaxed) {
+                    assert!(begun.elapsed() < Duration::from_secs(60), "never stopped");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(crate::mft::stopped())
+            }
+        }
+        let dir = Temp::new("stop");
+        let (tx, begun) = crossbeam_channel::unbounded();
+        let e = Engine::start_on(
+            Arc::new(Slow(tx)),
+            Some(&dir.0),
+            vec![r"C:\".into()],
+            Arc::new(|| {}),
+        );
+        begun.recv().unwrap();
+        e.shutdown();
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+        // Not an error to report.
+        assert_eq!(e.status()[0].state, VolumeState::Loading);
     }
 
     #[test]

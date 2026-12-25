@@ -22,6 +22,7 @@
 
 use crate::store::VolumeIndex;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const SIGNATURE: &[u8; 4] = b"FILE";
 const IN_USE: u16 = 0x01;
@@ -136,13 +137,19 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 /// Fills in the size and date of every file in `ix` (see the module docs) and says
 /// how many it found. Needs administrator rights.
 pub fn fill(ix: &mut VolumeIndex) -> io::Result<usize> {
+    fill_until(ix, &AtomicBool::new(false))
+}
+
+/// [`fill`], given up between files once `stop` is set: `ix` then stays as it
+/// was, without sizes.
+pub(crate) fn fill_until(ix: &mut VolumeIndex, stop: &AtomicBool) -> io::Result<usize> {
     #[cfg(windows)]
     {
-        imp::fill(ix)
+        imp::fill(ix, stop)
     }
     #[cfg(not(windows))]
     {
-        let _ = ix;
+        let _ = (ix, stop);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "reading the MFT needs Windows",
@@ -150,13 +157,36 @@ pub fn fill(ix: &mut VolumeIndex) -> io::Result<usize> {
     }
 }
 
+/// A file's record number, size and date (a `FILETIME`).
+type Facts = (u64, u64, i64);
+
+/// The facts of the files `frns`, from `facts_of`, where it has any. Gives up
+/// between two files once `stop` is set.
+fn facts_until(
+    frns: &[u64],
+    stop: &AtomicBool,
+    mut facts_of: impl FnMut(u64) -> Option<(u64, i64)>,
+) -> io::Result<Vec<Facts>> {
+    let mut facts = Vec::with_capacity(frns.len());
+    for &frn in frns {
+        if stop.load(Ordering::Relaxed) {
+            return Err(crate::mft::stopped());
+        }
+        if let Some((size, modified)) = facts_of(frn) {
+            facts.push((frn & RECORD_MASK, size, modified));
+        }
+    }
+    Ok(facts)
+}
+
 #[cfg(windows)]
 pub(crate) mod imp {
-    use super::{data_record, record_modified, record_size, RECORD_MASK};
+    use super::{data_record, facts_until, record_modified, record_size, Facts, RECORD_MASK};
     use crate::store::VolumeIndex;
     use crate::win::{as_bytes, open_volume, win_err, Owned};
     use std::ffi::c_void;
     use std::io;
+    use std::sync::atomic::AtomicBool;
     use windows::Win32::Storage::FileSystem::{
         FileBasicInfo, FileIdType, FileStandardInfo, GetFileInformationByHandleEx, OpenFileById,
         FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -173,7 +203,7 @@ pub(crate) mod imp {
     /// synchronous handle serves one request at a time).
     const THREADS: usize = 8;
 
-    pub fn fill(ix: &mut VolumeIndex) -> io::Result<usize> {
+    pub fn fill(ix: &mut VolumeIndex, stop: &AtomicBool) -> io::Result<usize> {
         let root = ix.root().to_owned();
         let record_bytes = volume_data(&open_volume(&root, false)?)?.BytesPerFileRecordSegment;
         let frns = ix.file_references();
@@ -183,22 +213,18 @@ pub(crate) mod imp {
         // Contiguous runs of record numbers per thread: each reads nearby
         // records, as the MFT lies on disk.
         let per = frns.len().div_ceil(threads).max(1);
-        let parts: Vec<io::Result<Vec<(u64, u64, i64)>>> = std::thread::scope(|scope| {
+        let parts: Vec<io::Result<Vec<Facts>>> = std::thread::scope(|scope| {
             let handles: Vec<_> = frns
                 .chunks(per)
                 .map(|part| {
                     let root = &root;
-                    scope.spawn(move || -> io::Result<Vec<(u64, u64, i64)>> {
+                    scope.spawn(move || -> io::Result<Vec<Facts>> {
                         let volume = open_volume(root, false)?;
                         let mut buf = vec![0u64; (record_bytes as usize + 16).div_ceil(8)];
-                        Ok(part
-                            .iter()
-                            .filter_map(|&frn| {
-                                let (size, modified) = facts_from_record(&volume, frn, &mut buf)
-                                    .or_else(|| facts_by_id(&volume, frn))?;
-                                Some((frn & RECORD_MASK, size, modified))
-                            })
-                            .collect())
+                        facts_until(part, stop, |frn| {
+                            facts_from_record(&volume, frn, &mut buf)
+                                .or_else(|| facts_by_id(&volume, frn))
+                        })
                     })
                 })
                 .collect();
@@ -356,6 +382,8 @@ pub(crate) mod imp {
 
     #[cfg(test)]
     mod tests {
+        use std::sync::atomic::AtomicBool;
+
         /// Fills sizes for the whole system drive: opt-in, elevated.
         #[test]
         #[ignore = "reads the whole system drive"]
@@ -368,7 +396,7 @@ pub(crate) mod imp {
                 }
                 Ok(ix) => ix,
             };
-            let found = super::fill(&mut ix).unwrap();
+            let found = super::fill(&mut ix, &AtomicBool::new(false)).unwrap();
             assert!(found > 10_000, "{found} sizes");
             for file in [r"Windows\notepad.exe", r"Windows\explorer.exe"] {
                 let path = std::path::PathBuf::from(format!(r"{system}\{file}"));
@@ -396,6 +424,23 @@ mod tests {
     use super::*;
 
     const RECORD: usize = 1024;
+
+    #[test]
+    fn reading_sizes_stops_between_files() {
+        let stop = AtomicBool::new(false);
+        let mut asked = 0;
+        let mut facts = |frn: u64| {
+            asked += 1;
+            stop.store(asked == 3, Ordering::Relaxed);
+            (frn != 7 << 48 | 21).then_some((frn & 0xFF, 5))
+        };
+        let frns: Vec<u64> = (20..30).map(|r| 7 << 48 | r).collect();
+        let two = facts_until(&frns[..2], &stop, &mut facts).unwrap();
+        assert_eq!(two, [(20, 20, 5)]);
+        let err = facts_until(&frns, &stop, &mut facts).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(asked, 3);
+    }
 
     /// A record as NTFS returns it (fixups undone), holding `attrs`.
     fn record(base: u64, in_use: bool, attrs: &[Vec<u8>]) -> Vec<u8> {

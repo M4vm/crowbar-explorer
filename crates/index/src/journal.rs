@@ -2,7 +2,7 @@
 //!
 //! [`follow`] moves the index behind a lock and starts a thread that waits on
 //! `FSCTL_READ_USN_JOURNAL` (overlapped, so dropping the [`Follower`] stops it
-//! at once) and applies every batch of records under a short write lock.
+//! at once, or after the batch it is at) and applies every batch of records under a short write lock.
 //! Searches take the read lock.
 //!
 //! If the journal no longer reaches back to the index (it wrapped while the
@@ -13,6 +13,7 @@ use crate::record::Records;
 use crate::store::{Change, JournalPos, VolumeIndex};
 use crossbeam_channel::{Receiver, Sender};
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
@@ -43,8 +44,37 @@ type Notify = Arc<dyn Fn() + Send + Sync>;
 pub struct Follower {
     index: Shared,
     events: Receiver<FollowEvent>,
+    stop: Arc<Stop>,
+}
+
+/// Tells the follower thread to stop.
+struct Stop {
+    /// Looked at between batches, while catching up or reading a volume again.
+    set: AtomicBool,
+    /// Ends its wait for changes.
     #[cfg(windows)]
-    stop: Arc<crate::win::Event>,
+    event: crate::win::Event,
+}
+
+impl Stop {
+    fn new() -> io::Result<Self> {
+        Ok(Self {
+            set: AtomicBool::new(false),
+            #[cfg(windows)]
+            event: crate::win::Event::new()?,
+        })
+    }
+
+    fn set(&self) {
+        self.set.store(true, Ordering::Relaxed);
+        #[cfg(windows)]
+        self.event.set();
+    }
+
+    #[cfg(windows)]
+    fn is_set(&self) -> bool {
+        self.set.load(Ordering::Relaxed)
+    }
 }
 
 impl Follower {
@@ -72,7 +102,6 @@ impl Follower {
 
 impl Drop for Follower {
     fn drop(&mut self) {
-        #[cfg(windows)]
         self.stop.set();
     }
 }
@@ -88,9 +117,9 @@ pub fn follow(
     let (tx, rx) = crossbeam_channel::unbounded();
     let notify: Notify = Arc::new(notify);
     let index: Shared = Arc::new(RwLock::new(index));
+    let stop = Arc::new(Stop::new()?);
     #[cfg(windows)]
     {
-        let stop = Arc::new(crate::win::Event::new()?);
         let (thread_stop, thread_index) = (Arc::clone(&stop), Arc::clone(&index));
         std::thread::Builder::new()
             .name("crowbar-journal".into())
@@ -113,7 +142,11 @@ pub fn follow(
             "the change journal needs Windows",
         );
         send(&tx, &notify, FollowEvent::Stopped(stopped));
-        Ok(Follower { index, events: rx })
+        Ok(Follower {
+            index,
+            events: rx,
+            stop,
+        })
     }
 }
 
@@ -219,8 +252,8 @@ pub(crate) fn write(index: &Shared) -> RwLockWriteGuard<'_, VolumeIndex> {
 
 #[cfg(windows)]
 mod imp {
-    use super::{apply_batch, read, settle, write, FollowEvent, Shared};
-    use crate::mft::read_volume_sized;
+    use super::{apply_batch, read, settle, write, FollowEvent, Shared, Stop};
+    use crate::mft::read_volume_sized_until;
     use crate::sizes::imp::facts_by_id;
     use crate::win::{as_bytes, open_volume, query_journal, win_err, Event, Owned};
     use std::ffi::c_void;
@@ -246,7 +279,7 @@ mod imp {
     }
 
     /// Follows until stopped (`Ok`) or following fails (`Err`).
-    pub fn run(index: &Shared, stop: &Event, send: &dyn Fn(FollowEvent) -> bool) -> io::Result<()> {
+    pub fn run(index: &Shared, stop: &Stop, send: &dyn Fn(FollowEvent) -> bool) -> io::Result<()> {
         let root = read(index).root().to_owned();
         loop {
             match follow_journal(&root, index, stop, send)? {
@@ -256,7 +289,10 @@ mod imp {
                         return Ok(());
                     }
                     let start = Instant::now();
-                    let fresh = read_volume_sized(&root)?;
+                    let fresh = match read_volume_sized_until(&root, &stop.set) {
+                        Err(_) if stop.is_set() => return Ok(()),
+                        read => read?,
+                    };
                     *write(index) = fresh;
                     if !send(FollowEvent::Rebuilt {
                         took: start.elapsed(),
@@ -271,7 +307,7 @@ mod imp {
     fn follow_journal(
         root: &str,
         index: &Shared,
-        stop: &Event,
+        stop: &Stop,
         send: &dyn Fn(FollowEvent) -> bool,
     ) -> io::Result<Outcome> {
         let start = Instant::now();
@@ -313,6 +349,10 @@ mod imp {
             return Ok(Outcome::Stopped);
         }
         loop {
+            // While there is more to read, the wait below never sees it.
+            if stop.is_set() {
+                return Ok(Outcome::Stopped);
+            }
             let input = READ_USN_JOURNAL_DATA_V1 {
                 StartUsn: read(index).journal().next_usn,
                 ReasonMask: u32::MAX,
@@ -325,7 +365,7 @@ mod imp {
                 MaxMajorVersion: 3,
             };
             done.reset()?;
-            let n = match read_once(&volume, &done, stop, &input, &mut buf) {
+            let n = match read_once(&volume, &done, &stop.event, &input, &mut buf) {
                 Ok(Some(n)) => n,
                 Ok(None) => return Ok(Outcome::Stopped),
                 Err(e) if is_gone(&e) => return Ok(Outcome::Rebuild(gone())),

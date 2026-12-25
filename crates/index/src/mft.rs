@@ -3,6 +3,7 @@
 use crate::record::enum_buffer;
 use crate::store::{Builder, JournalPos, VolumeIndex};
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Output buffer for each `FSCTL_ENUM_USN_DATA` call. Larger buffers are no
 /// faster: 64 KB, 256 KB and 1 MB read C: (2.37M records) in 5.1 s each, 88%
@@ -16,13 +17,18 @@ pub const DEFAULT_BUFFER: usize = 64 << 10;
 /// The index records where the change journal stood before, so changes made
 /// while it was read can be applied afterwards.
 pub fn read_volume(root: &str, buffer: usize) -> io::Result<VolumeIndex> {
+    read_volume_until(root, buffer, &AtomicBool::new(false))
+}
+
+/// [`read_volume`], given up with [`stopped`] once `stop` is set.
+fn read_volume_until(root: &str, buffer: usize, stop: &AtomicBool) -> io::Result<VolumeIndex> {
     #[cfg(windows)]
     {
-        imp::read_volume(root, buffer)
+        imp::read_volume(root, buffer, stop)
     }
     #[cfg(not(windows))]
     {
-        let _ = (root, buffer);
+        let _ = (root, buffer, stop);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "reading the MFT needs Windows",
@@ -33,9 +39,23 @@ pub fn read_volume(root: &str, buffer: usize) -> io::Result<VolumeIndex> {
 /// [`read_volume`] with every file's size filled in (see [`crate::sizes`]).
 /// If sizes cannot be read the index is still returned, without them.
 pub fn read_volume_sized(root: &str) -> io::Result<VolumeIndex> {
-    let mut ix = read_volume(root, DEFAULT_BUFFER)?;
-    let _ = crate::sizes::fill(&mut ix);
+    read_volume_sized_until(root, &AtomicBool::new(false))
+}
+
+/// [`read_volume_sized`], given up with [`stopped`] once `stop` is set: what
+/// was read by then is not returned as if it were all.
+pub(crate) fn read_volume_sized_until(root: &str, stop: &AtomicBool) -> io::Result<VolumeIndex> {
+    let mut ix = read_volume_until(root, DEFAULT_BUFFER, stop)?;
+    let _ = crate::sizes::fill_until(&mut ix, stop);
+    if stop.load(Ordering::Relaxed) {
+        return Err(stopped());
+    }
     Ok(ix)
+}
+
+/// The error of reading that was told to stop.
+pub(crate) fn stopped() -> io::Error {
+    io::ErrorKind::Interrupted.into()
 }
 
 /// Where [`read_names`] gets the records from: the volume, or a test's own.
@@ -47,6 +67,7 @@ trait Names {
 }
 
 /// Reads every record of `names`; `journal` is where the journal stood before.
+/// Gives up with [`stopped`] between batches once `stop` is set.
 ///
 /// All of them are wanted, whatever their USN. Asked only up to where the
 /// journal stood, NTFS leaves out what changed since: the journal brings a
@@ -55,10 +76,18 @@ trait Names {
 /// changes from there on goes over some of them again (see
 /// [`VolumeIndex::apply`]).
 #[cfg_attr(not(windows), allow(dead_code))]
-fn read_names(root: &str, journal: JournalPos, names: &mut impl Names) -> io::Result<VolumeIndex> {
+fn read_names(
+    root: &str,
+    journal: JournalPos,
+    names: &mut impl Names,
+    stop: &AtomicBool,
+) -> io::Result<VolumeIndex> {
     let mut builder = Builder::new(root);
     let mut start = 0;
     while let Some(bytes) = names.batch(start, i64::MAX)? {
+        if stop.load(Ordering::Relaxed) {
+            return Err(stopped());
+        }
         let (next, records) = enum_buffer(bytes)?;
         for record in records {
             let r = record?;
@@ -79,13 +108,14 @@ mod imp {
     use crate::win::{as_bytes, open_volume, query_journal, win_err, Owned};
     use std::ffi::c_void;
     use std::io;
+    use std::sync::atomic::AtomicBool;
     use windows::Win32::System::Ioctl::{FSCTL_ENUM_USN_DATA, MFT_ENUM_DATA_V1};
     use windows::Win32::System::IO::DeviceIoControl;
 
     const ERROR_HANDLE_EOF: i32 = 38;
     const ERROR_JOURNAL_NOT_ACTIVE: i32 = 1179;
 
-    pub fn read_volume(root: &str, buffer: usize) -> io::Result<VolumeIndex> {
+    pub fn read_volume(root: &str, buffer: usize, stop: &AtomicBool) -> io::Result<VolumeIndex> {
         let volume = open_volume(root, false)?;
         let journal = query_journal(&volume).map_err(|e| {
             if e.raw_os_error() == Some(ERROR_JOURNAL_NOT_ACTIVE) {
@@ -103,7 +133,7 @@ mod imp {
             id: journal.UsnJournalID,
             next_usn: journal.NextUsn,
         };
-        read_names(root, pos, &mut names)
+        read_names(root, pos, &mut names, stop)
     }
 
     struct Volume {
@@ -388,7 +418,7 @@ mod tests {
             next_usn: disk.next_usn,
         };
         disk.journal.clear();
-        let mut ix = read_names(r"C:\", before, disk).unwrap();
+        let mut ix = read_names(r"C:\", before, disk, &AtomicBool::new(false)).unwrap();
         ix.set_file_facts(|frn| disk.facts(frn));
         disk.changes(disk.busy);
         let index: Shared = Arc::new(RwLock::new(ix));
@@ -420,6 +450,27 @@ mod tests {
             let ix = read_and_follow(&mut disk);
             assert_eq!(found(&ix), disk.truth(), "seed {seed}");
         }
+    }
+
+    #[test]
+    fn reading_stops_between_batches() {
+        /// Files without end; told to stop while it gives the third batch.
+        struct Endless<'a>(Vec<u8>, u64, &'a AtomicBool);
+        impl Names for Endless<'_> {
+            fn batch(&mut self, start: u64, _high: i64) -> io::Result<Option<&[u8]>> {
+                self.1 += 1;
+                assert!(self.1 <= 3, "read on");
+                self.2.store(self.1 == 3, Ordering::Relaxed);
+                let record = start.max(20);
+                self.0 = (record + 1).to_le_bytes().to_vec();
+                self.0.extend(v2(1 << 48 | record, ROOT, 0, 0, 0, "a.txt"));
+                Ok(Some(&self.0))
+            }
+        }
+        let stop = AtomicBool::new(false);
+        let mut names = Endless(Vec::new(), 0, &stop);
+        let read = read_names(r"C:\", JournalPos::default(), &mut names, &stop);
+        assert_eq!(read.unwrap_err().kind(), io::ErrorKind::Interrupted);
     }
 
     /// Reads the whole system drive, so it is opt-in:

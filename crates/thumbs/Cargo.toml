@@ -20,6 +20,11 @@ image = { version = "0.25.10", default-features = false, features = ["bmp", "gif
 md5 = "0.8.1"
 png = "0.18.1"
 
+# BC7 encode: Intel's ISPC kernels, prebuilt (docs/BENCHMARKS.md, 5a). Only
+# where they are tried; elsewhere the cache keeps RGBA (bc7.rs, `compress`).
+[target.'cfg(any(windows, all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))'.dependencies]
+intel_tex_2 = "0.5.0"
+
 # Limits for the programs that make thumbnails (programs.rs).
 [target."cfg(target_os = \"linux\")".dependencies]
 libc = "0.2.191"
@@ -30,8 +35,6 @@ md5 = "0.8.1"
 png = "0.18.1"
 
 [target."cfg(windows)".dependencies]
-# BC7 encode: Intel's ISPC kernels, prebuilt (docs/BENCHMARKS.md, 5a).
-intel_tex_2 = "0.5.0"
 windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

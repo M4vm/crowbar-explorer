@@ -418,8 +418,9 @@ impl CrowbarApp {
             Some(state) => {
                 let notify = cc.egui_ctx.clone();
                 let gpu = crate::thumbs::Gpu::new(state);
+                let bc7 = gpu.takes_bc7();
                 Thumbs::new(Some(Box::new(gpu)), move || {
-                    crate::thumbs::start_pool(move || notify.request_repaint())
+                    crate::thumbs::start_pool(bc7, move || notify.request_repaint())
                 })
             }
             None => Thumbs::off(),

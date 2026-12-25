@@ -485,7 +485,8 @@ fn native_options(args: &Args) -> eframe::NativeOptions {
             wgpu::Backends::from_env().unwrap_or(wgpu::Backends::DX12);
     }
     // BC7 textures for thumbnails (docs/BENCHMARKS.md, "Thumbnails"): every
-    // DirectX 12 GPU has them; without them thumbnails are uploaded as RGBA.
+    // DirectX 12 GPU has them, and most on Linux; without them thumbnails are
+    // kept and uploaded as RGBA.
     // Less private memory (BENCHMARKS.md, "Process memory"): small allocator
     // blocks (8-64 MB, not 128-256 MB) save 180 MB, and a descriptor heap for
     // 65,536 texture views, not 1,000,000, saves 30 MB. Thumbnails share
@@ -495,8 +496,7 @@ fn native_options(args: &Args) -> eframe::NativeOptions {
         let base = std::sync::Arc::clone(&setup.device_descriptor);
         setup.device_descriptor = std::sync::Arc::new(move |adapter| {
             let mut descriptor = base(adapter);
-            descriptor.required_features |=
-                adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC;
+            descriptor.required_features |= thumbs::bc7_feature(adapter);
             descriptor.memory_hints = wgpu::MemoryHints::MemoryUsage;
             descriptor.required_limits.max_non_sampler_bindings = thumbs::GPU_TEXTURE_VIEWS;
             descriptor

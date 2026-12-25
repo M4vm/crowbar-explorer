@@ -5,8 +5,8 @@
 //!
 //! - **Pack** (`thumbs-256.pack`): records of a 36-byte header (magic, key,
 //!   size, format, length, CRC-32 of the payload) and the payload (BC7
-//!   blocks, or RGBA where there is no encoder). Only ever appended to,
-//!   except by compaction.
+//!   blocks, or RGBA where there is no encoder or the GPU takes no BC7:
+//!   [`Cache::rgba_only`]). Only ever appended to, except by compaction.
 //! - **Index** (`thumbs-256.index`): key → place in the pack, and when each
 //!   thumbnail was last used. Fixed-size records, so no serializer. Saved on
 //!   drop, every [`SAVE_EVERY`] writes, and after compaction; written to a
@@ -20,7 +20,8 @@
 //!   background thread: the most recently used thumbnails are copied to a new
 //!   file until it is three quarters full, and the rest are dropped. The copy
 //!   runs without a lock; only records appended meanwhile are copied under
-//!   the pack's.
+//!   the pack's. The same is done once more than half of a pack is records
+//!   replaced by newer ones (RGBA by BC7: [`Cache::encode_again`]).
 //! - **Two windows**: one process writes, the first to lock `thumbs.lock`;
 //!   it alone appends, compacts and saves the index. The others read what was
 //!   there when they opened it, and store nothing. When the one that writes
@@ -31,7 +32,7 @@
 //! [`Cache::contains`] never touches the disk, nor waits for a thread that
 //! does: the pack and what is known of it in memory have a lock each.
 
-use crate::{Pixels, Request, Thumb};
+use crate::{bc7, Image, Pixels, Request, Thumb};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, BufWriter, Read, Write};
@@ -56,6 +57,8 @@ const INDEX_VERSION: u32 = 1;
 const HEADER: usize = 36;
 const INDEX_HEADER: usize = 32;
 const INDEX_RECORD: usize = 44;
+/// Less than this many bytes of replaced records are not worth a compaction.
+const MIN_DEAD: u64 = 16 << 20;
 /// No thumbnail payload is larger (256 x 256 RGBA is 256 KB).
 const MAX_PAYLOAD: u32 = 1 << 20;
 
@@ -274,12 +277,19 @@ struct Inner {
     entries: HashMap<u128, Slot>,
     /// End of the pack: where the next record goes.
     len: u64,
+    /// Bytes of it that are records replaced by newer ones.
+    dead: u64,
     /// Use counter, saved with the index.
     tick: u64,
     /// New records since the index was saved.
     unsaved: u32,
     /// Compact once the pack is past this (raised after a failed attempt).
     compact_at: u64,
+}
+
+/// How much of a pack of `len` bytes is not in `entries`.
+fn dead(entries: &HashMap<u128, Slot>, len: u64) -> u64 {
+    len.saturating_sub(entries.values().map(Slot::record_len).sum())
 }
 
 /// One size's pack and index.
@@ -353,6 +363,7 @@ impl Pack {
         }
         let unsaved = if end != saved_len { 1 } else { 0 };
         let inner = Inner {
+            dead: dead(&entries, end),
             entries,
             len: end,
             tick,
@@ -439,7 +450,7 @@ impl Pack {
         inner.len += record.len() as u64;
         inner.tick += 1;
         let used = inner.tick;
-        inner.entries.insert(
+        let old = inner.entries.insert(
             hash,
             Slot {
                 offset,
@@ -450,9 +461,10 @@ impl Pack {
                 used,
             },
         );
+        inner.dead += old.map_or(0, |s| s.record_len());
         inner.unsaved += 1;
         let save = inner.unsaved >= SAVE_EVERY;
-        let due = inner.len > inner.compact_at;
+        let due = inner.len > inner.compact_at || inner.dead > MIN_DEAD.max(inner.len / 2);
         drop(inner);
         drop(file);
         if save {
@@ -498,6 +510,7 @@ impl Pack {
         let try_later = || {
             let mut inner = self.lock();
             inner.compact_at = inner.len + self.cap / 8;
+            inner.dead = 0;
         };
         // 1. What to keep, and where the pack ended.
         let (keep, snapshot_end) = {
@@ -617,6 +630,7 @@ impl Pack {
         let mut inner = self.lock();
         let old = std::mem::replace(&mut inner.entries, moved);
         inner.len = at;
+        inner.dead = dead(&inner.entries, at);
         inner.compact_at = self.cap;
         inner.unsaved += 1;
         drop(inner);
@@ -759,6 +773,8 @@ pub struct Cache {
     lock: File,
     /// Whether it is. Never held by [`Cache::contains`].
     writes: Mutex<bool>,
+    /// See [`Cache::rgba_only`].
+    rgba: bool,
 }
 
 /// Locks `lock` unless another process has. Where files cannot be locked,
@@ -790,7 +806,52 @@ impl Cache {
             packs,
             lock,
             writes: Mutex::new(writes),
+            rgba: false,
         })
+    }
+
+    /// Takes and gives RGBA only, if `yes`: for a GPU without BC7 textures,
+    /// where encoding would cost time and quality for nothing. What an
+    /// earlier session stored as BC7 is decoded by [`Cache::get`].
+    pub fn rgba_only(mut self, yes: bool) -> Self {
+        self.rgba = yes;
+        self
+    }
+
+    /// Whether this cache keeps BC7.
+    pub(crate) fn keeps_bc7(&self) -> bool {
+        bc7::ENCODES && !self.rgba
+    }
+
+    /// `image` as this cache keeps it.
+    pub(crate) fn encoded(&self, image: Image) -> Thumb {
+        match self.keeps_bc7().then(|| bc7::encode(&image)).flatten() {
+            Some(blocks) => Thumb {
+                width: image.width,
+                height: image.height,
+                pixels: Pixels::Bc7(blocks),
+            },
+            None => image.into(),
+        }
+    }
+
+    /// Stores the RGBA thumbnail at `key` again as BC7, if it still is RGBA.
+    pub(crate) fn encode_again(&self, key: &Key) -> io::Result<()> {
+        match self.get(key) {
+            Some(Thumb {
+                width,
+                height,
+                pixels: Pixels::Rgba(rgba),
+            }) if self.keeps_bc7() => {
+                let image = Image {
+                    width,
+                    height,
+                    rgba,
+                };
+                self.put(key, &self.encoded(image))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Whether this process writes the cache, taking over if the one that did
@@ -837,7 +898,11 @@ impl Cache {
 
     /// The cached thumbnail, read from disk; `None` when missing or damaged.
     pub fn get(&self, key: &Key) -> Option<Thumb> {
-        self.pack(key.edge)?.get(key.hash)
+        let mut thumb = self.pack(key.edge)?.get(key.hash)?;
+        if self.rgba && matches!(thumb.pixels, Pixels::Bc7(_)) {
+            thumb.pixels = Pixels::Rgba(thumb.to_rgba());
+        }
+        Some(thumb)
     }
 
     /// Stores `thumb`, and starts compaction in the background when the
@@ -1318,6 +1383,63 @@ mod tests {
             at(990),
             at(1000)
         );
+    }
+
+    #[test]
+    fn a_gpu_without_bc7_gets_and_stores_rgba() {
+        let dir = Scratch::new("rgba-only");
+        let image = Image {
+            width: 10,
+            height: 6,
+            rgba: vec![200; 10 * 6 * 4],
+        };
+        let rgba: Thumb = image.clone().into();
+        let c = Cache::open(&dir.0, DEFAULT_BYTES).unwrap();
+        c.put(&key("a"), &rgba).unwrap();
+        c.encode_again(&key("a")).unwrap();
+        let stored = c.get(&key("a")).unwrap();
+        assert_eq!(matches!(stored.pixels, Pixels::Bc7(_)), bc7::ENCODES);
+        assert_eq!(c.encoded(image.clone()), stored);
+        // Nothing to do the second time.
+        let bytes = c.bytes();
+        c.encode_again(&key("a")).unwrap();
+        assert!(c.bytes() == bytes);
+        drop(c);
+        let c = Cache::open(&dir.0, DEFAULT_BYTES).unwrap().rgba_only(true);
+        let shown = c.get(&key("a")).unwrap();
+        assert!(shown.pixels == Pixels::Rgba(stored.to_rgba()));
+        assert_eq!(c.encoded(image), rgba);
+        // What is BC7 stays so on the disk: another GPU may take it.
+        let bytes = c.bytes();
+        c.encode_again(&key("a")).unwrap();
+        assert_eq!(c.bytes(), bytes);
+    }
+
+    #[test]
+    fn replaced_records_are_given_back_to_the_disk() {
+        let dir = Scratch::new("replaced");
+        let large_record = (HEADER + 512 * 512 * 4) as u64;
+        let c = Cache::open(&dir.0, DEFAULT_BYTES).unwrap();
+        for i in 0..20u8 {
+            c.put(&key(&i.to_string()), &thumb(i, 512, 512)).unwrap();
+        }
+        assert_eq!(c.bytes(), 20 * large_record);
+        // Known again after a reopen.
+        for i in 0..10u8 {
+            c.put(&key(&i.to_string()), &thumb(i, 8, 8)).unwrap();
+        }
+        drop(c);
+        let c = Cache::open(&dir.0, DEFAULT_BYTES).unwrap();
+        for i in 10..20u8 {
+            c.put(&key(&i.to_string()), &thumb(i, 8, 8)).unwrap();
+        }
+        // Waits for the compaction.
+        drop(c);
+        let c = Cache::open(&dir.0, DEFAULT_BYTES).unwrap();
+        assert!(c.bytes() < 5 * large_record, "{}", c.bytes());
+        for i in 0..20u8 {
+            assert_eq!(c.get(&key(&i.to_string())), Some(thumb(i, 8, 8)));
+        }
     }
 
     #[test]

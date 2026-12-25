@@ -348,18 +348,35 @@ impl Thumbs {
 
 /// The pool the app uses: all cores but one, the disk cache in
 /// %LOCALAPPDATA% (none if it cannot be opened), `notify` after each answer.
-pub fn start_pool(notify: impl Fn() + Send + Sync + 'static) -> (Thumbnailer, Receiver<Done>) {
+/// `bc7`: the GPU takes it ([`Gpu::takes_bc7`]), so the cache keeps it.
+pub fn start_pool(
+    bc7: bool,
+    notify: impl Fn() + Send + Sync + 'static,
+) -> (Thumbnailer, Receiver<Done>) {
     let cache = crowbar_thumbs::Cache::default_dir()
         .and_then(|dir| {
             crowbar_thumbs::Cache::open(&dir, crowbar_thumbs::cache::DEFAULT_BYTES).ok()
         })
-        .map(Arc::new);
+        .map(|cache| Arc::new(cache.rgba_only(!bc7)));
     Thumbnailer::new(
         crowbar_thumbs::default_threads(),
         crowbar_thumbs::default_decoder(),
         cache,
         notify,
     )
+}
+
+/// What to ask of `adapter` for BC7 thumbnails: nothing if it has none, nor
+/// on Linux if it is the processor (llvmpipe), which draws from BC7 six times
+/// slower than from RGBA and has no video memory to save.
+pub fn bc7_feature(
+    adapter: &eframe::egui_wgpu::wgpu::Adapter,
+) -> eframe::egui_wgpu::wgpu::Features {
+    use eframe::egui_wgpu::wgpu::{DeviceType, Features};
+    if cfg!(not(windows)) && adapter.get_info().device_type == DeviceType::Cpu {
+        return Features::empty();
+    }
+    adapter.features() & Features::TEXTURE_COMPRESSION_BC
 }
 
 /// Uploads through egui's wgpu renderer into atlas pages ([`crate::atlas`]),
@@ -413,6 +430,11 @@ impl Gpu {
             staging: Vec::new(),
             copies: Vec::new(),
         }
+    }
+
+    /// Whether thumbnails can go to the GPU as BC7.
+    pub fn takes_bc7(&self) -> bool {
+        self.bc
     }
 
     /// Makes the texture of a new page.
@@ -865,5 +887,170 @@ mod tests {
         t.poll();
         t.want([req("a")]);
         assert!(t.get(&req("a")).is_none());
+    }
+
+    /// Thumbnails put on every GPU there is through [`Gpu`], and read back
+    /// from their atlas pages by a shader: the pixels must be those the CPU
+    /// decodes.
+    /// `cargo test -p crowbar-app --release -- --ignored on_the_gpu --nocapture`.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn thumbnails_arrive_whole_on_the_gpu() {
+        use eframe::egui_wgpu::{wgpu, RenderState, Renderer, RendererOptions};
+        fn wait<F: std::future::Future>(f: F) -> F::Output {
+            let mut f = std::pin::pin!(f);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            loop {
+                match f.as_mut().poll(&mut cx) {
+                    std::task::Poll::Ready(out) => return out,
+                    std::task::Poll::Pending => std::thread::yield_now(),
+                }
+            }
+        }
+        const READ: &str = "
+            @group(0) @binding(0) var page: texture_2d<f32>;
+            @group(0) @binding(1) var<storage, read_write> out: array<u32>;
+            @compute @workgroup_size(8, 8)
+            fn load(@builtin(global_invocation_id) at: vec3u) {
+                let size = textureDimensions(page);
+                if (at.x < size.x && at.y < size.y) {
+                    out[at.y * size.x + at.x] = pack4x8unorm(textureLoad(page, at.xy, 0));
+                }
+            }";
+        // Soft and sharp parts, premultiplied, sides that are no multiple of 4.
+        let (w, h) = (255u32, 190u32);
+        let image = Image {
+            width: w,
+            height: h,
+            rgba: (0..h)
+                .flat_map(|y| {
+                    (0..w).flat_map(move |x| {
+                        let a = if y < 60 { 255 - x as u8 / 2 } else { 255 };
+                        let dark = y > 120 && (x / 3 + y / 5) % 2 == 0;
+                        [x as u8, y as u8, 90]
+                            .map(|c| if dark { 0 } else { c.min(a) })
+                            .into_iter()
+                            .chain([a])
+                    })
+                })
+                .collect(),
+        };
+        let Some(blocks) = crowbar_thumbs::bc7::encode(&image) else {
+            return;
+        };
+        let bc7 = Thumb {
+            width: w,
+            height: h,
+            pixels: Pixels::Bc7(blocks),
+        };
+        let rgba = Thumb {
+            width: w,
+            height: h,
+            pixels: Pixels::Rgba(bc7.to_rgba()),
+        };
+        let instance = wgpu::Instance::default();
+        for adapter in wait(instance.enumerate_adapters(wgpu::Backends::all())) {
+            let info = adapter.get_info();
+            let name = format!("{} ({:?}, {:?})", info.name, info.backend, info.device_type);
+            let bc = bc7_feature(&adapter);
+            let made = wait(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features: bc,
+                required_limits: adapter.limits(),
+                ..Default::default()
+            }));
+            let (device, queue) = match made {
+                Ok(made) => made,
+                Err(e) => {
+                    println!("{name}: {e}");
+                    continue;
+                }
+            };
+            let target_format = wgpu::TextureFormat::Rgba8Unorm;
+            let renderer = Renderer::new(&device, target_format, RendererOptions::default());
+            let mut gpu = Gpu::new(&RenderState {
+                adapter,
+                available_adapters: Vec::new(),
+                instance: instance.clone(),
+                device: device.clone(),
+                queue: queue.clone(),
+                target_format,
+                renderer: Arc::new(egui::mutex::RwLock::new(renderer)),
+            });
+            assert_eq!(gpu.takes_bc7(), !bc.is_empty());
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: None,
+                source: wgpu::ShaderSource::Wgsl(READ.into()),
+            });
+            for thumb in [&bc7, &rgba] {
+                // The second slot of the page: one with neighbours.
+                gpu.upload(thumb).unwrap();
+                let place = gpu.upload(thumb).unwrap().place;
+                gpu.flush();
+                assert_eq!(
+                    place.rgba,
+                    bc.is_empty() || matches!(thumb.pixels, Pixels::Rgba(_))
+                );
+                let page = &gpu.page(place).unwrap().texture;
+                let side = page.width();
+                let size = u64::from(side * side * 4);
+                let buffer = |usage| {
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: None,
+                        size,
+                        usage,
+                        mapped_at_creation: false,
+                    })
+                };
+                let out = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+                let read = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+                let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: None,
+                    layout: None,
+                    module: &shader,
+                    entry_point: Some("load"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+                let view = page.create_view(&Default::default());
+                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: out.as_entire_binding(),
+                        },
+                    ],
+                });
+                let mut encoder = device.create_command_encoder(&Default::default());
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(side.div_ceil(8), side.div_ceil(8), 1);
+                drop(pass);
+                encoder.copy_buffer_to_buffer(&out, 0, &read, 0, size);
+                queue.submit([encoder.finish()]);
+                read.slice(..)
+                    .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                let pixels = read.slice(..).get_mapped_range().unwrap().to_vec();
+                read.unmap();
+                let (left, top) = place.spot.origin();
+                let mut most = 0;
+                for y in 0..h {
+                    let at = (((top + y) * side + left) * 4) as usize;
+                    let want = &rgba.to_rgba()[(y * w * 4) as usize..][..(w * 4) as usize];
+                    for (a, b) in pixels[at..at + want.len()].iter().zip(want) {
+                        most = most.max(a.abs_diff(*b));
+                    }
+                }
+                println!("{name}: {thumb:?} off by {most} at most");
+                assert!(most <= 1, "{name}: {thumb:?}");
+            }
+        }
     }
 }

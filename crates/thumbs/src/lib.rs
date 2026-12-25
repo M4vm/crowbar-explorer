@@ -20,8 +20,9 @@
 //!
 //! With a [`Cache`], a request goes: cache (answered as BC7, never reading
 //! the file) → decoder → answered at once as RGBA → BC7 encoded and stored
-//! for next time. Cache hits jump the queue: pictures seen before appear
-//! first.
+//! for next time (kept as RGBA where BC7 cannot be made, or the GPU does not
+//! take it: [`Cache::rgba_only`]). Cache hits jump the queue: pictures seen
+//! before appear first.
 //!
 //! On Windows the decoder tries WIC (pictures), then Media Foundation
 //! (video), then the shell's thumbnail providers (everything else).
@@ -56,7 +57,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use timed::{Apartment, Timed};
 
 /// One thumbnail wanted: a file as the listing saw it, at a size.
@@ -295,8 +296,17 @@ pub fn default_decoder() -> Arc<dyn Decoder> {
 }
 
 /// At most this many decoded pictures wait for their cache write (256 KB
-/// each at 256 px); past it, a worker stores its own picture straight away.
+/// each at 256 px); past it, a worker stores its own picture straight away, as
+/// RGBA (an encode costs up to 20 ms), and it is made BC7 later.
 pub const MAX_STORES: usize = 256;
+
+/// At most this many workers store and encode at once: an encode on every
+/// core takes the UI thread's too, and a grid still scrolling stutters.
+const STORERS: usize = 2;
+
+/// What is in the cache as RGBA is made BC7 once nothing was asked for this
+/// long: not while the user scrolls.
+const QUIET: Duration = Duration::from_millis(500);
 
 /// Which source makes a file's thumbnail (by its name only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -515,7 +525,13 @@ struct State {
     /// only when nothing waits to be decoded, so storing never slows down
     /// what is on screen. Kept across generations: it is finished work.
     stores: VecDeque<(Key, Image)>,
-    /// Cache writes in progress.
+    /// Kept as RGBA in the cache, to be stored again as BC7 after `stores`.
+    encodes: VecDeque<Key>,
+    /// When requests last came in.
+    asked: Instant,
+    /// Workers storing or encoding now, at most [`STORERS`].
+    storers: usize,
+    /// Pictures being stored by the worker that made them, past [`MAX_STORES`].
     storing: usize,
     stop: bool,
 }
@@ -632,6 +648,9 @@ impl Thumbnailer {
                 in_flight: HashSet::new(),
                 classifying: HashSet::new(),
                 stores: VecDeque::new(),
+                encodes: VecDeque::new(),
+                asked: Instant::now(),
+                storers: 0,
                 storing: 0,
                 stop: false,
             }),
@@ -696,6 +715,7 @@ impl Thumbnailer {
             .collect();
         let mut state = self.shared.lock();
         state.generation += 1;
+        state.asked = Instant::now();
         state.clear_waiting();
         let mut seen = HashSet::new();
         for (r, place) in requests.into_iter().zip(places) {
@@ -742,7 +762,9 @@ impl Thumbnailer {
         let state = self.shared.lock();
         state.waiting() == 0
             && state.stores.is_empty()
+            && state.encodes.is_empty()
             && state.in_flight.is_empty()
+            && state.storers == 0
             && state.storing == 0
     }
 }
@@ -755,6 +777,7 @@ impl Drop for Thumbnailer {
             state.clear_waiting();
             // Unstored pictures are only lost cache entries.
             state.stores.clear();
+            state.encodes.clear();
         }
         self.shared.wake.notify_all();
         self.shared.wake_programs.notify_all();
@@ -779,6 +802,8 @@ enum Job {
     /// Find out what kind of drive this root is.
     Classify(PathBuf),
     Store(Key, Image),
+    /// Stored as RGBA: make it BC7.
+    Encode(Key),
 }
 
 fn work(shared: &Shared) {
@@ -826,9 +851,24 @@ fn work(shared: &Shared) {
                     state.in_flight.insert(r.clone());
                     break Job::Answer(r, state.generation, drive);
                 }
-                if let Some((key, image)) = state.stores.pop_front() {
-                    state.storing += 1;
-                    break Job::Store(key, image);
+                // One that is held back here is taken by the next to finish.
+                if state.storers < STORERS {
+                    if let Some((key, image)) = state.stores.pop_front() {
+                        state.storers += 1;
+                        break Job::Store(key, image);
+                    }
+                    if !state.encodes.is_empty() {
+                        let rest = QUIET.saturating_sub(state.asked.elapsed());
+                        if !rest.is_zero() {
+                            let waited = shared.wake.wait_timeout(state, rest);
+                            state = waited.unwrap_or_else(|e| e.into_inner()).0;
+                            continue;
+                        }
+                        if let Some(key) = state.encodes.pop_front() {
+                            state.storers += 1;
+                            break Job::Encode(key);
+                        }
+                    }
                 }
                 state = shared.wake.wait(state).unwrap_or_else(|e| e.into_inner());
             }
@@ -848,8 +888,14 @@ fn work(shared: &Shared) {
                 }
             }
             Job::Store(key, image) => {
-                store(shared, &key, &image);
-                shared.lock().storing -= 1;
+                store(shared, &key, |cache| cache.encoded(image));
+                shared.lock().storers -= 1;
+            }
+            Job::Encode(key) => {
+                if let Some(cache) = shared.cache.as_ref().filter(|c| c.writes()) {
+                    let _ = cache.encode_again(&key);
+                }
+                shared.lock().storers -= 1;
             }
         }
     }
@@ -1011,21 +1057,13 @@ fn read(
     image
 }
 
-/// Encodes `image` to BC7 (where there is an encoder) and writes it to the cache.
-fn store(shared: &Shared, key: &Key, image: &Image) {
+/// Writes what `thumb` makes to the cache, if this process does so.
+fn store(shared: &Shared, key: &Key, thumb: impl FnOnce(&Cache) -> Thumb) {
     let Some(cache) = shared.cache.as_ref().filter(|c| c.writes()) else {
         return;
     };
-    let stored = match bc7::encode(image) {
-        Some(blocks) => Thumb {
-            width: image.width,
-            height: image.height,
-            pixels: Pixels::Bc7(blocks),
-        },
-        None => image.clone().into(),
-    };
     // A full or read-only disk only means no cache: nothing to report.
-    let _ = cache.put(key, &stored);
+    let _ = cache.put(key, &thumb(cache));
 }
 
 /// Answers one request (exactly once), and queues a decoded picture the
@@ -1036,6 +1074,11 @@ fn serve(shared: &Shared, request: &Request, generation: u64, slot: &mut Slot<'_
     // Cached thumbnails never read the file, so they are fine for cloud files.
     if let Some((cache, key)) = &cached {
         if let Some(thumb) = cache.get(key) {
+            // Shown as it is; stored smaller when nothing else waits.
+            if cache.keeps_bc7() && matches!(thumb.pixels, Pixels::Rgba(_)) {
+                shared.lock().encodes.push_back(*key);
+                shared.wake.notify_one();
+            }
             return send(shared, request, generation, Ok(thumb), true);
         }
     }
@@ -1116,8 +1159,14 @@ fn finish(
     }
     let alive = send(Ok(answer));
     if !queued {
-        store(shared, &key, &image);
-        shared.lock().storing -= 1;
+        store(shared, &key, |_| image.into());
+        let mut state = shared.lock();
+        state.storing -= 1;
+        if shared.cache.as_ref().is_some_and(|c| c.keeps_bc7()) {
+            state.encodes.push_back(key);
+            drop(state);
+            shared.wake.notify_one();
+        }
     }
     alive
 }
@@ -1759,9 +1808,7 @@ mod tests {
         assert!(second.from_cache);
         let thumb = second.result.unwrap();
         assert_eq!((thumb.width, thumb.height), (8, 8));
-        if cfg!(windows) {
-            assert!(matches!(thumb.pixels, Pixels::Bc7(_)));
-        }
+        assert_eq!(matches!(thumb.pixels, Pixels::Bc7(_)), bc7::ENCODES);
         let rgba = thumb.to_rgba();
         assert_eq!(rgba.len(), 8 * 8 * 4);
         assert!(rgba
@@ -1770,6 +1817,57 @@ mod tests {
             .iter()
             .all(|p| p[0].abs_diff(90) <= 2));
         assert_eq!(d.calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Stored by a version without BC7: shown as it is, BC7 the next time.
+    #[test]
+    fn a_cached_rgba_thumbnail_is_stored_again_as_bc7() {
+        let tc = TempCache::new("again");
+        let key = Key::of(&at("a", 256)).unwrap();
+        let old: Thumb = Solid::default().decode(Path::new("a"), 256).unwrap().into();
+        tc.cache.put(&key, &old).unwrap();
+        let (t, answers) =
+            Thumbnailer::new(1, Arc::new(Panics), Some(Arc::clone(&tc.cache)), || {});
+        t.submit(vec![at("a", 256)]);
+        let first = answers.recv_timeout(WAIT).unwrap();
+        assert_eq!(first.result.as_ref().unwrap(), &old);
+        let deadline = std::time::Instant::now() + WAIT;
+        while !t.idle() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        t.submit(vec![at("a", 256)]);
+        let second = answers.recv_timeout(WAIT).unwrap().result.unwrap();
+        assert_eq!(matches!(second.pixels, Pixels::Bc7(_)), bc7::ENCODES);
+        assert_eq!((second.width, second.height), (old.width, old.height));
+        assert_eq!(tc.cache.len(), 1);
+    }
+
+    /// More made at once than may wait to be encoded: those are stored as
+    /// RGBA first, and all are BC7 in the end.
+    #[test]
+    fn a_large_folder_ends_as_bc7_too() {
+        let tc = TempCache::new("many");
+        let (t, answers) = Thumbnailer::new(
+            1,
+            Arc::new(Solid::default()),
+            Some(Arc::clone(&tc.cache)),
+            || {},
+        );
+        let many: Vec<Request> = (0..MAX_STORES + 40)
+            .map(|i| at(&i.to_string(), 256))
+            .collect();
+        t.submit(many.clone());
+        for _ in &many {
+            answers.recv_timeout(WAIT).unwrap().result.unwrap();
+        }
+        let deadline = std::time::Instant::now() + WAIT;
+        while !t.idle() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for r in &many {
+            let thumb = tc.cache.get(&Key::of(r).unwrap()).unwrap();
+            assert_eq!(matches!(thumb.pixels, Pixels::Bc7(_)), bc7::ENCODES);
+        }
     }
 
     #[test]

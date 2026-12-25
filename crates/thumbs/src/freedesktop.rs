@@ -1384,4 +1384,114 @@ mod tests {
             }
         }
     }
+
+    /// What BC7 costs and gives for the pictures in each folder of
+    /// `$CROWBAR_FILES`: time, quality; then filling `$CROWBAR_FILL` with the
+    /// pool, and showing it again from the cache, with BC7 and without.
+    /// `cargo test -p crowbar-thumbs --release -- --ignored bc7_worth --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn bc7_worth() {
+        use crate::{bc7, cache, Cache, Request, Thumbnailer};
+        use std::time::Instant;
+        let list = |dir: &Path| {
+            let mut files: Vec<PathBuf> = fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            files.sort();
+            files
+        };
+        let median = |v: &mut Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let time = |f: &mut dyn FnMut()| {
+            let mut runs: Vec<f64> = (0..9)
+                .map(|_| {
+                    let start = Instant::now();
+                    f();
+                    start.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            median(&mut runs)
+        };
+        let sets = std::env::var_os("CROWBAR_FILES").map_or(vec![], |d| list(Path::new(&d)));
+        for set in sets {
+            for edge in [256, 96, 32] {
+                let [mut make, mut encode, mut decode, mut quality] = [const { Vec::new() }; 4];
+                for file in list(&set) {
+                    let start = Instant::now();
+                    let Ok((image, _)) = decode_picture(&file, edge) else {
+                        continue;
+                    };
+                    make.push(start.elapsed().as_secs_f64() * 1e3);
+                    let (w, h) = (image.width, image.height);
+                    let blocks = bc7::encode(&image).unwrap();
+                    encode.push(time(&mut || drop(bc7::encode(&image))));
+                    decode.push(time(&mut || drop(bc7::decode(w, h, &blocks))));
+                    let alpha = image.rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 255);
+                    quality.push(bc7::psnr(&image.rgba, &bc7::decode(w, h, &blocks), alpha));
+                }
+                let most = encode.iter().copied().fold(0.0, f64::max);
+                println!(
+                    "{} {edge}: {} pictures, made in {:.2} ms, encode {:.3} ms (most {most:.3}), \
+                     decode {:.3} ms, PSNR median {:.1} lowest {:.1}",
+                    set.file_name().unwrap().display(),
+                    make.len(),
+                    median(&mut make),
+                    median(&mut encode),
+                    median(&mut decode),
+                    median(&mut quality),
+                    quality[0],
+                );
+            }
+        }
+        let Some(dir) = std::env::var_os("CROWBAR_FILL") else {
+            return;
+        };
+        let requests: Vec<Request> = list(Path::new(&dir))
+            .into_iter()
+            .map(|path| Request {
+                path,
+                edge: 256,
+                size: 1,
+                modified: Some(std::time::SystemTime::UNIX_EPOCH),
+                cloud: false,
+            })
+            .collect();
+        let folder = scratch("worth");
+        for run in 0..6 {
+            let bc7 = run % 2 == 0;
+            let _ = fs::remove_dir_all(&folder);
+            for again in [false, true] {
+                let cache = Cache::open(&folder, cache::DEFAULT_BYTES).unwrap();
+                let cache = std::sync::Arc::new(cache.rgba_only(!bc7));
+                let (pool, answers) = Thumbnailer::new(
+                    crate::default_threads(),
+                    std::sync::Arc::new(Freedesktop::at(None, false)),
+                    Some(std::sync::Arc::clone(&cache)),
+                    || {},
+                );
+                let start = Instant::now();
+                pool.submit(requests.clone());
+                for _ in &requests {
+                    answers.recv().unwrap().result.unwrap();
+                }
+                let shown = start.elapsed().as_secs_f64() * 1e3;
+                while !pool.idle() {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                println!(
+                    "{} {}: {} shown in {shown:.0} ms, all stored after {:.0} ms, cache {:.1} MB",
+                    if bc7 { "BC7 " } else { "RGBA" },
+                    if again { "from the cache" } else { "made" },
+                    requests.len(),
+                    start.elapsed().as_secs_f64() * 1e3,
+                    cache.bytes() as f64 / 1e6,
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(folder);
+    }
 }

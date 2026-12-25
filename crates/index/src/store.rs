@@ -136,6 +136,9 @@ pub struct VolumeIndex {
     /// Files new or changed since [`Self::take_resized`]: their size and date
     /// have to be asked of the file system (journal records carry none).
     resized: Vec<u64>,
+    /// Files that got or lost a name (a hard link) since
+    /// [`Self::take_relinked`]: the one name kept here may be gone.
+    relinked: Vec<u64>,
     /// Files written, made or renamed lately, as (reference number, time),
     /// newest last; at most [`RECENT_CAP`]. Not saved.
     recent: std::collections::VecDeque<(u64, i64)>,
@@ -156,6 +159,7 @@ impl VolumeIndex {
             settled: false,
             sized: false,
             resized: Vec::new(),
+            relinked: Vec::new(),
             recent: std::collections::VecDeque::new(),
         }
     }
@@ -311,6 +315,9 @@ impl VolumeIndex {
         {
             self.resized.push(r.frn);
         }
+        if r.reason & USN_REASON_HARD_LINK_CHANGE != 0 {
+            self.relinked.push(r.frn);
+        }
         let parent = self.slot_of(r.parent).unwrap_or(NONE);
         let Some(slot) = self.slot_of(r.frn) else {
             // A node left for this record number belongs to a deleted file
@@ -323,7 +330,8 @@ impl VolumeIndex {
             self.insert(r.frn, parent, r.attributes, r.name_units())?;
             return Ok(Change::Added);
         };
-        // A hard link added or removed names a link, not the file's own name.
+        // It does not say whether a link was added or removed, and can name any
+        // of the file's links.
         if r.reason & USN_REASON_HARD_LINK_CHANGE != 0 {
             return Ok(Change::None);
         }
@@ -448,10 +456,14 @@ impl VolumeIndex {
 
     /// Files new or changed since the last call, each once.
     pub fn take_resized(&mut self) -> Vec<u64> {
-        let mut frns = std::mem::take(&mut self.resized);
-        frns.sort_unstable();
-        frns.dedup();
-        frns
+        each_once(std::mem::take(&mut self.resized))
+    }
+
+    /// Files that got or lost a hard link since the last call, each once. The
+    /// file system has to be asked for a name they have now: a record of it
+    /// (its reason 0) goes to [`Self::apply`].
+    pub(crate) fn take_relinked(&mut self) -> Vec<u64> {
+        each_once(std::mem::take(&mut self.relinked))
     }
 
     /// Every live file and folder of `least` bytes or more: its slot, its
@@ -577,6 +589,7 @@ impl VolumeIndex {
         let mut ix = Self::from_saved(self.to_saved()?)?;
         // Not in the saved form. By reference number, so still right.
         ix.resized.clone_from(&self.resized);
+        ix.relinked.clone_from(&self.relinked);
         ix.recent.clone_from(&self.recent);
         Ok(ix)
     }
@@ -941,6 +954,12 @@ fn noteworthy(r: &UsnRecord<'_>) -> bool {
         && r.reason & USN_REASON_FILE_DELETE == 0
         && r.reason & wanted != 0
         && r.attributes & skipped == 0
+}
+
+fn each_once(mut frns: Vec<u64>) -> Vec<u64> {
+    frns.sort_unstable();
+    frns.dedup();
+    frns
 }
 
 fn make_room<T>(v: &mut Vec<T>, more: usize, settled: bool) {

@@ -106,7 +106,7 @@ fn read_names(
 }
 
 #[cfg(windows)]
-mod imp {
+pub(crate) mod imp {
     use super::{read_names, Names};
     use crate::store::{JournalPos, VolumeIndex};
     use crate::win::{as_bytes, open_volume, query_journal, win_err, Owned};
@@ -147,24 +147,34 @@ mod imp {
 
     impl Names for Volume {
         fn batch(&mut self, start: u64, high: i64) -> io::Result<Option<&[u8]>> {
-            let input = MFT_ENUM_DATA_V1 {
-                StartFileReferenceNumber: start,
-                LowUsn: 0,
-                HighUsn: high,
-                MinMajorVersion: 2,
-                MaxMajorVersion: 3,
-            };
-            enum_usn_data(&self.volume, &input, &mut self.buf)
+            enum_usn_data(&self.volume, start, high, &mut self.buf)
         }
+    }
+
+    /// The records from file `frn` on, a few of them: the first is its own if
+    /// it still exists. The handle must not be overlapped.
+    pub fn record_from(volume: &Owned, frn: u64) -> Option<Vec<u8>> {
+        // 1 KB: a record with the longest name takes 600 bytes.
+        let mut buf = [0u64; 128];
+        let answer = enum_usn_data(volume, frn & 0x0000_FFFF_FFFF_FFFF, i64::MAX, &mut buf);
+        answer.ok()?.map(<[u8]>::to_vec)
     }
 
     /// One `FSCTL_ENUM_USN_DATA` call: the bytes it returned, or `None` at the
     /// end of the MFT.
     fn enum_usn_data<'a>(
         volume: &Owned,
-        input: &MFT_ENUM_DATA_V1,
+        start: u64,
+        high: i64,
         buf: &'a mut [u64],
     ) -> io::Result<Option<&'a [u8]>> {
+        let input = MFT_ENUM_DATA_V1 {
+            StartFileReferenceNumber: start,
+            LowUsn: 0,
+            HighUsn: high,
+            MinMajorVersion: 2,
+            MaxMajorVersion: 3,
+        };
         let mut returned = 0u32;
         let size = u32::try_from(size_of_val(buf)).unwrap_or(!7);
         // SAFETY: input and output pointers and sizes describe `input` and
@@ -173,7 +183,7 @@ mod imp {
             DeviceIoControl(
                 volume.0,
                 FSCTL_ENUM_USN_DATA,
-                Some(input as *const _ as *const c_void),
+                Some(&input as *const _ as *const c_void),
                 size_of::<MFT_ENUM_DATA_V1>() as u32,
                 Some(buf.as_mut_ptr() as *mut c_void),
                 size,
@@ -428,7 +438,7 @@ mod tests {
         let index: Shared = Arc::new(RwLock::new(ix));
         let mut buf = disk.next_usn.to_le_bytes().to_vec();
         buf.extend(&disk.journal);
-        apply_batch(&index, &buf, |frn| disk.facts(frn)).unwrap();
+        apply_batch(&index, &buf, |frn| disk.facts(frn), |_| None).unwrap();
         settle(&index);
         Arc::into_inner(index).unwrap().into_inner().unwrap()
     }

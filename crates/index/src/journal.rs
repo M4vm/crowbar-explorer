@@ -9,7 +9,7 @@
 //! index was not followed, or was deleted and recreated), the thread reads the
 //! volume again and swaps the new index in; the old one answers until then.
 
-use crate::record::Records;
+use crate::record::{enum_buffer, Records};
 use crate::store::{Change, JournalPos, VolumeIndex};
 use crossbeam_channel::{Receiver, Sender};
 use std::io;
@@ -214,17 +214,33 @@ pub fn apply_journal_buffer(ix: &mut VolumeIndex, buf: &[u8]) -> io::Result<usiz
 /// index, asks `facts_of` for the size and date of the files it changed, and
 /// frees what deleted files took once that is worth it. Returns how many
 /// records changed the index. Only the thread that follows may call this.
+///
+/// The index holds one name per file. When a file got or lost a hard link,
+/// `name_of` is asked for one it has now: what `FSCTL_ENUM_USN_DATA` answers
+/// from that file on.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn apply_batch(
     index: &Shared,
     bytes: &[u8],
     facts_of: impl Fn(u64) -> Option<(u64, i64)>,
+    name_of: impl Fn(u64) -> Option<Vec<u8>>,
 ) -> io::Result<usize> {
-    let (mut changes, resized) = {
+    let (mut changes, resized, relinked) = {
         let mut ix = write(index);
         let changes = apply_journal_buffer(&mut ix, bytes)?;
-        (changes, ix.take_resized())
+        (changes, ix.take_resized(), ix.take_relinked())
     };
+    for frn in relinked {
+        // `None`, or the next file, if it is gone: its deletion follows.
+        let Some(answer) = name_of(frn) else { continue };
+        let Ok((_, mut records)) = enum_buffer(&answer) else {
+            continue;
+        };
+        let first = records.next().and_then(Result::ok);
+        if let Some(record) = first.filter(|r| r.frn == frn) {
+            changes += usize::from(write(index).apply(&record)? != Change::None);
+        }
+    }
     if !resized.is_empty() {
         // Asked of the file system outside the lock: searches go on.
         let facts: Vec<(u64, (u64, i64))> = resized
@@ -282,6 +298,7 @@ pub(crate) fn write(index: &Shared) -> RwLockWriteGuard<'_, VolumeIndex> {
 #[cfg(windows)]
 mod imp {
     use super::{apply_batch, read, settle, write, FollowEvent, Shared, Stop};
+    use crate::mft::imp::record_from;
     use crate::mft::read_volume_sized_until;
     use crate::sizes::imp::facts_by_id;
     use crate::win::{as_bytes, open_volume, query_journal, win_err, Event, Owned};
@@ -341,7 +358,9 @@ mod imp {
     ) -> io::Result<Outcome> {
         let start = Instant::now();
         let pos = read(index).journal();
-        let journal = query_journal(&open_volume(root, false)?)?;
+        // For what is asked and answered at once.
+        let plain = open_volume(root, false)?;
+        let journal = query_journal(&plain)?;
         if journal.UsnJournalID != pos.id {
             return Ok(Outcome::Rebuild("the change journal was recreated".into()));
         }
@@ -401,7 +420,12 @@ mod imp {
                 Err(e) => return Err(e),
             };
             let bytes = &as_bytes(&buf)[..n.min(BUFFER)];
-            let changes = apply_batch(index, bytes, |frn| facts_by_id(&volume, frn))?;
+            let changes = apply_batch(
+                index,
+                bytes,
+                |frn| facts_by_id(&volume, frn),
+                |frn| record_from(&plain, frn),
+            )?;
             if changes > 0 && !send(FollowEvent::Applied { changes }) {
                 return Ok(Outcome::Stopped);
             }
@@ -553,10 +577,13 @@ mod tests {
         // Written and closed: a recent change, with a new size.
         let mut buf = 32i64.to_le_bytes().to_vec();
         buf.extend(v2(1 << 48 | 100, 5, 0, 0x8000_0002, 0, "file-0.txt"));
-        assert_eq!(apply_batch(&index, &buf, |_| Some((50, 0))).unwrap(), 1);
+        assert_eq!(
+            apply_batch(&index, &buf, |_| Some((50, 0)), |_| None).unwrap(),
+            1
+        );
         let mut most = 0;
         for batch in 1..=10_000 {
-            apply_batch(&index, &made_and_deleted(batch * 32), |_| None).unwrap();
+            apply_batch(&index, &made_and_deleted(batch * 32), |_| None, |_| None).unwrap();
             most = most.max(read(&index).slot_count());
         }
         // 160,000 files came and went.
@@ -572,6 +599,75 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_loses_the_indexed_link_shows_another() {
+        const LINK: u32 = 0x1_0000;
+        const CLOSE: u32 = 0x8000_0000;
+        let (a, b, file) = (1 << 48 | 20, 1 << 48 | 21, 3 << 48 | 30);
+        let start = || -> Shared {
+            let mut ix = Builder::new(r"C:\");
+            ix.add(a, 5, 0x10, "A".encode_utf16()).unwrap();
+            ix.add(b, 5, 0x10, "B".encode_utf16()).unwrap();
+            ix.add(file, a, 0, "one.txt".encode_utf16()).unwrap();
+            let mut ix = ix.finish(JournalPos::default());
+            ix.set_file_sizes(|_| Some(10));
+            Arc::new(RwLock::new(ix))
+        };
+        // One journal record; `now` is what the file system answers.
+        let apply = |index: &Shared, reason, parent, name: &str, now: Option<Vec<u8>>| {
+            let mut buf = 9i64.to_le_bytes().to_vec();
+            buf.extend(v2(file, parent, 1, reason, 0, name));
+            let name_of = |frn| {
+                assert_eq!(frn, file);
+                now.clone()
+            };
+            apply_batch(index, &buf, |_| None, name_of).unwrap()
+        };
+        let answer = |frn, parent, name: &str| {
+            let mut buf = 31u64.to_le_bytes().to_vec();
+            buf.extend(v2(frn, parent, 1, 0, 0, name));
+            Some(buf)
+        };
+        let found = |index: &Shared| -> Vec<String> {
+            let ix = read(index);
+            let files = ix.slots().filter(|&s| !ix.is_dir(s));
+            files
+                .map(|s| String::from_utf8(ix.path_wtf8(s).unwrap()).unwrap())
+                .collect()
+        };
+        let total = |index: &Shared, folder| {
+            let ix = read(index);
+            ix.size(ix.slot_of(folder).unwrap()).unwrap()
+        };
+
+        // A second link, B\two.txt: the name in the index is as good.
+        let index = start();
+        let one = || answer(file, a, "one.txt");
+        assert_eq!(apply(&index, LINK, b, "two.txt", one()), 0);
+        assert_eq!(found(&index), [r"C:\A\one.txt"]);
+        // The first one is deleted. Whichever link the record names, the file
+        // shows with the one it has left, and counts there.
+        for (parent, name) in [(a, "one.txt"), (b, "two.txt")] {
+            let index = start();
+            let two = answer(file, b, "two.txt");
+            assert_eq!(apply(&index, LINK | CLOSE, parent, name, two), 1);
+            assert_eq!(found(&index), [r"C:\B\two.txt"]);
+            assert_eq!((total(&index, a), total(&index, b)), (0, 10));
+        }
+        // Linked and renamed while it was open.
+        let renamed = answer(file, a, "new.txt");
+        apply(&index, 0x2000 | LINK, a, "new.txt", renamed);
+        assert_eq!(found(&index), [r"C:\A\new.txt"]);
+        // Gone by the time of asking (the next file answers): deleted next.
+        for gone in [None, answer(1 << 48 | 31, b, "other.txt")] {
+            assert_eq!(apply(&index, LINK, a, "new.txt", gone), 0);
+            assert_eq!(found(&index), [r"C:\A\new.txt"]);
+        }
+        apply(&index, 0x200 | LINK | CLOSE, a, "new.txt", None);
+        assert_eq!(found(&index), [""; 0]);
+        assert_eq!(total(&index, a), 0);
+    }
+
+    #[test]
     fn old_names_are_freed_too() {
         let mut b = Builder::new(r"C:\");
         b.add(1 << 48 | 100, 5, 0, "a".encode_utf16()).unwrap();
@@ -580,7 +676,7 @@ mod tests {
             let mut buf = i.to_le_bytes().to_vec();
             let name = format!("{i}-{}", "n".repeat(200));
             buf.extend(v2(1 << 48 | 100, 5, i, 0x2000, 0, &name));
-            apply_batch(&index, &buf, |_| None).unwrap();
+            apply_batch(&index, &buf, |_| None, |_| None).unwrap();
         }
         let ix = read(&index);
         assert!(ix.memory_bytes() < 2 << 20, "{} bytes", ix.memory_bytes());

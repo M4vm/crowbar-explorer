@@ -178,23 +178,22 @@ pub mod root {
             folder: PathBuf,
             notify: impl Fn() + Send + 'static,
         ) -> std::io::Result<Window> {
-            let exe = std::env::current_exe()?;
             let (send, ended) = crossbeam_channel::bounded(1);
             let path = folder.clone();
             std::thread::Builder::new()
                 .name("crowbar-root".into())
                 .spawn(move || {
                     // No pipes: the root window may outlive this one.
-                    let status = command(&exe, &path)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
+                    let status = crate::shell::program::path_for_root().and_then(|exe| {
+                        command(&exe, &path)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()
+                            .map_err(no_pkexec)
+                    });
                     let _ = send.send(match status {
                         Ok(status) => problem(status.code()),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            Some("Cannot open as root: pkexec (polkit) is not installed".into())
-                        }
                         Err(e) => Some(format!("Cannot open as root: {e}")),
                     });
                     notify();
@@ -209,6 +208,16 @@ pub mod root {
                 Err(crossbeam_channel::TryRecvError::Empty) => None,
                 Err(crossbeam_channel::TryRecvError::Disconnected) => Some(None),
             }
+        }
+    }
+
+    /// pkexec could not be started.
+    fn no_pkexec(e: std::io::Error) -> std::io::Error {
+        match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                std::io::Error::new(e.kind(), "pkexec (polkit) is not installed")
+            }
+            _ => e,
         }
     }
 

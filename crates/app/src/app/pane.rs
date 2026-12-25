@@ -544,16 +544,18 @@ impl CrowbarApp {
     }
 
     /// A second window, on the folder shown here.
-    pub(super) fn new_window(&mut self) {
+    pub(super) fn new_window(&mut self, ctx: &egui::Context) {
         if crowbar_fs_engine::is_root() {
             self.message = Some("A root window starts no programs".into());
             return;
         }
+        self.message = None;
         let folder = self.pane.history.current().to_path_buf();
+        let (trouble, notify) = (self.window_trouble.0.clone(), ctx.clone());
         let spawned = std::thread::Builder::new()
             .name("crowbar-new-window".into())
             .spawn(move || {
-                let child = std::env::current_exe().and_then(|exe| {
+                let child = crate::shell::program::path().and_then(|exe| {
                     std::process::Command::new(exe)
                         .arg("--new-window")
                         .arg(folder)
@@ -565,7 +567,10 @@ impl CrowbarApp {
                 // Waited for, so that none is left behind as a zombie.
                 match child {
                     Ok(mut child) => drop(child.wait()),
-                    Err(e) => eprintln!("cannot open a window: {e}"),
+                    Err(e) => {
+                        let _ = trouble.send(format!("Cannot open a window: {e}"));
+                        notify.request_repaint();
+                    }
                 }
             });
         if let Err(e) = spawned {
@@ -756,7 +761,7 @@ impl CrowbarApp {
                 let here = self.pane.history.current().to_path_buf();
                 self.new_tab(ctx, here);
             }
-            TabKey::NewWindow => self.new_window(),
+            TabKey::NewWindow => self.new_window(ctx),
             TabKey::Close => self.close_tab(ctx, self.active),
             TabKey::CloseAt(i) => self.close_tab(ctx, i),
             TabKey::Next => self.cycle_tab(false),

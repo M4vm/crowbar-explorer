@@ -133,6 +133,11 @@ pub struct CrowbarApp {
     updates: crate::updates::Updates,
     /// "Open folders in Crowbar": read from and written to the registry.
     pub(crate) explorer_switch: crate::explorer_switch::ExplorerSwitch,
+    /// Why another window could not be opened, from the threads that tried.
+    window_trouble: (
+        crossbeam_channel::Sender<String>,
+        crossbeam_channel::Receiver<String>,
+    ),
     /// Root windows opened from this one, or waiting for the password.
     #[cfg(target_os = "linux")]
     root_windows: Vec<crate::shell::elevate::root::Window>,
@@ -454,6 +459,7 @@ impl CrowbarApp {
             notice: None,
             updates: crate::updates::Updates::new(),
             explorer_switch: crate::explorer_switch::ExplorerSwitch::new(),
+            window_trouble: crossbeam_channel::unbounded(),
             #[cfg(target_os = "linux")]
             root_windows: Vec::new(),
             menu: None,
@@ -1250,6 +1256,9 @@ impl eframe::App for CrowbarApp {
         self.poll_ops(now);
         self.poll_queue(ctx, now);
         self.poll_install();
+        if let Ok(trouble) = self.window_trouble.1.try_recv() {
+            self.message = Some(trouble);
+        }
         #[cfg(target_os = "linux")]
         self.poll_root_windows();
         // Every pane's, shown or not: listings, watchers, sorting, refreshes.

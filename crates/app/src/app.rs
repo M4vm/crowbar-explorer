@@ -2097,8 +2097,9 @@ impl CrowbarApp {
     }
 
     /// A split tab: the two panes side by side, each with its own address
-    /// row. A press in one gives it the keys; what each asks for (going
-    /// somewhere) is done at once, in that pane.
+    /// row. A press in one gives it the keys (not one on a menu, the palette
+    /// or a dialog over it: those are for the pane that has them); what each
+    /// asks for (going somewhere) is done at once, in that pane.
     fn split_panes(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let rect = ui.max_rect();
         let gap = 7.0;
@@ -2115,10 +2116,10 @@ impl CrowbarApp {
                 egui::pos2(left + half, rect.bottom()),
             );
             let pressed = ctx.input(|i| {
-                i.pointer.any_pressed()
-                    && i.pointer.interact_pos().is_some_and(|p| column.contains(p))
+                let at = i.pointer.interact_pos();
+                at.filter(|&p| i.pointer.any_pressed() && column.contains(p))
             });
-            if pressed {
+            if pressed.is_some_and(|at| ui::uncovered(ui, at)) {
                 new_focus = slot;
             }
             let id = self.pane.id;

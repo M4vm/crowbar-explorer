@@ -196,6 +196,12 @@ pub fn filter_mark(painter: &egui::Painter, center: egui::Pos2, color: egui::Col
     }
 }
 
+/// Whether `ui` itself is what lies at `at`: no menu, drop-down, palette or
+/// dialog is over it there.
+pub fn uncovered(ui: &egui::Ui, at: egui::Pos2) -> bool {
+    ui.ctx().layer_id_at(at) == Some(ui.layer_id())
+}
+
 /// The 3 px mark beside a chosen row, in the accent.
 pub fn row_mark(painter: &egui::Painter, row: egui::Rect, visuals: &egui::Visuals) {
     let mark = egui::Rect::from_min_size(
@@ -208,6 +214,48 @@ pub fn row_mark(painter: &egui::Painter, row: egui::Rect, visuals: &egui::Visual
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A press on a menu over a pane is the menu's; beside it, the pane's.
+    /// Under a dialog nothing is the pane's.
+    #[test]
+    fn popups_cover_what_is_under_them() {
+        let ctx = egui::Context::default();
+        let on_menu = egui::pos2(120.0, 120.0);
+        let beside = egui::pos2(400.0, 400.0);
+        let frame = |menu: bool, dialog: bool| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            let mut seen = (false, false);
+            let mut out = ctx.run_ui(input, |ui| {
+                if menu {
+                    egui::Area::new(egui::Id::unique("a menu"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(egui::pos2(100.0, 100.0))
+                        .show(ui.ctx(), |ui| ui.allocate_space(egui::vec2(90.0, 90.0)));
+                }
+                if dialog {
+                    egui::Modal::new(egui::Id::unique("a dialog"))
+                        .show(ui.ctx(), |ui| ui.allocate_space(egui::vec2(50.0, 50.0)));
+                }
+                seen = (uncovered(ui, on_menu), uncovered(ui, beside));
+            });
+            out.textures_delta.clear();
+            seen
+        };
+        assert_eq!(frame(false, false), (true, true));
+        frame(true, false);
+        assert_eq!(frame(true, false), (false, true));
+        // Closed, it is still there for the frame the press came in.
+        assert_eq!(frame(false, false), (false, true));
+        assert_eq!(frame(false, false), (true, true));
+        frame(false, true);
+        assert_eq!(frame(false, true), (false, false));
+    }
 
     /// The letters are in the middle of the key, also with a font that sits
     /// high in its line, as Windows' mono fonts do.

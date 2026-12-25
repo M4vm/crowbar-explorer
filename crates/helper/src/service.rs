@@ -84,7 +84,7 @@ fn options() -> Result<RunOptions> {
     }
     Ok(RunOptions {
         user,
-        index: Where::Dir(index_dir()),
+        index: Where::Dir(index_dir()?),
         drives: None,
     })
 }
@@ -148,15 +148,17 @@ struct Log {
 
 impl Log {
     fn open() -> Self {
-        let path = data_dir().join("helper.log");
-        let fresh = std::fs::metadata(&path).is_ok_and(|m| m.len() > 1 << 20);
-        let file = OpenOptions::new()
-            .create(true)
-            .append(!fresh)
-            .write(true)
-            .truncate(fresh)
-            .open(path)
-            .ok();
+        let file = data_dir().ok().and_then(|dir| {
+            let path = dir.join("helper.log");
+            let fresh = std::fs::metadata(&path).is_ok_and(|m| m.len() > 1 << 20);
+            OpenOptions::new()
+                .create(true)
+                .append(!fresh)
+                .write(true)
+                .truncate(fresh)
+                .open(path)
+                .ok()
+        });
         Self {
             file: Mutex::new(file),
             started: Instant::now(),

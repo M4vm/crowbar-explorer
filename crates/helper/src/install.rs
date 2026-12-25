@@ -11,11 +11,12 @@
 
 use anyhow::{bail, Context, Result};
 use crowbar_index::pipe::sid_string;
-use std::ffi::c_void;
+use std::ffi::{c_void, OsString};
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use windows::core::{HSTRING, PCWSTR, PWSTR};
+use windows::core::{GUID, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{LocalFree, ERROR_ACCESS_DENIED, HLOCAL};
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
@@ -27,6 +28,7 @@ use windows::Win32::Security::{
 use windows::Win32::Storage::FileSystem::{
     CreateDirectoryW, MoveFileExW, DELETE, MOVEFILE_DELAY_UNTIL_REBOOT,
 };
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Services::{
     ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
     CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatus, StartServiceW,
@@ -37,6 +39,9 @@ use windows::Win32::System::Services::{
     SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_FAILURE_ACTIONS_FLAG,
     SERVICE_QUERY_STATUS, SERVICE_REQUIRED_PRIVILEGES_INFOW, SERVICE_RUNNING, SERVICE_START,
     SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS,
+};
+use windows::Win32::UI::Shell::{
+    FOLDERID_ProgramData, FOLDERID_ProgramFiles, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
 };
 
 pub const SERVICE_NAME: &str = "CrowbarIndex";
@@ -50,24 +55,31 @@ const DIR_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
 const ERROR_SERVICE_NOT_ACTIVE: i32 = 1062;
 
-fn known_dir(vars: &[&str], fallback: &str) -> PathBuf {
-    vars.iter()
-        .find_map(std::env::var_os)
-        .map_or_else(|| PathBuf::from(fallback), PathBuf::from)
+/// A folder's place as Windows has it for this machine. Not from the
+/// environment: the user can set that for a process that is then elevated.
+fn known_dir(id: &GUID) -> Result<PathBuf> {
+    // SAFETY: `id` is a live GUID; no token means this process's own user.
+    let text = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }
+        .context("finding the program and data folders")?;
+    // SAFETY: a NUL-terminated string from the call above.
+    let path = PathBuf::from(OsString::from_wide(unsafe { text.as_wide() }));
+    // SAFETY: allocated by the call for us; freed once, not used after.
+    unsafe { CoTaskMemFree(Some(text.0 as *const c_void)) };
+    Ok(path)
 }
 
 /// `C:\Program Files\Crowbar Explorer`
-pub fn program_dir() -> PathBuf {
-    known_dir(&["ProgramW6432", "ProgramFiles"], r"C:\Program Files").join("Crowbar Explorer")
+pub fn program_dir() -> Result<PathBuf> {
+    Ok(known_dir(&FOLDERID_ProgramFiles)?.join("Crowbar Explorer"))
 }
 
 /// `C:\ProgramData\Crowbar Explorer`
-pub fn data_dir() -> PathBuf {
-    known_dir(&["ProgramData"], r"C:\ProgramData").join("Crowbar Explorer")
+pub fn data_dir() -> Result<PathBuf> {
+    Ok(known_dir(&FOLDERID_ProgramData)?.join("Crowbar Explorer"))
 }
 
-pub fn index_dir() -> PathBuf {
-    data_dir().join("index")
+pub fn index_dir() -> Result<PathBuf> {
+    Ok(data_dir()?.join("index"))
 }
 
 pub fn install(user: &str) -> Result<()> {
@@ -80,10 +92,11 @@ pub fn install(user: &str) -> Result<()> {
     }
     let exe = copy_exe()?;
     println!("Copied to {}", exe.display());
-    secure_dir(&data_dir())?;
+    let data = data_dir()?;
+    secure_dir(&data)?;
     println!(
         "Data folder {} (SYSTEM and Administrators only)",
-        data_dir().display()
+        data.display()
     );
     let exe = exe
         .to_str()
@@ -157,7 +170,7 @@ pub fn uninstall(keep_exe: bool) -> Result<()> {
         }
         None => println!("No service {SERVICE_NAME} installed"),
     }
-    let data = data_dir();
+    let data = data_dir()?;
     match std::fs::symlink_metadata(&data) {
         Ok(m) if is_link(&m) => {
             std::fs::remove_dir(&data).or_else(|_| std::fs::remove_file(&data))?
@@ -167,7 +180,7 @@ pub fn uninstall(keep_exe: bool) -> Result<()> {
         Err(_) => {}
     }
     println!("Removed {}", data.display());
-    let exe = program_dir().join(EXE);
+    let exe = program_dir()?.join(EXE);
     if exe.exists() {
         if !is_current_exe(&exe) {
             std::fs::remove_file(&exe).with_context(|| format!("removing {}", exe.display()))?;
@@ -180,7 +193,7 @@ pub fn uninstall(keep_exe: bool) -> Result<()> {
             );
         }
     }
-    let _ = std::fs::remove_dir(program_dir()); // only if nothing else is there
+    let _ = std::fs::remove_dir(program_dir()?); // only if nothing else is there
     Ok(())
 }
 
@@ -194,7 +207,7 @@ fn remove_at_restart(exe: &Path) -> Result<()> {
     unsafe { MoveFileExW(&wide, PCWSTR::null(), MOVEFILE_DELAY_UNTIL_REBOOT) }
         .context("scheduling the helper's removal")?;
     // Then the folder; Windows leaves it if something is in it by then.
-    let wide = HSTRING::from(program_dir().as_os_str());
+    let wide = HSTRING::from(program_dir()?.as_os_str());
     // SAFETY: as above.
     let _ = unsafe { MoveFileExW(&wide, PCWSTR::null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
     Ok(())
@@ -202,7 +215,7 @@ fn remove_at_restart(exe: &Path) -> Result<()> {
 
 /// Copies this exe into Program Files (unless it already runs from there).
 fn copy_exe() -> Result<PathBuf> {
-    let dir = program_dir();
+    let dir = program_dir()?;
     let target = dir.join(EXE);
     if is_current_exe(&target) {
         return Ok(target);
@@ -369,7 +382,7 @@ impl Sc {
                 bail!(
                     "the service stopped at once (code {}); see {}",
                     status.dwServiceSpecificExitCode.max(status.dwWin32ExitCode),
-                    data_dir().join("helper.log").display()
+                    data_dir()?.join("helper.log").display()
                 );
             }
             if Instant::now() > deadline {
@@ -498,9 +511,13 @@ mod tests {
 
     #[test]
     fn folders_and_descriptor() {
-        assert!(program_dir().ends_with(r"Program Files\Crowbar Explorer"));
-        assert!(data_dir().ends_with(r"ProgramData\Crowbar Explorer"));
-        assert!(index_dir().starts_with(data_dir()));
+        assert!(program_dir()
+            .unwrap()
+            .ends_with(r"Program Files\Crowbar Explorer"));
+        assert!(data_dir()
+            .unwrap()
+            .ends_with(r"ProgramData\Crowbar Explorer"));
+        assert!(index_dir().unwrap().starts_with(data_dir().unwrap()));
         assert!(Descriptor::from_sddl(DIR_SDDL).is_ok());
     }
 

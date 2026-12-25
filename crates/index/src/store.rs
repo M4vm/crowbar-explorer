@@ -52,7 +52,7 @@ const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
 const RECENT_CAP: usize = 256;
 /// No path has more levels: NTFS paths stop at 32,767 UTF-16 units, at least
 /// 2 per level. Stops path building on a parent loop in damaged data.
-const MAX_DEPTH: usize = 16_384;
+pub(crate) const MAX_DEPTH: usize = 16_384;
 const NONE: Slot = Slot::MAX;
 
 /// A file's or folder's position in a [`VolumeIndex`].

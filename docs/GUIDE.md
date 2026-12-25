@@ -206,7 +206,7 @@ Right-click a drive in the navigation pane → What's eating my disk?: a map of 
 - **Click a tile** for its path, then Show in the list, or Delete (Del; right-click has the same and Copy path). Delete always goes to the Recycle Bin or Trash, so Ctrl+Z works; the room is free once that is emptied
 - **Esc** takes you back to the list
 
-With the index the map is there at once and follows changes every few seconds. A drive without one (a USB stick, a network drive) is read once, and F5 reads it again. Files too small to see are drawn together as "smaller files"; going into the folder shows more of them. Sizes are the files' lengths: an online-only OneDrive file counts in full, though it takes no room here
+With the index the map is there at once and follows changes every few seconds. A drive without one (a USB stick, a network drive) is read once, and F5 reads it again. Files too small to see are drawn together as "smaller files"; going into the folder shows more of them. On Linux other disks mounted inside a drive are left out (subvolumes of the same disk are not): each drive has a map of its own. Sizes are the files' lengths: an online-only OneDrive file counts in full, though it takes no room here
 
 ### Icons
 

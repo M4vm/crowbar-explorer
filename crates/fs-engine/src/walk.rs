@@ -4,8 +4,6 @@
 //! subfolder it finds, and idle threads steal queued tasks from busy ones. Each
 //! task adds its folder's totals to shared atomics once, not once per file.
 
-#[cfg(target_os = "linux")]
-use crate::mounts::Mounts;
 use crate::{ControlFlow, Lister};
 use std::ffi::OsString;
 use std::io;
@@ -172,7 +170,8 @@ const NAMED_FILES: usize = 2_000;
 
 /// Walks everything below `root` for a map of its sizes, where no index has
 /// them. `seen` counts the files and folders met so far. Links are not
-/// followed, and other file systems mounted below `root` are not entered.
+/// followed, and other disks mounted below `root` are not entered (on Linux,
+/// see [`crate::other_disks`]).
 /// Blocks until done, on threads of its own ([`on_walk_threads`]).
 pub fn size_tree(
     lister: &dyn Lister,
@@ -183,29 +182,18 @@ pub fn size_tree(
     #[cfg(target_os = "linux")]
     {
         let root = std::fs::canonicalize(root)?;
-        size_tree_among(&Mounts::read(), lister, &root, seen, cancel)
+        let others = crate::other_disks(&root);
+        size_tree_skipping(
+            lister,
+            &root,
+            &|dir| others.contains(dir),
+            NAMED_FILES,
+            seen,
+            cancel,
+        )
     }
     #[cfg(not(target_os = "linux"))]
     size_tree_skipping(lister, root, &|_| false, NAMED_FILES, seen, cancel)
-}
-
-/// [`size_tree`] of a `root` with its links resolved.
-#[cfg(target_os = "linux")]
-fn size_tree_among(
-    mounts: &Mounts,
-    lister: &dyn Lister,
-    root: &Path,
-    seen: &AtomicU64,
-    cancel: &AtomicBool,
-) -> io::Result<SizeTree> {
-    size_tree_skipping(
-        lister,
-        root,
-        &|dir| mounts.is_foreign_mount(dir),
-        NAMED_FILES,
-        seen,
-        cancel,
-    )
 }
 
 /// What the tasks of a [`size_tree`] share.
@@ -627,9 +615,9 @@ mod tests {
             .map(|_| {
                 let dead = Dead(ended.clone(), hung.clone());
                 std::thread::spawn(move || {
-                    let mounts = Mounts::parse(b"nas:/x /mnt/nas nfs4 rw 0 0\n");
                     let (seen, no) = (AtomicU64::new(0), AtomicBool::new(false));
-                    size_tree_among(&mounts, &dead, Path::new("/mnt/nas/a"), &seen, &no)
+                    let root = Path::new("/mnt/nas/a");
+                    size_tree_skipping(&dead, root, &|_| false, NAMED_FILES, &seen, &no)
                 })
             })
             .collect();

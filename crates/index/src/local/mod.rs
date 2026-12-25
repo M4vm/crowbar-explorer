@@ -324,10 +324,13 @@ impl LocalEngine {
         Ok(sizes)
     }
 
-    /// The largest files and folders below `folder` ([`crate::map`]).
+    /// The largest files and folders below `folder` ([`crate::map`]), on the
+    /// disk it is on.
     pub fn size_map(&self, folder: &Path, limit: usize) -> Result<Vec<MapItem>, Miss> {
-        let (tree, slot, _) = self.resolve(folder)?;
-        Ok(tree.ix.size_map(slot, limit))
+        let (tree, slot, real) = self.resolve(folder)?;
+        let others = crowbar_fs_engine::other_disks(real.as_deref().unwrap_or(folder));
+        let others = others.iter().filter_map(|path| tree.slot_of(path));
+        Ok(tree.ix.size_map_without(slot, limit, &others.collect()))
     }
 
     /// The user's files changed lately, newest first, at most `limit`.

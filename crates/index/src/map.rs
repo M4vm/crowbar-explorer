@@ -5,8 +5,8 @@
 //! rest is left out: a folder's size less that of its items here is what its
 //! smaller files take.
 
-use crate::store::{Slot, VolumeIndex};
-use std::collections::{BinaryHeap, HashMap};
+use crate::store::{Slot, VolumeIndex, MAX_DEPTH};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 /// The most items one answer holds.
 pub const MAX_ITEMS: usize = 20_000;
@@ -63,15 +63,50 @@ impl VolumeIndex {
     /// The map of folder `folder`: at most `limit` items ([`MAX_ITEMS`]).
     /// One pass over the volume. Needs the sizes filled in.
     pub fn size_map(&self, folder: Slot, limit: usize) -> Vec<MapItem> {
+        self.size_map_without(folder, limit, &HashSet::new())
+    }
+
+    /// [`Self::size_map`] as if the folders `others` were not there (other
+    /// disks, mounted below `folder`).
+    pub fn size_map_without(
+        &self,
+        folder: Slot,
+        limit: usize,
+        others: &HashSet<Slot>,
+    ) -> Vec<MapItem> {
         let limit = limit.min(MAX_ITEMS);
-        let total = self.size(folder).unwrap_or(0);
-        let candidates = self.at_least(least(total, limit));
+        // What the folders above lose by it.
+        let mut less: HashMap<Slot, u64> = HashMap::new();
+        for &other in others {
+            let above = std::iter::successors(self.parent(other), |&s| self.parent(s));
+            // As `VolumeIndex::carry`: ends on a loop in damaged data.
+            let above: Vec<Slot> = above.take(MAX_DEPTH).collect();
+            let Some(end) = above.iter().position(|&s| s == folder) else {
+                continue;
+            };
+            // In one that is left out already.
+            if above[..end].iter().any(|s| others.contains(s)) {
+                continue;
+            }
+            for &slot in &above[..=end] {
+                *less.entry(slot).or_default() += self.size(other).unwrap_or(0);
+            }
+        }
+        let left = |slot: Slot, size: u64| size.saturating_sub(*less.get(&slot).unwrap_or(&0));
+        let total = left(folder, self.size(folder).unwrap_or(0));
+        let mut candidates = self.at_least(least(total, limit));
+        if !others.is_empty() {
+            candidates.retain(|c| !others.contains(&c.0));
+            for (slot, _, size) in &mut candidates {
+                *size = left(*slot, *size);
+            }
+        }
         pick(&candidates, folder, limit)
             .into_iter()
             .map(|(slot, parent)| MapItem {
                 parent,
                 is_dir: self.is_dir(slot),
-                size: self.size(slot).unwrap_or(0),
+                size: left(slot, self.size(slot).unwrap_or(0)),
                 name: match slot == folder {
                     true => Vec::new(),
                     false => self.name(slot).unwrap_or_default().to_vec(),
@@ -131,6 +166,38 @@ mod tests {
         );
         let videos = ix.slot_of(20).unwrap();
         assert_eq!(ix.size_map(videos, 100).len(), 3, "finer inside a folder");
+    }
+
+    /// Another disk mounted in a folder does not count, nor one in that.
+    #[test]
+    fn a_map_leaves_other_disks_out() {
+        let mut b = Builder::new("/");
+        for (frn, parent, dir, name) in [
+            (20, ROOT_RECORD, 0x10, "data"),
+            (21, 20, 0x10, "disk"),
+            (22, 21, 0x10, "inner"),
+            (30, 20, 0x20, "mine"),
+            (31, 21, 0x20, "film"),
+            (32, 22, 0x20, "song"),
+        ] {
+            b.add(frn, parent, dir, name.encode_utf16()).unwrap();
+        }
+        let mut ix = b.finish(JournalPos::default());
+        ix.set_file_sizes(|frn| Some([10, 5_000, 700][(frn as usize - 30).min(2)]));
+        let slot = |frn| ix.slot_of(frn).unwrap();
+        let others = HashSet::from([slot(21), slot(22)]);
+        let map = |folder| {
+            let map = ix.size_map_without(folder, 100, &others);
+            let of = |i: MapItem| (String::from_utf8(i.name).unwrap(), i.size);
+            map.into_iter().map(of).collect::<Vec<_>>()
+        };
+        let item = |name: &str, size| (name.to_owned(), size);
+        assert_eq!(
+            map(ix.root_slot()),
+            [item("", 10), item("data", 10), item("mine", 10)]
+        );
+        // Its own map has it, without the one in it.
+        assert_eq!(map(slot(21)), [item("", 5_000), item("film", 5_000)]);
     }
 
     #[test]

@@ -121,7 +121,8 @@ pub use index_mounts::IndexMounts;
 pub use links::leads_to_folder;
 #[cfg(target_os = "linux")]
 pub use mounts::{
-    disks, mount, mounts_stamp, network_share, shares, unmounted, Disk, Mounts, Share, Unmounted,
+    disks, mount, mounts_stamp, network_share, other_disks, shares, unmounted, Disk, Mounts, Share,
+    Unmounted,
 };
 #[cfg(windows)]
 pub use ntquery::NtQueryLister;

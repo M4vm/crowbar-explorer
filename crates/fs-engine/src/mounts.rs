@@ -5,6 +5,8 @@
 //! ([`network_share`]), and which mounts are drives to show a user
 //! ([`disks`]).
 
+use crate::index_mounts::{parse_lines, Line};
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
@@ -220,6 +222,55 @@ impl Mounts {
 /// For the UI thread, and as often as wanted (see [`now`]).
 pub fn network_share(path: &Path) -> Option<PathBuf> {
     now().share_of(path).map(Path::to_path_buf)
+}
+
+/// The places below `root` (its links resolved) where something else than the
+/// disk `root` is on is mounted, or a part of that disk that is there
+/// already: for what takes room on that disk. Its btrfs subvolumes and ZFS
+/// datasets belong to it. Reads `/proc`, and asks no filesystem anything.
+pub fn other_disks(root: &Path) -> HashSet<PathBuf> {
+    let text = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
+    other_disks_in(&text, root)
+}
+
+fn other_disks_in(text: &[u8], root: &Path) -> HashSet<PathBuf> {
+    let lines = parse_lines(text);
+    let own = lines.iter().filter(|l| root.starts_with(&l.at));
+    let Some(own) = own.max_by_key(|l| l.at.components().count()) else {
+        return HashSet::new();
+    };
+    // ZFS has no filesystem for all of a disk, only a pool ("tank/home").
+    let pool = |l: &Line| {
+        let source = l.source.components().next();
+        (l.kind == b"zfs").then(|| source.map(|c| c.as_os_str().to_owned()))
+    };
+    let same = |l: &Line| l.device == own.device || (pool(l).is_some() && pool(l) == pool(own));
+    // The system of an image-based one shows files that are kept elsewhere:
+    // there is no one disk to stay on, and every local one counts.
+    let no_disk = Kind::of(&own.kind) == Kind::Other;
+    // The folders of the disk that are in the walk, each by its filesystem.
+    let below = root.strip_prefix(&own.at).unwrap_or(Path::new(""));
+    let mut taken = vec![(&own.device, own.root.join(below))];
+    let mut out = HashSet::new();
+    for l in &lines {
+        if l.at == root || !l.at.starts_with(root) {
+            continue;
+        }
+        let twice = taken
+            .iter()
+            .any(|(d, r)| **d == l.device && (l.root.starts_with(r) || r.starts_with(&l.root)));
+        let counts = if no_disk {
+            Kind::of(&l.kind) == Kind::Disk
+        } else {
+            same(l) && !twice
+        };
+        if counts {
+            taken.push((&l.device, l.root.clone()));
+        } else {
+            out.insert(l.at.clone());
+        }
+    }
+    out
 }
 
 /// Where network shares are mounted (not `/`, as for [`Mounts::share_of`]).
@@ -676,6 +727,58 @@ mod tests {
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!(got[0].label, "My Stick");
         assert_eq!((got[0].size, got[0].removable), (1000, true));
+    }
+
+    fn others(text: &str, root: &str) -> Vec<String> {
+        let found = other_disks_in(text.as_bytes(), Path::new(root));
+        let mut found: Vec<_> = found.iter().map(|p| p.display().to_string()).collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn a_disk_ends_where_another_is_mounted() {
+        let text = "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n\
+                    2 1 8:2 / /boot rw - ext4 /dev/sda2 rw\n\
+                    3 1 8:17 / /data/films rw - xfs /dev/sdb1 rw\n\
+                    4 1 0:27 / /proc rw - proc proc rw\n\
+                    5 1 0:30 / /tmp rw - tmpfs tmpfs rw\n\
+                    6 1 0:52 / /home/me/nas rw - nfs4 nas:/x rw\n\
+                    7 1 8:1 /home/me/www /srv/www rw - ext4 /dev/sda1 rw\n";
+        let all = [
+            "/boot",
+            "/data/films",
+            "/home/me/nas",
+            "/proc",
+            "/srv/www",
+            "/tmp",
+        ];
+        assert_eq!(others(text, "/"), all);
+        assert_eq!(others(text, "/data"), ["/data/films"]);
+        assert_eq!(others(text, "/data/films/old"), [""; 0]);
+        // Of the disk, and nowhere else in what is walked.
+        assert_eq!(others(text, "/srv"), [""; 0]);
+    }
+
+    #[test]
+    fn subvolumes_and_datasets_are_of_the_same_disk() {
+        let btrfs = "1 0 0:35 /root / rw - btrfs /dev/sda3 rw,subvol=/root\n\
+                     2 1 0:35 / /top rw - btrfs /dev/sda3 rw,subvol=/\n\
+                     3 1 0:35 /home /home rw - btrfs /dev/sda3 rw,subvol=/home\n\
+                     4 1 0:36 /home /old rw - btrfs /dev/sdb1 rw,subvol=/home\n";
+        assert_eq!(others(btrfs, "/"), ["/old", "/top"]);
+        let zfs = "1 0 0:35 / / rw - zfs rpool/ROOT/ubuntu rw\n\
+                   2 1 0:36 / /boot rw - zfs bpool/BOOT/ubuntu rw\n\
+                   3 1 0:37 / /home rw - zfs rpool/USERDATA/home rw\n";
+        assert_eq!(others(zfs, "/"), ["/boot"]);
+    }
+
+    #[test]
+    fn an_image_based_system_counts_its_local_disks() {
+        let text = "1 0 0:35 / / ro - overlay composefs ro\n\
+                    2 1 8:3 /ostree/deploy/x/var /var rw - xfs /dev/sda3 rw\n\
+                    3 1 0:27 / /proc rw - proc proc rw\n";
+        assert_eq!(others(text, "/"), ["/proc"]);
     }
 
     #[test]

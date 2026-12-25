@@ -35,7 +35,8 @@
 //! Run each folder twice: the first pass is "cold-ish", later ones hit the OS cache.
 
 use crowbar_fs_engine::{
-    default_lister, folder_size, listers, watch_folder, ControlFlow, Lister, WatchEvent,
+    default_lister, folder_size, folder_size_here, listers, watch_folder, ControlFlow, Lister,
+    WatchEvent,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -517,7 +518,7 @@ fn run(dir: &Path, runs: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Times `folder_size` on thread pools of growing size. One untimed warm-up walk
+/// Times `folder_size_here` on thread pools of growing size. One untimed warm-up walk
 /// first, so every pool sees the same (warm) cache.
 fn walk(dir: &Path, runs: usize) -> Result<(), String> {
     if !dir.is_dir() {
@@ -560,7 +561,7 @@ fn walk(dir: &Path, runs: usize) -> Result<(), String> {
         for _ in 0..runs {
             let start = Instant::now();
             let size = pool
-                .install(|| folder_size(lister.as_ref(), dir, &never))
+                .install(|| folder_size_here(lister.as_ref(), dir, &never))
                 .map_err(|e| e.to_string())?;
             times.push(start.elapsed());
             files = size.files;

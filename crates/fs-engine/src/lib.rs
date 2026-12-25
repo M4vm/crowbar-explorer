@@ -103,7 +103,10 @@ pub use queue::{
 pub use stream::{list_in_background, ListEvent, Listing};
 #[cfg(target_os = "linux")]
 pub use volumes::Volumes;
-pub use walk::{child_sizes, folder_size, size_tree, ChildSizes, FolderSize, SizeTree, TreeItem};
+pub use walk::{
+    child_sizes, folder_size, folder_size_here, on_walk_threads, size_tree, ChildSizes, FolderSize,
+    SizeTree, TreeItem,
+};
 pub use watch::{watch_folder, WatchEvent, Watcher};
 
 /// One directory entry, with all the metadata the details view needs.

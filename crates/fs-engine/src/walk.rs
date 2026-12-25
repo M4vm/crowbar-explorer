@@ -50,8 +50,8 @@ impl Totals {
     }
 }
 
-/// Totals the folder tree under `root` in parallel on the current rayon pool
-/// (run it inside `ThreadPool::install` to choose the pool).
+/// Totals the folder tree under `root` in parallel, on threads of its own
+/// ([`on_walk_threads`]).
 ///
 /// Never follows links (symlinks, junctions), so it cannot loop and counts each
 /// file once. Blocks until done: call it from a background thread, never the UI.
@@ -59,6 +59,16 @@ impl Totals {
 /// Errors if `root` itself cannot be listed, or with `ErrorKind::Interrupted` if
 /// `cancel` was set before the walk finished.
 pub fn folder_size(
+    lister: &dyn Lister,
+    root: &Path,
+    cancel: &AtomicBool,
+) -> io::Result<FolderSize> {
+    on_walk_threads(|| folder_size_here(lister, root, cancel))?
+}
+
+/// [`folder_size`] on the current rayon pool: for the benchmark, which runs
+/// it inside `ThreadPool::install` to choose the number of threads.
+pub fn folder_size_here(
     lister: &dyn Lister,
     root: &Path,
     cancel: &AtomicBool,
@@ -141,7 +151,7 @@ const NAMED_FILES: usize = 2_000;
 /// Walks everything below `root` for a map of its sizes, where no index has
 /// them. `seen` counts the files and folders met so far. Links are not
 /// followed, and other file systems mounted below `root` are not entered.
-/// Blocks until done, on the threads of [`child_sizes`].
+/// Blocks until done, on threads of its own ([`on_walk_threads`]).
 pub fn size_tree(
     lister: &dyn Lister,
     root: &Path,
@@ -200,7 +210,7 @@ fn size_tree_skipping(
         items: Mutex::new(vec![top]),
         unread: AtomicU64::new(0),
     };
-    size_pool()?.scope(|s| grow(s, &growing, root.to_path_buf(), 0))?;
+    on_walk_threads(|| rayon::scope(|s| grow(s, &growing, root.to_path_buf(), 0)))??;
     if cancel.load(Ordering::Relaxed) {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
@@ -283,6 +293,25 @@ fn grow<'s>(scope: &rayon::Scope<'s>, g: &'s Growing<'s>, dir: PathBuf, at: u32)
     listed
 }
 
+/// The most threads one walk gets: more than this was not measured.
+const WALK_THREADS: usize = 12;
+
+/// Runs `work`, a walk the user waits for, with threads of its own for the
+/// rayon calls in it. Not rayon's global pool, which the UI thread waits for
+/// when it filters or sorts: a walk would hold it up to its end. Nor a pool
+/// shared with other walks: rayon starts new work only once the work before
+/// it is done, so a long walk (or a disk that hangs) would hold up all others.
+/// The threads end with the walk; starting them takes well under a millisecond.
+pub fn on_walk_threads<T: Send>(work: impl FnOnce() -> T + Send) -> io::Result<T> {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(cores.min(WALK_THREADS))
+        .thread_name(|i| format!("crowbar-walk-{i}"))
+        .build()
+        .map_err(io::Error::other)?;
+    Ok(pool.install(work))
+}
+
 /// Threads for [`child_sizes`]: enough to keep an SSD busy, few enough to
 /// leave the rest of the computer alone.
 const SIZE_THREADS: usize = 4;
@@ -293,7 +322,7 @@ fn size_pool() -> io::Result<&'static rayon::ThreadPool> {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         rayon::ThreadPoolBuilder::new()
             .num_threads(cores.min(SIZE_THREADS))
-            .thread_name(|i| format!("crowbar-walk-{i}"))
+            .thread_name(|i| format!("crowbar-sizes-{i}"))
             .build()
             .ok()
     })
@@ -505,8 +534,44 @@ mod tests {
             .build()
             .unwrap();
         let no = AtomicBool::new(false);
-        let got = pool.install(|| folder_size(crate::default_lister().as_ref(), &root, &no));
+        let got = pool.install(|| folder_size_here(crate::default_lister().as_ref(), &root, &no));
         assert_eq!(got.unwrap(), EXPECTED);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Lists as the default does, noting which threads it ran on.
+    struct Noting(Box<dyn Lister>, Mutex<Vec<String>>);
+
+    impl Lister for Noting {
+        fn name(&self) -> &str {
+            "noting"
+        }
+
+        fn list(&self, dir: &Path, sink: &mut crate::Sink<'_>) -> io::Result<()> {
+            let thread = std::thread::current();
+            let name = thread.name().unwrap_or("unnamed").to_owned();
+            self.1.lock().unwrap().push(name);
+            self.0.list(dir, sink)
+        }
+    }
+
+    /// The UI thread waits for rayon's shared threads, and the sizes shown
+    /// for those of [`child_sizes`]: a long walk runs on neither.
+    #[test]
+    fn long_walks_run_on_threads_of_their_own() {
+        let root = tree("threads");
+        let no = AtomicBool::new(false);
+        let lister = Noting(crate::default_lister(), Mutex::default());
+        let ran_on = || std::mem::take(&mut *lister.1.lock().unwrap());
+        folder_size(&lister, &root, &no).unwrap();
+        let sized = ran_on();
+        size_tree(&lister, &root, &AtomicU64::new(0), &no).unwrap();
+        let mapped = ran_on();
+        for threads in [sized, mapped] {
+            assert_eq!(threads.len(), 5, "each folder once");
+            let own = |t: &String| t.starts_with("crowbar-walk-");
+            assert!(threads.iter().all(own), "{threads:?}");
+        }
         fs::remove_dir_all(&root).unwrap();
     }
 

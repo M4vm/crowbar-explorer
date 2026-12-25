@@ -175,15 +175,14 @@ fn check_items(
     // The folders asked about come first in `items`. One that cannot be
     // opened is skipped, not the whole check.
     let us = std::process::id();
-    let mut pids: Vec<u32> = items
-        .iter()
-        .filter(|i| i.dir)
-        .take(MAX_FOLDERS)
-        .collect::<Vec<_>>()
-        .par_iter()
-        .flat_map_iter(|i| imp::holders(&i.path).unwrap_or_default())
-        .filter(|&p| p != us)
-        .collect();
+    let folders: Vec<&Item> = items.iter().filter(|i| i.dir).take(MAX_FOLDERS).collect();
+    let mut pids: Vec<u32> = crate::on_walk_threads(|| {
+        folders
+            .par_iter()
+            .flat_map_iter(|i| imp::holders(&i.path).unwrap_or_default())
+            .filter(|&p| p != us)
+            .collect()
+    })?;
     pids.sort_unstable();
     pids.dedup();
     pids.retain(|p| !lockers.iter().any(|l| l.pid == *p));

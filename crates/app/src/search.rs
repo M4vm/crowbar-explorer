@@ -19,7 +19,7 @@
 use crate::disk_map::{self, Group, Node, SizeMap, Walked};
 use crate::sizes::FolderSizes;
 use crossbeam_channel::{Receiver, Sender};
-use crowbar_fs_engine::{ControlFlow, Entry, Lister};
+use crowbar_fs_engine::{on_walk_threads, ControlFlow, Entry, Lister};
 use crowbar_index::filter::Parsed;
 #[cfg(target_os = "linux")]
 use crowbar_index::local::{LocalEngine, Miss};
@@ -1261,7 +1261,8 @@ fn walk(
         total: AtomicU64::new(0),
         sent: AtomicU32::new(0),
     };
-    let result = rayon::scope(|s| visit(s, &w, root.to_path_buf()));
+    let result =
+        on_walk_threads(|| rayon::scope(|s| visit(s, &w, root.to_path_buf()))).and_then(|r| r);
     if cancel.load(Ordering::Relaxed) {
         return;
     }
@@ -1271,7 +1272,7 @@ fn walk(
     let _ = found.send(Found::Done(done));
 }
 
-// The listing runs on a search thread (rayon's pool), never the UI thread.
+// The listing runs on the walk's own threads, never the UI thread.
 #[allow(clippy::disallowed_methods)]
 fn visit<'s>(scope: &rayon::Scope<'s>, w: &'s Walk<'s>, dir: PathBuf) -> std::io::Result<()> {
     w.lister.list(&dir, &mut |batch| {
@@ -1634,6 +1635,41 @@ mod tests {
         assert_eq!(e.name, OsString::from(r"C:\Docs"));
         assert!(e.is_dir && e.hidden && !e.link);
         assert_eq!((e.size, e.modified), (0, None));
+    }
+
+    /// Not on rayon's shared threads: the UI thread waits for those when it
+    /// filters, and would wait for the whole walk.
+    #[test]
+    fn a_walk_runs_on_threads_of_its_own() {
+        struct Noting(std::sync::Mutex<Vec<String>>);
+        impl Lister for Noting {
+            fn name(&self) -> &str {
+                "noting"
+            }
+            fn list(
+                &self,
+                dir: &Path,
+                sink: &mut crowbar_fs_engine::Sink<'_>,
+            ) -> std::io::Result<()> {
+                let thread = std::thread::current();
+                let name = thread.name().unwrap_or("unnamed").to_owned();
+                self.0.lock().unwrap().push(name);
+                let mut sub = entry_of(b"sub", 0x10);
+                sub.is_dir = dir.as_os_str() == "top";
+                let _ = sink(vec![sub]);
+                Ok(())
+            }
+        }
+        let lister = Noting(std::sync::Mutex::default());
+        let (query, never) = (Query::parse("sub"), AtomicBool::new(false));
+        let (send, found) = crossbeam_channel::unbounded();
+        walk(&lister, Path::new("top"), &query, &never, &send);
+        drop(send);
+        assert!(matches!(found.iter().last(), Some(Found::Done(Ok(())))));
+        let threads = lister.0.into_inner().unwrap();
+        assert_eq!(threads.len(), 2, "each folder once");
+        let own = |t: &String| t.starts_with("crowbar-walk-");
+        assert!(threads.iter().all(own), "{threads:?}");
     }
 
     fn collect(run: &SearchRun) -> (Vec<Entry>, u64, Result<(), String>) {

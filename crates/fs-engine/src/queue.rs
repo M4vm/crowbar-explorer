@@ -9,13 +9,16 @@
 //! - Nothing is overwritten: an item whose name is taken gets " (2)", and a
 //!   copy into its own folder gets " - Copy", as in Explorer.
 //! - Moving tries a rename first (same drive: instant). Across drives it
-//!   copies, then deletes each original that copied (and checked) fine.
+//!   copies, then deletes each original that copied (and checked) fine. On
+//!   Linux the copies are written out to the disk first: a copy is only in
+//!   memory at first, and a disk that fails or is pulled out would lose it.
 //! - Pausing stops inside the file being copied (its progress callback
 //!   waits) and between files. Cancelling deletes the file half copied; the
 //!   ones done stay, and a move's originals not yet deleted stay too.
 //!   Dropping the queue (closing the app) cancels, and waits for that.
 //! - Checking ("verify") reads each copy back from the disk, not the cache
-//!   (`FILE_FLAG_NO_BUFFERING`), and compares it with the original.
+//!   (`FILE_FLAG_NO_BUFFERING`; on Linux it is written out and dropped from
+//!   the cache first), and compares it with the original.
 //! - A file that fails is reported and skipped; the job goes on. Links to
 //!   folders (junctions, symbolic links) are not followed.
 //!
@@ -518,11 +521,17 @@ fn run(job: &Job, shared: &Shared) {
         let items = plan(job, notify)?;
         job.set_phase(Phase::Copying);
         notify();
+        // Before the copying: a flush tells of errors since this was opened.
+        let disk = imp::Disk::of(&job.dest);
         let copied = copy_all(job, &items, &shared.verify, notify)?;
-        if job.kind == Kind::Move {
+        if job.kind == Kind::Move && copied.contains(&true) {
             job.set_phase(Phase::Removing);
             notify();
-            remove_originals(job, &items, &copied, notify)?;
+            let copies = items.iter().zip(&copied).filter(|(_, &ok)| ok);
+            match disk.flush(copies.map(|(item, _)| item.to.as_path())) {
+                Ok(()) => remove_originals(job, &items, &copied, notify)?,
+                Err(e) => keep_originals(job, &items, &copied, &e, notify),
+            }
         }
         Ok::<(), Stop>(())
     })();
@@ -810,6 +819,22 @@ fn remove_originals(
     Ok(())
 }
 
+/// A move across drives whose copies may not have reached the disk: nothing
+/// is deleted, and each source says why.
+fn keep_originals(job: &Job, items: &[Item], copied: &[bool], e: &io::Error, notify: &Notify) {
+    let mut last = None;
+    for (item, _) in items.iter().zip(copied).filter(|(_, &ok)| ok) {
+        // Items are in the order of their sources.
+        if last.replace(item.top) != Some(item.top) {
+            let e = io::Error::new(
+                e.kind(),
+                format!("the original is kept, its copy could not be written to the disk: {e}"),
+            );
+            job.problem(item.top, &job.sources[item.top], &e, notify);
+        }
+    }
+}
+
 /// Reads `copy` back (from the disk, not the cache) and compares it with
 /// `original`.
 fn same_content(original: &Path, copy: &Path, job: &Job) -> io::Result<bool> {
@@ -1003,9 +1028,58 @@ mod imp {
             };
             options.custom_flags(flags);
         }
-        #[cfg(not(windows))]
+        let file = options.open(path)?;
+        #[cfg(target_os = "linux")]
+        if from_disk {
+            // Pages not written yet stay in the cache: written out first,
+            // then dropped, so what is read next comes from the disk.
+            file.sync_data()?;
+            rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed)?;
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = from_disk;
-        options.open(path)
+        Ok(file)
+    }
+
+    /// The file system copies go to, for writing them out to the disk.
+    pub struct Disk {
+        #[cfg(target_os = "linux")]
+        dest: Option<std::fs::File>,
+    }
+
+    impl Disk {
+        #[cfg(target_os = "linux")]
+        pub fn of(dest: &Path) -> Self {
+            Self {
+                dest: std::fs::File::open(dest).ok(),
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        pub fn of(_dest: &Path) -> Self {
+            Self {}
+        }
+
+        /// Waits until everything written there is on the disk; an error if
+        /// something was not, since [`Self::of`]. `copies` one by one where
+        /// the folder itself cannot be opened.
+        #[cfg(target_os = "linux")]
+        pub fn flush<'a>(&self, copies: impl Iterator<Item = &'a Path>) -> io::Result<()> {
+            if let Some(dest) = &self.dest {
+                return Ok(rustix::fs::syncfs(dest)?);
+            }
+            for copy in copies {
+                std::fs::File::open(copy)?.sync_all()?;
+            }
+            Ok(())
+        }
+
+        /// Windows writes copies out by itself; File Explorer's moves do not
+        /// wait for it either.
+        #[cfg(not(target_os = "linux"))]
+        pub fn flush<'a>(&self, _copies: impl Iterator<Item = &'a Path>) -> io::Result<()> {
+            Ok(())
+        }
     }
 
     #[cfg(windows)]
@@ -1303,6 +1377,76 @@ mod tests {
         assert!(!exists(&src));
         assert_eq!(read(&dest.join("src").join("sub").join("b.txt")), b"beta");
         clean(&root);
+    }
+
+    /// A folder on another file system than the temporary one, if there is
+    /// one here.
+    #[cfg(target_os = "linux")]
+    fn other_disk(tag: &str) -> Option<PathBuf> {
+        use std::os::linux::fs::MetadataExt;
+        let dev = |p: &Path| p.metadata().map(|m| m.st_dev()).ok();
+        let here = dev(&std::env::temp_dir())?;
+        ["/dev/shm", "/var/tmp"]
+            .into_iter()
+            .map(Path::new)
+            .find(|p| dev(p).is_some_and(|d| d != here))
+            .map(|p| {
+                let dir = p.join(format!("crowbar-queue-{tag}-{}", std::process::id()));
+                clean(&dir);
+                write(&dir.join("keep.txt"), b"x");
+                dir
+            })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn moves_between_disks_copy_check_and_then_delete() {
+        let Some(dest) = other_disk("across") else {
+            return;
+        };
+        let root = temp("across");
+        let src = tree(&root);
+        let q = CopyQueue::start(|| {}).unwrap();
+        q.set_verify(true);
+        let job = wait(&q, q.add(Kind::Move, vec![src.clone()], dest.clone()));
+        assert_eq!(job.phase, Phase::Done);
+        assert!(job.problems.is_empty(), "{:?}", job.problems);
+        assert_eq!((job.files_done, job.verified), (4, 4));
+        assert!(!exists(&src));
+        assert_eq!(read(&dest.join("src/sub/deep/c.txt")), b"gamma");
+        clean(&root);
+        clean(&dest);
+    }
+
+    /// Copies that did not reach the disk: every original stays, and each
+    /// source says so once.
+    #[test]
+    fn originals_stay_when_the_copies_could_not_be_written_out() {
+        let job = Job::new(
+            1,
+            Kind::Move,
+            vec!["/s/a".into(), "/s/b".into(), "/s/c".into()],
+            "/d".into(),
+        );
+        let item = |from: &str, top| Item {
+            from: from.into(),
+            to: "/d/x".into(),
+            size: 1,
+            dir: false,
+            top,
+        };
+        let items = [
+            item("/s/a/1", 0),
+            item("/s/a/2", 0),
+            item("/s/b", 1),
+            item("/s/c", 2),
+        ];
+        let notify: Notify = Arc::new(|| {});
+        let e = io::Error::other("input/output error");
+        keep_originals(&job, &items, &[true, true, false, true], &e, &notify);
+        let view = job.view();
+        assert_eq!(view.failed_sources, [Path::new("/s/a"), Path::new("/s/c")]);
+        assert!(view.problems[0].what.contains("original is kept"));
     }
 
     #[test]

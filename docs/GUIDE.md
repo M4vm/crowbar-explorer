@@ -82,7 +82,7 @@ Double-click or Enter (folders open in place, files in their program). To open f
 
 ### Navigate
 
-Alt+Left / Backspace, Alt+Right, Alt+Up, mouse back/forward buttons; Ctrl+L or Alt+D to type a path
+Alt+Left / Backspace, Alt+Right, Alt+Up, mouse back/forward buttons; Ctrl+L or Alt+D to type a path (`~` and `~/...` are your home folder; a folder called `~` is `./~`)
 
 ### Select
 
@@ -98,7 +98,7 @@ F3 puts a second pane beside the one you are in (`crowbar --split` starts so), e
 
 ### Command palette
 
-Ctrl+P (or Ctrl+Shift+P): type a few letters of any command, place or recent file ("nf" finds New folder, "dow" Downloads) or a path (`C:\Windows`); arrows, Enter, Esc. Commands used lately come first
+Ctrl+P (or Ctrl+Shift+P): type a few letters of any command, place or recent file ("nf" finds New folder, "dow" Downloads) or a path (`C:\Windows`, on Linux `/usr/share` or `~/Docs`); arrows, Enter, Esc. Commands used lately come first
 
 ### Nav pane
 

@@ -250,6 +250,8 @@ Windows account can ask it anything, and only for names, sizes and dates.
   bar and approve the prompt.
 - **By hand**, from an administrator terminal:
   `target\release\crowbar-helper.exe install`
+  The index answers the account signed in to this desktop, also when the
+  prompt took another account's password (`--user SID` picks one).
   It copies itself to `C:\Program Files\Crowbar Explorer`, keeps its index and
   `helper.log` in `C:\ProgramData\Crowbar Explorer`, and starts with Windows.
   The first start reads each drive: 5 s for 2.4M files on an SSD when Windows

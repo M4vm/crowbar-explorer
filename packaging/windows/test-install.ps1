@@ -65,6 +65,8 @@ Check (Test-Path "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Crowbar
 Check ((Service).Status -eq 'Running') "machine: service CrowbarIndex running"
 $path = (Get-CimInstance Win32_Service -Filter "Name='CrowbarIndex'").PathName
 Check ($path -like "*$machine\crowbar-helper.exe*") "machine: service runs $path"
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+Check ($path -like "*--user $me*") "machine: the service answers this account"
 Check ((sc.exe qfailureflag CrowbarIndex | Out-String) -match 'TRUE') "machine: the service restarts after an error"
 & "$machine\crowbar-helper.exe" status
 # The app starts, stays up and is closed.

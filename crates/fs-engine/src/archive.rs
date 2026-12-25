@@ -19,6 +19,10 @@
 //! - Archives protected by a password are refused with an error that says
 //!   so.
 //! - Online-only (cloud) archives are never read: that would download them.
+//! - A path packed more than once (`tar -r` and `tar -u` add newer versions
+//!   at the end) is one file, the last one. Different paths that come to
+//!   the same name (`a:b` and `a_b`; a file and a folder) are both kept, the
+//!   file as " (2)".
 //! - Extracting never overwrites (a name taken gets " (2)"), never writes
 //!   outside the folder it is given (`..`, drive letters and absolute names
 //!   are dropped), and replaces characters Windows refuses in names.
@@ -26,10 +30,11 @@
 //! Everything here reads the disk and blocks: call it off the UI thread.
 
 use crate::{Batcher, ControlFlow, Entry, Lister, Sink};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -123,72 +128,6 @@ impl Index {
         (self.files, self.bytes)
     }
 
-    fn add(
-        &mut self,
-        raw_name: &str,
-        is_dir: bool,
-        size: u64,
-        modified: Option<SystemTime>,
-        number: usize,
-    ) {
-        let parts = clean_parts(raw_name);
-        let Some((last, parents)) = parts.split_last() else {
-            return;
-        };
-        let mut key = String::new();
-        for part in parents {
-            key = self.dir(&key, part, None);
-        }
-        if is_dir {
-            self.dir(&key, last, modified);
-            return;
-        }
-        self.files += 1;
-        // A damaged or made-up header can say any size.
-        self.bytes = self.bytes.saturating_add(size);
-        if let Some(items) = self.folders.get_mut(&key) {
-            items.push(Node {
-                name: last.clone(),
-                is_dir: false,
-                size,
-                modified,
-                number,
-            });
-        }
-    }
-
-    /// Makes sure folder `name` is in the folder `parent` (a key), by a
-    /// hash lookup; returns its own key. A folder's own entry, when the
-    /// archive has one, gives its time.
-    fn dir(&mut self, parent: &str, name: &str, modified: Option<SystemTime>) -> String {
-        let mut own = parent.to_owned();
-        push_key(&mut own, name);
-        if self.folders.contains_key(&own) {
-            if modified.is_some() {
-                let node = self.folders.get_mut(parent).and_then(|items| {
-                    items
-                        .iter_mut()
-                        .find(|n| n.is_dir && n.name.eq_ignore_ascii_case(name))
-                });
-                if let Some(node) = node {
-                    node.modified = node.modified.or(modified);
-                }
-            }
-            return own;
-        }
-        self.folders.insert(own.clone(), Vec::new());
-        if let Some(items) = self.folders.get_mut(parent) {
-            items.push(Node {
-                name: name.to_owned(),
-                is_dir: true,
-                size: 0,
-                modified,
-                number: usize::MAX,
-            });
-        }
-        own
-    }
-
     /// The items of the folder at `inner` (a path inside the archive).
     fn folder(&self, inner: &Path) -> io::Result<&[Node]> {
         let key = key_of(inner)?;
@@ -245,6 +184,216 @@ impl Index {
             }
         }
         Ok(out)
+    }
+}
+
+/// An [`Index`] being read, with what tells entries of the same path, and
+/// different ones of the same name, apart.
+#[derive(Default)]
+struct Builder {
+    index: Index,
+    /// Every name in use, with its folder's key ([`below`]).
+    names: HashMap<String, Taken>,
+    /// The files that could not have their own name, by path as the archive
+    /// writes it: their folder's key and place there.
+    moved: HashMap<String, (String, usize)>,
+    /// The next number to try for a name taken.
+    numbers: HashMap<String, u32>,
+}
+
+/// What has a name.
+struct Taken {
+    /// A file's place in its folder, or [`FOLDER`].
+    at: usize,
+    /// The file's path as the archive writes it, where that is not the same
+    /// as folder key and name (spares most files a second copy).
+    path: Option<String>,
+}
+
+/// In [`Taken::at`]: a folder.
+const FOLDER: usize = usize::MAX;
+
+impl Builder {
+    fn new(kind: Kind) -> Self {
+        let mut new = Self::default();
+        new.index.kind = Some(kind);
+        new.index.folders.insert(String::new(), Vec::new());
+        new
+    }
+
+    fn add(
+        &mut self,
+        raw_name: &str,
+        is_dir: bool,
+        size: u64,
+        modified: Option<SystemTime>,
+        number: usize,
+    ) {
+        let parts = clean_parts(raw_name);
+        let Some((last, parents)) = parts.split_last() else {
+            return;
+        };
+        let mut key = String::new();
+        for part in parents {
+            key = self.dir(&key, part, None);
+        }
+        if is_dir {
+            self.dir(&key, last, modified);
+            return;
+        }
+        let full = below(&key, last);
+        let path = if raw_name == full {
+            Cow::Borrowed(raw_name)
+        } else {
+            Cow::Owned(written_path(raw_name))
+        };
+        // The same path again: a newer version, which replaces it.
+        let taken = self.names.get(&full);
+        let earlier = taken.and_then(|taken| {
+            if taken.at != FOLDER && taken.path.as_ref().unwrap_or(&full) == path.as_ref() {
+                Some((key.clone(), taken.at))
+            } else {
+                self.moved.get(path.as_ref()).cloned()
+            }
+        });
+        if let Some((key, at)) = earlier {
+            let items = self.index.folders.get_mut(&key);
+            if let Some(node) = items.and_then(|items| items.get_mut(at)) {
+                let others = self.index.bytes.saturating_sub(node.size);
+                self.index.bytes = others.saturating_add(size);
+                (node.size, node.modified, node.number) = (size, modified, number);
+            }
+            return;
+        }
+        let at = self.index.folders.get(&key).map_or(0, Vec::len);
+        let name = if taken.is_some() {
+            let name = self.free(&key, last);
+            self.moved(&key, &name, at, path.into_owned());
+            name
+        } else {
+            let path = (path != full).then(|| path.into_owned());
+            self.names.insert(full, Taken { at, path });
+            last.clone()
+        };
+        self.index.files += 1;
+        // A damaged or made-up header can say any size.
+        self.index.bytes = self.index.bytes.saturating_add(size);
+        if let Some(items) = self.index.folders.get_mut(&key) {
+            items.push(Node {
+                name,
+                is_dir: false,
+                size,
+                modified,
+                number,
+            });
+        }
+    }
+
+    /// The file at place `at` of the folder `key` has `name`, not its own.
+    fn moved(&mut self, key: &str, name: &str, at: usize, path: String) {
+        self.moved.insert(path.clone(), (key.to_owned(), at));
+        let path = Some(path);
+        self.names.insert(below(key, name), Taken { at, path });
+    }
+
+    /// Makes sure folder `name` is in the folder `parent` (a key), by a
+    /// hash lookup; returns its own key. A folder's own entry, when the
+    /// archive has one, gives its time. A file that has the name makes way:
+    /// paths go through the folder.
+    fn dir(&mut self, parent: &str, name: &str, modified: Option<SystemTime>) -> String {
+        let mut own = parent.to_owned();
+        push_key(&mut own, name);
+        if self.index.folders.contains_key(&own) {
+            if modified.is_some() {
+                let node = self.index.folders.get_mut(parent).and_then(|items| {
+                    items
+                        .iter_mut()
+                        .find(|n| n.is_dir && n.name.eq_ignore_ascii_case(name))
+                });
+                if let Some(node) = node {
+                    node.modified = node.modified.or(modified);
+                }
+            }
+            return own;
+        }
+        let full = below(parent, name);
+        if self.names.contains_key(&full) {
+            // A file: the folder would have been found above.
+            let other = self.free(parent, name);
+            if let Some(Taken { at, path }) = self.names.remove(&full) {
+                self.moved(parent, &other, at, path.unwrap_or_else(|| full.clone()));
+                let items = self.index.folders.get_mut(parent);
+                if let Some(node) = items.and_then(|items| items.get_mut(at)) {
+                    node.name = other;
+                }
+            }
+        }
+        let folder = Taken {
+            at: FOLDER,
+            path: None,
+        };
+        self.names.insert(full, folder);
+        self.index.folders.insert(own.clone(), Vec::new());
+        if let Some(items) = self.index.folders.get_mut(parent) {
+            items.push(Node {
+                name: name.to_owned(),
+                is_dir: true,
+                size: 0,
+                modified,
+                number: usize::MAX,
+            });
+        }
+        own
+    }
+
+    /// `name`, or the first of "name (2)", "name (3)"... not in use in the
+    /// folder `key`.
+    fn free(&mut self, key: &str, name: &str) -> String {
+        let taken = below(key, name);
+        if !self.names.contains_key(&taken) {
+            return name.to_owned();
+        }
+        let next = self.numbers.entry(taken).or_insert(2);
+        loop {
+            let candidate = numbered(name, *next);
+            *next += 1;
+            if !self.names.contains_key(&below(key, &candidate)) {
+                return candidate;
+            }
+        }
+    }
+}
+
+/// `name` in the folder `key`, for [`Builder::names`].
+fn below(key: &str, name: &str) -> String {
+    let mut full = String::with_capacity(key.len() + 1 + name.len());
+    if !key.is_empty() {
+        full.push_str(key);
+        full.push('/');
+    }
+    full.push_str(name);
+    full
+}
+
+/// A path as the archive writes it, but for what changes nothing ("./a",
+/// "a//b"): the same for two versions of a file.
+fn written_path(raw: &str) -> String {
+    let mut path = String::with_capacity(raw.len());
+    for part in raw.split('/').filter(|p| !p.is_empty() && *p != ".") {
+        if !path.is_empty() {
+            path.push('/');
+        }
+        path.push_str(part);
+    }
+    path
+}
+
+/// "report.pdf" and 2: "report (2).pdf".
+fn numbered(name: &str, n: u32) -> String {
+    let (stem, ext) = crate::rename::split(name, false);
+    match ext {
+        Some(ext) => format!("{stem} ({n}).{ext}"),
+        None => format!("{stem} ({n})"),
     }
 }
 
@@ -405,11 +554,7 @@ fn open(archive: &Path) -> io::Result<BufReader<File>> {
 }
 
 fn read_index(archive: &Path, kind: Kind) -> io::Result<Index> {
-    let mut index = Index {
-        kind: Some(kind),
-        ..Index::default()
-    };
-    index.folders.entry(String::new()).or_default();
+    let mut index = Builder::new(kind);
     match kind {
         Kind::Zip => {
             let zip = zip::ZipArchive::new(open(archive)?).map_err(zip_error)?;
@@ -482,12 +627,12 @@ fn read_index(archive: &Path, kind: Kind) -> io::Result<Index> {
         }
         Kind::Rar => rar_index(archive, &mut index)?,
     }
-    Ok(index)
+    Ok(index.index)
 }
 
 /// Reads a RAR's headers into `index`, through UnRAR.
 #[cfg(windows)]
-fn rar_index(archive: &Path, index: &mut Index) -> io::Result<()> {
+fn rar_index(archive: &Path, index: &mut Builder) -> io::Result<()> {
     let list = unrar_ng::Archive::new(archive)
         .open_for_listing()
         .map_err(rar_error)?;
@@ -517,7 +662,7 @@ fn rar_index(archive: &Path, index: &mut Index) -> io::Result<()> {
 /// Reads a RAR's headers into `index`, through UnRAR. Links are left out,
 /// as in a TAR; an entry that shares an earlier one's data gets its number.
 #[cfg(target_os = "linux")]
-fn rar_index(archive: &Path, index: &mut Index) -> io::Result<()> {
+fn rar_index(archive: &Path, index: &mut Builder) -> io::Result<()> {
     use unrar::{Mode, Rar, What};
     let mut rar = Rar::open(archive, Mode::List)?;
     let mut files: HashMap<Vec<String>, (usize, u64)> = HashMap::new();
@@ -554,7 +699,7 @@ fn rar_index(archive: &Path, index: &mut Index) -> io::Result<()> {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn rar_index(_: &Path, _: &mut Index) -> io::Result<()> {
+fn rar_index(_: &Path, _: &mut Builder) -> io::Result<()> {
     Err(no_rar())
 }
 
@@ -618,10 +763,109 @@ fn dos_time(t: u32) -> Option<SystemTime> {
 fn tar_reader(archive: &Path, kind: Kind) -> io::Result<tar::Archive<Box<dyn Read>>> {
     let file = open(archive)?;
     let read: Box<dyn Read> = match kind {
-        Kind::TarGz => Box::new(flate2::read::GzDecoder::new(file)),
+        Kind::TarGz => Box::new(Gunzip::new(file)),
         _ => Box::new(file),
     };
     Ok(tar::Archive::new(read))
+}
+
+/// A gzip file unpacked to its end: it may be several gzip streams one after
+/// another (parallel packers, `cat a.gz b.gz`). What follows the last one is
+/// left alone, as `gzip` does; `MultiGzDecoder` takes that for damage.
+struct Gunzip<R: BufRead>(Option<flate2::bufread::GzDecoder<Peek<R>>>);
+
+impl<R: BufRead> Gunzip<R> {
+    fn new(file: R) -> Self {
+        Self(Some(flate2::bufread::GzDecoder::new(Peek {
+            head: [0; 3],
+            at: 0,
+            len: 0,
+            rest: file,
+        })))
+    }
+}
+
+impl<R: BufRead> Read for Gunzip<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while let Some(stream) = &mut self.0 {
+            let n = stream.read(buf)?;
+            if n > 0 || buf.is_empty() {
+                return Ok(n);
+            }
+            let after = self.0.take().map(|s| s.into_inner());
+            if let Some(next) = after.map(Peek::next_stream).transpose()?.flatten() {
+                self.0 = Some(flate2::bufread::GzDecoder::new(next));
+            }
+        }
+        Ok(0)
+    }
+}
+
+/// A reader with a few bytes already read put back in front.
+struct Peek<R> {
+    head: [u8; 3],
+    at: usize,
+    len: usize,
+    rest: R,
+}
+
+impl<R: BufRead> Peek<R> {
+    /// At the next gzip stream, if one follows (after any zeros).
+    fn next_stream(mut self) -> io::Result<Option<Self>> {
+        loop {
+            let buf = self.fill_buf()?;
+            let zeros = buf.iter().take_while(|b| **b == 0).count();
+            let more = zeros > 0 && zeros == buf.len();
+            self.consume(zeros);
+            if !more {
+                break;
+            }
+        }
+        let mut head = [0; 3];
+        let mut len = 0;
+        while len < head.len() {
+            let n = self.read(&mut head[len..])?;
+            if n == 0 {
+                break;
+            }
+            len += n;
+        }
+        // The magic number, and the one method there is.
+        Ok((head[..len] == [0x1f, 0x8b, 8]).then_some(Self {
+            head,
+            at: 0,
+            len,
+            rest: self.rest,
+        }))
+    }
+}
+
+impl<R: BufRead> Read for Peek<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let ready = self.fill_buf()?;
+        let n = ready.len().min(buf.len());
+        buf[..n].copy_from_slice(&ready[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl<R: BufRead> BufRead for Peek<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.at < self.len {
+            Ok(&self.head[self.at..self.len])
+        } else {
+            self.rest.fill_buf()
+        }
+    }
+
+    fn consume(&mut self, n: usize) {
+        if self.at < self.len {
+            self.at += n;
+        } else {
+            self.rest.consume(n);
+        }
+    }
 }
 
 /// A ZIP's time is the wall clock where it was made: taken as this
@@ -761,7 +1005,7 @@ pub fn extract(
     let index = index(archive)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not an archive"))?;
     // What to write: each file's number and where it goes.
-    let mut jobs: Vec<(usize, PathBuf, Option<SystemTime>, u64)> = Vec::new();
+    let mut jobs: Vec<Job> = Vec::new();
     let mut empty_dirs: Vec<PathBuf> = Vec::new();
     let mut made = Vec::new();
     let mut total = 0u64;
@@ -789,7 +1033,10 @@ pub fn extract(
             }
         }
     }
-    for dir in &empty_dirs {
+    for dir in empty_dirs.iter().map(PathBuf::as_path) {
+        create_dirs(dir)?;
+    }
+    for dir in folders_first(&jobs, dest) {
         create_dirs(dir)?;
     }
     let mut done = 0u64;
@@ -800,6 +1047,10 @@ pub fn extract(
     if tick(0).is_break() {
         return Err(stopped());
     }
+    let mut out = Out {
+        tick: &mut tick,
+        renamed: HashMap::new(),
+    };
     match index.kind {
         Some(Kind::Zip) => {
             let mut zip = zip::ZipArchive::new(open(archive)?).map_err(zip_error)?;
@@ -811,31 +1062,114 @@ pub fn extract(
                         "the archive is protected by a password",
                     ));
                 }
-                write_file(&mut file, path, *modified, &mut tick)?;
+                out.write(&mut file, path, *modified)?;
             }
         }
         Some(Kind::Tar | Kind::TarGz) => {
-            let mut wanted: HashMap<usize, (&PathBuf, Option<SystemTime>)> =
-                jobs.iter().map(|(n, p, m, _)| (*n, (p, *m))).collect();
+            let mut wanted = by_number(&jobs);
             let mut tar = tar_reader(archive, index.kind.unwrap_or(Kind::Tar))?;
             for (i, entry) in tar.entries().map_err(bad)?.enumerate() {
                 if wanted.is_empty() {
                     break;
                 }
                 let mut entry = entry.map_err(bad)?;
-                if let Some((path, modified)) = wanted.remove(&i) {
-                    write_file(&mut entry, path, modified, &mut tick)?;
+                if let Some(jobs) = wanted.remove(&i) {
+                    out.write_each(&mut entry, &jobs)?;
                 }
             }
         }
-        Some(Kind::SevenZ) => extract_7z(archive, &jobs, &mut tick)?,
+        Some(Kind::SevenZ) => extract_7z(archive, &jobs, &mut out)?,
         #[cfg(any(windows, target_os = "linux"))]
-        Some(Kind::Rar) => extract_rar(archive, &jobs, &mut tick)?,
+        Some(Kind::Rar) => extract_rar(archive, &jobs, &mut out)?,
         #[cfg(not(any(windows, target_os = "linux")))]
         Some(Kind::Rar) => return Err(no_rar()),
         None => {}
     }
+    for path in &mut made {
+        if let Some(other) = out.renamed.remove(path) {
+            *path = other;
+        }
+    }
     Ok(made)
+}
+
+/// The jobs for each file of the archive: more than one when it was asked
+/// for twice (by itself and with its folder), or is stored once for several
+/// names.
+fn by_number(jobs: &[Job]) -> HashMap<usize, Vec<&Job>> {
+    let mut wanted: HashMap<usize, Vec<&Job>> = HashMap::new();
+    for job in jobs {
+        wanted.entry(job.0).or_default().push(job);
+    }
+    wanted
+}
+
+/// The folders to make before any file: those a file's name differs from
+/// only by case. Where case does not count, the file then finds its name
+/// taken and gets " (2)"; made first, it would be in the folder's way.
+fn folders_first<'a>(jobs: &'a [Job], dest: &Path) -> Vec<&'a Path> {
+    let mut folders: HashSet<&Path> = HashSet::new();
+    for (_, path, _, _) in jobs {
+        for folder in path.ancestors().skip(1) {
+            if folder == dest || !folders.insert(folder) {
+                break;
+            }
+        }
+    }
+    let lower = |path: &Path| path.to_string_lossy().to_lowercase();
+    let by_name: HashMap<String, &Path> = folders.iter().map(|f| (lower(f), *f)).collect();
+    jobs.iter()
+        .filter_map(|(_, path, _, _)| by_name.get(&lower(path)).copied())
+        .collect()
+}
+
+/// Where extracted files are written, and what they ended up as.
+struct Out<'a> {
+    tick: &'a mut dyn FnMut(u64) -> ControlFlow<()>,
+    /// Files whose name was taken after all (another one that differs only
+    /// by case, where that does not count): the name they got.
+    renamed: HashMap<PathBuf, PathBuf>,
+}
+
+impl Out<'_> {
+    /// `from` as the new file `path`, or the name it got instead.
+    fn write(
+        &mut self,
+        from: &mut dyn Read,
+        path: &Path,
+        modified: Option<SystemTime>,
+    ) -> io::Result<PathBuf> {
+        let at = write_file(from, path, modified, self.tick)?;
+        self.note(path, &at);
+        Ok(at)
+    }
+
+    /// `from` for every one of `jobs`: written once, then copied.
+    fn write_each(&mut self, from: &mut dyn Read, jobs: &[&Job]) -> io::Result<()> {
+        if let Some(((_, path, modified, _), more)) = jobs.split_first() {
+            let first = self.write(from, path, *modified)?;
+            self.copy_to(&first, more)?;
+        }
+        Ok(())
+    }
+
+    /// The file `first`, copied for each of `jobs`.
+    fn copy_to(&mut self, first: &Path, jobs: &[&Job]) -> io::Result<()> {
+        for (_, path, modified, size) in jobs {
+            let at = copy_new(first, path, *modified)?;
+            self.note(path, &at);
+            if (self.tick)(*size).is_break() {
+                return Err(stopped());
+            }
+        }
+        Ok(())
+    }
+
+    fn note(&mut self, path: &Path, at: &Path) {
+        if path != at {
+            self.renamed.insert(path.to_path_buf(), at.to_path_buf());
+        }
+    }
 }
 
 /// A file to write: its number in the archive, where it goes, its time and
@@ -845,44 +1179,56 @@ type Job = (usize, PathBuf, Option<SystemTime>, u64);
 /// 7z: the archive is read through in order (a solid block can only be
 /// unpacked from its start), writing the files wanted and stopping once all
 /// are written. A file with no data (empty) is not streamed: it is made.
-fn extract_7z(
-    archive: &Path,
-    jobs: &[Job],
-    tick: &mut dyn FnMut(u64) -> ControlFlow<()>,
-) -> io::Result<()> {
+fn extract_7z(archive: &Path, jobs: &[Job], out: &mut Out<'_>) -> io::Result<()> {
     use sevenz_rust2::{ArchiveReader, EntryDecision};
+    /// The entries of one name: how many went by, and the jobs for the ones
+    /// wanted, by which of them it is.
+    #[derive(Default)]
+    struct Named<'a> {
+        passed: usize,
+        jobs: HashMap<usize, Vec<&'a Job>>,
+    }
     let mut reader = ArchiveReader::new(open(archive)?, Password::empty()).map_err(seven_error)?;
-    // Matched by name: the reader hands entries, not their numbers.
-    let mut wanted: HashMap<String, Vec<(&PathBuf, Option<SystemTime>)>> = HashMap::new();
+    // Matched by name: the reader hands entries, not their numbers. A name
+    // can be there twice, so they are counted.
+    let mut by_number = by_number(jobs);
+    let mut wanted: HashMap<String, Named<'_>> = HashMap::new();
     let mut empty = Vec::new();
-    for (number, path, modified, size) in jobs {
-        let Some(entry) = reader.archive().files.get(*number) else {
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    for (number, entry) in reader.archive().files.iter().enumerate() {
+        let jobs = by_number.remove(&number);
+        if !entry.has_stream() {
+            empty.extend(jobs.into_iter().flatten());
             continue;
-        };
-        if *size == 0 && !entry.has_stream() {
-            empty.push((path, *modified));
-        } else {
+        }
+        let nth = seen.entry(entry.name()).or_default();
+        if let Some(jobs) = jobs {
             wanted
                 .entry(entry.name().to_owned())
                 .or_default()
-                .push((path, *modified));
+                .jobs
+                .insert(*nth, jobs);
         }
+        *nth += 1;
     }
+    drop(seen);
     let mut failed: Option<io::Error> = None;
     if !wanted.is_empty() {
         reader
             .for_each_entries_with_decision(|entry, data| {
-                let Some(mut targets) = wanted.remove(entry.name()) else {
+                if !entry.has_stream() {
+                    return Ok(EntryDecision::Continue);
+                }
+                let Some(named) = wanted.get_mut(entry.name()) else {
                     return Ok(EntryDecision::Continue);
                 };
-                let (path, modified) = targets.remove(0);
-                if let Err(e) = write_file(data, path, modified, tick) {
-                    failed = Some(e);
-                    return Ok(EntryDecision::Stop);
+                let jobs = named.jobs.remove(&named.passed);
+                named.passed += 1;
+                if named.jobs.is_empty() {
+                    wanted.remove(entry.name());
                 }
-                // The same name twice: the later copies from the first.
-                for (again, modified) in targets {
-                    if let Err(e) = copy_new(path, again, modified) {
+                if let Some(jobs) = jobs {
+                    if let Err(e) = out.write_each(data, &jobs) {
                         failed = Some(e);
                         return Ok(EntryDecision::Stop);
                     }
@@ -898,8 +1244,8 @@ fn extract_7z(
     if let Some(e) = failed {
         return Err(e);
     }
-    for (path, modified) in empty {
-        write_file(&mut io::empty(), path, modified, tick)?;
+    for (_, path, modified, _) in empty {
+        out.write(&mut io::empty(), path, *modified)?;
     }
     Ok(())
 }
@@ -908,15 +1254,8 @@ fn extract_7z(
 /// RAR: UnRAR goes through the headers in order, writing a wanted file
 /// itself (to a path that is checked to be free first) and skipping the
 /// rest; it stops once all are written. Progress is told per file.
-fn extract_rar(
-    archive: &Path,
-    jobs: &[Job],
-    tick: &mut dyn FnMut(u64) -> ControlFlow<()>,
-) -> io::Result<()> {
-    let mut wanted: HashMap<usize, (&PathBuf, u64)> = jobs
-        .iter()
-        .map(|(n, p, _, size)| (*n, (p, *size)))
-        .collect();
+fn extract_rar(archive: &Path, jobs: &[Job], out: &mut Out<'_>) -> io::Result<()> {
+    let mut wanted = by_number(jobs);
     let mut open = unrar_ng::Archive::new(archive)
         .open_for_processing()
         .map_err(rar_error)?;
@@ -925,27 +1264,24 @@ fn extract_rar(
         let Some(header) = open.read_header().map_err(rar_error)? else {
             break;
         };
-        open = match wanted.remove(&number) {
-            Some((path, size)) => {
-                if let Some(parent) = path.parent() {
-                    create_dirs(parent)?;
-                }
-                if exists(path) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        "the name is taken",
-                    ));
-                }
-                let next = match header.extract_to(path) {
+        let jobs = wanted.remove(&number).unwrap_or_default();
+        open = match jobs.split_first() {
+            Some(((_, path, _, size), more)) => {
+                let (dest, name) = folder_and_name(path)?;
+                create_dirs(dest)?;
+                let at = free_name(dest, name, &HashSet::new());
+                let next = match header.extract_to(&at) {
                     Ok(next) => next,
                     Err(e) => {
-                        remove_file(path);
+                        remove_file(&at);
                         return Err(rar_error(e));
                     }
                 };
-                if tick(size).is_break() {
+                out.note(path, &at);
+                if (out.tick)(*size).is_break() {
                     return Err(stopped());
                 }
+                out.copy_to(&at, more)?;
                 next
             }
             None => header.skip().map_err(rar_error)?,
@@ -953,12 +1289,6 @@ fn extract_rar(
         number += 1;
     }
     Ok(())
-}
-
-#[cfg(windows)]
-#[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
-fn exists(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok()
 }
 
 #[cfg(windows)]
@@ -971,16 +1301,9 @@ fn remove_file(path: &Path) {
 /// wanted is written. The files are made here, not by UnRAR (see
 /// [`unrar`]).
 #[cfg(target_os = "linux")]
-fn extract_rar(
-    archive: &Path,
-    jobs: &[Job],
-    tick: &mut dyn FnMut(u64) -> ControlFlow<()>,
-) -> io::Result<()> {
+fn extract_rar(archive: &Path, jobs: &[Job], out: &mut Out<'_>) -> io::Result<()> {
     use unrar::{Mode, Rar};
-    let mut wanted: HashMap<usize, Vec<&Job>> = HashMap::new();
-    for job in jobs {
-        wanted.entry(job.0).or_default().push(job);
-    }
+    let mut wanted = by_number(jobs);
     let mut rar = Rar::open(archive, Mode::Unpack)?;
     let mut number = 0;
     while !wanted.is_empty() {
@@ -992,24 +1315,13 @@ fn extract_rar(
             rar.skip()?;
             continue;
         }
-        match wanted.remove(&number) {
-            Some(jobs) => {
-                let mut first: Option<&Path> = None;
-                for (_, path, modified, size) in jobs {
-                    match first {
-                        None => {
-                            write_rar_file(&mut rar, path, *modified, tick)?;
-                            first = Some(path);
-                        }
-                        // The same data under another name.
-                        Some(first) => {
-                            copy_new(first, path, *modified)?;
-                            if tick(*size).is_break() {
-                                return Err(stopped());
-                            }
-                        }
-                    }
-                }
+        let jobs = wanted.remove(&number).unwrap_or_default();
+        match jobs.split_first() {
+            Some(((_, path, modified, _), more)) => {
+                let at = write_rar_file(&mut rar, path, *modified, out.tick)?;
+                out.note(path, &at);
+                // The same data under other names.
+                out.copy_to(&at, more)?;
             }
             None => rar.skip()?,
         }
@@ -1019,7 +1331,7 @@ fn extract_rar(
 }
 
 /// The entry `rar` is at, as the new file `path`; removed again if it
-/// cannot be finished.
+/// cannot be finished. Returns where it is.
 #[cfg(target_os = "linux")]
 #[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
 fn write_rar_file(
@@ -1027,14 +1339,8 @@ fn write_rar_file(
     path: &Path,
     modified: Option<SystemTime>,
     tick: &mut dyn FnMut(u64) -> ControlFlow<()>,
-) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        create_dirs(parent)?;
-    }
-    let mut out = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
+) -> io::Result<PathBuf> {
+    let (mut out, path) = create_free(path)?;
     let mut failed = None;
     let unpacked = rar.unpack(&mut |data| {
         if let Err(e) = out.write_all(data) {
@@ -1052,16 +1358,16 @@ fn write_rar_file(
     let result = failed.map_or(unpacked, Err);
     if result.is_err() {
         drop(out);
-        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(&path);
     } else if let Some(t) = modified {
         let _ = out.set_modified(t);
     }
-    result
+    result.map(|()| path)
 }
 
-/// Copies `from` to the new file `to`.
+/// Copies `from` to the new file `to`; returns where it is.
 #[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
-fn copy_new(from: &Path, to: &Path, modified: Option<SystemTime>) -> io::Result<()> {
+fn copy_new(from: &Path, to: &Path, modified: Option<SystemTime>) -> io::Result<PathBuf> {
     let mut source = File::open(from)?;
     write_file(
         &mut source,
@@ -1143,12 +1449,8 @@ fn free_name(dest: &Path, name: &str, taken: &HashSet<PathBuf>) -> PathBuf {
     if !taken.contains(&first) && std::fs::symlink_metadata(&first).is_err() {
         return first;
     }
-    let (stem, ext) = crate::rename::split(name, false);
     for n in 2.. {
-        let candidate = dest.join(match ext {
-            Some(ext) => format!("{stem} ({n}).{ext}"),
-            None => format!("{stem} ({n})"),
-        });
+        let candidate = dest.join(numbered(name, n));
         if !taken.contains(&candidate) && std::fs::symlink_metadata(&candidate).is_err() {
             return candidate;
         }
@@ -1161,22 +1463,46 @@ fn create_dirs(dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)
 }
 
-/// Writes `from` to `path`, which must not exist yet; a file left half
-/// written (stopped, or a damaged archive) is removed.
+/// `path`'s folder and name.
+fn folder_and_name(path: &Path) -> io::Result<(&Path, &str)> {
+    path.parent()
+        .zip(path.file_name().and_then(OsStr::to_str))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file name"))
+}
+
+/// The new file `path`, with its folders, and where it is: with " (2)" when
+/// the name is taken.
+#[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
+fn create_free(path: &Path) -> io::Result<(File, PathBuf)> {
+    let (dest, name) = folder_and_name(path)?;
+    create_dirs(dest)?;
+    let mut at = path.to_path_buf();
+    loop {
+        let new = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&at);
+        match new {
+            Ok(file) => return Ok((file, at)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                at = free_name(dest, name, &HashSet::new());
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Writes `from` to the new file `path`, and returns where it is (see
+/// [`create_free`]); a file left half written (stopped, or a damaged
+/// archive) is removed.
 #[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
 fn write_file(
     from: &mut dyn Read,
     path: &Path,
     modified: Option<SystemTime>,
     tick: &mut dyn FnMut(u64) -> ControlFlow<()>,
-) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        create_dirs(parent)?;
-    }
-    let mut out = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
+) -> io::Result<PathBuf> {
+    let (mut out, path) = create_free(path)?;
     let result = (|| {
         let mut buf = vec![0u8; 256 * 1024];
         loop {
@@ -1196,9 +1522,9 @@ fn write_file(
     })();
     if result.is_err() {
         drop(out);
-        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(&path);
     }
-    result
+    result.map(|()| path)
 }
 
 /// A new, empty folder for extracted items under the temporary folder,
@@ -1822,6 +2148,269 @@ mod tests {
                 "fn main() {}"
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A TAR's bytes: files, and folders where there is no content.
+    fn tar_of(entries: &[(&str, Option<&str>)]) -> Vec<u8> {
+        let mut tar = tar::Builder::new(Vec::new());
+        for (i, (name, body)) in entries.iter().enumerate() {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(body.map_or(0, |b| b.len() as u64));
+            h.set_mtime(1_700_000_000 + i as u64);
+            h.set_mode(0o755);
+            if body.is_none() {
+                h.set_entry_type(tar::EntryType::Directory);
+            }
+            tar.append_data(&mut h, name, body.unwrap_or("").as_bytes())
+                .unwrap();
+        }
+        tar.into_inner().unwrap()
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(data).unwrap();
+        gz.finish().unwrap()
+    }
+
+    /// Every file under `dir`: its path (with '/') and content.
+    fn contents(dir: &Path) -> Vec<(String, String)> {
+        fn walk(dir: &Path, below: &str, out: &mut Vec<(String, String)>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let name = format!("{below}{}", entry.file_name().to_str().unwrap());
+                if entry.path().is_dir() {
+                    walk(&entry.path(), &format!("{name}/"), out);
+                } else {
+                    out.push((name, fs::read_to_string(entry.path()).unwrap()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, "", &mut out);
+        out.sort();
+        out
+    }
+
+    fn go(_: u64, _: u64) -> ControlFlow<()> {
+        ControlFlow::Continue(())
+    }
+
+    fn owned(files: &[(&str, &str)]) -> Vec<(String, String)> {
+        files
+            .iter()
+            .map(|(n, b)| (n.to_string(), b.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_tar_gz_of_several_gzip_streams_is_read_whole() {
+        let dir = scratch("streams");
+        let tar = tar_of(&[("one.txt", Some("1")), ("two.txt", Some("2"))]);
+        // The first stream ends with the first file (its header and data).
+        let (a, b) = tar.split_at(1024);
+        let all = owned(&[("one.txt", "1"), ("two.txt", "2")]);
+        let cases: [(&str, Vec<u8>); 5] = [
+            ("two", [gzip(a), gzip(b)].concat()),
+            (
+                "empty-between",
+                [gzip(a), gzip(b""), vec![0; 700], gzip(b)].concat(),
+            ),
+            // What follows the last stream is not the archive's.
+            ("zeros", [gzip(&tar), vec![0; 5000]].concat()),
+            (
+                "garbage",
+                [gzip(&tar), b"not gzip at all".to_vec()].concat(),
+            ),
+            // The same with no end mark in the TAR: it is read to the end.
+            (
+                "no-end-mark",
+                [gzip(&tar[..2048]), b"\x1f\x8bgarbage".to_vec()].concat(),
+            ),
+        ];
+        for (name, bytes) in cases {
+            let path = dir.join(format!("{name}.tar.gz"));
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(list(&path).unwrap().unwrap().len(), 2, "{name}");
+            let out = extract_all(&path, &dir, &mut go).unwrap();
+            assert_eq!(contents(&out), all, "{name}");
+        }
+        // A stream cut short is still damage.
+        let cut = dir.join("cut.tar.gz");
+        let second = gzip(b);
+        fs::write(
+            &cut,
+            [gzip(a), second[..second.len() / 2].to_vec()].concat(),
+        )
+        .unwrap();
+        assert!(list(&cut).unwrap().is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_path_packed_twice_is_its_last_version() {
+        let dir = scratch("twice");
+        let tar = tar_of(&[
+            ("a.txt", Some("old")),
+            ("sub/b.txt", Some("older one")),
+            ("sub/c.txt", Some("c")),
+            ("a.txt", Some("newer")),
+            ("sub/b.txt", Some("new")),
+            ("last.txt", Some("l")),
+        ]);
+        let path = dir.join("t.tar");
+        fs::write(&path, tar).unwrap();
+        let top = list(&path).unwrap().unwrap();
+        assert_eq!(top.len(), 3);
+        let a = top.iter().find(|e| e.name == "a.txt").unwrap();
+        assert_eq!(a.size, 5);
+        assert_eq!(
+            a.modified,
+            Some(UNIX_EPOCH + Duration::from_secs(1_700_000_003))
+        );
+        assert_eq!(list(&path.join("sub")).unwrap().unwrap().len(), 2);
+        assert_eq!(index(&path).unwrap().unwrap().totals(), (4, 10));
+        let out = extract_all(&path, &dir, &mut go).unwrap();
+        assert_eq!(
+            contents(&out),
+            owned(&[
+                ("a.txt", "newer"),
+                ("last.txt", "l"),
+                ("sub/b.txt", "new"),
+                ("sub/c.txt", "c"),
+            ])
+        );
+        // One file, as Open and Ctrl+C take it; and one asked for twice, by
+        // itself and with its folder.
+        let one = dir.join("one");
+        let made = extract(&path, &[PathBuf::from("a.txt")], &one, &mut go).unwrap();
+        assert_eq!(made, [one.join("a.txt")]);
+        assert_eq!(contents(&one), owned(&[("a.txt", "newer")]));
+        let both = dir.join("both");
+        let items = [PathBuf::from("sub"), Path::new("sub").join("b.txt")];
+        extract(&path, &items, &both, &mut go).unwrap();
+        assert_eq!(
+            contents(&both),
+            owned(&[("b.txt", "new"), ("sub/b.txt", "new"), ("sub/c.txt", "c")])
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn different_paths_of_one_name_are_all_kept() {
+        let dir = scratch("clash");
+        let path = dir.join("t.tar");
+        let tar = tar_of(&[
+            ("d/a:b.txt", Some("colon")),
+            ("d/a_b.txt", Some("line")),
+            ("d/a?b.txt", Some("what")),
+            // Still the same file, under the name it got.
+            ("d/a_b.txt", Some("line, newer")),
+            // A file, then a folder of its name, and the other way round.
+            ("x", Some("a file")),
+            ("x/in.txt", Some("in x")),
+            ("x", Some("a newer file")),
+            ("y/in.txt", Some("in y")),
+            ("y", Some("also a file")),
+            ("last.txt", Some("l")),
+        ]);
+        fs::write(&path, tar).unwrap();
+        assert_eq!(
+            names(&list(&path).unwrap().unwrap()),
+            [
+                ("d".into(), true),
+                ("last.txt".into(), false),
+                ("x".into(), true),
+                ("x (2)".into(), false),
+                ("y".into(), true),
+                ("y (2)".into(), false),
+            ]
+        );
+        let out = extract_all(&path, &dir, &mut go).unwrap();
+        assert_eq!(
+            contents(&out),
+            owned(&[
+                ("d/a_b (2).txt", "line, newer"),
+                ("d/a_b (3).txt", "what"),
+                ("d/a_b.txt", "colon"),
+                ("last.txt", "l"),
+                ("x (2)", "a newer file"),
+                ("x/in.txt", "in x"),
+                ("y (2)", "also a file"),
+                ("y/in.txt", "in y"),
+            ])
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn names_that_differ_by_case_extract_wherever_they_go() {
+        let dir = scratch("case");
+        let path = dir.join("t.tar");
+        let tar = tar_of(&[
+            ("Read.txt", Some("big")),
+            ("read.txt", Some("small")),
+            ("Build", Some("a file")),
+            ("build/x", Some("x")),
+        ]);
+        fs::write(&path, tar).unwrap();
+        let out = dir.join("out");
+        let made = extract_here(&path, &out, &mut go).unwrap();
+        // Told where each really is.
+        for (path, body) in made.iter().zip(["big", "small", "a file"]) {
+            assert_eq!(fs::read_to_string(path).unwrap(), body);
+        }
+        let expected = if cfg!(windows) {
+            ["Build (2)", "Read.txt", "build/x", "read (2).txt"]
+        } else {
+            ["Build", "Read.txt", "build/x", "read.txt"]
+        };
+        let found = contents(&out);
+        assert_eq!(found.iter().map(|(n, _)| n).collect::<Vec<_>>(), expected);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// What a disk where case does not count does, tried where it does.
+    #[test]
+    fn a_name_found_taken_while_extracting_gets_a_number() {
+        let dir = scratch("taken");
+        fs::write(dir.join("a.txt"), "there").unwrap();
+        let mut tick = |_: u64| ControlFlow::Continue(());
+        let mut out = Out {
+            tick: &mut tick,
+            renamed: HashMap::new(),
+        };
+        let path = dir.join("a.txt");
+        let at = out.write(&mut &b"new"[..], &path, None).unwrap();
+        assert_eq!(at, dir.join("a (2).txt"));
+        assert_eq!(out.renamed.get(&path), Some(&at));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "there");
+        assert_eq!(fs::read_to_string(&at).unwrap(), "new");
+        let job = |p: PathBuf| -> Job { (0, p, None, 0) };
+        let jobs = [
+            job(dir.join("Build")),
+            job(dir.join("build").join("sub").join("x")),
+            job(dir.join("other").join("y")),
+        ];
+        assert_eq!(folders_first(&jobs, &dir), [dir.join("build")]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_seven_zip_with_a_name_twice_gives_the_last() {
+        use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
+        let dir = scratch("7z-twice");
+        let path = dir.join("t.7z");
+        let mut writer = ArchiveWriter::create(&path).unwrap();
+        for (name, body) in [("a.txt", "old"), ("b.txt", "b"), ("a.txt", "newer")] {
+            writer
+                .push_archive_entry(ArchiveEntry::new_file(name), Some(body.as_bytes()))
+                .unwrap();
+        }
+        writer.finish().unwrap();
+        let out = extract_all(&path, &dir, &mut go).unwrap();
+        assert_eq!(contents(&out), owned(&[("a.txt", "newer"), ("b.txt", "b")]));
         let _ = fs::remove_dir_all(&dir);
     }
 

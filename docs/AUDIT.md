@@ -71,7 +71,8 @@ Found on the way, open (all *read*):
   count (FAT, exFAT) a rename that changes only the case is refused.
 
 **Order of work**: A and the Shift+Del question; B and C; O1-O5, O7, O8, O10; D (all done);
-trying it all on Windows; O6, O9, O11, O12. One branch a step; bugs get tests, speed changes get before and after numbers.
+O6, O9, O11, O12 (done, numbers in docs/BENCHMARKS.md, "More speed"); trying it all on
+Windows. One branch a step; bugs get tests, speed changes get before and after numbers.
 
 ## A. Can lose or damage files
 

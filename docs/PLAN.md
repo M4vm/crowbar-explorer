@@ -310,7 +310,7 @@ After v1, in order:
     one-day clean-up of `archive::temp_folder` takes them
   - **Duplicate finder**
     4. Search and hashing. The index finds files of 1 MB or more that share a size, most
-       reclaimable space first (a new pipe message, protocol 6: the service is updated
+       reclaimable space first (a new pipe message, protocol 7: the service is updated
        with the app). Drives without an index are walked, with a higher limit than the
        size map's 2,000 named files a folder. Then `fs-engine/src/duplicates.rs`: the
        first and last 64 KB hashed, and the whole file (SHA-256) only where those match;

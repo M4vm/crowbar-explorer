@@ -384,7 +384,8 @@ New results replace the shown ones once the search ends, or after 250 ms if it
 is still running (the walker). Dates come from `GetFileAttributesExW`, 512
 results at a time in rank order, so the rows on top are dated first. The cold
 `e` run shows its cost on a hard disk: 10,000 metadata reads, most of them on
-E:, took 32 s. Sorting by date or size waits for them.
+E:, took 32 s. Sorting by date or size waited for them; since protocol 6 only for folders,
+links and what the index does not know ("More speed" below).
 
 Without the helper or admin rights the app walks the open folder with the
 parallel walker instead, at the folder-size speed above (1.2 s for the 285k
@@ -1303,7 +1304,8 @@ What it costs:
   change records would avoid it, if it ever matters.
 - **Dates for search results on a hard disk.** Cold, 10,000 results took 32 s
   to date. Dating the rows on screen first (now: the top results first) would
-  help when scrolling down; sorting by date still needs them all.
+  help when scrolling down. (Files have the index's dates at once since protocol 6;
+  folders and links still wait.)
 - **Index memory.** 200 MB for 3.4M names in the helper (sizes added 27 MB). Names could share
   their folder's prefix bytes, or the record table could become a sorted
   array; neither is needed yet.
@@ -1484,3 +1486,61 @@ Idle, most of what is left is the index following files that change. Memory is a
 | Written for the index of a C: of 2.4M files in 8 hours (calculated) | 6 GB | 250 MB |
 
 Not measured on Windows yet.
+
+## More speed
+
+Linux, release build, 4 cores and 8 threads, warm cache, before and after in turn, other builds
+running: take ratios.
+
+**Listing a folder** (`crowbar-bench <folder>`, ext4 on NVMe, median of 9). Details are read on up
+to four threads once more than 2,560 items are there; the first rows come as before (1.2-1.3 ms).
+
+| Files | Before | After |
+|---|---|---|
+| 1,000 | 2.1 ms | 2.2 ms |
+| 3,000 | 6.6 ms | 5.0 ms |
+| 10,000 | 21 ms | 13 ms |
+| 100,000 | 208 ms | 108 ms |
+| 200,000 | 404 ms | 176 ms |
+
+With 100,000 files 1 / 2 / 3 / 4 / 6 / 8 threads took 126 / 88 / 72 / 59 / 63 / 63 ms. Network and FUSE folders
+stay on one thread. Not measured on a hard disk.
+
+**Sorting 500,000 names** (`sort.rs` on its own, medians of 4 rounds). The keys take 12 MB, 63 MB
+before (without what the allocator adds), and are freed ten seconds after the last sort.
+
+| | One thread | Eight threads |
+|---|---|---|
+| First sort by name | 1,494 to 443 ms | 624 to 134 ms |
+| Again by name | 1,107 to 220 ms | 423 to 83 ms |
+| By size | 493 to 178 ms | 190 to 62 ms |
+| By date | 451 to 177 ms | 166 to 64 ms |
+| By type | 1,746 to 339 ms | 638 to 176 ms |
+
+**Sizes and dates of search results** (index of 1.28M files, median of 15, three runs each), until
+the last one is there. The disk is asked all the same, afterwards: that ends 10 ms later than
+before with 10,000 results, 100 ms with 100,000.
+
+| Results | Files only | Files and folders |
+|---|---|---|
+| 1,000 | 50 to 45 ms | 47 to 46 ms |
+| 10,000 | 84 to 62 ms | 76 to 72 ms |
+| 100,000 | 340 to 216 ms | 342 to 286 ms |
+
+What it is for is a cold hard disk, where the disk took 32 s for 10,000 results: files no longer
+wait for it, folders still do. That was not measured, on Windows neither.
+
+**BC7 thumbnails on Linux** (x86_64, Intel Xe with Vulkan; as on Windows since 5a):
+
+| | RGBA | BC7 |
+|---|---|---|
+| Cache on disk, 1,000 pictures at 256 px | 196.6 MB | 52.1 MB |
+| Shown from the cache | 146 ms | 37 ms |
+| 1,000 photos of 5 MP made for the first time | 15.0 s | 15.6 s |
+| Video memory of 1,000 at 96 px | 38.1 MB | 9.5 MB |
+| Video memory of the whole app then | 112 MB | 75 MB |
+
+An encode takes 1.5-2 ms for a photo, 7 ms with transparency, at most 19 ms; two workers do them,
+after what is on screen. Quality at 256 px: 42 dB median, 38 dB lowest; at 32 px 37 and 28 dB.
+The program grows by 1.4 MB (4%). On llvmpipe, which draws from BC7 six times slower, and on GPUs
+without BC7 thumbnails stay RGBA. AMD and NVIDIA were not tried.

@@ -2,7 +2,7 @@
 
 Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
-## Not released yet: file safety, freezes, the index service, less work and display bugs
+## Not released yet: file safety, freezes, the index service, less work, display bugs and more speed
 
 - **Closing Crowbar during a copy, an extraction or a compression** no longer leaves a cut-off file under its final name
 - **Split view**: a click on a menu, the palette or a dialog lying over the other pane runs its command on the pane it belongs to; it could hit the other one's files
@@ -28,6 +28,10 @@ Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and 
 - **Less work in the background**: about half the wake-ups while idle; a folder that never stops changing takes a quarter of the processor time (20,000 files: 70% to 17% of a core), next to none in a hidden tab, which catches up the moment it is shown. Folder sizes and recent changes are asked for only where you see them, in the window you use; spinners no longer redraw the window at the display's full rate
 - **Large copy jobs** no longer slow the window (20,000 files: 10 ms a frame), and copies on Linux are faster: small files 1.8 times, large ones 1.4 times; on btrfs and XFS a copy on the same disk is there at once and takes no room at first
 - **`*.ext` searches** are about 7 times faster
+- **Large folders on Linux** (10,000 files and more, local disks) are listed about twice as fast
+- **Sorting huge folders** is 3 to 5 times faster on Linux and takes a fifth of the memory, which is given back ten seconds after the last sort
+- **Search results show the sizes and dates of files at once**, from the index, and sort by them without waiting for the disk, which is still asked afterwards and has the last word. The Windows service now also tells the size and date of files in folders you cannot open; the list shows them only until Windows is asked
+- **Thumbnails on Linux** take about a quarter of the video memory and disk space, and folders seen before show theirs about four times as fast (x86_64, graphics cards with BC7)
 - **The index is written to the disk less**: every 4 hours, on Windows it was every 10 minutes
 - **A file deleted while its folder is listed** (Linux) no longer cuts the list short
 - **Undo** knows of a copy that ended and was dismissed at once

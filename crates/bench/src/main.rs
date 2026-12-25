@@ -403,7 +403,7 @@ fn extract(file: &Path, dest: &Path) -> Result<(), String> {
     use crowbar_fs_engine::archive;
     let t = Instant::now();
     let mut bytes = 0;
-    let folder = archive::extract_all(file, dest, &mut |done, _| {
+    let all = archive::extract_all(file, dest, &mut |done, _| {
         bytes = done;
         std::ops::ControlFlow::Continue(())
     })
@@ -412,7 +412,7 @@ fn extract(file: &Path, dest: &Path) -> Result<(), String> {
     println!(
         "{} -> {}: {:.1} MB in {:.0} ms ({:.0} MB/s)",
         file.display(),
-        folder.display(),
+        all.made.first().map_or(dest, |f| f).display(),
         bytes as f64 / 1e6,
         ms(took),
         bytes as f64 / 1e6 / took.as_secs_f64().max(1e-9)

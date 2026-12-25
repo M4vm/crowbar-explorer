@@ -1633,7 +1633,9 @@ impl eframe::App for CrowbarApp {
                 None => {}
             }
         }
-        for finished in self.extractions.poll() {
+        let mut note = None;
+        for mut finished in self.extractions.poll() {
+            note = finished.note.take().or(note);
             self.extracted(&ctx, finished);
         }
         let mut renamed = Vec::new();
@@ -1663,6 +1665,10 @@ impl eframe::App for CrowbarApp {
         }
         if let Some(command) = command {
             self.run(&ctx, command);
+        }
+        // Going to a new folder clears what was said before.
+        if note.is_some() {
+            self.message = note;
         }
         if let Some(path) = new_tab {
             self.open_behind(&ctx, path);

@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use crate::search::Scope;
 use crate::selection::Stamp;
 use crossbeam_channel::{Receiver, Sender};
-use crowbar_fs_engine::{archive, ControlFlow};
+use crowbar_fs_engine::archive::{self, Extracted, LeftOut};
+use crowbar_fs_engine::ControlFlow;
 
 /// How long closing the app waits for the jobs to delete what is half
 /// written: a stopped job ends within a chunk.
@@ -38,6 +39,8 @@ pub struct Finished {
     pub purpose: Purpose,
     /// What was made (for `All`: the new folder), or why not.
     pub result: Result<Vec<PathBuf>, String>,
+    /// What is to be told besides: parts that were not extracted.
+    pub note: Option<String>,
     /// As given to [`Extractions::start`].
     pub starter: Starter,
 }
@@ -129,9 +132,11 @@ impl Extractions {
                 } else {
                     run(purpose, &archive, &items, &mut progress)
                 };
+                let note = result.as_ref().ok().and_then(|r| note(&r.left_out));
                 let finished = Finished {
                     purpose,
-                    result,
+                    result: result.map(|r| r.made),
+                    note,
                     starter,
                 };
                 let _ = tx.send((id, finished));
@@ -145,6 +150,7 @@ impl Extractions {
                     Finished {
                         purpose,
                         result: Err(format!("Cannot extract: {e}")),
+                        note: None,
                         starter: failed,
                     },
                 ));
@@ -225,11 +231,11 @@ fn run(
     archive: &Path,
     items: &[PathBuf],
     progress: &mut dyn FnMut(u64, u64) -> ControlFlow<()>,
-) -> Result<Vec<PathBuf>, String> {
-    let made = match purpose {
+) -> Result<Extracted, String> {
+    let done = match purpose {
         Purpose::All => {
             let parent = archive.parent().unwrap_or(Path::new(""));
-            archive::extract_all(archive, parent, progress).map(|folder| vec![folder])
+            archive::extract_all(archive, parent, progress)
         }
         Purpose::Here => {
             let parent = archive.parent().unwrap_or(Path::new(""));
@@ -237,12 +243,53 @@ fn run(
         }
         Purpose::Compress => {
             let zip = archive::zip_name(items, archive);
-            archive::compress_zip(items, &zip, progress).map(|()| vec![zip])
+            archive::compress_zip(items, &zip, progress).map(|()| Extracted {
+                made: vec![zip],
+                ..Extracted::default()
+            })
         }
         Purpose::Open | Purpose::Copy => archive::temp_folder()
-            .and_then(|dest| archive::extract(archive, items, &dest, progress)),
+            .and_then(|dest| archive::extract(archive, items, &dest, progress))
+            .map(|done| match purpose {
+                Purpose::Open => without_loose_links(done),
+                _ => done,
+            }),
     };
-    made.map_err(|e| e.to_string())
+    done.map_err(|e| e.to_string())
+}
+
+/// A link is extracted without what it leads to, unless that was asked for
+/// too: then there is nothing to open.
+#[allow(clippy::disallowed_methods)] // Off the UI thread (see `start`).
+fn without_loose_links(mut done: Extracted) -> Extracted {
+    let left_out = &mut done.left_out;
+    done.made.retain(|path| {
+        let Ok(target) = std::fs::read_link(path) else {
+            return true;
+        };
+        let there = path.exists();
+        if !there {
+            left_out.push(LeftOut {
+                path: path.file_name().map(PathBuf::from).unwrap_or_default(),
+                why: format!("it is a link to {}", target.display()),
+            });
+        }
+        there
+    });
+    done
+}
+
+/// What to say of the parts that were not extracted.
+fn note(left_out: &[LeftOut]) -> Option<String> {
+    let first = left_out.first()?;
+    let (path, why) = (first.path.display(), &first.why);
+    Some(match left_out.len() {
+        1 => format!("Not extracted: {path} ({why})"),
+        n => {
+            let n = crate::format::thousands(n as u64);
+            format!("{n} items not extracted, such as {path} ({why})")
+        }
+    })
 }
 
 #[cfg(test)]
@@ -283,6 +330,44 @@ mod pace {
             assert!(t.elapsed() < wait, "asked for a frame before the end");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::disallowed_methods)] // Test setup and checks.
+mod links {
+    use super::*;
+
+    #[test]
+    fn what_is_not_extracted_is_told() {
+        let left = |path: &str| LeftOut {
+            path: path.into(),
+            why: "it is a link".into(),
+        };
+        assert_eq!(note(&[]), None);
+        let one = note(&[left("a/b")]).unwrap();
+        assert_eq!(one, "Not extracted: a/b (it is a link)");
+        let two = note(&[left("a/b"), left("c")]).unwrap();
+        assert_eq!(two, "2 items not extracted, such as a/b (it is a link)");
+    }
+
+    #[test]
+    fn a_link_opens_only_with_what_it_leads_to() {
+        let dir = std::env::temp_dir().join(format!("crowbar-loose-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let [file, good, loose] = ["file", "good", "loose"].map(|n| dir.join(n));
+        std::fs::write(&file, "x").unwrap();
+        std::os::unix::fs::symlink("file", &good).unwrap();
+        std::os::unix::fs::symlink("gone", &loose).unwrap();
+        let done = without_loose_links(Extracted {
+            made: vec![file.clone(), good.clone(), loose],
+            left_out: Vec::new(),
+        });
+        assert_eq!(done.made, [file, good]);
+        assert_eq!(done.left_out[0].path, Path::new("loose"));
+        assert_eq!(done.left_out[0].why, "it is a link to gone");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

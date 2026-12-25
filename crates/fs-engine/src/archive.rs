@@ -26,6 +26,13 @@
 //! - Extracting never overwrites (a name taken gets " (2)"), never writes
 //!   outside the folder it is given (`..`, drive letters and absolute names
 //!   are dropped), and replaces characters Windows refuses in names.
+//! - On Unix a file or folder gets the permissions the archive gives it, as
+//!   the umask allows; never setuid, setgid or sticky.
+//! - Links are made on Unix, once everything else is written, and only those
+//!   that stay in the folder extracted to: so nothing is ever written through
+//!   one ([`link_target`]). A hard link in a TAR becomes a file of its own.
+//! - What is not extracted (another link, a device) is told in
+//!   [`Extracted::left_out`].
 //!
 //! Everything here reads the disk and blocks: call it off the UI thread.
 
@@ -95,21 +102,88 @@ pub fn is_inside(path: &Path) -> bool {
     split(path).is_some()
 }
 
+/// What an entry of an archive is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum What {
+    #[default]
+    File,
+    Folder,
+    /// To a path. Its data is where it leads to.
+    Link,
+    /// A link of a RAR, a link where none are made.
+    OtherLink,
+    /// Another name of a file that is not in the archive.
+    NoFile,
+    /// A device, a named pipe.
+    Device,
+}
+
+impl What {
+    /// Why it cannot be extracted.
+    fn left_out(self) -> Option<&'static str> {
+        match self {
+            Self::File | Self::Folder | Self::Link => None,
+            Self::OtherLink => Some("it is a link"),
+            Self::NoFile => Some("it is a link to a file that is not in the archive"),
+            Self::Device => Some("it is not a file or folder"),
+        }
+    }
+}
+
 /// A folder or file in an archive.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct Node {
     name: String,
-    is_dir: bool,
     size: u64,
     modified: Option<SystemTime>,
     /// For a file: its number in the archive (ZIP index, or TAR order).
     number: usize,
+    /// Its permissions, where the archive has them.
+    mode: Option<u16>,
+    what: What,
 }
 
-/// A file under an item being extracted: its number (`usize::MAX` for an
-/// empty folder), its path as parts from the item's own name, its size and
-/// time.
-type Under = (usize, Vec<String>, u64, Option<SystemTime>);
+impl Node {
+    fn is_dir(&self) -> bool {
+        self.what == What::Folder
+    }
+}
+
+/// The permissions in a Unix file mode.
+fn permissions(mode: u32) -> Option<u16> {
+    Some((mode & 0o777) as u16)
+}
+
+/// Whether a Unix file mode says the entry is a link, stored as a small file
+/// with its target in it. Elsewhere it is unpacked as that, as Explorer does.
+fn is_link(mode: Option<u32>) -> bool {
+    cfg!(unix) && mode.is_some_and(|m| m & 0o170_000 == 0o120_000)
+}
+
+/// Something under an item being extracted, and its path as parts from the
+/// item's own name.
+struct Under<'a> {
+    node: &'a Node,
+    parts: Vec<String>,
+    /// A folder no file or folder is extracted into.
+    bare: bool,
+}
+
+/// What was extracted.
+#[derive(Debug, Default)]
+pub struct Extracted {
+    /// The new files and folders, one for each item asked for that has one.
+    pub made: Vec<PathBuf>,
+    pub left_out: Vec<LeftOut>,
+}
+
+/// Something in the archive that was not extracted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOut {
+    /// Where it would have been, in the folder extracted to.
+    pub path: PathBuf,
+    pub why: String,
+}
 
 /// What an archive holds, by folder.
 #[derive(Debug, Default)]
@@ -137,9 +211,9 @@ impl Index {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such folder in the archive"))
     }
 
-    /// Every file at or under `inner` (a file or folder inside): its number
-    /// and its path below `inner`'s parent, as parts.
-    fn files_under(&self, inner: &Path) -> io::Result<Vec<Under>> {
+    /// Everything at or under `inner` (a file or folder inside), a folder
+    /// before what is in it.
+    fn everything_under(&self, inner: &Path) -> io::Result<Vec<Under<'_>>> {
         let parent = inner.parent().unwrap_or(Path::new(""));
         let name = inner.file_name().and_then(OsStr::to_str).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "not a name in the archive")
@@ -151,37 +225,26 @@ impl Index {
             .or_else(|| siblings.iter().find(|n| n.name.eq_ignore_ascii_case(name)))
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "not in the archive"))?;
         let mut out = Vec::new();
-        if !node.is_dir {
-            out.push((
-                node.number,
-                vec![node.name.clone()],
-                node.size,
-                node.modified,
-            ));
-            return Ok(out);
-        }
-        // Walk the folder; an empty folder is kept as a folder (no number).
-        let mut stack = vec![(key_of(inner)?, vec![node.name.clone()])];
-        while let Some((key, parts)) = stack.pop() {
-            let items = self
-                .folders
-                .get(&key)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            if items.is_empty() {
-                out.push((usize::MAX, parts.clone(), 0, None));
-            }
-            for item in items {
-                let mut p = parts.clone();
-                p.push(item.name.clone());
-                if item.is_dir {
-                    let mut k = key.clone();
-                    push_key(&mut k, &item.name);
-                    stack.push((k, p));
-                } else {
-                    out.push((item.number, p, item.size, item.modified));
+        let mut stack = vec![(key_of(parent)?, vec![node.name.clone()], node)];
+        while let Some((mut key, parts, node)) = stack.pop() {
+            let mut bare = false;
+            if node.is_dir() {
+                push_key(&mut key, &node.name);
+                let items = self
+                    .folders
+                    .get(&key)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                bare = !items
+                    .iter()
+                    .any(|n| matches!(n.what, What::File | What::Folder));
+                for item in items {
+                    let mut parts = parts.clone();
+                    parts.push(item.name.clone());
+                    stack.push((key.clone(), parts, item));
                 }
             }
+            out.push(Under { node, parts, bare });
         }
         Ok(out)
     }
@@ -221,24 +284,40 @@ impl Builder {
         new
     }
 
-    fn add(
-        &mut self,
-        raw_name: &str,
-        is_dir: bool,
-        size: u64,
-        modified: Option<SystemTime>,
-        number: usize,
-    ) {
+    /// The file or link the archive calls `raw_name`, as added last.
+    fn find(&self, raw_name: &str) -> Option<&Node> {
+        let parts = clean_parts(raw_name);
+        let (last, parents) = parts.split_last()?;
+        let mut key = String::new();
+        for part in parents {
+            push_key(&mut key, part);
+        }
+        let full = below(&key, last);
+        let path = written_path(raw_name);
+        let own = self
+            .names
+            .get(&full)
+            .filter(|taken| taken.at != FOLDER && taken.path.as_ref().unwrap_or(&full) == &path);
+        let (key, at) = match own {
+            Some(taken) => (&key, taken.at),
+            None => self.moved.get(&path).map(|(key, at)| (key, *at))?,
+        };
+        self.index.folders.get(key)?.get(at)
+    }
+
+    /// Adds the entry the archive calls `raw_name`; `new` is all but its
+    /// name.
+    fn add(&mut self, raw_name: &str, new: Node) {
         let parts = clean_parts(raw_name);
         let Some((last, parents)) = parts.split_last() else {
             return;
         };
         let mut key = String::new();
         for part in parents {
-            key = self.dir(&key, part, None);
+            key = self.dir(&key, part, None, None);
         }
-        if is_dir {
-            self.dir(&key, last, modified);
+        if new.is_dir() {
+            self.dir(&key, last, new.modified, new.mode);
             return;
         }
         let full = below(&key, last);
@@ -260,8 +339,9 @@ impl Builder {
             let items = self.index.folders.get_mut(&key);
             if let Some(node) = items.and_then(|items| items.get_mut(at)) {
                 let others = self.index.bytes.saturating_sub(node.size);
-                self.index.bytes = others.saturating_add(size);
-                (node.size, node.modified, node.number) = (size, modified, number);
+                self.index.bytes = others.saturating_add(new.size);
+                let name = std::mem::take(&mut node.name);
+                *node = Node { name, ..new };
             }
             return;
         }
@@ -277,15 +357,9 @@ impl Builder {
         };
         self.index.files += 1;
         // A damaged or made-up header can say any size.
-        self.index.bytes = self.index.bytes.saturating_add(size);
+        self.index.bytes = self.index.bytes.saturating_add(new.size);
         if let Some(items) = self.index.folders.get_mut(&key) {
-            items.push(Node {
-                name,
-                is_dir: false,
-                size,
-                modified,
-                number,
-            });
+            items.push(Node { name, ..new });
         }
     }
 
@@ -298,20 +372,27 @@ impl Builder {
 
     /// Makes sure folder `name` is in the folder `parent` (a key), by a
     /// hash lookup; returns its own key. A folder's own entry, when the
-    /// archive has one, gives its time. A file that has the name makes way:
-    /// paths go through the folder.
-    fn dir(&mut self, parent: &str, name: &str, modified: Option<SystemTime>) -> String {
+    /// archive has one, gives its time and permissions. A file that has the
+    /// name makes way: paths go through the folder.
+    fn dir(
+        &mut self,
+        parent: &str,
+        name: &str,
+        modified: Option<SystemTime>,
+        mode: Option<u16>,
+    ) -> String {
         let mut own = parent.to_owned();
         push_key(&mut own, name);
         if self.index.folders.contains_key(&own) {
-            if modified.is_some() {
+            if modified.is_some() || mode.is_some() {
                 let node = self.index.folders.get_mut(parent).and_then(|items| {
                     items
                         .iter_mut()
-                        .find(|n| n.is_dir && n.name.eq_ignore_ascii_case(name))
+                        .find(|n| n.is_dir() && n.name.eq_ignore_ascii_case(name))
                 });
                 if let Some(node) = node {
                     node.modified = node.modified.or(modified);
+                    node.mode = node.mode.or(mode);
                 }
             }
             return own;
@@ -337,10 +418,11 @@ impl Builder {
         if let Some(items) = self.index.folders.get_mut(parent) {
             items.push(Node {
                 name: name.to_owned(),
-                is_dir: true,
                 size: 0,
                 modified,
                 number: usize::MAX,
+                mode,
+                what: What::Folder,
             });
         }
         own
@@ -578,7 +660,25 @@ fn read_index(archive: &Path, kind: Kind) -> io::Result<Index> {
                             )
                         })
                 });
-                index.add(&name, entry.is_dir(), entry.size(), modified, i);
+                let mode = entry.unix_mode();
+                let what = if entry.is_dir() {
+                    What::Folder
+                } else if is_link(mode) {
+                    What::Link
+                } else {
+                    What::File
+                };
+                index.add(
+                    &name,
+                    Node {
+                        size: entry.size(),
+                        modified,
+                        number: i,
+                        mode: mode.and_then(permissions),
+                        what,
+                        ..Node::default()
+                    },
+                );
             }
         }
         Kind::Tar | Kind::TarGz => {
@@ -587,24 +687,40 @@ fn read_index(archive: &Path, kind: Kind) -> io::Result<Index> {
                 let entry = entry.map_err(bad)?;
                 let header = entry.header();
                 let kind = header.entry_type();
-                if !(kind.is_file() || kind.is_dir()) {
-                    continue; // links, devices, PAX headers
-                }
-                let path = entry.path().map_err(bad)?;
-                let Some(name) = path.to_str().map(str::to_owned) else {
-                    continue;
+                let what = if kind.is_dir() {
+                    What::Folder
+                } else if kind.is_file() || kind.is_contiguous() || kind.is_gnu_sparse() {
+                    What::File
+                } else if kind.is_symlink() && cfg!(unix) {
+                    What::Link
+                } else if kind.is_symlink() {
+                    What::OtherLink
+                } else if kind.is_hard_link() {
+                    What::NoFile // unless the file is found
+                } else if kind.is_character_special() || kind.is_block_special() || kind.is_fifo() {
+                    What::Device
+                } else {
+                    continue; // PAX headers
                 };
-                let modified = header
-                    .mtime()
-                    .ok()
-                    .map(|s| UNIX_EPOCH + Duration::from_secs(s));
-                index.add(
-                    &name,
-                    kind.is_dir(),
-                    header.size().unwrap_or(0),
-                    modified,
-                    i,
-                );
+                let mut node = Node {
+                    size: if what == What::File { entry.size() } else { 0 },
+                    modified: header
+                        .mtime()
+                        .ok()
+                        .map(|s| UNIX_EPOCH + Duration::from_secs(s)),
+                    number: i,
+                    mode: header.mode().ok().and_then(permissions),
+                    what,
+                    ..Node::default()
+                };
+                if what == What::NoFile {
+                    // Only ever one in the archive, whatever the path says.
+                    let target = entry.link_name_bytes().unwrap_or_default();
+                    if let Some(file) = index.find(&text(&target)) {
+                        node = file.clone();
+                    }
+                }
+                index.add(&text(&entry.path_bytes()), node);
             }
         }
         Kind::SevenZ => {
@@ -617,18 +733,49 @@ fn read_index(archive: &Path, kind: Kind) -> io::Result<Index> {
                 let modified = entry
                     .has_last_modified_date
                     .then(|| SystemTime::from(entry.last_modified_date()));
+                let mode = seven_mode(entry);
+                let what = if entry.is_directory() {
+                    What::Folder
+                } else if is_link(mode) {
+                    What::Link
+                } else {
+                    What::File
+                };
                 index.add(
                     entry.name(),
-                    entry.is_directory(),
-                    entry.size(),
-                    modified,
-                    i,
+                    Node {
+                        size: entry.size(),
+                        modified,
+                        number: i,
+                        mode: mode.and_then(permissions),
+                        what,
+                        ..Node::default()
+                    },
                 );
             }
         }
         Kind::Rar => rar_index(archive, &mut index)?,
     }
     Ok(index.index)
+}
+
+/// A name in a TAR as text; bytes that are not UTF-8 as `%E9`.
+fn text(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        for byte in chunk.invalid() {
+            text.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    text
+}
+
+/// The Unix file mode of a 7z's entry, if it was packed on Unix.
+fn seven_mode(entry: &sevenz_rust2::ArchiveEntry) -> Option<u32> {
+    const HAS_MODE: u32 = 0x8000;
+    let attributes = entry.windows_attributes;
+    (entry.has_windows_attributes && attributes & HAS_MODE != 0).then_some(attributes >> 16)
 }
 
 /// Reads a RAR's headers into `index`, through UnRAR.
@@ -646,10 +793,17 @@ fn rar_index(archive: &Path, index: &mut Builder) -> io::Result<()> {
         };
         index.add(
             &name,
-            header.is_directory(),
-            header.unpacked_size,
-            dos_time(header.file_time),
-            i,
+            Node {
+                size: header.unpacked_size,
+                modified: dos_time(header.file_time),
+                number: i,
+                what: if header.is_directory() {
+                    What::Folder
+                } else {
+                    What::File
+                },
+                ..Node::default()
+            },
         );
     }
     // UnRAR takes a damaged header for the end: nothing read is
@@ -660,11 +814,11 @@ fn rar_index(archive: &Path, index: &mut Builder) -> io::Result<()> {
     Ok(())
 }
 
-/// Reads a RAR's headers into `index`, through UnRAR. Links are left out,
-/// as in a TAR; an entry that shares an earlier one's data gets its number.
+/// Reads a RAR's headers into `index`, through UnRAR. Links are not
+/// extracted; an entry that shares an earlier one's data gets its number.
 #[cfg(target_os = "linux")]
 fn rar_index(archive: &Path, index: &mut Builder) -> io::Result<()> {
-    use unrar::{Mode, Rar, What};
+    use unrar::{Mode, Rar};
     let mut rar = Rar::open(archive, Mode::List)?;
     let mut files: HashMap<Vec<String>, (usize, u64)> = HashMap::new();
     let mut number = 0;
@@ -677,20 +831,25 @@ fn rar_index(archive: &Path, index: &mut Builder) -> io::Result<()> {
             // Not UTF-8 from its first letter on, in an old RAR.
             name = format!("file {number}");
         }
-        let (file, size) = match header.what {
-            What::Folder => {
-                index.add(&name, true, 0, header.modified, i);
-                continue;
-            }
-            What::Link => continue,
-            What::File => (i, header.size),
-            What::SameAs(first) => match files.get(&clean_parts(&first)) {
-                Some(&first) => first,
-                None => continue,
-            },
+        let mut node = Node {
+            modified: header.modified,
+            number: i,
+            mode: header.mode.and_then(permissions),
+            ..Node::default()
         };
-        files.insert(clean_parts(&name), (file, size));
-        index.add(&name, false, size, header.modified, file);
+        match header.what {
+            unrar::What::Folder => node.what = What::Folder,
+            unrar::What::Link => node.what = What::OtherLink,
+            unrar::What::File => node.size = header.size,
+            unrar::What::SameAs(first) => match files.get(&clean_parts(&first)) {
+                Some(&(number, size)) => (node.number, node.size) = (number, size),
+                None => node.what = What::NoFile,
+            },
+        }
+        if node.what == What::File {
+            files.insert(clean_parts(&name), (node.number, node.size));
+        }
+        index.add(&name, node);
     }
     // As on Windows: nothing read is told, not shown as an empty folder.
     if number == 0 {
@@ -957,11 +1116,11 @@ pub fn list(dir: &Path) -> Option<io::Result<Vec<Entry>>> {
             .iter()
             .map(|n| Entry {
                 name: OsString::from(&n.name),
-                is_dir: n.is_dir,
+                is_dir: n.is_dir(),
                 size: n.size,
                 modified: n.modified,
                 hidden: false,
-                link: false,
+                link: matches!(n.what, What::Link | What::OtherLink),
                 cloud: false,
             })
             .collect()
@@ -996,49 +1155,76 @@ impl Lister for WithArchives {
 /// `items` (paths inside `archive`, files or folders) unpacked into
 /// `dest`, each under its own name (" (2)" when taken). `progress` hears
 /// bytes done of the total; `Break` stops (`Interrupted`). Returns the
-/// paths made for `items`, in order.
+/// paths made for `items`, in order, and what was left out.
 pub fn extract(
     archive: &Path,
     items: &[PathBuf],
     dest: &Path,
     progress: &mut dyn FnMut(u64, u64) -> ControlFlow<()>,
-) -> io::Result<Vec<PathBuf>> {
+) -> io::Result<Extracted> {
     let index = index(archive)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not an archive"))?;
     // What to write: each file's number and where it goes.
     let mut jobs: Vec<Job> = Vec::new();
-    let mut empty_dirs: Vec<PathBuf> = Vec::new();
+    let mut bare: Vec<PathBuf> = Vec::new();
+    let mut folders = Folders {
+        dest,
+        modes: HashMap::new(),
+    };
+    let mut left_out = Vec::new();
     let mut made = Vec::new();
     let mut total = 0u64;
     let mut taken: HashSet<PathBuf> = HashSet::new();
     for item in items {
-        let files = index.files_under(item)?;
-        let top = files
+        let under = index.everything_under(item)?;
+        let top = under
             .first()
-            .and_then(|(_, parts, _, _)| parts.first())
+            .and_then(|u| u.parts.first())
             .cloned()
             .unwrap_or_default();
         let top = free_name(dest, &safe_name(&top), &taken);
         taken.insert(top.clone());
         made.push(top.clone());
-        for (number, parts, size, modified) in files {
+        for Under {
+            node,
+            parts,
+            bare: is_bare,
+        } in under
+        {
             let mut path = top.clone();
             for part in parts.iter().skip(1) {
                 path.push(safe_name(part));
             }
-            if number == usize::MAX {
-                empty_dirs.push(path);
+            if let Some(why) = node.what.left_out() {
+                left_out.push(LeftOut {
+                    path: in_dest(&path, dest),
+                    why: why.to_owned(),
+                });
+            } else if node.is_dir() {
+                if let Some(mode) = node.mode {
+                    folders.modes.insert(path.clone(), mode);
+                }
+                if is_bare {
+                    bare.push(path);
+                }
             } else {
-                total = total.saturating_add(size);
-                jobs.push((number, path, modified, size));
+                total = total.saturating_add(node.size);
+                jobs.push(Job {
+                    number: node.number,
+                    path,
+                    modified: node.modified,
+                    size: node.size,
+                    mode: node.mode,
+                    link: node.what == What::Link,
+                });
             }
         }
     }
-    for dir in empty_dirs.iter().map(PathBuf::as_path) {
-        create_dirs(dir)?;
+    for dir in &bare {
+        folders.make(dir)?;
     }
     for dir in folders_first(&jobs, dest) {
-        create_dirs(dir)?;
+        folders.make(dir)?;
     }
     let mut done = 0u64;
     let mut tick = |n: u64| {
@@ -1050,20 +1236,23 @@ pub fn extract(
     }
     let mut out = Out {
         tick: &mut tick,
+        folders,
         renamed: HashMap::new(),
+        links: Vec::new(),
+        left_out,
     };
     match index.kind {
         Some(Kind::Zip) => {
             let mut zip = zip::ZipArchive::new(open(archive)?).map_err(zip_error)?;
-            for (number, path, modified, _) in &jobs {
-                let mut file = zip.by_index(*number).map_err(zip_error)?;
+            for job in &jobs {
+                let mut file = zip.by_index(job.number).map_err(zip_error)?;
                 if file.encrypted() {
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,
                         "the archive is protected by a password",
                     ));
                 }
-                out.write(&mut file, path, *modified)?;
+                out.write_each(&mut file, &[job])?;
             }
         }
         Some(Kind::Tar | Kind::TarGz) => {
@@ -1075,7 +1264,12 @@ pub fn extract(
                 }
                 let mut entry = entry.map_err(bad)?;
                 if let Some(jobs) = wanted.remove(&i) {
-                    out.write_each(&mut entry, &jobs)?;
+                    if entry.header().entry_type().is_symlink() {
+                        let target = entry.link_name_bytes().unwrap_or_default();
+                        out.write_each(&mut target.as_ref(), &jobs)?;
+                    } else {
+                        out.write_each(&mut entry, &jobs)?;
+                    }
                 }
             }
         }
@@ -1086,10 +1280,105 @@ pub fn extract(
         Some(Kind::Rar) => return Err(no_rar()),
         None => {}
     }
+    out.make_links()?;
     for path in &mut made {
         if let Some(other) = out.renamed.remove(path) {
             *path = other;
         }
+    }
+    let left_out = out.left_out;
+    if !left_out.is_empty() {
+        made.retain(|path| is_there(path));
+    }
+    Ok(Extracted { made, left_out })
+}
+
+/// `path` as seen from `dest`.
+fn in_dest(path: &Path, dest: &Path) -> PathBuf {
+    path.strip_prefix(dest).unwrap_or(path).to_path_buf()
+}
+
+#[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
+fn is_there(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// The folders extracted into.
+struct Folders<'a> {
+    /// The folder all is extracted to: the user's own, or a new one.
+    dest: &'a Path,
+    /// The permissions of folders in it, where the archive has them.
+    modes: HashMap<PathBuf, u16>,
+}
+
+impl Folders<'_> {
+    /// Makes sure the folder `dir` is there, and those it is in. A link in
+    /// place of one, below `dest`, is an error: it is never followed.
+    #[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
+    fn make(&self, dir: &Path) -> io::Result<()> {
+        if !dir.starts_with(self.dest) || dir == self.dest {
+            return create_dirs(dir);
+        }
+        match self.make_one(dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Some(parent) = dir.parent() {
+                    self.make(parent)?;
+                }
+                self.make_one(dir)
+            }
+            Err(_) if std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) => Ok(()),
+            result => result,
+        }
+    }
+
+    #[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
+    fn make_one(&self, dir: &Path) -> io::Result<()> {
+        #[allow(unused_mut)]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        if let Some(&mode) = self.modes.get(dir) {
+            use std::os::unix::fs::DirBuilderExt;
+            // Its owner can always use it: the files go in, and it can be
+            // deleted again. The system takes the umask off.
+            builder.mode(u32::from(mode) | 0o700);
+        }
+        builder.create(dir)
+    }
+}
+
+/// Where a link of an archive leads, as it is made: `target` with names as
+/// they are extracted ([`safe_name`]). `link` is its path in the folder
+/// extracted to. An error (why) for one that leads out of that folder, or
+/// may: only "../" at its start can be told for sure, as a name after that
+/// may be another link.
+fn link_target(link: &Path, target: &[u8]) -> Result<PathBuf, &'static str> {
+    const OUT: &str = "it is a link that leads out of the folder";
+    if target.is_empty() || target.contains(&0) {
+        return Err("it is a link to nowhere");
+    }
+    if target[0] == b'/' {
+        return Err(OUT);
+    }
+    // How many folders the link is in.
+    let mut up = link.components().count().saturating_sub(1);
+    let mut made = PathBuf::new();
+    let mut named = false;
+    for part in text(target).split('/') {
+        match part {
+            "" | "." => {}
+            ".." if named || up == 0 => return Err(OUT),
+            ".." => {
+                up -= 1;
+                made.push("..");
+            }
+            name => {
+                named = true;
+                made.push(safe_name(name));
+            }
+        }
+    }
+    if made.as_os_str().is_empty() {
+        made.push(".");
     }
     Ok(made)
 }
@@ -1100,7 +1389,7 @@ pub fn extract(
 fn by_number(jobs: &[Job]) -> HashMap<usize, Vec<&Job>> {
     let mut wanted: HashMap<usize, Vec<&Job>> = HashMap::new();
     for job in jobs {
-        wanted.entry(job.0).or_default().push(job);
+        wanted.entry(job.number).or_default().push(job);
     }
     wanted
 }
@@ -1110,7 +1399,7 @@ fn by_number(jobs: &[Job]) -> HashMap<usize, Vec<&Job>> {
 /// taken and gets " (2)"; made first, it would be in the folder's way.
 fn folders_first<'a>(jobs: &'a [Job], dest: &Path) -> Vec<&'a Path> {
     let mut folders: HashSet<&Path> = HashSet::new();
-    for (_, path, _, _) in jobs {
+    for Job { path, .. } in jobs {
         for folder in path.ancestors().skip(1) {
             if folder == dest || !folders.insert(folder) {
                 break;
@@ -1120,47 +1409,73 @@ fn folders_first<'a>(jobs: &'a [Job], dest: &Path) -> Vec<&'a Path> {
     let lower = |path: &Path| path.to_string_lossy().to_lowercase();
     let by_name: HashMap<String, &Path> = folders.iter().map(|f| (lower(f), *f)).collect();
     jobs.iter()
-        .filter_map(|(_, path, _, _)| by_name.get(&lower(path)).copied())
+        .filter_map(|job| by_name.get(&lower(&job.path)).copied())
         .collect()
 }
 
 /// Where extracted files are written, and what they ended up as.
 struct Out<'a> {
     tick: &'a mut dyn FnMut(u64) -> ControlFlow<()>,
+    folders: Folders<'a>,
     /// Files whose name was taken after all (another one that differs only
     /// by case, where that does not count): the name they got.
     renamed: HashMap<PathBuf, PathBuf>,
+    /// Links to make at the end, and where they lead.
+    links: Vec<(PathBuf, Vec<u8>)>,
+    left_out: Vec<LeftOut>,
 }
 
 impl Out<'_> {
-    /// `from` as the new file `path`, or the name it got instead.
-    fn write(
-        &mut self,
-        from: &mut dyn Read,
-        path: &Path,
-        modified: Option<SystemTime>,
-    ) -> io::Result<PathBuf> {
-        let at = write_file(from, path, modified, self.tick)?;
-        self.note(path, &at);
-        Ok(at)
-    }
-
     /// `from` for every one of `jobs`: written once, then copied.
     fn write_each(&mut self, from: &mut dyn Read, jobs: &[&Job]) -> io::Result<()> {
-        if let Some(((_, path, modified, _), more)) = jobs.split_first() {
-            let first = self.write(from, path, *modified)?;
-            self.copy_to(&first, more)?;
+        let Some((first, more)) = jobs.split_first() else {
+            return Ok(());
+        };
+        if first.link {
+            // No path is longer; a target cut there leads nowhere.
+            const LONGEST: u64 = 4096;
+            let mut target = Vec::new();
+            from.take(LONGEST).read_to_end(&mut target)?;
+            for job in jobs {
+                self.links.push((job.path.clone(), target.clone()));
+                if (self.tick)(job.size).is_break() {
+                    return Err(stopped());
+                }
+            }
+            return Ok(());
         }
-        Ok(())
+        let at = write_file(from, first, &self.folders, self.tick)?;
+        self.note(&first.path, &at);
+        self.copy_to(&at, more)
     }
 
     /// The file `first`, copied for each of `jobs`.
     fn copy_to(&mut self, first: &Path, jobs: &[&Job]) -> io::Result<()> {
-        for (_, path, modified, size) in jobs {
-            let at = copy_new(first, path, *modified)?;
-            self.note(path, &at);
-            if (self.tick)(*size).is_break() {
+        for job in jobs {
+            let at = copy_new(first, job, &self.folders)?;
+            self.note(&job.path, &at);
+            if (self.tick)(job.size).is_break() {
                 return Err(stopped());
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes the links, after all else: no file is written through one.
+    fn make_links(&mut self) -> io::Result<()> {
+        for (path, target) in std::mem::take(&mut self.links) {
+            let shown = in_dest(&path, self.folders.dest);
+            let made = match link_target(&shown, &target) {
+                Ok(target) => {
+                    self.folders.make(folder_and_name(&path)?.0)?;
+                    // Some disks have no links: the rest is extracted.
+                    make_link(&target, &path).map_err(|e| format!("it is a link: {e}"))
+                }
+                Err(why) => Err(why.to_owned()),
+            };
+            match made {
+                Ok(at) => self.note(&path, &at),
+                Err(why) => self.left_out.push(LeftOut { path: shown, why }),
             }
         }
         Ok(())
@@ -1173,9 +1488,40 @@ impl Out<'_> {
     }
 }
 
-/// A file to write: its number in the archive, where it goes, its time and
-/// size.
-type Job = (usize, PathBuf, Option<SystemTime>, u64);
+/// The new link `path` to `target`, and where it is: with " (2)" when the
+/// name is taken.
+#[cfg(unix)]
+fn make_link(target: &Path, path: &Path) -> io::Result<PathBuf> {
+    let (dest, name) = folder_and_name(path)?;
+    let mut at = path.to_path_buf();
+    loop {
+        match std::os::unix::fs::symlink(target, &at) {
+            Ok(()) => return Ok(at),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                at = free_name(dest, name, &HashSet::new());
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn make_link(_: &Path, _: &Path) -> io::Result<PathBuf> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// A file (or link) to write.
+struct Job {
+    /// Its number in the archive.
+    number: usize,
+    /// Where it goes.
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    size: u64,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    mode: Option<u16>,
+    link: bool,
+}
 
 /// 7z: the archive is read through in order (a solid block can only be
 /// unpacked from its start), writing the files wanted and stopping once all
@@ -1245,8 +1591,8 @@ fn extract_7z(archive: &Path, jobs: &[Job], out: &mut Out<'_>) -> io::Result<()>
     if let Some(e) = failed {
         return Err(e);
     }
-    for (_, path, modified, _) in empty {
-        out.write(&mut io::empty(), path, *modified)?;
+    for job in empty {
+        out.write_each(&mut io::empty(), &[job])?;
     }
     Ok(())
 }
@@ -1267,9 +1613,9 @@ fn extract_rar(archive: &Path, jobs: &[Job], out: &mut Out<'_>) -> io::Result<()
         };
         let jobs = wanted.remove(&number).unwrap_or_default();
         open = match jobs.split_first() {
-            Some(((_, path, _, size), more)) => {
+            Some((Job { path, size, .. }, more)) => {
                 let (dest, name) = folder_and_name(path)?;
-                create_dirs(dest)?;
+                out.folders.make(dest)?;
                 let at = free_name(dest, name, &HashSet::new());
                 let next = match header.extract_to(&at) {
                     Ok(next) => next,
@@ -1318,9 +1664,9 @@ fn extract_rar(archive: &Path, jobs: &[Job], out: &mut Out<'_>) -> io::Result<()
         }
         let jobs = wanted.remove(&number).unwrap_or_default();
         match jobs.split_first() {
-            Some(((_, path, modified, _), more)) => {
-                let at = write_rar_file(&mut rar, path, *modified, out.tick)?;
-                out.note(path, &at);
+            Some((first, more)) => {
+                let at = write_rar_file(&mut rar, first, &out.folders, out.tick)?;
+                out.note(&first.path, &at);
                 // The same data under other names.
                 out.copy_to(&at, more)?;
             }
@@ -1331,17 +1677,17 @@ fn extract_rar(archive: &Path, jobs: &[Job], out: &mut Out<'_>) -> io::Result<()
     Ok(())
 }
 
-/// The entry `rar` is at, as the new file `path`; removed again if it
+/// The entry `rar` is at, as the new file of `job`; removed again if it
 /// cannot be finished. Returns where it is.
 #[cfg(target_os = "linux")]
 #[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
 fn write_rar_file(
     rar: &mut unrar::Rar,
-    path: &Path,
-    modified: Option<SystemTime>,
+    job: &Job,
+    folders: &Folders<'_>,
     tick: &mut dyn FnMut(u64) -> ControlFlow<()>,
 ) -> io::Result<PathBuf> {
-    let (mut out, path) = create_free(path)?;
+    let (mut out, path) = create_free(job, folders)?;
     let mut failed = None;
     let unpacked = rar.unpack(&mut |data| {
         if let Err(e) = out.write_all(data) {
@@ -1360,32 +1706,32 @@ fn write_rar_file(
     if result.is_err() {
         drop(out);
         let _ = std::fs::remove_file(&path);
-    } else if let Some(t) = modified {
+    } else if let Some(t) = job.modified {
         let _ = out.set_modified(t);
     }
     result.map(|()| path)
 }
 
-/// Copies `from` to the new file `to`; returns where it is.
+/// Copies `from` to the new file of `job`; returns where it is.
 #[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
-fn copy_new(from: &Path, to: &Path, modified: Option<SystemTime>) -> io::Result<PathBuf> {
+fn copy_new(from: &Path, job: &Job, folders: &Folders<'_>) -> io::Result<PathBuf> {
     let mut source = crate::open_regular(from)?;
     write_file(
         &mut source,
-        to,
-        modified,
+        job,
+        folders,
         &mut |_| ControlFlow::Continue(()),
     )
 }
 
 /// Everything in `archive`, unpacked into a new folder in `dest_parent`
 /// named after it ("photos.zip" -> "photos", or "photos (2)" when taken).
-/// Returns the new folder.
+/// Returns the new folder, as the one thing made.
 pub fn extract_all(
     archive: &Path,
     dest_parent: &Path,
     progress: &mut dyn FnMut(u64, u64) -> ControlFlow<()>,
-) -> io::Result<PathBuf> {
+) -> io::Result<Extracted> {
     let index = index(archive)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not an archive"))?;
     let name = archive
@@ -1403,13 +1749,18 @@ pub fn extract_all(
         .iter()
         .map(|n| PathBuf::from(&n.name))
         .collect();
-    if let Err(e) = extract(archive, &top, &folder, progress) {
-        // Nothing written (a password, say): the new folder goes too.
-        // What was written stays, as Explorer leaves it.
-        remove_empty_dir(&folder);
-        return Err(e);
+    match extract(archive, &top, &folder, progress) {
+        Ok(extracted) => Ok(Extracted {
+            made: vec![folder],
+            ..extracted
+        }),
+        Err(e) => {
+            // Nothing written (a password, say): the new folder goes too.
+            // What was written stays, as Explorer leaves it.
+            remove_empty_dir(&folder);
+            Err(e)
+        }
     }
-    Ok(folder)
 }
 
 #[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
@@ -1471,19 +1822,23 @@ fn folder_and_name(path: &Path) -> io::Result<(&Path, &str)> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file name"))
 }
 
-/// The new file `path`, with its folders, and where it is: with " (2)" when
-/// the name is taken.
+/// The new file of `job`, with its folders, and where it is: with " (2)"
+/// when the name is taken.
 #[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
-fn create_free(path: &Path) -> io::Result<(File, PathBuf)> {
-    let (dest, name) = folder_and_name(path)?;
-    create_dirs(dest)?;
-    let mut at = path.to_path_buf();
+fn create_free(job: &Job, folders: &Folders<'_>) -> io::Result<(File, PathBuf)> {
+    let (dest, name) = folder_and_name(&job.path)?;
+    folders.make(dest)?;
+    let mut at = job.path.clone();
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(mode) = job.mode {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Its owner can always read it. The system takes the umask off.
+        options.mode(u32::from(mode) | 0o400);
+    }
     loop {
-        let new = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&at);
-        match new {
+        match options.open(&at) {
             Ok(file) => return Ok((file, at)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 at = free_name(dest, name, &HashSet::new());
@@ -1493,17 +1848,17 @@ fn create_free(path: &Path) -> io::Result<(File, PathBuf)> {
     }
 }
 
-/// Writes `from` to the new file `path`, and returns where it is (see
+/// Writes `from` to the new file of `job`, and returns where it is (see
 /// [`create_free`]); a file left half written (stopped, or a damaged
 /// archive) is removed.
 #[allow(clippy::disallowed_methods)] // Off the UI thread (module doc).
 fn write_file(
     from: &mut dyn Read,
-    path: &Path,
-    modified: Option<SystemTime>,
+    job: &Job,
+    folders: &Folders<'_>,
     tick: &mut dyn FnMut(u64) -> ControlFlow<()>,
 ) -> io::Result<PathBuf> {
-    let (mut out, path) = create_free(path)?;
+    let (mut out, path) = create_free(job, folders)?;
     let result = (|| {
         let mut buf = vec![0u8; 256 * 1024];
         loop {
@@ -1516,7 +1871,7 @@ fn write_file(
                 return Err(stopped());
             }
         }
-        if let Some(t) = modified {
+        if let Some(t) = job.modified {
             let _ = out.set_modified(t);
         }
         Ok(())
@@ -1559,13 +1914,12 @@ pub fn temp_folder() -> io::Result<PathBuf> {
 }
 
 /// Everything in `archive` unpacked straight into `dest` ("Extract here"),
-/// each top-level item under its own name (" (2)" when taken). Returns the
-/// top-level paths made.
+/// each top-level item under its own name (" (2)" when taken).
 pub fn extract_here(
     archive: &Path,
     dest: &Path,
     progress: &mut dyn FnMut(u64, u64) -> ControlFlow<()>,
-) -> io::Result<Vec<PathBuf>> {
+) -> io::Result<Extracted> {
     let index = index(archive)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not an archive"))?;
     let top: Vec<PathBuf> = index
@@ -1923,7 +2277,9 @@ mod tests {
         );
         let out = dir.join("out");
         fs::create_dir(&out).unwrap();
-        let made = extract_here(&zip, &out, &mut |_, _| ControlFlow::Continue(())).unwrap();
+        let made = extract_here(&zip, &out, &mut |_, _| ControlFlow::Continue(()))
+            .unwrap()
+            .made;
         assert_eq!(made, [out.join("photos")]);
         assert_eq!(
             fs::read(out.join("photos").join("2024").join("beach.txt")).unwrap(),
@@ -2044,7 +2400,8 @@ mod tests {
                 ControlFlow::Continue(())
             },
         )
-        .unwrap();
+        .unwrap()
+        .made;
         assert_eq!(
             made,
             [
@@ -2091,7 +2448,7 @@ mod tests {
         let zip = dir.join("Holiday.zip");
         make_zip(&zip);
         fs::create_dir(dir.join("Holiday")).unwrap();
-        let folder = extract_all(&zip, &dir, &mut |_, _| ControlFlow::Continue(())).unwrap();
+        let folder = all_of(&zip, &dir, &mut |_, _| ControlFlow::Continue(()));
         assert_eq!(folder, dir.join("Holiday (2)"));
         assert!(folder
             .join("docs")
@@ -2149,6 +2506,275 @@ mod tests {
                 "fn main() {}"
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The new folder with everything in `archive`.
+    fn all_of(
+        archive: &Path,
+        dir: &Path,
+        progress: &mut dyn FnMut(u64, u64) -> ControlFlow<()>,
+    ) -> PathBuf {
+        let all = extract_all(archive, dir, progress).unwrap();
+        assert_eq!((all.made.len(), all.left_out.len()), (1, 0));
+        all.made[0].clone()
+    }
+
+    /// A TAR with every kind of entry: name, type, mode, and content or
+    /// where it leads to.
+    #[cfg(unix)]
+    fn tar_with(path: &Path, entries: &[(&str, tar::EntryType, u32, &str)]) {
+        let mut tar = tar::Builder::new(File::create(path).unwrap());
+        for (name, kind, mode, text) in entries {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(*kind);
+            h.set_mode(*mode);
+            h.set_mtime(1_700_000_000);
+            h.set_size(0);
+            // Set as they are: the crate itself refuses "..".
+            h.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+            let mut data = "";
+            if matches!(kind, tar::EntryType::Symlink | tar::EntryType::Link) {
+                h.as_old_mut().linkname[..text.len()].copy_from_slice(text.as_bytes());
+            } else {
+                h.set_size(text.len() as u64);
+                data = text;
+            }
+            h.set_cksum();
+            tar.append(&h, data.as_bytes()).unwrap();
+        }
+        tar.finish().unwrap();
+    }
+
+    #[cfg(unix)]
+    fn go_on(_: u64, _: u64) -> ControlFlow<()> {
+        ControlFlow::Continue(())
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    /// What a new file or folder gets that asks for `mode`: the umask is off.
+    #[cfg(unix)]
+    fn allowed(dir: &Path, asked: u32) -> u32 {
+        use std::os::unix::fs::OpenOptionsExt;
+        let probe = dir.join("probe");
+        let mut new = fs::OpenOptions::new();
+        new.write(true).create_new(true).mode(asked);
+        drop(new.open(&probe).unwrap());
+        let got = mode(&probe);
+        fs::remove_file(&probe).unwrap();
+        got
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn permissions_are_kept_but_not_setuid() {
+        use tar::EntryType::{Directory, Regular};
+        let dir = scratch("modes");
+        let tar = dir.join("t.tar");
+        tar_with(
+            &tar,
+            &[
+                ("private/", Directory, 0o700, ""),
+                ("private/run.sh", Regular, 0o755, "#!/bin/sh"),
+                ("private/notes", Regular, 0o600, "n"),
+                ("private/su", Regular, 0o4755, "s"),
+                // Nothing is written to it, which would end its setuid too.
+                ("private/su0", Regular, 0o6755, ""),
+                ("private/all/", Directory, 0o1777, ""),
+                ("private/closed/", Directory, 0o555, ""),
+                ("private/closed/a", Regular, 0o444, "a"),
+            ],
+        );
+        let all = extract_all(&tar, &dir, &mut go_on).unwrap();
+        assert!(all.left_out.is_empty());
+        let top = all.made[0].join("private");
+        assert_eq!(mode(&top), 0o700);
+        assert_eq!(mode(&top.join("run.sh")), allowed(&dir, 0o755));
+        assert_eq!(mode(&top.join("notes")), 0o600);
+        assert_eq!(mode(&top.join("su")), allowed(&dir, 0o755));
+        assert_eq!(mode(&top.join("su0")), allowed(&dir, 0o755));
+        assert_eq!(mode(&top.join("all")), allowed(&dir, 0o777));
+        // Its owner can still delete it.
+        assert_eq!(mode(&top.join("closed")), allowed(&dir, 0o755));
+        assert_eq!(mode(&top.join("closed/a")), allowed(&dir, 0o444));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_zip_keeps_the_execute_bit_and_links_there_and_back() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = scratch("zipmodes");
+        let src = dir.join("app");
+        fs::create_dir_all(src.join("bin")).unwrap();
+        fs::write(src.join("bin/run"), "x").unwrap();
+        fs::write(src.join("plain"), "y").unwrap();
+        for (name, mode) in [("bin/run", 0o755), ("plain", 0o640)] {
+            fs::set_permissions(src.join(name), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        symlink("bin/run", src.join("start")).unwrap();
+        symlink("../plain", src.join("bin/up")).unwrap();
+        let zip = dir.join("app.zip");
+        compress_zip(&[src], &zip, &mut go_on).unwrap();
+        let listed = list(&zip.join("app")).unwrap().unwrap();
+        assert!(listed.iter().any(|e| e.name == "start" && e.link));
+        let out = dir.join("out");
+        fs::create_dir(&out).unwrap();
+        let done = extract_here(&zip, &out, &mut go_on).unwrap();
+        assert_eq!(done.left_out, []);
+        let top = out.join("app");
+        assert_eq!(mode(&top.join("bin/run")), allowed(&dir, 0o755));
+        assert_eq!(mode(&top.join("plain")), allowed(&dir, 0o640));
+        assert_eq!(
+            fs::read_link(top.join("start")).unwrap(),
+            Path::new("bin/run")
+        );
+        assert_eq!(fs::read_to_string(top.join("bin/up")).unwrap(), "y");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn links_never_lead_out_of_the_folder() {
+        use tar::EntryType::{Directory, Fifo, Link, Regular, Symlink};
+        let dir = scratch("links");
+        let outside = dir.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("secret"), "s").unwrap();
+        let tar = dir.join("t.tar");
+        let absolute = outside.to_str().unwrap();
+        let entries = [
+            // Fine: they stay inside.
+            ("a/", Directory, 0o755, ""),
+            ("a/file", Regular, 0o644, "data"),
+            ("a/near", Symlink, 0o777, "file"),
+            ("a/up", Symlink, 0o777, "../b/other"),
+            ("b/other", Regular, 0o644, "other"),
+            ("b/twin", Link, 0o644, "a/file"),
+            // A folder's name that is a link first: what goes below it must
+            // not go where the link leads.
+            ("x", Symlink, 0o777, "../outside"),
+            ("x/evil", Regular, 0o644, "evil"),
+            ("y", Symlink, 0o777, absolute),
+            ("y/evil", Regular, 0o644, "evil"),
+            // The same with the link after, and a file through a good link.
+            ("z/evil", Regular, 0o644, "evil"),
+            ("z", Symlink, 0o777, absolute),
+            ("good", Symlink, 0o777, "a"),
+            ("good/file", Regular, 0o644, "through"),
+            // Out of it only with the help of another link.
+            ("a/deep/top", Symlink, 0o777, "../.."),
+            ("a/deep/out", Symlink, 0o777, "top/../outside"),
+            // Files that are not in the archive.
+            ("grab", Link, 0o644, "../outside/secret"),
+            ("grab2", Link, 0o644, "/etc/passwd"),
+            ("pipe", Fifo, 0o644, ""),
+        ];
+        tar_with(&tar, &entries);
+        let out = dir.join("out");
+        fs::create_dir(&out).unwrap();
+        let done = extract_here(&tar, &out, &mut go_on).unwrap();
+
+        let read = |name: &str| fs::read_to_string(out.join(name)).unwrap();
+        let leads = |name: &str| fs::read_link(out.join(name)).unwrap();
+        assert_eq!(
+            (read("a/near"), read("a/up")),
+            ("data".into(), "other".into())
+        );
+        assert_eq!(leads("a/up"), Path::new("../b/other"));
+        assert_eq!(leads("a/deep/top"), Path::new("../.."));
+        // A file of its own, with the other's data.
+        assert_eq!(read("b/twin"), "data");
+        assert!(fs::symlink_metadata(out.join("b/twin")).unwrap().is_file());
+        // Real folders, and the good link beside its namesake.
+        for name in ["x", "y", "z", "good"] {
+            assert!(fs::symlink_metadata(out.join(name)).unwrap().is_dir());
+        }
+        assert_eq!(read("a/file"), "data");
+        assert_eq!(leads("good (2)"), Path::new("a"));
+
+        let mut left: Vec<_> = done
+            .left_out
+            .iter()
+            .map(|l| l.path.to_str().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "a/deep/out",
+                "grab",
+                "grab2",
+                "pipe",
+                "x (2)",
+                "y (2)",
+                "z (2)"
+            ]
+        );
+        assert!(done.made.iter().all(|p| is_there(p)));
+        // Nothing came to be outside.
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+        let mut around: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        around.sort();
+        assert_eq!(around, ["out", "outside", "t.tar"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn where_links_may_lead() {
+        let to = |link: &str, target: &str| {
+            link_target(Path::new(link), target.as_bytes())
+                .ok()
+                .map(|t| t.to_str().unwrap().replace('\\', "/"))
+        };
+        assert_eq!(to("a/l", "b/./c/"), Some("b/c".into()));
+        assert_eq!(to("a/l", "../b"), Some("../b".into()));
+        assert_eq!(to("a/l", ".."), Some("..".into()));
+        assert_eq!(to("l", "."), Some(".".into()));
+        // Named as the file is when it is extracted.
+        assert_eq!(to("l", "a:b"), Some("a_b".into()));
+        for (link, target) in [
+            ("l", "/etc"),
+            ("l", ".."),
+            ("a/l", "../../b"),
+            ("a/l", "b/../c"),
+            ("l", ""),
+            ("l", "a\0b"),
+        ] {
+            assert_eq!(to(link, target), None, "{link} -> {target}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn names_in_a_tar_that_are_not_utf8_are_extracted_too() {
+        let dir = scratch("tarbytes");
+        let tar = dir.join("t.tar");
+        let mut out = tar::Builder::new(File::create(&tar).unwrap());
+        for name in [&b"caf\xe9"[..], &b"caf\xe8"[..]] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(1);
+            h.set_mode(0o644);
+            h.as_old_mut().name[..name.len()].copy_from_slice(name);
+            h.set_cksum();
+            out.append(&h, &name[3..]).unwrap();
+        }
+        out.finish().unwrap();
+        drop(out);
+        assert_eq!(
+            names(&list(&tar).unwrap().unwrap()),
+            [("caf%E8".into(), false), ("caf%E9".into(), false)]
+        );
+        let all = extract_all(&tar, &dir, &mut go_on).unwrap();
+        assert_eq!(fs::read(all.made[0].join("caf%E9")).unwrap(), b"\xe9");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2234,7 +2860,7 @@ mod tests {
             let path = dir.join(format!("{name}.tar.gz"));
             fs::write(&path, bytes).unwrap();
             assert_eq!(list(&path).unwrap().unwrap().len(), 2, "{name}");
-            let out = extract_all(&path, &dir, &mut go).unwrap();
+            let out = all_of(&path, &dir, &mut go);
             assert_eq!(contents(&out), all, "{name}");
         }
         // A stream cut short is still damage.
@@ -2272,7 +2898,7 @@ mod tests {
         );
         assert_eq!(list(&path.join("sub")).unwrap().unwrap().len(), 2);
         assert_eq!(index(&path).unwrap().unwrap().totals(), (4, 10));
-        let out = extract_all(&path, &dir, &mut go).unwrap();
+        let out = all_of(&path, &dir, &mut go);
         assert_eq!(
             contents(&out),
             owned(&[
@@ -2285,7 +2911,9 @@ mod tests {
         // One file, as Open and Ctrl+C take it; and one asked for twice, by
         // itself and with its folder.
         let one = dir.join("one");
-        let made = extract(&path, &[PathBuf::from("a.txt")], &one, &mut go).unwrap();
+        let made = extract(&path, &[PathBuf::from("a.txt")], &one, &mut go)
+            .unwrap()
+            .made;
         assert_eq!(made, [one.join("a.txt")]);
         assert_eq!(contents(&one), owned(&[("a.txt", "newer")]));
         let both = dir.join("both");
@@ -2328,7 +2956,7 @@ mod tests {
                 ("y (2)".into(), false),
             ]
         );
-        let out = extract_all(&path, &dir, &mut go).unwrap();
+        let out = all_of(&path, &dir, &mut go);
         assert_eq!(
             contents(&out),
             owned(&[
@@ -2357,7 +2985,7 @@ mod tests {
         ]);
         fs::write(&path, tar).unwrap();
         let out = dir.join("out");
-        let made = extract_here(&path, &out, &mut go).unwrap();
+        let made = extract_here(&path, &out, &mut go).unwrap().made;
         // Told where each really is.
         for (path, body) in made.iter().zip(["big", "small", "a file"]) {
             assert_eq!(fs::read_to_string(path).unwrap(), body);
@@ -2380,15 +3008,29 @@ mod tests {
         let mut tick = |_: u64| ControlFlow::Continue(());
         let mut out = Out {
             tick: &mut tick,
+            folders: Folders {
+                dest: &dir,
+                modes: HashMap::new(),
+            },
             renamed: HashMap::new(),
+            links: Vec::new(),
+            left_out: Vec::new(),
+        };
+        let job = |path: PathBuf| Job {
+            number: 0,
+            path,
+            modified: None,
+            size: 0,
+            mode: None,
+            link: false,
         };
         let path = dir.join("a.txt");
-        let at = out.write(&mut &b"new"[..], &path, None).unwrap();
-        assert_eq!(at, dir.join("a (2).txt"));
+        out.write_each(&mut &b"new"[..], &[&job(path.clone())])
+            .unwrap();
+        let at = dir.join("a (2).txt");
         assert_eq!(out.renamed.get(&path), Some(&at));
         assert_eq!(fs::read_to_string(&path).unwrap(), "there");
         assert_eq!(fs::read_to_string(&at).unwrap(), "new");
-        let job = |p: PathBuf| -> Job { (0, p, None, 0) };
         let jobs = [
             job(dir.join("Build")),
             job(dir.join("build").join("sub").join("x")),
@@ -2410,7 +3052,7 @@ mod tests {
                 .unwrap();
         }
         writer.finish().unwrap();
-        let out = extract_all(&path, &dir, &mut go).unwrap();
+        let out = all_of(&path, &dir, &mut go);
         assert_eq!(contents(&out), owned(&[("a.txt", "newer"), ("b.txt", "b")]));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2445,7 +3087,8 @@ mod tests {
             &out,
             &mut |_, _| ControlFlow::Continue(()),
         )
-        .unwrap();
+        .unwrap()
+        .made;
         assert_eq!(made, [out.join("music"), out.join("empty.txt")]);
         let song = out.join("music").join("live").join("song.txt");
         assert_eq!(fs::read_to_string(song).unwrap(), "la la la");
@@ -2566,7 +3209,8 @@ mod tests {
             &out,
             &mut |_, _| ControlFlow::Continue(()),
         )
-        .unwrap();
+        .unwrap()
+        .made;
         assert_eq!(made, [out.join("docs"), out.join("readme (2).md")]);
         assert_eq!(
             fs::read_to_string(out.join("docs").join("plan.txt")).unwrap(),
@@ -2604,7 +3248,11 @@ mod tests {
                 ("copy", Some(b""), Some((5, "../../../etc/passwd"))),
             ],
         );
-        let out = extract_all(&path, &dir, &mut |_, _| ControlFlow::Continue(())).unwrap();
+        let all = extract_all(&path, &dir, &mut go_on).unwrap();
+        let mut left: Vec<_> = all.left_out.iter().map(|l| l.path.as_path()).collect();
+        left.sort();
+        assert_eq!(left, ["copy", "door (2)", "hard", "win"].map(Path::new));
+        let out = all.made[0].clone();
         assert_eq!(out, dir.join("evil"));
         let mut got: Vec<_> = fs::read_dir(&out)
             .unwrap()
@@ -2646,11 +3294,10 @@ mod tests {
         let when = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         assert_eq!(top[1].modified.or(top[0].modified), Some(when));
         let mut last = (0, 0);
-        let out = extract_all(&path, &dir, &mut |done, total| {
+        let out = all_of(&path, &dir, &mut |done, total| {
             last = (done, total);
             ControlFlow::Continue(())
-        })
-        .unwrap();
+        });
         assert_eq!(last, (12, 12));
         for name in ["a/\u{17e}ivot \u{1F600}.txt", "a/copy.txt", "hard.txt"] {
             assert_eq!(fs::read(out.join(name)).unwrap(), b"life", "{name}");

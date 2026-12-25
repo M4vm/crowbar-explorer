@@ -23,6 +23,9 @@ use unrar_ng_sys as sys;
 /// Room for a name: the longest path Linux takes.
 const NAME: usize = 4096;
 
+/// `RARHeaderDataEx::HostOS` of an entry packed on Unix.
+const HOST_UNIX: c_uint = 3;
+
 /// Takes unpacked data; `Break` stops.
 type Data<'a> = dyn FnMut(&[u8]) -> ControlFlow<()> + 'a;
 
@@ -52,6 +55,8 @@ pub struct Header {
     pub what: What,
     pub size: u64,
     pub modified: Option<SystemTime>,
+    /// Its Unix file mode, if it was packed on Unix.
+    pub mode: Option<u32>,
     /// The rest of a file that began in an earlier part.
     pub continued: bool,
 }
@@ -161,6 +166,7 @@ impl Rar {
                 size
             },
             modified: file_time(u64::from(h.mtime_high) << 32 | u64::from(h.mtime_low)),
+            mode: (h.host_os == HOST_UNIX).then_some(h.file_attr),
             continued: h.flags & sys::RHDF_SPLITBEFORE != 0,
         }))
     }

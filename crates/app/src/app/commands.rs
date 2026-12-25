@@ -573,6 +573,7 @@ impl CrowbarApp {
                     self.submit(Op::Open { item });
                 }
             }
+            Purpose::Copy if made.is_empty() => {} // all left out
             Purpose::Copy => {
                 if let Err(e) = clipboard::put_files(self.hwnd, &made, Effect::Copy) {
                     self.message = Some(format!("Cannot use the clipboard: {e}"));

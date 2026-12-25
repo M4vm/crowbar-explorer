@@ -883,7 +883,7 @@ mod bookmarks {
     use std::path::{Path, PathBuf};
 
     // Only Linux writes bookmarks.
-    #[cfg(any(not(windows), test))]
+    #[cfg(not(windows))]
     pub use crowbar_fs_engine::uri::file_uri;
     pub use crowbar_fs_engine::uri::path_of;
 

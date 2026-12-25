@@ -55,6 +55,7 @@ pub fn type_name(entry: &Entry) -> String {
 }
 
 /// A time as the details view shows it.
+#[cfg_attr(windows, allow(dead_code))] // Only Linux's Properties use it.
 pub fn date_time(t: SystemTime) -> String {
     local_date_time(t)
 }

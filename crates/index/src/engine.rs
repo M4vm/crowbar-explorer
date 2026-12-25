@@ -3,8 +3,8 @@
 //!
 //! Each volume gets a thread that loads its saved index (or reads the volume
 //! when there is none or it is unusable), reads the file sizes if it has none
-//! yet, follows the journal, saves every
-//! [`SAVE_EVERY`] when something changed, and saves once more on shutdown.
+//! yet, follows the journal, saves when enough changed ([`Saved`]), and saves
+//! once more on shutdown.
 //! What fails is tried again, after a pause that grows ([`Pause`]).
 
 use crate::journal::{follow_shared, read, Follower, Notify, Shared};
@@ -12,6 +12,7 @@ use crate::map::MapItem;
 use crate::mft::{read_volume_until, DEFAULT_BUFFER};
 use crate::proto::{FolderSize, Item, RecentChange, Scope, VolumeState, VolumeStatus};
 use crate::removal::Removal;
+use crate::store::JournalPos;
 use crate::{load, search, FollowEvent, Query, VolumeIndex};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -20,8 +21,15 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// How often a changed index is saved.
-pub const SAVE_EVERY: Duration = Duration::from_secs(10 * 60);
+/// How often a changed index is saved: seldom, as it is some 100 MB. What was
+/// not saved is read from the drive's journal at the next start.
+pub const SAVE_EVERY: Duration = Duration::from_secs(4 * 60 * 60);
+/// The least time between two saves, when the journal does not wait.
+const SAVE_AGAIN: Duration = Duration::from_secs(10 * 60);
+/// So many bytes of journal are read again at the next start at most. Windows'
+/// own journals hold 32 MB: what falls out of one before it was saved means
+/// reading the whole drive again.
+const SAVE_AFTER: i64 = 8 << 20;
 /// The most bytes of folder names one `Sizes` answer carries (half the
 /// response cap): 250,000 folders of 20-character names.
 pub const MAX_SIZE_BYTES: usize = crate::proto::MAX_RESPONSE / 2;
@@ -34,8 +42,9 @@ const LET_GO: Duration = Duration::from_secs(10);
 /// How long the engine waits for what; tests wait less.
 #[derive(Clone, Copy)]
 struct Times {
-    /// Between two saves.
+    /// Between two saves, and between two that cannot wait so long.
     save: Duration,
+    again: Duration,
     /// Before a drive that failed is tried again: the first pause, and the
     /// longest one.
     first: Duration,
@@ -46,6 +55,7 @@ struct Times {
 
 const TIMES: Times = Times {
     save: SAVE_EVERY,
+    again: SAVE_AGAIN,
     first: Duration::from_secs(5),
     most: Duration::from_secs(30 * 60),
     look: Duration::from_secs(60),
@@ -68,6 +78,33 @@ impl Pause {
         let wait = times.first.saturating_mul(1 << self.failed.min(16));
         self.failed = self.failed.saturating_add(1);
         wait.min(times.most)
+    }
+}
+
+/// The last save of an index, which says when the next one is due.
+struct Saved {
+    /// None: it was never saved, and is at once.
+    at: Option<Instant>,
+    /// Where the journal stood.
+    journal: JournalPos,
+    /// It failed, or the drive was read again since.
+    soon: bool,
+}
+
+impl Saved {
+    /// How long a changed index that stands at `journal` waits.
+    fn due_in(&self, times: &Times, journal: JournalPos) -> Duration {
+        let Some(at) = self.at else {
+            return Duration::ZERO;
+        };
+        let moved = journal.next_usn.saturating_sub(self.journal.next_usn);
+        let far = journal.id != self.journal.id || !(0..SAVE_AFTER).contains(&moved);
+        let wait = if self.soon || far {
+            times.again
+        } else {
+            times.save
+        };
+        wait.saturating_sub(at.elapsed())
     }
 }
 
@@ -853,10 +890,23 @@ fn keep_volume(engine: &Arc<Inner>, volume: &Arc<Volume>, watch: &mut Option<Wat
     }
     // A fresh read is saved at once, so the next start loads it.
     let mut dirty = how == "read";
-    let mut last_save: Option<Instant> = None;
-    let to_save = |last: Option<Instant>| {
-        last.map_or(Duration::ZERO, |t| times.save.saturating_sub(t.elapsed()))
+    let mut saved = Saved {
+        at: (!dirty).then(Instant::now),
+        journal: read(&shared).journal(),
+        soon: false,
     };
+    // Whether it is still to be saved.
+    let save_now = |saved: &mut Saved| {
+        let journal = read(&shared).journal();
+        let failed = !save(volume, &shared, notify);
+        *saved = Saved {
+            at: Some(Instant::now()),
+            journal: if failed { saved.journal } else { journal },
+            soon: failed,
+        };
+        failed
+    };
+    let to_save = |saved: &Saved| saved.due_in(times, read(&shared).journal());
     // When to read the sizes: now if there are none (also in the saved index,
     // when they could not be read before).
     let mut sizes_at = (!read(&shared).has_sizes()).then(Instant::now);
@@ -878,8 +928,7 @@ fn keep_volume(engine: &Arc<Inner>, volume: &Arc<Volume>, watch: &mut Option<Wat
             volume.released();
             if dirty {
                 // It may be away for long.
-                dirty = !save(volume, &shared, notify);
-                last_save = Some(Instant::now());
+                dirty = save_now(&mut saved);
             }
             if !engine.away(volume) {
                 return;
@@ -905,7 +954,7 @@ fn keep_volume(engine: &Arc<Inner>, volume: &Arc<Volume>, watch: &mut Option<Wat
             let no_sizes = match result {
                 Ok(()) => {
                     (sizes_at, sizes_pause) = (None, Pause::default());
-                    dirty = true;
+                    (dirty, saved.soon) = (true, true);
                     None
                 }
                 Err(_) if engine.signal.stopped() => break,
@@ -919,16 +968,15 @@ fn keep_volume(engine: &Arc<Inner>, volume: &Arc<Volume>, watch: &mut Option<Wat
             volume.change(notify, |s| s.no_sizes = no_sizes);
             continue;
         }
-        if dirty && to_save(last_save).is_zero() {
+        if dirty && to_save(&saved).is_zero() {
             // Not tried again at once if it fails (a full disk).
-            dirty = !save(volume, &shared, notify);
-            last_save = Some(Instant::now());
+            dirty = save_now(&mut saved);
         }
         let Some(following) = &follower else {
             let mut wait = next_try.saturating_duration_since(now);
             if !wait.is_zero() {
                 if dirty {
-                    wait = wait.min(to_save(last_save));
+                    wait = wait.min(to_save(&saved));
                 }
                 if let Some(at) = sizes_at {
                     wait = wait.min(at.saturating_duration_since(now));
@@ -975,7 +1023,7 @@ fn keep_volume(engine: &Arc<Inner>, volume: &Arc<Volume>, watch: &mut Option<Wat
             }
             Ok(FollowEvent::Rebuilt { took }) => {
                 show();
-                dirty = true;
+                (dirty, saved.soon) = (true, true);
                 sizes_at = if read(&shared).has_sizes() {
                     volume.change(notify, |s| s.no_sizes = None);
                     None
@@ -1029,7 +1077,7 @@ fn save(volume: &Volume, index: &Shared, notify: &Notify) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{Builder, JournalPos};
+    use crate::store::Builder;
 
     fn volume(root: &str, names: &[(u64, u64, u32, &str)]) -> VolumeIndex {
         let mut b = Builder::new(root);
@@ -1421,6 +1469,7 @@ mod tests {
         *fake.bad_follows.lock().unwrap() = 4;
         let times = Times {
             save: NEVER,
+            again: NEVER,
             first: SOON,
             most: SOON * 2,
             look: NEVER,
@@ -1447,6 +1496,7 @@ mod tests {
     /// Never tries anything again by itself.
     const ONCE: Times = Times {
         save: NEVER,
+        again: NEVER,
         first: NEVER,
         most: NEVER,
         look: NEVER,
@@ -1530,7 +1580,10 @@ mod tests {
         // A file where the folder should be.
         let index = dir.0.join("index");
         std::fs::write(&index, b"").unwrap();
-        let times = Times { save: SOON, ..ONCE };
+        let times = Times {
+            again: SOON,
+            ..ONCE
+        };
         let e = start(&Fake::default(), times, &index);
         let notes = || e.status()[0].detail.matches("could not save").count();
         until("ready", || e.status()[0].state == VolumeState::Ready);
@@ -1540,6 +1593,57 @@ mod tests {
         // Nothing changed on the drive meanwhile.
         until("saved", || notes() == 0);
         assert!(crate::index_file(&index, r"C:\").exists());
+    }
+
+    #[test]
+    fn saves_wait_for_hours_or_for_much_of_the_journal() {
+        let at = |next_usn| JournalPos { id: 1, next_usn };
+        let hours = |saved: &Saved, journal| {
+            let wait = saved.due_in(&TIMES, journal).as_secs_f64() / 3600.0;
+            (wait * 60.0).round() / 60.0
+        };
+        let mut saved = Saved {
+            at: None,
+            journal: at(1000),
+            soon: false,
+        };
+        assert_eq!(hours(&saved, at(1000)), 0.0, "never saved");
+        saved.at = Some(Instant::now());
+        let again = 10.0 / 60.0;
+        assert_eq!(hours(&saved, at(1000)), 4.0);
+        assert_eq!(hours(&saved, at(999 + SAVE_AFTER)), 4.0);
+        assert_eq!(hours(&saved, at(1000 + SAVE_AFTER)), again);
+        assert_eq!(hours(&saved, at(0)), again, "a new journal");
+        let other = JournalPos { id: 2, ..at(1000) };
+        assert_eq!(hours(&saved, other), again, "a new journal");
+        saved.soon = true;
+        assert_eq!(hours(&saved, at(1000)), again, "failed, or read again");
+    }
+
+    #[test]
+    fn a_change_is_not_saved_at_once_but_new_sizes_soon_are() {
+        let dir = Temp::new("seldom");
+        let kept = crate::index_file(&dir.0, r"C:\");
+        let fake = Fake::default();
+        // Saved once without sizes.
+        *fake.bad_sizes.lock().unwrap() = 1;
+        let times = Times {
+            again: SOON,
+            first: SOON,
+            ..ONCE
+        };
+        let e = start(&fake, times, &dir.0);
+        until("sizes saved", || {
+            load(&kept).is_ok_and(|ix| ix.has_sizes()) && e.status()[0].state == VolumeState::Ready
+        });
+        std::fs::remove_file(&kept).unwrap();
+        for tx in fake.open.lock().unwrap().iter() {
+            let _ = tx.send(FollowEvent::Applied { changes: 1 });
+        }
+        std::thread::sleep(3 * TICK);
+        assert!(!kept.exists(), "saved for one change");
+        drop(e);
+        assert!(kept.exists(), "saved at the end");
     }
 
     #[test]
@@ -1560,6 +1664,7 @@ mod tests {
         let fake = Fake::default();
         let times = Times {
             save: NEVER,
+            again: NEVER,
             first: NEVER,
             most: NEVER,
             look: SOON,
@@ -1599,6 +1704,7 @@ mod tests {
         // Its own next try is years away.
         let times = Times {
             save: NEVER,
+            again: NEVER,
             first: NEVER,
             most: NEVER,
             look: SOON,

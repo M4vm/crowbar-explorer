@@ -50,7 +50,7 @@ pub const RESCAN: Duration = Duration::from_secs(20 * 60);
 pub const FULL: Duration = Duration::from_secs(24 * 60 * 60);
 /// A changed index is saved this often at most: it is some 100 MB, and what
 /// is not saved is only looked up again at the next start.
-const SAVE_EVERY: Duration = Duration::from_secs(60 * 60);
+const SAVE_EVERY: Duration = Duration::from_secs(4 * 60 * 60);
 /// Changes are gathered this long, then looked at together.
 const SETTLE: Duration = Duration::from_millis(300);
 /// The least time between two looks at the same folder; more where a look

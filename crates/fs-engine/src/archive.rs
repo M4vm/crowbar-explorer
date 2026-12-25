@@ -1851,7 +1851,11 @@ fn create_free(job: &Job, folders: &Folders<'_>) -> io::Result<(File, PathBuf)> 
     loop {
         match options.open(&at) {
             Ok(file) => return Ok((file, at)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            // Windows says "access is denied" where a folder has the name.
+            Err(e)
+                if e.kind() == io::ErrorKind::AlreadyExists
+                    || (e.kind() == io::ErrorKind::PermissionDenied && is_there(&at)) =>
+            {
                 at = free_name(dest, name, &HashSet::new());
             }
             Err(e) => return Err(e),

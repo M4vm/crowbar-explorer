@@ -27,7 +27,7 @@ use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The shared cache's folders and their longest side, smallest first.
 const FOLDERS: [(&str, u32); 4] = [
@@ -199,9 +199,7 @@ impl Freedesktop {
             straight = image::imageops::thumbnail(&straight, w, h);
             unpremultiply(&mut straight);
         }
-        if !changed {
-            self.share(path, folder, &straight);
-        }
+        self.share(path, folder, &straight, &stat);
         let (w, h) = thumb_size(w, h, edge);
         Ok(premultiply_scale(straight, w, h))
     }
@@ -232,8 +230,10 @@ impl Freedesktop {
     }
 
     /// Writes `straight` (RGBA, not premultiplied) to the shared cache's
-    /// `folder`. Failures are ignored: it is a courtesy.
-    fn share(&self, path: &Path, folder: &str, straight: &image::RgbaImage) {
+    /// `folder`, as the thumbnail of `path` as it was at `stat`, read before
+    /// the file was; not if it has changed since. Failures are ignored: it is
+    /// a courtesy.
+    fn share(&self, path: &Path, folder: &str, straight: &image::RgbaImage, stat: &Stat) {
         let Some(shared) = self.shared.as_ref().filter(|_| self.write) else {
             return;
         };
@@ -241,12 +241,15 @@ impl Freedesktop {
         if path.starts_with(shared) {
             return;
         }
-        let (Some(stat), Some(uri)) = (Stat::of(path), file_uri(path)) else {
+        if Stat::of(path) != Some(*stat) {
+            return;
+        }
+        let Some(uri) = file_uri(path) else {
             return;
         };
         let folder = shared.join(folder);
         let name = format!("{:x}.png", md5::compute(uri.as_bytes()));
-        let _ = write_shared(&folder, &name, &uri, &stat, straight, None);
+        let _ = write_shared(&folder, &name, &uri, stat, straight, None);
     }
 }
 
@@ -312,9 +315,10 @@ impl Decoder for Freedesktop {
             .iter()
             .find(|(_, side)| *side >= edge && *side <= 256);
         let (decode_at, folder) = share.map_or((edge, None), |(f, side)| (*side, Some(*f)));
+        let stat = Stat::of(path).filter(Stat::is_settled);
         let (image, straight) = decode_picture(path, decode_at)?;
-        if let (Some(folder), Some(straight)) = (folder, straight) {
-            self.share(path, folder, &straight);
+        if let (Some(folder), Some(straight), Some(stat)) = (folder, straight, stat) {
+            self.share(path, folder, &straight, &stat);
         }
         Ok(shrink(image, edge))
     }
@@ -368,24 +372,30 @@ fn shared_dir() -> Option<PathBuf> {
 /// What the standard checks a thumbnail against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Stat {
-    /// Modified time, whole seconds since 1970.
+    /// Modified time, whole seconds since 1970, which is all the standard
+    /// looks at...
     mtime: u64,
+    /// ...and the rest of it.
+    nanos: u32,
     size: u64,
 }
 
 impl Stat {
     fn of(path: &Path) -> Option<Self> {
         let meta = fs::metadata(path).ok()?;
-        let mtime = meta
-            .modified()
-            .ok()?
-            .duration_since(UNIX_EPOCH)
-            .ok()?
-            .as_secs();
+        let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
         Some(Self {
-            mtime,
+            mtime: modified.as_secs(),
+            nanos: modified.subsec_nanos(),
             size: meta.len(),
         })
+    }
+
+    /// Whether a change from now on gets another [`Stat::mtime`]. Asked right
+    /// after reading it.
+    fn is_settled(&self) -> bool {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        now.is_ok_and(|now| now.as_secs() > self.mtime + 1)
     }
 }
 
@@ -828,6 +838,7 @@ mod tests {
     fn only_a_current_thumbnail_counts() {
         let stat = Stat {
             mtime: 1700000000,
+            nanos: 0,
             size: 42,
         };
         let t = |pairs: &[(&str, &str)]| {
@@ -889,6 +900,7 @@ mod tests {
         let shared = dir.join("thumbnails");
         let picture = dir.join("wide.png");
         save_png(&picture, 1000, 500, 128);
+        age(&picture, 60);
         let fdo = Freedesktop::at(Some(shared.clone()), true);
 
         let image = fdo.decode(&picture, 256).unwrap();
@@ -919,11 +931,41 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_that_changes_meanwhile_is_not_shared() {
+        let dir = scratch("changes");
+        let shared = dir.join("thumbnails");
+        let picture = dir.join("photo.png");
+        save_png(&picture, 1000, 500, 255);
+        age(&picture, 60);
+        let fdo = Freedesktop::at(Some(shared.clone()), true);
+        let before = Stat::of(&picture).unwrap();
+        let old = image::RgbaImage::new(256, 128);
+        // Saved again while it is decoded, as large and in the same second.
+        let open = File::options().append(true).open(&picture).unwrap();
+        let time = |nanos| UNIX_EPOCH + std::time::Duration::new(before.mtime, nanos);
+        open.set_modified(time((before.nanos + 100) % 1_000_000_000))
+            .unwrap();
+        fdo.share(&picture, "large", &old, &before);
+        assert!(!shared.exists());
+        fdo.share(&picture, "large", &old, &Stat::of(&picture).unwrap());
+        assert!(shared.join("large").exists());
+
+        // Changed just now, it may be again before the second is over.
+        fs::remove_dir_all(&shared).unwrap();
+        let soon = SystemTime::now() + std::time::Duration::from_secs(60);
+        open.set_modified(soon).unwrap();
+        assert!(fdo.decode(&picture, 96).is_ok());
+        assert!(!shared.exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn small_icons_share_the_desktops_128_px_size() {
         let dir = scratch("normal");
         let shared = dir.join("thumbnails");
         let picture = dir.join("photo.png");
         save_png(&picture, 1000, 500, 255);
+        age(&picture, 60);
         let fdo = Freedesktop::at(Some(shared.clone()), true);
         let image = fdo.decode(&picture, 96).unwrap();
         assert_eq!((image.width, image.height), (96, 48));
@@ -1181,7 +1223,6 @@ mod tests {
         (fdo, file)
     }
 
-    #[cfg(target_os = "linux")]
     fn age(file: &Path, seconds: u64) {
         let then = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds);
         let open = File::options().append(true).open(file).unwrap();

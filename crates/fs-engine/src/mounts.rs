@@ -222,6 +222,16 @@ pub fn network_share(path: &Path) -> Option<PathBuf> {
     now().share_of(path).map(Path::to_path_buf)
 }
 
+/// Where network shares are mounted (not `/`, as for [`Mounts::share_of`]).
+pub(crate) fn share_points() -> Vec<PathBuf> {
+    let now = now();
+    let shares = now.0.iter().filter(|(_, kind)| *kind == Kind::Share);
+    shares
+        .map(|(at, _)| at.clone())
+        .filter(|at| at != Path::new("/"))
+        .collect()
+}
+
 /// The names in the folder `dir` that network shares are mounted at.
 /// Looking at one asks its server, which may not answer.
 pub(crate) fn shares_in(dir: &Path) -> Vec<OsString> {

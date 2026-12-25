@@ -92,7 +92,8 @@ pub struct Properties {
     pub tab: Tab,
     /// "photos", "3 items".
     pub title: String,
-    /// The one item is a folder; known once `facts` are.
+    /// The one item is a folder, or a link to one; known once `facts` are,
+    /// or `kind`.
     pub is_dir: bool,
     /// The name as edited; none when it cannot be.
     pub name: Option<String>,
@@ -201,7 +202,11 @@ impl Properties {
                 }
                 Found::Access(access) => self.access = Some(access),
                 Found::Notes(notes) => self.notes = Some(notes.map(NotesEdit::new)),
-                Found::Type(kind) => self.kind = Some(kind),
+                Found::Type(kind) => {
+                    // Also a link to one.
+                    self.is_dir |= self.items.len() == 1 && kind.mime == "inode/directory";
+                    self.kind = Some(kind);
+                }
                 Found::Pixels(w, h) => self.pixels = Some((w, h)),
                 Found::Space(total, free) => self.space = Some((total, free)),
                 Found::Folders(size) => self.folders = Some(size),
@@ -1006,6 +1011,13 @@ mod tests {
         assert_eq!((size.bytes, size.files, size.dirs), (5, 1, 1));
         assert!(props.is_dir && props.space.is_some());
         assert!(!props.tabs().contains(&Tab::Checksums));
+
+        let link = dir.join("link");
+        std::os::unix::fs::symlink("sub", &link).unwrap();
+        let mut props = Properties::open(vec![link], false, &ctx);
+        wait(&mut props, &|p| p.kind.is_some());
+        assert!(props.is_dir);
+        assert_eq!(props.facts.as_ref().unwrap().target.as_deref(), Some("sub"));
 
         let mut props = Properties::open(vec![file.clone()], true, &ctx);
         wait(&mut props, &|p| p.kind.is_some());

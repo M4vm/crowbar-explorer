@@ -285,7 +285,7 @@ fn items_to_check(paths: &[PathBuf], max: usize) -> (Vec<Item>, bool) {
             ControlFlow::Continue(())
         };
         // A folder that cannot be listed is still checked as itself.
-        let _ = lister.list(&folder, &mut sink);
+        let _ = lister.list_in_walk(&folder, &mut sink);
         if full {
             return (items, true);
         }

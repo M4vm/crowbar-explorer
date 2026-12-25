@@ -1328,10 +1328,11 @@ fn metadata(path: &OsStr) -> Option<Meta> {
 #[allow(clippy::disallowed_methods)]
 fn metadata(path: &OsStr) -> Option<Meta> {
     let m = std::fs::symlink_metadata(path).ok()?;
+    let leads = || crowbar_fs_engine::leads_to_folder(Path::new(path));
     Some(Meta {
         size: m.len(),
         modified: m.modified().ok(),
-        is_dir: m.is_dir(),
+        is_dir: m.is_dir() || (m.is_symlink() && leads()),
         hidden: leaf(path).as_encoded_bytes().starts_with(b"."),
         cloud: false,
     })
@@ -1395,7 +1396,7 @@ fn walk(
 // The listing runs on the walk's own threads, never the UI thread.
 #[allow(clippy::disallowed_methods)]
 fn visit<'s>(scope: &rayon::Scope<'s>, w: &'s Walk<'s>, dir: PathBuf) -> std::io::Result<()> {
-    w.lister.list(&dir, &mut |batch| {
+    w.lister.list_in_walk(&dir, &mut |batch| {
         let mut hits = Vec::new();
         for entry in batch {
             if entry.is_dir && !entry.link {
@@ -1412,8 +1413,19 @@ fn visit<'s>(scope: &rayon::Scope<'s>, w: &'s Walk<'s>, dir: PathBuf) -> std::io
             if passes && w.query.rank_name(name, 0).is_some() {
                 w.total.fetch_add(1, Ordering::Relaxed);
                 if w.sent.fetch_add(1, Ordering::Relaxed) < LIMIT {
-                    let name = dir.join(&entry.name).into_os_string();
-                    hits.push(Entry { name, ..entry });
+                    let path = dir.join(&entry.name);
+                    // The walk leaves this out, and the filter goes without
+                    // it, as in the index.
+                    #[cfg(not(windows))]
+                    let leads = entry.link && crowbar_fs_engine::leads_to_folder(&path);
+                    #[cfg(windows)]
+                    let leads = false;
+                    hits.push(Entry {
+                        name: path.into_os_string(),
+                        is_dir: entry.is_dir || leads,
+                        size: if leads { 0 } else { entry.size },
+                        ..entry
+                    });
                 }
             }
         }
@@ -1920,6 +1932,45 @@ mod tests {
                 ms(done(&suggest)),
             );
         }
+    }
+
+    /// Walked for or from the index, a link to a folder opens as one. The
+    /// filters go by what it is itself.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn links_to_folders_are_found_as_folders() {
+        let dir = std::env::temp_dir().join(format!("crowbar-search-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        for (name, target) in [("link a", "real"), ("link b", "nowhere")] {
+            std::os::unix::fs::symlink(target, dir.join(name)).unwrap();
+        }
+        let lister: Arc<dyn Lister> = Arc::from(crowbar_fs_engine::default_lister());
+        let walker = Searcher {
+            inner: Arc::new(Inner::new(
+                Source::Walk(NoIndex::Off),
+                lister,
+                Arc::new(|| {}),
+            )),
+        };
+        let find = |text| {
+            let run = walker.search(text, &Scope::Folder(dir.clone()), || {});
+            let (mut found, _, result) = collect(&run);
+            assert_eq!(result, Ok(()));
+            found.sort_by(|a, b| a.name.cmp(&b.name));
+            found
+        };
+        let walked = find("link");
+        let of = |e: &Entry| (e.is_dir, e.link);
+        let seen: Vec<_> = walked.iter().map(of).collect();
+        assert_eq!(seen, [(true, true), (false, true)]);
+        assert_eq!(find("link type:folder"), []);
+        for walked in &walked {
+            let mut hit = entry_of(walked.name.as_encoded_bytes(), 0x400);
+            fill(&mut hit);
+            assert_eq!(hit, *walked);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

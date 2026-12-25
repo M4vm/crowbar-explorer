@@ -41,10 +41,17 @@ pub fn thousands(n: u64) -> String {
 }
 
 /// Type column: "File folder", "PNG File", or "File" when there is no extension.
+/// Explorer calls links to folders "File folder" too; Linux has many of them.
 /// (Explorer's own type names come from the registry through the shell: Phase 3.)
 pub fn type_name(entry: &Entry) -> String {
     if entry.is_dir {
-        return "File folder".into();
+        let link = entry.link && cfg!(not(windows));
+        return if link {
+            "Link to folder"
+        } else {
+            "File folder"
+        }
+        .into();
     }
     match Path::new(&entry.name).extension() {
         Some(ext) if !ext.is_empty() => {
@@ -277,6 +284,8 @@ mod tests {
             ..file("src.d", 0)
         };
         assert_eq!(type_name(&dir), "File folder");
+        #[cfg(not(windows))]
+        assert_eq!(type_name(&Entry { link: true, ..dir }), "Link to folder");
     }
 
     #[test]

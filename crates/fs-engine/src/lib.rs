@@ -84,6 +84,8 @@ mod find_first;
 pub mod icon_theme;
 #[cfg(target_os = "linux")]
 mod index_mounts;
+#[cfg_attr(windows, allow(dead_code))]
+mod links;
 pub mod locks;
 #[cfg(target_os = "linux")]
 mod mounts;
@@ -115,6 +117,8 @@ pub use disk::is_spinning_root;
 pub use find_first::FindFirstLister;
 #[cfg(target_os = "linux")]
 pub use index_mounts::IndexMounts;
+#[cfg(not(windows))]
+pub use links::leads_to_folder;
 #[cfg(target_os = "linux")]
 pub use mounts::{
     disks, mount, mounts_stamp, network_share, shares, unmounted, Disk, Mounts, Share, Unmounted,
@@ -144,7 +148,8 @@ pub use watch::{watch_folder, WatchEvent, Watcher};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub name: OsString,
-    /// True for folders, including links to folders (as Explorer shows them).
+    /// True for folders, including links to folders (as Explorer shows them);
+    /// on Linux not those to a network share that does not answer.
     pub is_dir: bool,
     /// Size in bytes. Zero for directories (folder sizes come from [`folder_size`]).
     pub size: u64,
@@ -187,6 +192,14 @@ pub trait Lister: Send + Sync {
     /// Streaming in batches lets the UI show the first rows within milliseconds.
     fn list(&self, dir: &Path, sink: &mut Sink<'_>) -> io::Result<()>;
 
+    /// [`list`](Self::list) for a walk through a whole tree, which enters no
+    /// links: one to a folder may come as a file, as finding out takes time.
+    /// An item whose details cannot be read makes an error, once all others
+    /// are listed.
+    fn list_in_walk(&self, dir: &Path, sink: &mut Sink<'_>) -> io::Result<()> {
+        self.list(dir, sink)
+    }
+
     /// Convenience: collect the whole listing.
     fn list_all(&self, dir: &Path) -> io::Result<Vec<Entry>> {
         let mut out = Vec::new();
@@ -226,6 +239,14 @@ impl<'a, 's> Batcher<'a, 's> {
         (self.sink)(full)
     }
 
+    /// Hands over what there is, before something that may take a while.
+    fn flush(&mut self) -> ControlFlow<()> {
+        if self.batch.is_empty() {
+            return ControlFlow::Continue(());
+        }
+        (self.sink)(std::mem::take(&mut self.batch))
+    }
+
     /// Hands over the last, partial batch.
     pub(crate) fn finish(mut self) {
         if !self.batch.is_empty() {
@@ -244,33 +265,42 @@ impl Lister for StdLister {
     }
 
     fn list(&self, dir: &Path, sink: &mut Sink<'_>) -> io::Result<()> {
+        #[cfg(not(windows))]
+        {
+            let links = links::Links::of(dir);
+            std_list(dir, &links.shares_here(), Some(&links), sink)
+        }
+        #[cfg(windows)]
+        self.list_in_walk(dir, sink)
+    }
+
+    fn list_in_walk(&self, dir: &Path, sink: &mut Sink<'_>) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         let shares = mounts::shares_in(dir);
         #[cfg(not(target_os = "linux"))]
         let shares = Vec::new();
-        std_list(dir, &shares, sink)
+        std_list(dir, &shares, None, sink)
     }
 }
 
 /// `shares`: the names in `dir` that are not looked at. They are network
 /// shares, and one that hangs would hold up the listing of the folder it is
-/// mounted in. They have no date.
-fn std_list(dir: &Path, shares: &[OsString], sink: &mut Sink<'_>) -> io::Result<()> {
+/// mounted in. They have no date. `links` finds out which links lead to
+/// folders; none in a walk ([`Lister::list_in_walk`]).
+fn std_list(
+    dir: &Path,
+    shares: &[OsString],
+    links: Option<&links::Links>,
+    sink: &mut Sink<'_>,
+) -> io::Result<()> {
     let mut batcher = Batcher::new(sink);
+    // Links into network shares, asked about when all else is listed.
+    let (mut waiting, mut asked) = (Vec::new(), Vec::new());
     for item in std::fs::read_dir(dir)? {
         let item = item?;
         let name = item.file_name();
         if shares.contains(&name) {
-            let entry = Entry {
-                is_dir: item.file_type().is_ok_and(|t| t.is_dir()),
-                size: 0,
-                modified: None,
-                hidden: name.as_encoded_bytes().starts_with(b"."),
-                link: false,
-                cloud: false,
-                name,
-            };
-            if batcher.push(entry).is_break() {
+            if batcher.push(unknown(&item, name)).is_break() {
                 return Ok(());
             }
             continue;
@@ -283,7 +313,7 @@ fn std_list(dir: &Path, shares: &[OsString], sink: &mut Sink<'_>) -> io::Result<
             Err(e) => return Err(e),
         };
         let flags = std_flags(&name, &meta);
-        let entry = Entry {
+        let mut entry = Entry {
             name,
             is_dir: flags.is_dir,
             size: if flags.is_dir { 0 } else { meta.len() },
@@ -292,12 +322,56 @@ fn std_list(dir: &Path, shares: &[OsString], sink: &mut Sink<'_>) -> io::Result<
             link: meta.file_type().is_symlink(),
             cloud: flags.cloud,
         };
+        if let Some(links) = links.filter(|_| entry.link) {
+            match links.look(&entry.name) {
+                links::Leads::Folder => as_folder(&mut entry),
+                links::Leads::Elsewhere => {}
+                links::Leads::Share { share, path } => {
+                    waiting.push(entry);
+                    asked.push((share, path));
+                    continue;
+                }
+            }
+        }
         if batcher.push(entry).is_break() {
             return Ok(());
         }
     }
+    if !waiting.is_empty() {
+        if batcher.flush().is_break() {
+            return Ok(());
+        }
+        for (mut entry, is_dir) in waiting.into_iter().zip(links::ask(&asked)) {
+            if is_dir {
+                as_folder(&mut entry);
+            }
+            if batcher.push(entry).is_break() {
+                return Ok(());
+            }
+        }
+    }
     batcher.finish();
     Ok(())
+}
+
+/// A link that leads to a folder counts as one.
+fn as_folder(link: &mut Entry) {
+    link.is_dir = true;
+    link.size = 0;
+}
+
+/// What the listing itself says of `item`, without asking for its details.
+fn unknown(item: &std::fs::DirEntry, name: OsString) -> Entry {
+    let kind = item.file_type().ok();
+    Entry {
+        is_dir: kind.is_some_and(|t| t.is_dir()),
+        size: 0,
+        modified: None,
+        hidden: name.as_encoded_bytes().starts_with(b"."),
+        link: kind.is_some_and(|t| t.is_symlink()),
+        cloud: false,
+        name,
+    }
 }
 
 struct StdFlags {
@@ -415,6 +489,45 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Links to folders are folders, the rest are files; a walk need not know.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn links_to_folders_are_folders() {
+        let dir = temp_dir("linkdirs");
+        fs::create_dir_all(dir.join("real/sub")).unwrap();
+        fs::write(dir.join("file"), b"hello").unwrap();
+        let links = [
+            ("to folder", "real", true),
+            ("to link", "to folder", true),
+            ("below a link", "to folder/sub", true),
+            ("up and down", "real/../real/./sub", true),
+            ("up from a link", "below a link/../sub", true),
+            ("itself", ".", true),
+            ("absolute", "/usr/../", true),
+            ("to file", "file", false),
+            ("below a file", "file/x", false),
+            ("broken", "nowhere", false),
+            ("loop", "loop", false),
+        ];
+        for (name, target, _) in links {
+            std::os::unix::fs::symlink(target, dir.join(name)).unwrap();
+        }
+        let got = StdLister.list_all(&dir).unwrap();
+        for (name, _, is_dir) in links {
+            let e = got.iter().find(|e| e.name == name).unwrap();
+            assert_eq!((e.is_dir, e.link), (is_dir, true), "{name}");
+            assert!(!is_dir || e.size == 0, "{name}");
+            assert_eq!(leads_to_folder(&dir.join(name)), is_dir, "{name}");
+            // What the kernel says.
+            assert_eq!(dir.join(name).is_dir(), is_dir, "{name}");
+        }
+        // Shown by a link, the folder's own links are found all the same.
+        std::os::unix::fs::symlink("../real", dir.join("real/back")).unwrap();
+        let by_link = StdLister.list_all(&dir.join("to folder")).unwrap();
+        assert!(by_link.iter().all(|e| e.is_dir), "{by_link:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The folder a dead share is mounted in is listed all the same.
     #[test]
     fn a_share_is_listed_without_asking_it() {
@@ -422,7 +535,7 @@ mod tests {
         fs::create_dir(dir.join("nas")).unwrap();
         fs::write(dir.join("a.txt"), b"hello").unwrap();
         let mut got = Vec::new();
-        std_list(&dir, &["nas".into()], &mut |batch| {
+        std_list(&dir, &["nas".into()], None, &mut |batch| {
             got.extend(batch);
             ControlFlow::Continue(())
         })

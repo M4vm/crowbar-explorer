@@ -273,7 +273,7 @@ fn size_tree_skipping(
 fn grow<'s>(scope: &rayon::Scope<'s>, g: &'s Growing<'s>, dir: PathBuf, at: u32) -> io::Result<()> {
     let (mut files, mut folders) = (Vec::new(), Vec::new());
     let mut bytes = 0u64;
-    let listed = g.lister.list(&dir, &mut |batch| {
+    let listed = g.lister.list_in_walk(&dir, &mut |batch| {
         g.seen.fetch_add(batch.len() as u64, Ordering::Relaxed);
         for entry in batch {
             if !entry.is_dir {
@@ -371,7 +371,7 @@ fn child_sizes_skipping(
 ) -> io::Result<ChildSizes> {
     let mut total = 0;
     let mut names = Vec::new();
-    lister.list(root, &mut |batch| {
+    lister.list_in_walk(root, &mut |batch| {
         for entry in batch {
             if !entry.is_dir {
                 total += entry.size;
@@ -427,7 +427,7 @@ fn visit<'s>(
         return Ok(());
     }
     let (mut bytes, mut files, mut dirs) = (0u64, 0u64, 0u64);
-    let result = lister.list(&dir, &mut |batch| {
+    let result = lister.list_in_walk(&dir, &mut |batch| {
         for entry in batch {
             if !entry.is_dir {
                 files += 1;

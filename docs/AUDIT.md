@@ -9,10 +9,28 @@ Windows, so everything that is only on Windows is *read*. Timings were taken on 
 (i7 of the 11th generation, Iris Xe) that was often busy with builds: take ratios, not
 absolute times.
 
-**State.** A is fixed on the branch `fix/file-safety`, one commit each, with tests; the rest
-is open. Fixed with it: extracting and compressing left half files on closing as copies did
-(A1); a named pipe no longer stops the copy queue (from B2); Retry on Linux copies just the
-files that failed (from the smaller ones in D).
+**State.** A is fixed on the branch `fix/file-safety`, B on `fix/freezes` and C on
+`fix/search-service`, each on top of the one before, one commit each; the rest is open. What is
+only on Windows was type-checked, not run. Fixed with A: extracting and compressing left half
+files on closing as copies did (A1); Retry on Linux copies just the files that failed (from the
+smaller ones in D). Decided on the way:
+
+- **B4**: the limit is 600 MiB, not 512 MB: a 200 megapixel photo needs 572 MiB.
+- **B5**: a rename whose field is scrolled away is cancelled, not carried out: the name may be
+  half typed.
+- **C2**: saved indexes of 1.14 and before are not used, as they can hold files without a path:
+  each drive is read once more after the update.
+- **C9**: a USB disk that comes later is not indexed. Following a volume keeps it open, and
+  Windows then refuses to remove the disk safely. The cure is to let go of it when Windows asks
+  (`DBT_DEVICEQUERYREMOVE`), also for those there at the start.
+
+Found on the way, open (all *read*):
+
+- Linux: a folder deleted and made again within 0.3 s (`rm -rf target && cargo build`) is not
+  watched or read again, so what is in it can be up to 20 min old (`local/mod.rs`, `follow`).
+- Linux: a search by walking has no time limit on a dead share, and a link that leads to a
+  share is not known for one. After a share timed out once, its thumbnails stay off until a
+  restart (as on Windows).
 
 **Order of work**: A and the Shift+Del question; B and C; O1-O5, O7, O8, O10; D, then O6, O9,
 O11, O12. One branch a step; bugs get tests, speed changes get before and after numbers.
@@ -36,34 +54,34 @@ O11, O12. One branch a step; bugs get tests, speed changes get before and after 
 
 ## B. Freezes and hangs
 
-| # | Problem | Where | Evidence |
-|---|---|---|---|
-| B1 | Folder Properties, walking searches and "Who's using it?" (Windows) run on rayon's global pool, which the quick filter (UI thread) and the sorting also use: they wait for the whole walk (1.07-1.37 s for 837,000 files). Use `size_pool` or a pool of its own | `fs-engine/src/walk.rs:67`, `app/src/properties.rs:831`, `search.rs:1264`, `fs-engine/src/locks.rs:183` | blocking tested, UI path read |
-| B2 | Linux: a named pipe blocks the copy queue (Cancel does not help; fixed with A8), a thumbnail worker (and the exit), and the preview. Open regular files only | `queue.rs:1023`, `thumbs/src/freedesktop.rs:610`, `programs.rs:247`, `app/src/text_preview.rs:195` | tested |
-| B3 | Linux: dead network shares. The 15 s give-up never applies (`is_remote_root` is always false), F5 does nothing until the folder is left; the size map and thumbnails have no limit either; Properties enters network and FUSE mounts and `/proc` (`kcore` adds 128 TiB) | `thumbs/src/lib.rs:376`, `app/src/folder.rs:756`, `walk.rs:67`, `:145` | read |
-| B4 | Linux: only the pixel count of a picture is limited, so a 9.8 MB PNG took 2.9 GB, by being listed. Check `total_bytes()` against about 512 MB | `thumbs/src/freedesktop.rs:607` | tested |
-| B5 | F2, then scrolling the row out of view: the field is gone but the rename goes on, so file keys are dead; scrolling back commits the half-typed name | `app/src/ui/table.rs:400`, `ui/rename.rs:87` | read |
-| B6 | The UI thread can wait for the thumbnail cache's disk reads, writes and compaction (one mutex) | `thumbs/src/cache.rs:335`, `:395`, `:505` | read |
-| B7 | Windows: unpinning lists Quick access through COM on the UI thread | `commands.rs:209`, `places.rs:581` | read |
+| # | Problem | Where | Evidence | State |
+|---|---|---|---|---|
+| B1 | Folder Properties, walking searches and "Who's using it?" (Windows) run on rayon's global pool, which the quick filter (UI thread) and the sorting also use: they wait for the whole walk (1.07-1.37 s for 837,000 files). Use `size_pool` or a pool of its own | `fs-engine/src/walk.rs:67`, `app/src/properties.rs:831`, `search.rs:1264`, `fs-engine/src/locks.rs:183` | blocking tested, UI path read | fixed |
+| B2 | Linux: a named pipe blocks the copy queue (Cancel does not help; fixed with A8), a thumbnail worker (and the exit), and the preview. Open regular files only | `queue.rs:1023`, `thumbs/src/freedesktop.rs:610`, `programs.rs:247`, `app/src/text_preview.rs:195` | tested | fixed |
+| B3 | Linux: dead network shares. The 15 s give-up never applies (`is_remote_root` is always false), F5 does nothing until the folder is left; the size map and thumbnails have no limit either; Properties enters network and FUSE mounts and `/proc` (`kcore` adds 128 TiB) | `thumbs/src/lib.rs:376`, `app/src/folder.rs:756`, `walk.rs:67`, `:145` | read | fixed |
+| B4 | Linux: only the pixel count of a picture is limited, so a 9.8 MB PNG took 2.9 GB, by being listed. Check `total_bytes()` against about 512 MB | `thumbs/src/freedesktop.rs:607` | tested | fixed |
+| B5 | F2, then scrolling the row out of view: the field is gone but the rename goes on, so file keys are dead; scrolling back commits the half-typed name | `app/src/ui/table.rs:400`, `ui/rename.rs:87` | read | fixed |
+| B6 | The UI thread can wait for the thumbnail cache's disk reads, writes and compaction (one mutex) | `thumbs/src/cache.rs:335`, `:395`, `:505` | read | fixed |
+| B7 | Windows: unpinning lists Quick access through COM on the UI thread | `commands.rs:209`, `places.rs:581` | read | fixed |
 
 ## C. Search and the Windows service
 
-| # | Problem | Where | Evidence |
-|---|---|---|---|
-| C1 | The index never frees deleted files while the service runs: 1M files made and deleted took a 100,000-file index from 5.6 to 57.7 MB, searches from 2.1 to 3.8 ms. Compact above 10,000 dead and 25% of the slots, as on Linux; keep `recent` and `resized` | `index/src/engine.rs:439`, `store.rs:556` | tested |
-| C2 | A folder changed while the drive is first read is skipped (`HighUsn: NextUsn`), and what is directly in it never gets a path. Use `i64::MAX` | `index/src/mft.rs:66` | orphans tested, filter read |
-| C3 | A new search cancels the running one of another pane or the drop-down; that one never gets an answer and stays pending. Cancel by id only | `index/src/remote.rs:124`, `app/src/search.rs:1561` | read |
-| C4 | The app never connects again after the service restarts. The 16th connection at once ends the service, and Windows does not restart it (no failure-actions flag, no Hello timeout) | `app/src/search.rs:1536`, `index/src/pipe.rs:388`, `remote.rs:31`, `helper/src/install.rs:409` | read |
-| C5 | Installing or updating with another account's administrator password ties the service to that account (no `--user`) | `packaging/windows/crowbar.iss:129`, `helper/src/main.rs:78` | read |
-| C6 | Uninstall, install again, then restart: the scheduled deletion takes the new `crowbar-helper.exe` | `helper/src/install.rs:168` | read |
-| C7 | The installer neither brings nor checks for the Visual C++ runtime. `+crt-static` would do. Check with `dumpbin /dependents crowbar.exe` | no `.cargo/config.toml`, `crowbar.iss` | read, to check |
-| C8 | Stopping the service while it reads a drive waits for the whole read (up to 74 s; the stop gives up after 60) | `engine.rs:380`, `journal.rs:201`, `helper/src/run.rs:60` | read |
-| C9 | A drive whose journal fails once is not followed again until a restart; drives plugged in or unlocked later are never indexed | `engine.rs:424`, `run.rs:36` | read |
-| C10 | A failed size reading is saved as it is, so sizes never come; the "could not save" note repeats and stays, and a failed save is not tried again | `mft.rs:36`, `engine.rs:453` | read |
-| C11 | Deleting the indexed name of a hard-linked file leaves a ghost result | `store.rs:323` | read |
-| C12 | Linux: a disk mounted after the start is indexed but not watched (up to 20 min late) | `index/src/local/mod.rs:638`, `:936` | read |
-| C13 | Linux: an older folder listing can undo a newer inotify change until the next rescan | `local/mod.rs:598`, `:759` | read |
-| C14 | The elevated helper takes Program Files and ProgramData from environment variables; use `SHGetKnownFolderPath` | `helper/src/install.rs:52` | read |
+| # | Problem | Where | Evidence | State |
+|---|---|---|---|---|
+| C1 | The index never frees deleted files while the service runs: 1M files made and deleted took a 100,000-file index from 5.6 to 57.7 MB, searches from 2.1 to 3.8 ms. Compact above 10,000 dead and 25% of the slots, as on Linux; keep `recent` and `resized` | `index/src/engine.rs:439`, `store.rs:556` | tested | fixed |
+| C2 | A folder changed while the drive is first read is skipped (`HighUsn: NextUsn`), and what is directly in it never gets a path. Use `i64::MAX` | `index/src/mft.rs:66` | orphans tested, filter read | fixed |
+| C3 | A new search cancels the running one of another pane or the drop-down; that one never gets an answer and stays pending. Cancel by id only | `index/src/remote.rs:124`, `app/src/search.rs:1561` | read | fixed |
+| C4 | The app never connects again after the service restarts. The 16th connection at once ends the service, and Windows does not restart it (no failure-actions flag, no Hello timeout) | `app/src/search.rs:1536`, `index/src/pipe.rs:388`, `remote.rs:31`, `helper/src/install.rs:409` | read | fixed |
+| C5 | Installing or updating with another account's administrator password ties the service to that account (no `--user`) | `packaging/windows/crowbar.iss:129`, `helper/src/main.rs:78` | read | fixed |
+| C6 | Uninstall, install again, then restart: the scheduled deletion takes the new `crowbar-helper.exe` | `helper/src/install.rs:168` | read | fixed |
+| C7 | The installer neither brings nor checks for the Visual C++ runtime. `+crt-static` would do. Check with `dumpbin /dependents crowbar.exe` | no `.cargo/config.toml`, `crowbar.iss` | read, to check | fixed |
+| C8 | Stopping the service while it reads a drive waits for the whole read (up to 74 s; the stop gives up after 60) | `engine.rs:380`, `journal.rs:201`, `helper/src/run.rs:60` | read | fixed |
+| C9 | A drive whose journal fails once is not followed again until a restart; drives plugged in or unlocked later are never indexed | `engine.rs:424`, `run.rs:36` | read | fixed |
+| C10 | A failed size reading is saved as it is, so sizes never come; the "could not save" note repeats and stays, and a failed save is not tried again | `mft.rs:36`, `engine.rs:453` | read | fixed |
+| C11 | Deleting the indexed name of a hard-linked file leaves a ghost result | `store.rs:323` | read | fixed |
+| C12 | Linux: a disk mounted after the start is indexed but not watched (up to 20 min late) | `index/src/local/mod.rs:638`, `:936` | read | fixed |
+| C13 | Linux: an older folder listing can undo a newer inotify change until the next rescan | `local/mod.rs:598`, `:759` | read | fixed |
+| C14 | The elevated helper takes Program Files and ProgramData from environment variables; use `SHGetKnownFolderPath` | `helper/src/install.rs:52` | read | fixed |
 
 ## D. Wrong display or behaviour
 

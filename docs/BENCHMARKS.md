@@ -1434,3 +1434,21 @@ the door over from one that closed. Not measured on Windows yet.
 cache, release build, the versions before and after in turn, 7 runs each, median: 76 ms before,
 81 ms with dates, permissions, extended attributes and links kept. Not in these numbers: a
 move to another disk now waits until the copies are written out to it.
+
+## Freezes and the index service
+
+Linux, release build, 8 threads, warm cache, other builds running: take ratios.
+
+| | Before | After |
+|---|---|---|
+| A 2-3 ms job on the shared threads (as a quick filter) started during a walk of 279,000 files | 137-142 ms | 24-34 ms |
+| The same, 508,000 files | 255-275 ms | 19-26 ms |
+| Folder sizes of `/usr/include` during a size map of `/usr` | 483 ms | 14 ms |
+| That size map | 0.55 s | 0.25 s |
+| Longest wait for 200 lookups in the thumbnail cache while it is written and compacted (`ui_waits`) | 245-313 ms | 0.14-0.16 ms |
+| Peak memory for the thumbnail of an 11 MB PNG (19,000 x 19,000, 16 bits) | 4,235 MB | 4 MB (refused) |
+| Index of 100,000 files after 1M more were made and deleted | 67.0 MB | 7.8 MB |
+| A search in it | 4.0-4.7 ms | 1.9-2.7 ms |
+
+Compacting an index of 1M files takes 110-210 ms beside the searches, which are held up for
+about 1 microsecond.

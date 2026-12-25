@@ -2,7 +2,7 @@
 
 Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
-## Not released yet: file safety
+## Not released yet: file safety, freezes and the index service
 
 - **Closing Crowbar during a copy, an extraction or a compression** no longer leaves a cut-off file under its final name
 - **Split view**: a click on a menu, the palette or a dialog lying over the other pane runs its command on the pane it belongs to; it could hit the other one's files
@@ -15,6 +15,16 @@ Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and 
 - **Copying items of the same name together** (from search results) keeps them apart; folders were merged
 - **Undo** only touches what Crowbar itself made, takes moves between disks back on Linux too, and a step that fails twice no longer blocks the older ones. Retry on Linux copies just the files that failed
 - **Two windows** keep each other's settings and saved searches
+- **No waiting for long walks**: folder Properties, a search without an index, the size map and "Who's using it?" no longer hold up the quick filter, the sorting or the folder sizes; nor does the thumbnail cache's work on the disk
+- **Dead network shares on Linux** are given up on after 15 s, and F5 tries again; they no longer hold up the thumbnails, the folder they are mounted in or closing Crowbar. A folder's size leaves out the shares and `/proc` inside it
+- **Named pipes on Linux** no longer block thumbnails and the preview
+- **Huge pictures on Linux**: one that takes over 600 MB decoded shows an icon (a 10 MB PNG could take 4 GB)
+- **Renaming**: scrolling the field out of view cancels it; the keys were dead, and scrolling back renamed the file to what was typed so far
+- **Unpinning from Quick access** (Windows) no longer holds up the window
+- **Searches in two panes** and the search box's list each get their results; one could wait for ever
+- **The index service** (Windows) is found again after it restarts, restarts after an error, no longer ends when 16 windows connect, stops quickly while it reads a drive, tries a failed drive again, frees the memory of deleted files, and indexes drives that come or are unlocked later (not USB disks). It has the files that changed while a drive was first read, sizes that could not be read at first, and the other name of a hard-linked file. **After the update it reads each drive once more**
+- **The installer** (Windows) installs the service for the account signed in, not the administrator whose password was typed; the programs need no Visual C++ runtime; installing again right after an uninstall no longer loses the service at the next restart
+- **The index on Linux** watches disks mounted while it runs, and an older listing no longer undoes a newer change
 
 ## 1.14.0: one window for many folders
 

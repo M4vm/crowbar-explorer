@@ -205,9 +205,9 @@ mod tests {
 
     #[test]
     fn compacting_in_memory_keeps_everything_live() {
-        let mut ix = sample();
+        let ix = sample();
         let before = paths(&ix);
-        ix.compact().unwrap();
+        let ix = ix.compacted().unwrap();
         assert_eq!(paths(&ix), before);
         assert_eq!(ix.garbage_bytes(), 0);
     }

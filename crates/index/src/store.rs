@@ -1,7 +1,8 @@
 //! The in-memory index of one volume.
 //!
 //! Slots are never reused: a deleted file's node is marked dead and its name
-//! bytes stay in the buffers until the index is compacted (when it is saved).
+//! bytes stay in the buffers until the index is compacted (when it is saved,
+//! and once they are a good part of it: [`VolumeIndex::is_wasteful`]).
 //! So a child whose parent was deleted without its own delete record (a missed
 //! change) points at a dead node and has no path, rather than a wrong one.
 //!
@@ -551,14 +552,27 @@ impl VolumeIndex {
         }
     }
 
-    /// Drops dead nodes and old names. Slots change, so nothing may hold a slot
-    /// across this call. Briefly needs twice the memory.
-    pub fn compact(&mut self) -> io::Result<()> {
-        if self.garbage == 0 && self.live == self.nodes.len() {
-            return Ok(());
-        }
-        *self = Self::from_saved(self.to_saved()?)?;
-        Ok(())
+    /// Slots of deleted files.
+    pub(crate) fn dead(&self) -> usize {
+        self.nodes.len() - self.live
+    }
+
+    /// Whether deleted files, or names files no longer have, take enough room
+    /// to be worth [`Self::compacted`]: over 10,000 slots and a quarter of
+    /// them, or over 1 MB of names and a quarter of them.
+    pub fn is_wasteful(&self) -> bool {
+        let most = |waste: usize, least: usize, all: usize| waste > least && waste > all / 4;
+        most(self.dead(), 10_000, self.nodes.len()) || most(self.garbage, 1 << 20, self.names.len())
+    }
+
+    /// A copy without dead nodes and old names. Its slots are others than
+    /// this index's. Briefly, both and the copy between them are in memory.
+    pub fn compacted(&self) -> io::Result<Self> {
+        let mut ix = Self::from_saved(self.to_saved()?)?;
+        // Not in the saved form. By reference number, so still right.
+        ix.resized.clone_from(&self.resized);
+        ix.recent.clone_from(&self.recent);
+        Ok(ix)
     }
 
     /// The live nodes in slot order, names back to back (see `persist`).
@@ -1341,7 +1355,7 @@ mod tests {
         assert_eq!(total(&back, "Users"), 108);
         // Compacting (after a delete) keeps them too.
         apply(&mut ix, frn(40, 1), frn(30, 1), 0x200, 0, "a.txt");
-        ix.compact().unwrap();
+        let ix = ix.compacted().unwrap();
         assert_eq!(total(&ix, "Users"), 8);
     }
 

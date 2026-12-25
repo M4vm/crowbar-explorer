@@ -13,9 +13,7 @@ use crate::record::Records;
 use crate::store::{Change, JournalPos, VolumeIndex};
 use crossbeam_channel::{Receiver, Sender};
 use std::io;
-#[cfg(windows)]
-use std::sync::RwLockWriteGuard;
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 /// An index shared between the follower thread and searches.
@@ -149,19 +147,71 @@ pub fn apply_journal_buffer(ix: &mut VolumeIndex, buf: &[u8]) -> io::Result<usiz
     Ok(changes)
 }
 
+/// Applies one journal result (see [`apply_journal_buffer`]) to the shared
+/// index, asks `facts_of` for the size and date of the files it changed, and
+/// frees what deleted files took once that is worth it. Returns how many
+/// records changed the index. Only the thread that follows may call this.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn apply_batch(
+    index: &Shared,
+    bytes: &[u8],
+    facts_of: impl Fn(u64) -> Option<(u64, i64)>,
+) -> io::Result<usize> {
+    let (mut changes, resized) = {
+        let mut ix = write(index);
+        let changes = apply_journal_buffer(&mut ix, bytes)?;
+        (changes, ix.take_resized())
+    };
+    if !resized.is_empty() {
+        // Asked of the file system outside the lock: searches go on.
+        let facts: Vec<(u64, (u64, i64))> = resized
+            .into_iter()
+            .filter_map(|frn| Some((frn, facts_of(frn)?)))
+            .collect();
+        let mut ix = write(index);
+        for (frn, (size, modified)) in facts {
+            let resized = ix.set_size(frn, size);
+            changes += usize::from(ix.set_modified(frn, modified) || resized);
+        }
+    }
+    compact_if_wasteful(index);
+    Ok(changes)
+}
+
+/// Swaps in a compacted copy of a wasteful index. The copy is made under the
+/// read lock, so searches go on; nothing else writes meanwhile (see
+/// [`apply_batch`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn compact_if_wasteful(index: &Shared) {
+    let compacted = {
+        let ix = read(index);
+        if !ix.is_wasteful() {
+            return;
+        }
+        ix.compacted()
+    };
+    // Cannot fail for an index that was built or loaded; if it did, the index
+    // would go on as it is.
+    if let Ok(fresh) = compacted {
+        let old = std::mem::replace(&mut *write(index), fresh);
+        // Freed after the lock is given back.
+        drop(old);
+    }
+}
+
 /// The read lock; a panic elsewhere while writing does not lose the index.
 pub(crate) fn read(index: &Shared) -> RwLockReadGuard<'_, VolumeIndex> {
     index.read().unwrap_or_else(PoisonError::into_inner)
 }
 
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn write(index: &Shared) -> RwLockWriteGuard<'_, VolumeIndex> {
     index.write().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(windows)]
 mod imp {
-    use super::{apply_journal_buffer, read, write, FollowEvent, Shared};
+    use super::{apply_batch, read, write, FollowEvent, Shared};
     use crate::mft::read_volume_sized;
     use crate::sizes::imp::facts_by_id;
     use crate::win::{as_bytes, open_volume, query_journal, win_err, Event, Owned};
@@ -271,23 +321,7 @@ mod imp {
                 Err(e) => return Err(e),
             };
             let bytes = &as_bytes(&buf)[..n.min(BUFFER)];
-            let (mut changes, resized) = {
-                let mut ix = write(index);
-                let changes = apply_journal_buffer(&mut ix, bytes)?;
-                (changes, ix.take_resized())
-            };
-            if !resized.is_empty() {
-                // Asked of the file system outside the lock: searches go on.
-                let facts: Vec<(u64, (u64, i64))> = resized
-                    .into_iter()
-                    .filter_map(|frn| Some((frn, facts_by_id(&volume, frn)?)))
-                    .collect();
-                let mut ix = write(index);
-                for (frn, (size, modified)) in facts {
-                    let resized = ix.set_size(frn, size);
-                    changes += usize::from(ix.set_modified(frn, modified) || resized);
-                }
-            }
+            let changes = apply_batch(index, bytes, |frn| facts_by_id(&volume, frn))?;
             if changes > 0 && !send(FollowEvent::Applied { changes }) {
                 return Ok(Outcome::Stopped);
             }
@@ -409,6 +443,80 @@ mod tests {
         );
         let new = ix.slot_of(30 | 1 << 48).unwrap();
         assert_eq!(ix.path_wtf8(new).unwrap(), br"C:\Renamed\new.txt");
+    }
+
+    /// One journal result: 16 new files, each with its deletion.
+    fn made_and_deleted(usn: i64) -> Vec<u8> {
+        let mut buf = (usn + 32).to_le_bytes().to_vec();
+        for i in 0..16 {
+            // NTFS uses a record again, with the next sequence number.
+            let frn = (usn as u64 / 32 % 60_000 + 1) << 48 | (30_000 + i);
+            let name = format!("temporary-{usn}-{i}.txt");
+            buf.extend(v2(frn, 5 | 5 << 48, usn, 0x100, 0, &name));
+            buf.extend(v2(frn, 5 | 5 << 48, usn, 0x8000_0200, 0, &name));
+        }
+        buf
+    }
+
+    #[test]
+    fn deleted_files_are_freed_while_following() {
+        let mut b = Builder::new(r"C:\");
+        for r in 0..2_000u64 {
+            let name = format!("file-{r}.txt");
+            b.add(1 << 48 | (100 + r), 5, 0, name.encode_utf16())
+                .unwrap();
+        }
+        let mut ix = b.finish(JournalPos { id: 7, next_usn: 0 });
+        ix.set_file_sizes(|_| Some(10));
+        let first = ix.memory_bytes();
+        let index: Shared = Arc::new(RwLock::new(ix));
+        // Written and closed: a recent change, with a new size.
+        let mut buf = 32i64.to_le_bytes().to_vec();
+        buf.extend(v2(1 << 48 | 100, 5, 0, 0x8000_0002, 0, "file-0.txt"));
+        assert_eq!(apply_batch(&index, &buf, |_| Some((50, 0))).unwrap(), 1);
+        let mut most = 0;
+        for batch in 1..=10_000 {
+            apply_batch(&index, &made_and_deleted(batch * 32), |_| None).unwrap();
+            most = most.max(read(&index).slot_count());
+        }
+        // 160,000 files came and went.
+        assert!(most < 15_000, "{most} slots");
+        let ix = read(&index);
+        assert_eq!(ix.len(), 2_000);
+        // Up to 10,000 dead ones stay, and the table of 30,016 record numbers.
+        assert!(ix.memory_bytes() < first + 1_500_000);
+        assert_eq!(ix.size(ix.root_slot()), Some(1_999 * 10 + 50));
+        let recent: Vec<_> = ix.recent().map(|(s, _)| ix.name(s).unwrap()).collect();
+        assert_eq!(recent, [b"file-0.txt"]);
+        assert_eq!(ix.journal().next_usn, 10_001 * 32);
+    }
+
+    #[test]
+    fn old_names_are_freed_too() {
+        let mut b = Builder::new(r"C:\");
+        b.add(1 << 48 | 100, 5, 0, "a".encode_utf16()).unwrap();
+        let index: Shared = Arc::new(RwLock::new(b.finish(JournalPos::default())));
+        for i in 0..20_000i64 {
+            let mut buf = i.to_le_bytes().to_vec();
+            let name = format!("{i}-{}", "n".repeat(200));
+            buf.extend(v2(1 << 48 | 100, 5, i, 0x2000, 0, &name));
+            apply_batch(&index, &buf, |_| None).unwrap();
+        }
+        let ix = read(&index);
+        assert!(ix.memory_bytes() < 2 << 20, "{} bytes", ix.memory_bytes());
+        assert_eq!(ix.len(), 1);
+    }
+
+    #[test]
+    fn a_compacted_copy_keeps_what_waits_for_sizes() {
+        let mut ix = Builder::new(r"C:\").finish(JournalPos::default());
+        ix.set_file_sizes(|_| None);
+        let mut buf = 0i64.to_le_bytes().to_vec();
+        buf.extend(v2(1 << 48 | 100, 5, 9, 0x8000_0100, 0, "new.txt"));
+        apply_journal_buffer(&mut ix, &buf).unwrap();
+        let mut copy = ix.compacted().unwrap();
+        assert_eq!(copy.recent().count(), 1);
+        assert_eq!(copy.take_resized(), [1 << 48 | 100]);
     }
 
     #[test]

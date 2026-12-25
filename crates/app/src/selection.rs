@@ -5,6 +5,7 @@
 //! taken in display order at the moment they are made, through [`Rows`].
 
 use std::ffi::OsStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Maps between display rows and flat entry indices.
@@ -48,7 +49,14 @@ pub struct Selection {
     focus: Option<usize>,
     /// Flat index where Shift ranges start.
     anchor: Option<usize>,
+    /// The user's last change of it; `Stamp(0)`: none since the list opened.
+    stamp: Stamp,
 }
+
+/// When the user last changed a selection: no two changes, of any pane, have
+/// the same one. Kept through refreshes, which renumber the items.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stamp(u64);
 
 impl Selection {
     pub fn contains(&self, flat: usize) -> bool {
@@ -65,17 +73,44 @@ impl Selection {
         self.focus
     }
 
+    /// Selects nothing. The focus stays.
     pub fn clear(&mut self) {
+        if self.count > 0 {
+            self.touch();
+        }
+        self.empty();
+    }
+
+    fn empty(&mut self) {
         self.bits.clear();
         self.count = 0;
     }
 
+    /// For [`Self::untouched_since`], when something long starts.
+    pub fn stamp(&self) -> Stamp {
+        self.stamp
+    }
+
+    /// Whether the user has left the selection alone since `then`, or since
+    /// the list was opened: if not, nothing may replace it unasked, as the
+    /// next key may be Del.
+    pub fn untouched_since(&self, then: Stamp) -> bool {
+        self.stamp == then || self.stamp == Stamp::default()
+    }
+
+    /// The user changes the selection or the focus.
+    fn touch(&mut self) {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        self.stamp = Stamp(LAST.fetch_add(1, Ordering::Relaxed) + 1);
+    }
+
     /// Selects every row shown.
     pub fn select_rows(&mut self, rows: &dyn Rows) {
+        self.touch();
         if rows.len() == rows.count() {
             return self.select_all(rows.len());
         }
-        self.clear();
+        self.empty();
         for row in 0..rows.len() {
             self.set(rows.flat(row), true);
         }
@@ -108,6 +143,7 @@ impl Selection {
         if row >= rows.len() {
             return;
         }
+        self.touch();
         let flat = rows.flat(row);
         match (mods.ctrl, mods.shift) {
             (_, true) => self.extend(rows, row, mods.ctrl),
@@ -126,6 +162,7 @@ impl Selection {
         let Some(last) = rows.len().checked_sub(1) else {
             return;
         };
+        self.touch();
         let row = row.min(last);
         let flat = rows.flat(row);
         if mods.shift {
@@ -177,7 +214,10 @@ impl Selection {
         }
         found.extend(find_everywhere(new, &missing));
 
-        let mut out = Selection::default();
+        let mut out = Selection {
+            stamp: self.stamp,
+            ..Selection::default()
+        };
         for &(flat, at) in &found {
             if self.contains(flat) {
                 out.set(at, true);
@@ -211,14 +251,20 @@ impl Selection {
     }
 
     /// Selects exactly `flats`, with the focus and anchor on `focus` (items
-    /// an operation just created).
+    /// an operation just created). Not a change by the user: the stamp stays.
     pub fn select_only(&mut self, flats: impl IntoIterator<Item = usize>, focus: usize) {
-        self.clear();
+        self.empty();
         for flat in flats {
             self.set(flat, true);
         }
         self.focus = Some(focus);
         self.anchor = Some(focus);
+    }
+
+    /// [`Self::select_only`], for items the user asked to be shown.
+    pub fn choose(&mut self, flats: impl IntoIterator<Item = usize>, focus: usize) {
+        self.touch();
+        self.select_only(flats, focus);
     }
 
     /// The flat index of each of `names` that `rows` has (any order), in one
@@ -263,19 +309,21 @@ impl Selection {
             out.focus = Some(flat);
             out.anchor = Some(flat);
         }
+        out.touch();
         out
     }
 
     /// Ctrl+Space: toggles the focused item.
     pub fn toggle_focus(&mut self) {
         if let Some(flat) = self.focus {
+            self.touch();
             self.set(flat, !self.contains(flat));
             self.anchor = Some(flat);
         }
     }
 
     fn only(&mut self, flat: usize) {
-        self.clear();
+        self.empty();
         self.set(flat, true);
         self.anchor = Some(flat);
     }
@@ -291,7 +339,7 @@ impl Selection {
             .or_else(|| self.focus_row(rows))
             .unwrap_or(0);
         if !add {
-            self.clear();
+            self.empty();
         }
         for r in anchor_row.min(row)..=anchor_row.max(row) {
             self.set(rows.flat(r), true);
@@ -456,6 +504,57 @@ mod tests {
             },
         );
         assert_eq!(s.flats().collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    /// A long copy ends: what it made is selected only if the user left the
+    /// selection alone, however often the folder was listed again meanwhile.
+    #[test]
+    fn a_change_by_the_user_is_noticed_across_refreshes() {
+        let old = Table::new(&["a", "b", "c"], &[0, 1, 2]);
+        let new = Table::new(&["b", "c", "d"], &[0, 1, 2]);
+        let mut s = Selection::default();
+        s.click(&old, 1, PLAIN);
+        let then = s.stamp();
+        let mut s = s.carry_over(&old, &new);
+        assert_eq!(s.flats().collect::<Vec<_>>(), [0], "renumbered");
+        assert!(s.untouched_since(then));
+        s.keep_shown(&new);
+        s.select_only([1], 1);
+        assert!(s.untouched_since(then), "not the user's change");
+        // Any change counts, also back to the same item, or the focus alone.
+        for mods in [PLAIN, CTRL, SHIFT] {
+            let mut moved = s.clone();
+            moved.move_to(&new, 1, mods);
+            assert!(!moved.untouched_since(then), "{mods:?}");
+            assert!(moved.untouched_since(moved.stamp()));
+        }
+        let mut cleared = s.clone();
+        cleared.clear();
+        assert!(!cleared.untouched_since(then));
+        let mut chosen = s.clone();
+        chosen.choose([1], 1);
+        assert!(!chosen.untouched_since(then));
+        let boxed = Selection::boxed(&s, &new, [0], PLAIN);
+        assert!(!boxed.untouched_since(then));
+        // A list opened since (or another pane's) that nobody touched.
+        assert!(Selection::default().untouched_since(then));
+        // Clearing nothing changes nothing.
+        let mut nothing = Selection::default();
+        nothing.clear();
+        assert!(nothing.untouched_since(then));
+    }
+
+    /// The folder is listed again under a Ctrl or Shift selection box: the
+    /// selection it started from is renumbered with it.
+    #[test]
+    fn a_box_goes_on_over_a_new_listing() {
+        let old = Table::new(&["gone", "keep", "x", "y"], &[0, 1, 2, 3]);
+        let new = Table::new(&["keep", "x", "y"], &[0, 1, 2]);
+        let mut base = Selection::default();
+        base.click(&old, 1, PLAIN);
+        let base = base.carry_over(&old, &new);
+        let s = Selection::boxed(&base, &new, [2], CTRL);
+        assert_eq!(s.flats().collect::<Vec<_>>(), [0, 2], "keep and y, not x");
     }
 
     /// Del, then Shift+Down: from where the deleted item was, not from the

@@ -387,7 +387,12 @@ impl CrowbarApp {
         let (folder, name) = (path.parent()?, path.file_name()?);
         self.leave_map();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        self.pane.select_after = Some((folder.to_path_buf(), vec![name.to_owned()], until));
+        self.pane.select_after = Some(super::commands::SelectAfter {
+            folder: folder.to_path_buf(),
+            names: vec![name.to_owned()],
+            until,
+            unless_touched: None,
+        });
         Some(NavCommand::Go(folder.to_path_buf()))
     }
 

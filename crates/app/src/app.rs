@@ -1595,7 +1595,7 @@ impl eframe::App for CrowbarApp {
             }
         }
         if !renamed.is_empty() {
-            self.select_landed(&renamed);
+            self.select_landed(&renamed, None);
         }
         if let Some(command) = command {
             self.run(&ctx, command);
@@ -1790,7 +1790,7 @@ impl CrowbarApp {
         if let Some(ui::suggest::Item::Here(flat)) = picked {
             if !self.pane.folder.is_results() && self.pane.folder.get(flat).is_some() {
                 self.uncover(&[flat]);
-                self.pane.selection.select_only([flat], flat);
+                self.pane.selection.choose([flat], flat);
                 self.pane.scroll = Scroll::Row(self.pane.folder.row_of(flat));
             }
         }
@@ -1828,7 +1828,7 @@ impl CrowbarApp {
                 self.pane.search_box.clear();
                 if self.pane.folder.get(flat).is_some() {
                     self.uncover(&[flat]);
-                    self.pane.selection.select_only([flat], flat);
+                    self.pane.selection.choose([flat], flat);
                     self.pane.scroll = Scroll::Row(self.pane.folder.row_of(flat));
                 }
                 None

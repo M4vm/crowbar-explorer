@@ -25,7 +25,6 @@ use crowbar_fs_engine::{Lister, Watcher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
 
 use super::commands::{CutMarks, WantSelect};
 
@@ -85,7 +84,7 @@ pub(super) struct Pane {
     pub(super) sizes: crate::sizes::SizesWatch,
     /// A file to select once its folder (just opened) lists it, and when to
     /// stop waiting.
-    pub(super) select_after: Option<(PathBuf, Vec<std::ffi::OsString>, Instant)>,
+    pub(super) select_after: Option<super::commands::SelectAfter>,
     /// A selection box being drawn.
     pub(super) marquee: Option<ui::marquee::Marquee>,
 }

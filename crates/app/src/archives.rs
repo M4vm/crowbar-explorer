@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::selection::Stamp;
 use crossbeam_channel::{Receiver, Sender};
 use crowbar_fs_engine::{archive, ControlFlow};
 
@@ -36,6 +37,8 @@ pub struct Finished {
     pub purpose: Purpose,
     /// What was made (for `All`: the new folder), or why not.
     pub result: Result<Vec<PathBuf>, String>,
+    /// The selection when it started, as given to [`Extractions::start`].
+    pub selection: Stamp,
 }
 
 struct Job {
@@ -68,8 +71,16 @@ impl Extractions {
     }
 
     /// Starts extracting `items` (paths inside `archive`; ignored for
-    /// `All`). `what` names the job while it runs.
-    pub fn start(&mut self, purpose: Purpose, archive: PathBuf, items: Vec<PathBuf>, what: String) {
+    /// `All`). `what` names the job while it runs; `selection` comes back
+    /// with what was made.
+    pub fn start(
+        &mut self,
+        purpose: Purpose,
+        archive: PathBuf,
+        items: Vec<PathBuf>,
+        what: String,
+        selection: Stamp,
+    ) {
         let job = Job {
             what,
             compress: purpose == Purpose::Compress,
@@ -104,7 +115,12 @@ impl Extractions {
                 } else {
                     run(purpose, &archive, &items, &mut progress)
                 };
-                let _ = tx.send((id, Finished { purpose, result }));
+                let finished = Finished {
+                    purpose,
+                    result,
+                    selection,
+                };
+                let _ = tx.send((id, finished));
                 repaint.request_repaint();
             });
         match started {
@@ -115,6 +131,7 @@ impl Extractions {
                     Finished {
                         purpose,
                         result: Err(format!("Cannot extract: {e}")),
+                        selection,
                     },
                 ));
             }
@@ -261,6 +278,7 @@ mod tests {
             zip.clone(),
             vec![PathBuf::from(r"a\readme.txt")],
             "readme.txt".into(),
+            Stamp::default(),
         );
         assert!(x
             .busy()
@@ -271,7 +289,13 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&made[0]).unwrap(), "hello");
         assert!(made[0].starts_with(std::env::temp_dir()));
 
-        x.start(Purpose::All, zip.clone(), Vec::new(), "box.zip".into());
+        x.start(
+            Purpose::All,
+            zip.clone(),
+            Vec::new(),
+            "box.zip".into(),
+            Stamp::default(),
+        );
         let done = wait(&mut x);
         assert_eq!(done[0].result.as_ref().unwrap(), &[dir.join("box")]);
         assert!(dir.join("box").join("a").join("readme.txt").is_file());
@@ -282,6 +306,7 @@ mod tests {
             zip,
             vec![PathBuf::from("nope")],
             "nope".into(),
+            Stamp::default(),
         );
         assert!(wait(&mut x)[0].result.is_err());
         assert!(x.busy().is_none());

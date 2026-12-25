@@ -9,7 +9,7 @@
 use super::CrowbarApp;
 use crate::archives::{Finished, Purpose};
 use crate::search::{leaf, parent};
-use crate::selection::{find_flat, Mods, Rows, Selection};
+use crate::selection::{find_flat, Mods, Rows, Selection, Stamp};
 use crate::shell::clipboard::{self, Effect, Files};
 use crate::shell::context_menu::{self, Choice, Request, Target};
 use crate::shell::dragdrop::{self, same_path, Zone, ZoneRow};
@@ -51,13 +51,26 @@ pub(super) struct WantSelect {
     keep_filter: bool,
     /// Set when the operation ends: stop waiting after this.
     until: Option<Instant>,
+    /// The selection when it started: one the user changed since stays.
+    unless_touched: Stamp,
+}
+
+/// Items made some other way, to select once `folder` lists them.
+pub(super) struct SelectAfter {
+    pub folder: PathBuf,
+    pub names: Vec<OsString>,
+    pub until: Instant,
+    /// The selection when a job in the background started: one the user
+    /// changed since stays.
+    pub unless_touched: Option<Stamp>,
 }
 
 /// A queue job not ended yet, and what to do when it ends.
 pub(super) struct QueueWatch {
     id: JobId,
-    /// Select what it made if this folder is still shown.
-    select_in: Option<PathBuf>,
+    /// Select what it made if this folder is still shown, and its selection
+    /// is still the one it had.
+    select_in: Option<(PathBuf, Stamp)>,
     /// A paste of cut files: the clipboard's sequence, emptied once done.
     clipboard: Option<u32>,
 }
@@ -412,7 +425,9 @@ impl CrowbarApp {
         };
         if !items.is_empty() {
             self.message = None;
-            self.extractions.start(purpose, archive, items, what);
+            let selection = self.pane.selection.stamp();
+            self.extractions
+                .start(purpose, archive, items, what, selection);
         }
     }
 
@@ -432,8 +447,9 @@ impl CrowbarApp {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            let selection = self.pane.selection.stamp();
             self.extractions
-                .start(Purpose::All, archive, Vec::new(), what);
+                .start(Purpose::All, archive, Vec::new(), what, selection);
         }
     }
 
@@ -474,7 +490,7 @@ impl CrowbarApp {
             // Selected once the folder shows them.
             Purpose::Here | Purpose::Compress => {
                 self.pane.refresh.changed(Instant::now());
-                self.select_landed(&made);
+                self.select_landed(&made, Some(finished.selection));
                 None
             }
         }
@@ -890,8 +906,9 @@ impl CrowbarApp {
             many => format!("{} items", crate::format::thousands(many.len() as u64)),
         };
         let folder = self.pane.folder.path().to_path_buf();
+        let selection = self.pane.selection.stamp();
         self.extractions
-            .start(Purpose::Compress, folder, sources, what);
+            .start(Purpose::Compress, folder, sources, what, selection);
     }
 
     /// Each selected archive unpacked here, or into a new folder beside it.
@@ -902,7 +919,9 @@ impl CrowbarApp {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            self.extractions.start(purpose, archive, Vec::new(), what);
+            let selection = self.pane.selection.stamp();
+            self.extractions
+                .start(purpose, archive, Vec::new(), what, selection);
         }
     }
 
@@ -1586,7 +1605,7 @@ impl CrowbarApp {
             let here = select && !self.pane.folder.is_results();
             self.queue_watch.push(QueueWatch {
                 id,
-                select_in: here.then_some(dest),
+                select_in: here.then(|| (dest, self.pane.selection.stamp())),
                 clipboard,
             });
         }
@@ -1633,10 +1652,10 @@ impl CrowbarApp {
                 clipboard::clear_if_unchanged(self.hwnd, sequence);
             }
         }
-        let shown = watch.select_in.filter(|folder| {
+        let shown = watch.select_in.filter(|(folder, _)| {
             same_path(folder, self.pane.folder.path()) && !self.pane.folder.is_results()
         });
-        if let Some(folder) = shown {
+        if let Some((folder, unless_touched)) = shown {
             let names = job
                 .created
                 .iter()
@@ -1650,6 +1669,7 @@ impl CrowbarApp {
                 rename: false,
                 keep_filter: false,
                 until: Some(now + SELECT_WAIT),
+                unless_touched,
             });
             self.try_select(now);
         }
@@ -1777,6 +1797,7 @@ impl CrowbarApp {
             rename,
             keep_filter: false,
             until: None,
+            unless_touched: self.pane.selection.stamp(),
         });
     }
 
@@ -1869,20 +1890,29 @@ impl CrowbarApp {
     /// rename gave new names, once the folder lists them all (or, when the
     /// wait is over, those it lists).
     pub(super) fn select_waiting(&mut self, now: Instant) {
-        let Some((folder, names, until)) = &self.pane.select_after else {
+        let Some(after) = &self.pane.select_after else {
             return;
         };
-        let over = now > *until;
+        let (folder, names) = (&after.folder, &after.names);
+        let over = now > after.until;
         if self.pane.folder.path() != folder.as_path() || self.pane.folder.is_results() {
             if over {
                 self.pane.select_after = None;
             }
             return;
         }
+        let touched = after
+            .unless_touched
+            .is_some_and(|then| !self.pane.selection.untouched_since(then));
+        if touched {
+            self.pane.select_after = None;
+            return;
+        }
         let found = Selection::find_names(&self.pane.folder, names);
         if found.len() < names.len() && !over {
             return; // not all listed yet
         }
+        let background = after.unless_touched.is_some();
         self.pane.select_after = None;
         self.uncover(&found);
         let Some(focus) = found
@@ -1892,14 +1922,20 @@ impl CrowbarApp {
         else {
             return;
         };
-        self.pane.selection.select_only(found, focus);
+        if background {
+            self.pane.selection.select_only(found, focus);
+        } else {
+            self.pane.selection.choose(found, focus);
+        }
         self.pane.scroll = Scroll::Row(self.pane.folder.row_of(focus));
         self.pane.type_ahead.reset();
     }
 
     /// After a batch rename (or its undo): the items under their names now
-    /// are selected once listed, when they are in the folder shown.
-    pub(super) fn select_landed(&mut self, paths: &[PathBuf]) {
+    /// are selected once listed, when they are in the folder shown. After a
+    /// job in the background, only if the user has not changed the selection
+    /// `since` it started.
+    pub(super) fn select_landed(&mut self, paths: &[PathBuf], since: Option<Stamp>) {
         if self.pane.folder.is_results() {
             return;
         }
@@ -1910,12 +1946,19 @@ impl CrowbarApp {
             .filter_map(|p| p.file_name().map(ToOwned::to_owned))
             .collect();
         if !names.is_empty() {
-            self.pane.select_after = Some((folder, names, Instant::now() + SELECT_WAIT));
+            self.pane.select_after = Some(SelectAfter {
+                folder,
+                names,
+                until: Instant::now() + SELECT_WAIT,
+                unless_touched: since,
+            });
         }
     }
 
     /// Selects what the last operation created, once it ended and the list
-    /// shows all of it (or the wait is over).
+    /// shows all of it (or the wait is over). Not when the user has selected
+    /// something else since it started: a Del would take the wrong files.
+    /// (A new folder is still selected, to be named.)
     pub(super) fn try_select(&mut self, now: Instant) {
         let Some(want) = &self.pane.want else {
             return;
@@ -1923,7 +1966,8 @@ impl CrowbarApp {
         let Some(until) = want.until else {
             return; // still running
         };
-        if want.names.is_empty() || want.folder != self.pane.folder.path() {
+        let touched = !want.rename && !self.pane.selection.untouched_since(want.unless_touched);
+        if touched || want.names.is_empty() || want.folder != self.pane.folder.path() {
             self.pane.want = None;
             return;
         }
@@ -1956,10 +2000,15 @@ impl CrowbarApp {
         }
     }
 
-    /// A refresh replaced the list: carries the cut marks and the rename over.
+    /// A refresh replaced the list: carries the cut marks, the rename and
+    /// what a selection box started from over.
     pub(super) fn carry_marks(&mut self, new: &crate::folder::FolderModel) {
         if let Some(cut) = &mut self.pane.cut {
             cut.items = cut.items.carry_over(&self.pane.folder, new);
+        }
+        if let Some(marquee) = &mut self.pane.marquee {
+            marquee.base = marquee.base.carry_over(&self.pane.folder, new);
+            marquee.base.keep_shown(new);
         }
         if let Some(rename) = &mut self.pane.rename {
             match find_flat(new, &rename.key, rename.flat) {
@@ -1992,6 +2041,7 @@ impl CrowbarApp {
         self.menu = None;
         self.drag = None;
         self.pane.rename = None;
+        self.pane.marquee = None;
         self.pane.cut = None;
         self.pane.want = None;
         self.message = None;

@@ -50,6 +50,11 @@ Check (Test-Path "$user\crowbar-helper.exe") "per-user: crowbar-helper.exe"
 Check (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Crowbar Explorer.lnk") "per-user: Start menu shortcut"
 $version = (Get-Item "$user\crowbar.exe").VersionInfo.ProductVersion
 Check ($version -eq $env:APP_VERSION) "per-user: version $version"
+foreach ($exe in 'crowbar.exe', 'crowbar-helper.exe') {
+    # The names of the DLLs a program needs are plain text in it.
+    $bytes = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$user\$exe"))
+    Check (-not ($bytes -match '(?i)(vcruntime|msvcp)140[_0-9a-z]*\.dll')) "per-user: $exe needs no Visual C++ runtime"
+}
 Check (-not (Service)) "per-user: no service"
 SetExplorer $user 'per-user'
 Uninstall $user

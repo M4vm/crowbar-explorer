@@ -34,6 +34,8 @@ cargo run --release -p crowbar-bench -- --make-fixture fixtures\100k 100000
 cargo run --release -p crowbar-bench -- fixtures\100k   # the listing benchmark
 ```
 
+On Windows the C runtime is built into the programs (`.cargo/config.toml`), so they run without the Visual C++ Redistributable. A `RUSTFLAGS` variable of your own replaces that setting.
+
 Every performance claim needs a number from `crowbar-bench`; they are collected in [BENCHMARKS.md](BENCHMARKS.md). The project guide for Claude Code is [CLAUDE.md](../CLAUDE.md); [PROMPTS.md](PROMPTS.md) holds the prompts used phase by phase.
 
 ## Packages

@@ -2014,6 +2014,18 @@ impl CrowbarApp {
         }
     }
 
+    /// What is to be selected may take its time from now on: the refresh
+    /// that lists it was held back while the pane was hidden.
+    pub(super) fn wait_again(&mut self, now: Instant) {
+        let until = now + SELECT_WAIT;
+        if let Some(after) = &mut self.pane.select_after {
+            after.until = after.until.max(until);
+        }
+        if let Some(ended) = self.pane.want.as_mut().and_then(|w| w.until.as_mut()) {
+            *ended = (*ended).max(until);
+        }
+    }
+
     /// Selects what the last operation created, once it ended and the list
     /// shows all of it (or the wait is over). Not when the user has selected
     /// something else since it started: a Del would take the wrong files.

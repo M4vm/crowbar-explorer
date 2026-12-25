@@ -841,6 +841,28 @@ impl CrowbarApp {
         (new_line != line).then_some(new_line as f32 * view.stride + within)
     }
 
+    /// Notes whether the pane swapped in is on screen. A hidden one that
+    /// changed is refreshed when it is shown again (a search in it goes on).
+    fn show_pane(&mut self, shown: bool, now: Instant) {
+        let shown = shown || self.pane.query.is_some();
+        if self.pane.refresh.set_shown(shown, now) {
+            self.wait_again(now);
+        }
+    }
+
+    /// After another tab was shown: its panes that changed while hidden
+    /// refresh from this frame on.
+    pub(super) fn catch_up(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let (tab, focus) = (self.active, self.tab().focus);
+        for slot in 0..self.tab().panes.len() {
+            self.focus_on(tab, slot);
+            self.show_pane(true, now);
+            self.step_refresh(ctx, now);
+        }
+        self.focus_on(tab, focus);
+    }
+
     /// Starts a due refresh, and swaps a settled one in.
     fn step_refresh(&mut self, ctx: &egui::Context, now: Instant) {
         // A new search replaces one still running (dropping it cancels it).
@@ -935,6 +957,7 @@ impl CrowbarApp {
             }
         }
         self.poll_watcher(now);
+        self.show_pane(shown, now);
         self.step_refresh(ctx, now);
         self.step_map(ctx, now, shown);
         // Not on the map: a walk would go over the same folders twice.
@@ -943,7 +966,10 @@ impl CrowbarApp {
             .sizes
             .step(&mut self.pane.folder, &self.searcher, listed, ctx, now);
         self.renew_rows();
-        self.select_waiting(now);
+        // Not from a list known to be old: its refresh comes when it is shown.
+        if !self.pane.refresh.is_held() {
+            self.select_waiting(now);
+        }
     }
 
     /// Keyboard and mouse shortcuts that work anywhere outside the address field.

@@ -417,6 +417,7 @@ impl CrowbarApp {
     /// Opens what other Crowbars were started on, each in a tab.
     pub(super) fn open_handed(&mut self, ctx: &egui::Context) {
         while let Some(ask) = self.listener.as_ref().and_then(|l| l.next()) {
+            let before = self.active;
             self.leave_pane();
             match ask {
                 Ask::Open(folder) => match self.tab_on(&folder) {
@@ -430,6 +431,9 @@ impl CrowbarApp {
                     self.keep_tabs();
                 }
                 Ask::Tabs(_) => {}
+            }
+            if self.active != before {
+                self.catch_up(ctx);
             }
         }
     }
@@ -692,6 +696,9 @@ impl CrowbarApp {
             TabKey::OtherPane => self.switch_pane(),
             TabKey::Move(from, to) => self.move_tab(from, to),
             TabKey::ToOtherPane { moving } => self.send_to_other_pane(moving),
+        }
+        if moves {
+            self.catch_up(ctx);
         }
     }
 

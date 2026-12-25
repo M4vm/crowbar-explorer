@@ -127,7 +127,9 @@ impl Drop for Busy {
         }
         if self.state.slow.load(Ordering::Relaxed) {
             if let Some(slow) = count.slow.get_mut(&self.kind) {
-                slow.busy -= 1;
+                // Zero already if the kind answered meanwhile and then timed
+                // out anew: this job was not counted there.
+                slow.busy = slow.busy.saturating_sub(1);
             }
         }
     }

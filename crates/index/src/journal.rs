@@ -152,7 +152,7 @@ pub fn apply_journal_buffer(ix: &mut VolumeIndex, buf: &[u8]) -> io::Result<usiz
 /// frees what deleted files took once that is worth it. Returns how many
 /// records changed the index. Only the thread that follows may call this.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn apply_batch(
+pub(crate) fn apply_batch(
     index: &Shared,
     bytes: &[u8],
     facts_of: impl Fn(u64) -> Option<(u64, i64)>,
@@ -176,6 +176,14 @@ fn apply_batch(
     }
     compact_if_wasteful(index);
     Ok(changes)
+}
+
+/// Every change from before following started is applied: some of them can be
+/// older than what the index holds, as it was read while they were made (see
+/// [`VolumeIndex::apply`]). From here on every change carries its difference.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn settle(index: &Shared) {
+    write(index).add_up_folders();
 }
 
 /// Swaps in a compacted copy of a wasteful index. The copy is made under the
@@ -211,7 +219,7 @@ pub(crate) fn write(index: &Shared) -> RwLockWriteGuard<'_, VolumeIndex> {
 
 #[cfg(windows)]
 mod imp {
-    use super::{apply_batch, read, write, FollowEvent, Shared};
+    use super::{apply_batch, read, settle, write, FollowEvent, Shared};
     use crate::mft::read_volume_sized;
     use crate::sizes::imp::facts_by_id;
     use crate::win::{as_bytes, open_volume, query_journal, win_err, Event, Owned};
@@ -290,6 +298,9 @@ mod imp {
                     }
                     let changes = *total;
                     behind = None;
+                    if changes > 0 {
+                        settle(index);
+                    }
                     send(FollowEvent::CaughtUp {
                         changes,
                         took: start.elapsed(),

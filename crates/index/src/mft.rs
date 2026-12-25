@@ -1,6 +1,7 @@
 //! Reading a whole volume's names from the MFT with `FSCTL_ENUM_USN_DATA`.
 
-use crate::store::VolumeIndex;
+use crate::record::enum_buffer;
+use crate::store::{Builder, JournalPos, VolumeIndex};
 use std::io;
 
 /// Output buffer for each `FSCTL_ENUM_USN_DATA` call. Larger buffers are no
@@ -12,8 +13,8 @@ pub const DEFAULT_BUFFER: usize = 64 << 10;
 /// `buffer` bytes per call. Needs administrator rights: without them it fails
 /// with `PermissionDenied`.
 ///
-/// The index records where the change journal stood, so changes made while
-/// it was read can be applied afterwards.
+/// The index records where the change journal stood before, so changes made
+/// while it was read can be applied afterwards.
 pub fn read_volume(root: &str, buffer: usize) -> io::Result<VolumeIndex> {
     #[cfg(windows)]
     {
@@ -37,10 +38,44 @@ pub fn read_volume_sized(root: &str) -> io::Result<VolumeIndex> {
     Ok(ix)
 }
 
+/// Where [`read_names`] gets the records from: the volume, or a test's own.
+trait Names {
+    /// What `FSCTL_ENUM_USN_DATA` answers: the records from reference number
+    /// `start` on whose last change has a USN of at most `high`, or `None`
+    /// past the last one.
+    fn batch(&mut self, start: u64, high: i64) -> io::Result<Option<&[u8]>>;
+}
+
+/// Reads every record of `names`; `journal` is where the journal stood before.
+///
+/// All of them are wanted, whatever their USN. Asked only up to where the
+/// journal stood, NTFS leaves out what changed since: the journal brings a
+/// folder back later, but not the links to it from the files in it, which did
+/// not change. So the index can be newer than `journal`, and applying the
+/// changes from there on goes over some of them again (see
+/// [`VolumeIndex::apply`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn read_names(root: &str, journal: JournalPos, names: &mut impl Names) -> io::Result<VolumeIndex> {
+    let mut builder = Builder::new(root);
+    let mut start = 0;
+    while let Some(bytes) = names.batch(start, i64::MAX)? {
+        let (next, records) = enum_buffer(bytes)?;
+        for record in records {
+            let r = record?;
+            builder.add(r.frn, r.parent, r.attributes, r.name_units())?;
+        }
+        if next == start {
+            break; // No progress: stop rather than loop forever.
+        }
+        start = next;
+    }
+    Ok(builder.finish(journal))
+}
+
 #[cfg(windows)]
 mod imp {
-    use crate::record::enum_buffer;
-    use crate::store::{Builder, JournalPos, VolumeIndex};
+    use super::{read_names, Names};
+    use crate::store::{JournalPos, VolumeIndex};
     use crate::win::{as_bytes, open_volume, query_journal, win_err, Owned};
     use std::ffi::c_void;
     use std::io;
@@ -59,31 +94,34 @@ mod imp {
                 e
             }
         })?;
-        let mut builder = Builder::new(root);
-        let mut input = MFT_ENUM_DATA_V1 {
-            StartFileReferenceNumber: 0,
-            LowUsn: 0,
-            HighUsn: journal.NextUsn,
-            MinMajorVersion: 2,
-            MaxMajorVersion: 3,
+        let mut names = Volume {
+            volume,
+            // u64 elements keep the buffer 8-byte aligned, as USN records are.
+            buf: vec![0u64; buffer.max(4096) / 8],
         };
-        // u64 elements keep the buffer 8-byte aligned, as USN records are.
-        let mut buf = vec![0u64; buffer.max(4096) / 8];
-        while let Some(bytes) = enum_usn_data(&volume, &input, &mut buf)? {
-            let (next, records) = enum_buffer(bytes)?;
-            for record in records {
-                let r = record?;
-                builder.add(r.frn, r.parent, r.attributes, r.name_units())?;
-            }
-            if next == input.StartFileReferenceNumber {
-                break; // No progress: stop rather than loop forever.
-            }
-            input.StartFileReferenceNumber = next;
-        }
-        Ok(builder.finish(JournalPos {
+        let pos = JournalPos {
             id: journal.UsnJournalID,
             next_usn: journal.NextUsn,
-        }))
+        };
+        read_names(root, pos, &mut names)
+    }
+
+    struct Volume {
+        volume: Owned,
+        buf: Vec<u64>,
+    }
+
+    impl Names for Volume {
+        fn batch(&mut self, start: u64, high: i64) -> io::Result<Option<&[u8]>> {
+            let input = MFT_ENUM_DATA_V1 {
+                StartFileReferenceNumber: start,
+                LowUsn: 0,
+                HighUsn: high,
+                MinMajorVersion: 2,
+                MaxMajorVersion: 3,
+            };
+            enum_usn_data(&self.volume, &input, &mut self.buf)
+        }
     }
 
     /// One `FSCTL_ENUM_USN_DATA` call: the bytes it returned, or `None` at the
@@ -121,6 +159,269 @@ mod imp {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::journal::{apply_batch, settle, Shared};
+    use crate::record::build::v2;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, RwLock};
+
+    const CREATE: u32 = 0x100;
+    const EXTEND: u32 = 0x2;
+    const DELETE: u32 = 0x200;
+    const OLD_NAME: u32 = 0x1000;
+    const NEW_NAME: u32 = 0x2000;
+    const INFO: u32 = 0x8000;
+    const CLOSE: u32 = 0x8000_0000;
+    const ROOT: u64 = 5 | 5 << 48;
+
+    #[derive(Clone)]
+    struct File {
+        frn: u64,
+        parent: u64,
+        dir: bool,
+        name: String,
+        size: u64,
+        usn: i64,
+    }
+
+    /// A made-up NTFS volume that random changes happen to, more of them
+    /// while it is read.
+    struct Disk {
+        /// By record number.
+        files: BTreeMap<u64, File>,
+        /// How often each record number was used.
+        used: BTreeMap<u64, u64>,
+        journal: Vec<u8>,
+        next_usn: i64,
+        seed: u64,
+        out: Vec<u8>,
+        /// Changes after each batch.
+        busy: u64,
+    }
+
+    impl Disk {
+        fn new(seed: u64) -> Self {
+            let root = File {
+                frn: ROOT,
+                parent: ROOT,
+                dir: true,
+                name: ".".into(),
+                size: 0,
+                usn: 0,
+            };
+            Self {
+                files: BTreeMap::from([(5, root)]),
+                used: BTreeMap::new(),
+                journal: Vec::new(),
+                next_usn: 1,
+                seed: seed << 32 | 0x9E37_79B9,
+                out: Vec::new(),
+                busy: 0,
+            }
+        }
+
+        fn random(&mut self, below: u64) -> u64 {
+            self.seed ^= self.seed << 13;
+            self.seed ^= self.seed >> 7;
+            self.seed ^= self.seed << 17;
+            (self.seed >> 20) % below
+        }
+
+        fn any(&mut self, wanted: impl Fn(&File) -> bool) -> Option<File> {
+            let all: Vec<File> = self.files.values().filter(|f| wanted(f)).cloned().collect();
+            let at = self.random(all.len().max(1) as u64) as usize;
+            all.get(at).cloned()
+        }
+
+        fn log(&mut self, f: &File, reason: u32) -> i64 {
+            let attributes = if f.dir { 0x10 } else { 0x20 };
+            let usn = self.next_usn;
+            self.next_usn += 1;
+            let record = v2(f.frn, f.parent, usn, reason, attributes, &f.name);
+            self.journal.extend(record);
+            usn
+        }
+
+        /// Whether `frn` is `folder` or somewhere below it.
+        fn below(&self, mut frn: u64, folder: u64) -> bool {
+            while frn != folder && frn != ROOT {
+                frn = self.files[&(frn & 0xFFFF)].parent;
+            }
+            frn == folder
+        }
+
+        fn change(&mut self) {
+            let name = format!("n{}", self.next_usn);
+            match self.random(8) {
+                0..=2 => {
+                    let Some(parent) = self.any(|f| f.dir) else {
+                        return;
+                    };
+                    // Often one that was used before.
+                    let record = 20 + self.random(40);
+                    if self.files.contains_key(&record) {
+                        return;
+                    }
+                    let used = self.used.entry(record).or_default();
+                    *used += 1;
+                    let mut f = File {
+                        frn: *used << 48 | record,
+                        parent: parent.frn,
+                        dir: false,
+                        name,
+                        size: 0,
+                        usn: 0,
+                    };
+                    f.dir = self.random(2) == 0;
+                    self.log(&f, CREATE);
+                    f.usn = self.log(&f, CREATE | CLOSE);
+                    self.files.insert(record, f);
+                }
+                3 => {
+                    let Some(mut f) = self.any(|f| !f.dir) else {
+                        return;
+                    };
+                    f.size = self.random(1000);
+                    f.usn = self.log(&f, EXTEND | CLOSE);
+                    self.files.insert(f.frn & 0xFFFF, f);
+                }
+                4 => {
+                    // Its date or attributes: also a folder's.
+                    let Some(mut f) = self.any(|f| f.frn != ROOT) else {
+                        return;
+                    };
+                    f.usn = self.log(&f, INFO | CLOSE);
+                    self.files.insert(f.frn & 0xFFFF, f);
+                }
+                5 | 6 => {
+                    let Some(mut f) = self.any(|f| f.frn != ROOT) else {
+                        return;
+                    };
+                    let Some(to) = self.any(|t| t.dir) else {
+                        return;
+                    };
+                    if self.below(to.frn, f.frn) {
+                        return;
+                    }
+                    self.log(&f, OLD_NAME);
+                    (f.parent, f.name) = (to.frn, name);
+                    self.log(&f, NEW_NAME);
+                    f.usn = self.log(&f, NEW_NAME | CLOSE);
+                    self.files.insert(f.frn & 0xFFFF, f);
+                }
+                _ => {
+                    let Some(f) = self.any(|f| f.frn != ROOT) else {
+                        return;
+                    };
+                    if self.files.values().any(|c| c.parent == f.frn) {
+                        return;
+                    }
+                    self.log(&f, DELETE | CLOSE);
+                    self.files.remove(&(f.frn & 0xFFFF));
+                }
+            }
+        }
+
+        fn changes(&mut self, n: u64) {
+            for _ in 0..n {
+                self.change();
+            }
+        }
+
+        fn facts(&self, frn: u64) -> Option<(u64, i64)> {
+            let f = self.files.get(&(frn & 0xFFFF))?;
+            (f.frn == frn && !f.dir).then_some((f.size, 0))
+        }
+
+        /// Every path with its size, a folder's being the total below it.
+        fn truth(&self) -> Vec<(String, u64)> {
+            let mut all: Vec<_> = self
+                .files
+                .values()
+                .filter(|f| f.frn != ROOT)
+                .map(|f| {
+                    let mut path = f.name.clone();
+                    let mut at = f.parent;
+                    while at != ROOT {
+                        let folder = &self.files[&(at & 0xFFFF)];
+                        path = format!(r"{}\{path}", folder.name);
+                        at = folder.parent;
+                    }
+                    let inside = self.files.values().filter(|c| self.below(c.frn, f.frn));
+                    (format!(r"C:\{path}"), inside.map(|c| c.size).sum())
+                })
+                .collect();
+            all.sort();
+            all
+        }
+    }
+
+    impl Names for Disk {
+        fn batch(&mut self, start: u64, high: i64) -> io::Result<Option<&[u8]>> {
+            // Records come in order, a few per call, as they are right now.
+            let some: Vec<File> = self
+                .files
+                .range(start..)
+                .filter(|(_, f)| f.usn <= high)
+                .take(3)
+                .map(|(_, f)| f.clone())
+                .collect();
+            let Some(last) = some.last() else {
+                return Ok(None);
+            };
+            self.out = ((last.frn & 0xFFFF) + 1).to_le_bytes().to_vec();
+            for f in &some {
+                let attributes = if f.dir { 0x10 } else { 0x20 };
+                let record = v2(f.frn, f.parent, f.usn, 0, attributes, &f.name);
+                self.out.extend(record);
+            }
+            self.changes(self.busy);
+            Ok(Some(&self.out))
+        }
+    }
+
+    /// Reads `disk` while it changes, then applies its journal from where it
+    /// stood before.
+    fn read_and_follow(disk: &mut Disk) -> VolumeIndex {
+        let before = JournalPos {
+            id: 1,
+            next_usn: disk.next_usn,
+        };
+        disk.journal.clear();
+        let mut ix = read_names(r"C:\", before, disk).unwrap();
+        ix.set_file_facts(|frn| disk.facts(frn));
+        disk.changes(disk.busy);
+        let index: Shared = Arc::new(RwLock::new(ix));
+        let mut buf = disk.next_usn.to_le_bytes().to_vec();
+        buf.extend(&disk.journal);
+        apply_batch(&index, &buf, |frn| disk.facts(frn)).unwrap();
+        settle(&index);
+        Arc::into_inner(index).unwrap().into_inner().unwrap()
+    }
+
+    fn found(ix: &VolumeIndex) -> Vec<(String, u64)> {
+        let mut all: Vec<_> = ix
+            .slots()
+            .map(|s| {
+                let path = ix.path_wtf8(s).unwrap_or_else(|| b"no path".to_vec());
+                (String::from_utf8(path).unwrap(), ix.size(s).unwrap())
+            })
+            .collect();
+        all.sort();
+        all
+    }
+
+    #[test]
+    fn a_drive_that_changes_while_it_is_read_comes_out_right() {
+        for seed in 1..=1000 {
+            let mut disk = Disk::new(seed);
+            disk.changes(100);
+            disk.busy = seed % 12;
+            let ix = read_and_follow(&mut disk);
+            assert_eq!(found(&ix), disk.truth(), "seed {seed}");
+        }
+    }
+
     /// Reads the whole system drive, so it is opt-in:
     /// `cargo test -p crowbar-index -- --ignored` (elevated, or it checks the
     /// error instead).

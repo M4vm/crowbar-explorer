@@ -232,7 +232,10 @@ impl VolumeIndex {
     /// Applies one change-journal record: a delete removes the file, anything
     /// else adds it or brings its name, parent and attributes up to date.
     /// Applying a record twice, or one the index already reflects, changes
-    /// nothing, so records from while the volume was being read are safe.
+    /// nothing, so records from while the volume was being read are safe: at
+    /// the last of them every name and parent is right. On the way there an
+    /// older record can put a folder below one that is inside it by now, so
+    /// [`Self::add_up_folders`] has to follow.
     pub fn apply(&mut self, r: &UsnRecord<'_>) -> io::Result<Change> {
         let change = self.apply_record(r)?;
         if noteworthy(r) {
@@ -512,8 +515,11 @@ impl VolumeIndex {
         best
     }
 
-    /// Recomputes every folder's total from its files' sizes.
-    fn add_up_folders(&mut self) {
+    /// Recomputes every folder's total from its files' sizes, if they are known.
+    pub(crate) fn add_up_folders(&mut self) {
+        if !self.sized {
+            return;
+        }
         for node in self.nodes.iter_mut().filter(|n| n.frn != 0) {
             if node.attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
                 node.size = 0;

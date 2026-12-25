@@ -17,10 +17,12 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 const MAGIC: [u8; 8] = *b"CRWBIDX\0";
-/// Bump when [`Saved`] changes: an old file is then rebuilt, not misread.
+/// Bump when [`Saved`] changes, or what older versions put in it was wrong: an
+/// old file is then rebuilt, not misread.
 /// 2: no folded names (folded while searching instead).
-/// 3: file sizes. 4: when each file was last changed.
-const VERSION: u32 = 4;
+/// 3: file sizes. 4: when each file was last changed. 5: the files in folders
+/// that changed while the drive was read have a path.
+const VERSION: u32 = 5;
 /// Magic, version, 4 bytes reserved. A multiple of 16 keeps the archive aligned.
 const HEADER: usize = 16;
 

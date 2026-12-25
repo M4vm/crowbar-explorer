@@ -5,7 +5,8 @@
 //!   folders and copies the files: small ones (under [`SMALL`]) on a few
 //!   threads at once (one, when either side is a spinning hard disk), large
 //!   ones one at a time. Windows copies each file (`CopyFileExW`:
-//!   attributes, times and alternate streams come along).
+//!   attributes, times and alternate streams come along); on Linux files,
+//!   links and folders keep the same (`queue/linux.rs`).
 //! - Nothing is overwritten: an item whose name is taken gets " (2)", and a
 //!   copy into its own folder gets " - Copy", as in Explorer.
 //! - Moving tries a rename first (same drive: instant). Across drives it
@@ -20,7 +21,8 @@
 //!   (`FILE_FLAG_NO_BUFFERING`; on Linux it is written out and dropped from
 //!   the cache first), and compares it with the original.
 //! - A file that fails is reported and skipped; the job goes on. Links to
-//!   folders (junctions, symbolic links) are not followed.
+//!   folders (junctions, symbolic links) are not followed: on Linux the link
+//!   itself is copied, on Windows it is reported.
 //!
 //! The queue runs on its own thread ("crowbar-copy"); callers only read
 //! snapshots ([`CopyQueue::jobs`]) and send controls, never wait.
@@ -34,6 +36,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
+
+#[cfg(target_os = "linux")]
+mod linux;
 
 /// Files under this size are copied several at a time.
 pub const SMALL: u64 = 1 << 20;
@@ -691,14 +696,35 @@ fn copy_all(
     verify: &AtomicBool,
     notify: &Notify,
 ) -> Result<Vec<bool>, Stop> {
+    let mut made = Vec::new();
+    let result = copy_items(job, items, verify, notify, &mut made);
+    // Also when cancelled. What is inside changes a folder's date and may
+    // need writing to it: the innermost first, once all are filled.
+    for &i in made.iter().rev() {
+        imp::finish_dir(&items[i].from, &items[i].to, job.kind);
+    }
+    result
+}
+
+/// [`copy_all`]'s work; `dirs` gets the folders it created.
+fn copy_items(
+    job: &Job,
+    items: &[Item],
+    verify: &AtomicBool,
+    notify: &Notify,
+    dirs: &mut Vec<usize>,
+) -> Result<Vec<bool>, Stop> {
     let mut ok = vec![false; items.len()];
     if verify.load(Ordering::Relaxed) {
         job.checking.store(true, Ordering::Relaxed);
     }
     for (i, item) in items.iter().enumerate().filter(|(_, i)| i.dir) {
         job.gate()?;
-        match imp::create_dir(&item.to) {
-            Ok(()) => ok[i] = true,
+        match imp::create_dir(&item.from, &item.to) {
+            Ok(()) => {
+                ok[i] = true;
+                dirs.push(i);
+            }
             Err(e) => job.problem(item.top, &item.to, &e, notify),
         }
     }
@@ -838,6 +864,10 @@ fn keep_originals(job: &Job, items: &[Item], copied: &[bool], e: &io::Error, not
 /// Reads `copy` back (from the disk, not the cache) and compares it with
 /// `original`.
 fn same_content(original: &Path, copy: &Path, job: &Job) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    if let Some(target) = linux::link_target(original) {
+        return Ok(linux::link_target(copy) == Some(target));
+    }
     let mut a = imp::open_read(original, false)?;
     let mut b = imp::open_read(copy, true)?;
     let mut buf_a = vec![0u8; CHUNK];
@@ -942,11 +972,17 @@ pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
 mod imp {
     #[cfg(not(windows))]
     use super::Job;
+    #[cfg(not(target_os = "linux"))]
+    use super::Kind;
     use super::Meta;
     use std::ffi::OsString;
     use std::io;
     use std::path::Path;
 
+    #[cfg(target_os = "linux")]
+    pub use super::linux::{create_dir, finish_dir, metadata};
+
+    #[cfg(not(target_os = "linux"))]
     pub fn metadata(path: &Path) -> io::Result<Meta> {
         let m = std::fs::symlink_metadata(path)?;
         let link = m.file_type().is_symlink();
@@ -974,9 +1010,13 @@ mod imp {
         std::fs::symlink_metadata(path).is_ok()
     }
 
-    pub fn create_dir(path: &Path) -> io::Result<()> {
-        std::fs::create_dir(path)
+    #[cfg(not(target_os = "linux"))]
+    pub fn create_dir(_from: &Path, to: &Path) -> io::Result<()> {
+        std::fs::create_dir(to)
     }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn finish_dir(_from: &Path, _to: &Path, _kind: Kind) {}
 
     pub fn remove_dir(path: &Path) -> io::Result<()> {
         std::fs::remove_dir(path)
@@ -1102,9 +1142,14 @@ mod imp {
         e.kind() == io::ErrorKind::CrossesDevices
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn copy_file(from: &Path, to: &Path, _size: u64, job: &Job) -> io::Result<()> {
+        super::linux::copy_file(from, to, job)
+    }
+
     /// Copies in chunks, counting bytes and stopping when paused or
     /// cancelled.
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     pub fn copy_file(from: &Path, to: &Path, _size: u64, job: &Job) -> io::Result<()> {
         use std::io::{Read, Write};
         use std::sync::atomic::Ordering;
@@ -1416,6 +1461,120 @@ mod tests {
         assert_eq!(read(&dest.join("src/sub/deep/c.txt")), b"gamma");
         clean(&root);
         clean(&dest);
+    }
+
+    /// What a copy keeps on Linux: dates, permissions, attributes, links.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::disallowed_methods)] // Test setup and checks.
+    #[test]
+    fn copies_and_moves_keep_what_belongs_to_the_files() {
+        use std::fs;
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        let root = temp("keeps");
+        let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let make = |name: &str| {
+            let src = root.join(name);
+            write(&src.join("tool.sh"), b"#!/bin/sh");
+            write(&src.join("inner").join("x"), b"x");
+            symlink("tool.sh", src.join("to-file")).unwrap();
+            symlink("inner", src.join("to-folder")).unwrap();
+            symlink("not/there", src.join("broken")).unwrap();
+            let tagged = rustix::fs::setxattr(
+                src.join("tool.sh"),
+                "user.xdg.tags",
+                b"red",
+                rustix::fs::XattrFlags::empty(),
+            )
+            .is_ok();
+            let date = |p: &Path, mode| {
+                let f = fs::File::open(p).unwrap();
+                f.set_modified(old).unwrap();
+                f.set_permissions(fs::Permissions::from_mode(mode)).unwrap();
+            };
+            date(&src.join("tool.sh"), 0o750);
+            // Read-only: filled before it gets its permissions.
+            date(&src.join("inner"), 0o500);
+            date(&src, 0o700);
+            (src, tagged)
+        };
+        let check = |out: &Path, tagged: bool| {
+            let meta = |p: &str| fs::symlink_metadata(out.join(p)).unwrap();
+            assert_eq!(meta("tool.sh").mode() & 0o7777, 0o750);
+            assert_eq!(meta("tool.sh").modified().unwrap(), old);
+            assert_eq!(meta("inner").mode() & 0o7777, 0o500);
+            assert_eq!(meta("inner").modified().unwrap(), old);
+            assert_eq!(meta("").mode() & 0o7777, 0o700);
+            assert_eq!(meta("").modified().unwrap(), old);
+            for (link, to) in [
+                ("to-file", "tool.sh"),
+                ("to-folder", "inner"),
+                ("broken", "not/there"),
+            ] {
+                assert_eq!(fs::read_link(out.join(link)).unwrap(), Path::new(to));
+            }
+            if tagged {
+                let mut tag = [0u8; 8];
+                let n = rustix::fs::getxattr(out.join("tool.sh"), "user.xdg.tags", &mut tag[..]);
+                assert_eq!(&tag[..n.unwrap()], b"red");
+            }
+            // So that it can be deleted.
+            let open = fs::Permissions::from_mode(0o700);
+            fs::set_permissions(out.join("inner"), open).unwrap();
+        };
+        let q = CopyQueue::start(|| {}).unwrap();
+        q.set_verify(true);
+        let (src, tagged) = make("src");
+        let dest = root.join("dest");
+        write(&dest.join("keep.txt"), b"x");
+        let job = wait(&q, q.add(Kind::Copy, vec![src.clone()], dest.clone()));
+        assert!(job.problems.is_empty(), "{:?}", job.problems);
+        check(&dest.join("src"), tagged);
+        // The original's links and folders are as they were.
+        check(&src, tagged);
+        if let Some(disk) = other_disk("keeps") {
+            let job = wait(&q, q.add(Kind::Move, vec![src.clone()], disk.clone()));
+            assert!(job.problems.is_empty(), "{:?}", job.problems);
+            let out = disk.join("src");
+            assert_eq!(
+                fs::read_link(out.join("to-folder")).unwrap(),
+                Path::new("inner")
+            );
+            assert_eq!(
+                fs::metadata(out.join("tool.sh"))
+                    .unwrap()
+                    .modified()
+                    .unwrap(),
+                old
+            );
+            assert!(!exists(&src) && exists(&dest.join("src/inner/x")));
+            clean(&disk);
+        }
+        clean(&root);
+    }
+
+    /// A pipe is reported, not waited for: the queue goes on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pipes_do_not_stop_the_queue() {
+        let root = temp("pipe");
+        let src = tree(&root);
+        let mode = rustix::fs::Mode::from_raw_mode(0o600);
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            src.join("pipe"),
+            rustix::fs::FileType::Fifo,
+            mode,
+            0,
+        )
+        .unwrap();
+        let dest = root.join("dest");
+        write(&dest.join("keep.txt"), b"x");
+        let q = CopyQueue::start(|| {}).unwrap();
+        let job = wait(&q, q.add(Kind::Copy, vec![src.clone()], dest.clone()));
+        assert_eq!((job.phase, job.problem_count), (Phase::Done, 1));
+        assert_eq!(job.problems[0].path, src.join("pipe"));
+        assert_eq!(read(&dest.join("src/sub/b.txt")), b"beta");
+        clean(&root);
     }
 
     /// Copies that did not reach the disk: every original stays, and each

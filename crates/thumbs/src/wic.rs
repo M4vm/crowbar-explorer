@@ -730,7 +730,7 @@ pub(crate) mod tests {
 
         assert!(matches!(
             Wic.decode(&dir.path("missing.png"), 96),
-            Err(Error::Decode(_))
+            Err(Error::Unreadable(_))
         ));
     }
 

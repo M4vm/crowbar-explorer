@@ -1269,6 +1269,7 @@ mod tests {
         assert_eq!(split_exec("  "), None);
     }
 
+    #[cfg(unix)] // Paths as Linux has them.
     #[test]
     fn field_codes_are_filled() {
         let items = vec![PathBuf::from("/a b.txt"), PathBuf::from("/c.txt")];

@@ -25,7 +25,9 @@
 //!   itself is copied, on Windows it is reported.
 //!
 //! The queue runs on its own thread ("crowbar-copy"); callers only read
-//! snapshots ([`CopyQueue::jobs`]) and send controls, never wait.
+//! snapshots ([`CopyQueue::jobs`]) and send controls, never wait. A snapshot
+//! costs the same however many files a job has; what it made, a long list,
+//! is asked for once it has ended ([`JobWatch::outcome`]).
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -99,12 +101,13 @@ pub struct Problem {
     pub in_use_by: Vec<String>,
 }
 
-/// What a job looks like now.
+/// What a job looks like now. Made for every frame: long lists are shared,
+/// or left out.
 #[derive(Debug, Clone)]
 pub struct JobView {
     pub id: JobId,
     pub kind: Kind,
-    pub sources: Vec<PathBuf>,
+    pub sources: Arc<Vec<PathBuf>>,
     pub dest: PathBuf,
     pub phase: Phase,
     pub paused: bool,
@@ -120,16 +123,9 @@ pub struct JobView {
     pub checked_bytes: u64,
     /// The file being copied (one of them, when several are).
     pub current: Option<PathBuf>,
-    pub problems: Vec<Problem>,
+    pub problems: Arc<Vec<Problem>>,
     /// Problems in all (beyond those kept).
     pub problem_count: usize,
-    /// The sources with a problem somewhere in them, for a retry.
-    pub failed_sources: Vec<PathBuf>,
-    /// What each source became in the destination (its final name), once
-    /// it is there: only what this job made itself.
-    pub created: Vec<PathBuf>,
-    /// The source of each of `created`, in the same order.
-    pub created_from: Vec<PathBuf>,
     /// Time spent running, pauses left out.
     pub active: Duration,
 }
@@ -166,6 +162,38 @@ impl JobView {
         let secs = self.active.as_secs_f64();
         let f = self.fraction();
         (secs >= 0.5 && f > 0.0).then(|| Duration::from_secs_f64(secs * (1.0 - f) / f))
+    }
+}
+
+/// How a job ended, and what it did.
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    pub phase: Phase,
+    /// Problems in all.
+    pub problem_count: usize,
+    /// Each source that is in the destination now, and what it became there
+    /// (its final name): only what this job made itself.
+    pub made: Vec<(PathBuf, PathBuf)>,
+}
+
+/// Waits for the end of a job, also of one dismissed meanwhile.
+pub struct JobWatch(Arc<Job>);
+
+impl JobWatch {
+    pub fn id(&self) -> JobId {
+        self.0.id
+    }
+
+    /// What the job did; None until it has ended. Copies the whole list: ask
+    /// once.
+    pub fn outcome(&self) -> Option<Outcome> {
+        let p = self.0.progress();
+        // An ended job changes no more: nobody waits for this lock.
+        p.phase.ended().then(|| Outcome {
+            phase: p.phase,
+            problem_count: p.problem_count,
+            made: self.0.made_so_far(&p),
+        })
     }
 }
 
@@ -279,6 +307,22 @@ impl CopyQueue {
         lock(&self.shared.jobs).iter().map(|j| j.view()).collect()
     }
 
+    /// To learn what job `id` did once it ends, whatever happens to it until
+    /// then. None if there is no such job.
+    pub fn watch(&self, id: JobId) -> Option<JobWatch> {
+        self.find(id).map(JobWatch)
+    }
+
+    /// The sources of job `id` with a problem somewhere in them, for a retry
+    /// elsewhere.
+    pub fn failed_sources(&self, id: JobId) -> Vec<PathBuf> {
+        let Some(job) = self.find(id) else {
+            return Vec::new();
+        };
+        let failed = job.progress().failed.clone();
+        failed.iter().map(|&i| job.sources[i].clone()).collect()
+    }
+
     /// A job is counting, copying or removing.
     pub fn busy(&self) -> bool {
         lock(&self.shared.jobs)
@@ -361,7 +405,7 @@ struct Progress {
     files_total: u64,
     bytes_total: u64,
     current: Option<PathBuf>,
-    problems: Vec<Problem>,
+    problems: Arc<Vec<Problem>>,
     problem_count: usize,
     failed: Vec<usize>,
     /// Single files that could not be copied, and where they belong.
@@ -373,7 +417,7 @@ struct Progress {
 struct Job {
     id: JobId,
     kind: Kind,
-    sources: Vec<PathBuf>,
+    sources: Arc<Vec<PathBuf>>,
     dest: PathBuf,
     /// The path each source goes to, if not a free name in `dest`.
     targets: Option<Vec<PathBuf>>,
@@ -395,7 +439,7 @@ impl Job {
         Self {
             id,
             kind,
-            sources,
+            sources: Arc::new(sources),
             dest,
             targets: None,
             control: Mutex::new(Control {
@@ -410,7 +454,7 @@ impl Job {
                 files_total: 0,
                 bytes_total: 0,
                 current: None,
-                problems: Vec::new(),
+                problems: Arc::default(),
                 problem_count: 0,
                 failed: Vec::new(),
                 failed_files: Vec::new(),
@@ -438,7 +482,7 @@ impl Job {
         JobView {
             id: self.id,
             kind: self.kind,
-            sources: self.sources.clone(),
+            sources: Arc::clone(&self.sources),
             dest: self.dest.clone(),
             phase: p.phase,
             paused,
@@ -450,13 +494,16 @@ impl Job {
             checking: self.checking.load(Ordering::Relaxed),
             checked_bytes: self.checked_bytes.load(Ordering::Relaxed),
             current: p.current.clone(),
-            problems: p.problems.clone(),
+            problems: Arc::clone(&p.problems),
             problem_count: p.problem_count,
-            failed_sources: p.failed.iter().map(|&i| self.sources[i].clone()).collect(),
-            created: p.created.values().cloned().collect(),
-            created_from: p.created.keys().map(|&i| self.sources[i].clone()).collect(),
             active,
         }
+    }
+
+    /// Each source that is in the destination now, and what it became.
+    fn made_so_far(&self, p: &Progress) -> Vec<(PathBuf, PathBuf)> {
+        let pair = |(&i, to): (&usize, &PathBuf)| (self.sources[i].clone(), to.clone());
+        p.created.iter().map(pair).collect()
     }
 
     fn set_phase(&self, phase: Phase) {
@@ -537,7 +584,8 @@ impl Job {
         let mut p = self.progress();
         p.problem_count += 1;
         if p.problems.len() < MAX_PROBLEMS {
-            p.problems.push(Problem {
+            // Copied first if a snapshot still holds it (it is short).
+            Arc::make_mut(&mut p.problems).push(Problem {
                 path: path.to_path_buf(),
                 what: e.to_string(),
                 denied: e.kind() == io::ErrorKind::PermissionDenied,
@@ -1485,6 +1533,11 @@ mod tests {
         }
     }
 
+    /// What an ended job made.
+    fn made(q: &CopyQueue, id: JobId) -> Vec<(PathBuf, PathBuf)> {
+        q.watch(id).unwrap().outcome().unwrap().made
+    }
+
     /// src/{a.txt, big.bin, sub/b.txt, sub/deep/c.txt}
     fn tree(root: &Path) -> PathBuf {
         let src = root.join("src");
@@ -1513,13 +1566,12 @@ mod tests {
         assert_eq!((job.files_total, job.files_done, job.verified), (4, 4, 4));
         assert_eq!(job.bytes_done, job.bytes_total);
         let out = dest.join("src");
-        assert_eq!(job.created, std::slice::from_ref(&out));
+        assert_eq!(made(&q, id), [(src.clone(), out.clone())]);
         assert_eq!(read(&out.join("sub").join("deep").join("c.txt")), b"gamma");
         assert_eq!(read(&out.join("big.bin")), read(&src.join("big.bin")));
         // Again: the name is taken, so " (2)"; nothing is overwritten.
         let again = wait(&q, q.add(Kind::Copy, vec![src.clone()], dest.clone()));
-        assert_eq!(again.created, [dest.join("src (2)")]);
-        assert_eq!(again.created_from, std::slice::from_ref(&src));
+        assert_eq!(made(&q, again.id), [(src.clone(), dest.join("src (2)"))]);
         assert!(exists(&src.join("a.txt")));
         clean(&root);
     }
@@ -1531,9 +1583,10 @@ mod tests {
         let q = CopyQueue::start(|| {}).unwrap();
         let file = root.join("report.final.pdf");
         let one = wait(&q, q.add(Kind::Copy, vec![file.clone()], root.clone()));
-        let two = wait(&q, q.add(Kind::Copy, vec![file], root.clone()));
-        assert_eq!(one.created, [root.join("report.final - Copy.pdf")]);
-        assert_eq!(two.created, [root.join("report.final - Copy (2).pdf")]);
+        let two = wait(&q, q.add(Kind::Copy, vec![file.clone()], root.clone()));
+        let copy = |name: &str| [(file.clone(), root.join(name))];
+        assert_eq!(made(&q, one.id), copy("report.final - Copy.pdf"));
+        assert_eq!(made(&q, two.id), copy("report.final - Copy (2).pdf"));
         clean(&root);
     }
 
@@ -1745,7 +1798,7 @@ mod tests {
         let e = io::Error::other("input/output error");
         keep_originals(&job, &items, &[true, true, false, true], &e, &notify);
         let view = job.view();
-        assert_eq!(view.failed_sources, [Path::new("/s/a"), Path::new("/s/c")]);
+        assert_eq!(job.progress().failed, [0, 2]);
         assert!(view.problems[0].what.contains("original is kept"));
     }
 
@@ -1756,7 +1809,7 @@ mod tests {
         let q = CopyQueue::start(|| {}).unwrap();
         let job = wait(&q, q.add(Kind::Copy, vec![src.clone()], src.join("sub")));
         assert_eq!(job.problem_count, 1);
-        assert_eq!(job.failed_sources, std::slice::from_ref(&src));
+        assert_eq!(q.failed_sources(job.id), std::slice::from_ref(&src));
         assert!(!exists(&src.join("sub").join("src")));
         clean(&root);
     }
@@ -1778,7 +1831,7 @@ mod tests {
             ),
         );
         assert_eq!(job.phase, Phase::Done);
-        assert_eq!(job.failed_sources, [gone]);
+        assert_eq!(q.failed_sources(job.id), [gone]);
         assert_eq!(read(&dest.join("a.txt")), b"alpha");
         clean(&root);
     }
@@ -1836,6 +1889,44 @@ mod tests {
         clean(&root);
     }
 
+    /// Every frame takes a snapshot: it must not copy lists as long as the
+    /// job's.
+    #[test]
+    fn snapshots_share_the_long_lists() {
+        let root = temp("shared");
+        let q = CopyQueue::start(|| {}).unwrap();
+        let gone = vec![root.join("not-there"); 3];
+        let id = q.add(Kind::Copy, gone, root.join("dest"));
+        let (one, two) = (wait(&q, id), wait(&q, id));
+        assert_eq!((one.sources.len(), one.problems.len()), (3, 3));
+        assert!(Arc::ptr_eq(&one.sources, &two.sources));
+        assert!(Arc::ptr_eq(&one.problems, &two.problems));
+        clean(&root);
+    }
+
+    /// Undo needs what a job made, also when it ended and was dismissed
+    /// before anybody looked.
+    #[test]
+    fn what_a_job_made_outlives_its_dismissal() {
+        let root = temp("outlives");
+        let src = tree(&root);
+        let dest = root.join("dest");
+        write(&dest.join("keep.txt"), b"x");
+        let q = CopyQueue::start(|| {}).unwrap();
+        let id = q.add(Kind::Copy, vec![src.clone()], dest.clone());
+        q.set_paused(id, true);
+        let watch = q.watch(id).unwrap();
+        assert!(watch.outcome().is_none(), "it has not ended");
+        q.set_paused(id, false);
+        wait(&q, id);
+        q.dismiss(id);
+        assert!(q.jobs().is_empty() && q.watch(id).is_none());
+        let outcome = watch.outcome().unwrap();
+        assert_eq!((outcome.phase, outcome.problem_count), (Phase::Done, 0));
+        assert_eq!(outcome.made, [(src, dest.join("src"))]);
+        clean(&root);
+    }
+
     /// Taking a move back: each item to exactly where it was, to several
     /// folders, or a problem if something is there.
     #[test]
@@ -1861,8 +1952,7 @@ mod tests {
         // The taken one: both stay, and it is not among what was made.
         assert_eq!(read(&others.join("three.txt")), b"theirs");
         assert_eq!(read(&from.join("three.txt")), b"3");
-        assert_eq!(job.created, [pairs[0].1.clone(), pairs[1].1.clone()]);
-        assert_eq!(job.created_from, [pairs[0].0.clone(), pairs[1].0.clone()]);
+        assert_eq!(made(&q, job.id), pairs[..2]);
         assert_eq!(job.problem_count, 1);
         // Again, once the place is free.
         clean_file(&others.join("three.txt"));
@@ -1961,7 +2051,7 @@ mod tests {
         assert_eq!(ok.ok().unwrap(), [false; 4]);
         assert_eq!(job.view().problem_count, 1);
         // Not this job's: undo must not touch it.
-        assert!(job.view().created.is_empty());
+        assert!(job.made_so_far(&job.progress()).is_empty());
         assert!(!exists(&out.join("a.txt")) && !exists(&out.join("sub")));
         clean(&root);
     }
@@ -2005,7 +2095,7 @@ mod tests {
         let mut v = JobView {
             id: 1,
             kind: Kind::Copy,
-            sources: Vec::new(),
+            sources: Arc::default(),
             dest: PathBuf::new(),
             phase: Phase::Copying,
             paused: false,
@@ -2017,11 +2107,8 @@ mod tests {
             checking: false,
             checked_bytes: 0,
             current: None,
-            problems: Vec::new(),
+            problems: Arc::default(),
             problem_count: 0,
-            failed_sources: Vec::new(),
-            created: Vec::new(),
-            created_from: Vec::new(),
             active: Duration::from_secs(1),
         };
         assert_eq!(v.rate(), Some(100.0));

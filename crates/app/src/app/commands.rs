@@ -22,7 +22,9 @@ use crate::ui::status::Notice;
 use crate::ui::table::Scroll;
 use crate::ui::trash::{Answer, Question};
 use crate::undo::{Action, Ended, Origin, Plan, Track};
-use crowbar_fs_engine::{archive, CopyKind, CopyPhase, FileOps, JobId, JobView, Op, OpEvent, OpId};
+use crowbar_fs_engine::{
+    archive, CopyKind, CopyOutcome, CopyPhase, FileOps, JobId, JobView, JobWatch, Op, OpEvent, OpId,
+};
 use egui::{Event, Key, Modifiers};
 use std::ffi::OsString;
 use std::io;
@@ -67,7 +69,7 @@ pub(super) struct SelectAfter {
 
 /// A queue job not ended yet, and what to do when it ends.
 pub(super) struct QueueWatch {
-    id: JobId,
+    job: JobWatch,
     /// Select what it made if this folder is still shown, and its selection
     /// is still the one it had.
     select_in: Option<(PathBuf, Stamp)>,
@@ -1605,9 +1607,22 @@ impl CrowbarApp {
             self.message = None;
             // The folded queue line shows it; Show queue opens the list.
             let here = select && !self.pane.folder.is_results();
+            let select_in = here.then(|| (dest, self.pane.selection.stamp()));
+            self.watch_job(id, select_in, clipboard);
+        }
+    }
+
+    /// Hears of the end of queue job `id` ([`Self::poll_queue`]).
+    fn watch_job(
+        &mut self,
+        id: JobId,
+        select_in: Option<(PathBuf, Stamp)>,
+        clipboard: Option<u32>,
+    ) {
+        if let Some(job) = self.copy_queue.as_ref().and_then(|q| q.watch(id)) {
             self.queue_watch.push(QueueWatch {
-                id,
-                select_in: here.then(|| (dest, self.pane.selection.stamp())),
+                job,
+                select_in,
                 clipboard,
             });
         }
@@ -1619,34 +1634,44 @@ impl CrowbarApp {
         let Some(queue) = &self.copy_queue else {
             return;
         };
-        if self.queue_watch.is_empty() && !queue.busy() {
+        let running = queue.busy();
+        if self.queue_watch.is_empty() && !running {
             return;
         }
-        let jobs = queue.jobs();
         let watch = std::mem::take(&mut self.queue_watch);
         for w in watch {
-            match jobs.iter().find(|j| j.id == w.id) {
-                Some(job) if !job.phase.ended() => self.queue_watch.push(w),
-                Some(job) => self.queue_ended(job, w, now),
-                // Dismissed.
-                None => {
-                    self.history.finished(Track::Job(w.id), Ended::Cancelled);
-                }
+            // Also of a job dismissed since the last look.
+            match w.job.outcome() {
+                None => self.queue_watch.push(w),
+                Some(outcome) => self.queue_ended(outcome, w, now),
             }
         }
-        if jobs.iter().any(|j| !j.phase.ended()) {
+        if running || !self.queue_watch.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
     }
 
-    fn queue_ended(&mut self, job: &JobView, watch: QueueWatch, now: Instant) {
+    fn queue_ended(&mut self, outcome: CopyOutcome, watch: QueueWatch, now: Instant) {
         self.pane.refresh.changed(now);
-        let clean = job.phase == CopyPhase::Done && job.problem_count == 0;
-        let track = Track::Job(job.id);
-        for (from, to) in job.created_from.iter().zip(&job.created) {
-            self.history.made(track, Some(from.clone()), to.clone());
+        let clean = outcome.phase == CopyPhase::Done && outcome.problem_count == 0;
+        let shown = watch.select_in.filter(|(folder, _)| {
+            same_path(folder, self.pane.folder.path()) && !self.pane.folder.is_results()
+        });
+        let select = shown.map(|(folder, unless_touched)| {
+            // An undo may put items back in several folders.
+            let names: Vec<OsString> = outcome
+                .made
+                .iter()
+                .filter(|(_, p)| p.parent().is_some_and(|dir| same_path(dir, &folder)))
+                .filter_map(|(_, p)| p.file_name().map(OsString::from))
+                .collect();
+            (folder, unless_touched, names)
+        });
+        let track = Track::Job(watch.job.id());
+        for (from, to) in outcome.made {
+            self.history.made(track, Some(from), to);
         }
-        let ended = match job.phase {
+        let ended = match outcome.phase {
             _ if clean => Ended::Done,
             CopyPhase::Cancelled => Ended::Cancelled,
             _ => Ended::Failed,
@@ -1659,17 +1684,7 @@ impl CrowbarApp {
                 clipboard::clear_if_unchanged(self.hwnd, sequence);
             }
         }
-        let shown = watch.select_in.filter(|(folder, _)| {
-            same_path(folder, self.pane.folder.path()) && !self.pane.folder.is_results()
-        });
-        if let Some((folder, unless_touched)) = shown {
-            // An undo may put items back in several folders.
-            let names: Vec<OsString> = job
-                .created
-                .iter()
-                .filter(|p| p.parent().is_some_and(|dir| same_path(dir, &folder)))
-                .filter_map(|p| p.file_name().map(OsString::from))
-                .collect();
+        if let Some((folder, unless_touched, names)) = select {
             if names.is_empty() {
                 return;
             }
@@ -1720,15 +1735,11 @@ impl CrowbarApp {
                     if let Some(new) = queue.retry(id) {
                         let plan = Plan::job(job.kind == CopyKind::Move, &job.dest);
                         self.history.track(Track::Job(new), Origin::New(plan));
-                        self.queue_watch.push(QueueWatch {
-                            id: new,
-                            select_in: None,
-                            clipboard: None,
-                        });
+                        self.watch_job(new, None, None);
                     }
                     return;
                 }
-                let (sources, dest) = (job.failed_sources.clone(), job.dest.clone());
+                let (sources, dest) = (queue.failed_sources(id), job.dest.clone());
                 let op = match job.kind {
                     CopyKind::Copy => Op::Copy { sources, dest },
                     CopyKind::Move => Op::Move { sources, dest },
@@ -1785,11 +1796,8 @@ impl CrowbarApp {
                     let folder = self.pane.folder.path().to_path_buf();
                     (folder, self.pane.selection.stamp())
                 };
-                self.queue_watch.push(QueueWatch {
-                    id,
-                    select_in: here.then(shown),
-                    clipboard: None,
-                });
+                let select_in = here.then(shown);
+                self.watch_job(id, select_in, None);
             }
             (_, op, origin) => {
                 let id = self.submit_as(op, origin);

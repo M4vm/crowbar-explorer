@@ -125,7 +125,8 @@ pub use ntquery::NtQueryLister;
 pub use ops::shell_path;
 pub use ops::{BinItem, FileOps, How, Op, OpEvent, OpId, OpsOptions};
 pub use queue::{
-    CopyQueue, JobId, JobView, Kind as CopyKind, Phase as CopyPhase, Problem as CopyProblem,
+    CopyQueue, JobId, JobView, JobWatch, Kind as CopyKind, Outcome as CopyOutcome,
+    Phase as CopyPhase, Problem as CopyProblem,
 };
 pub use stream::{list_in_background, ListEvent, Listing};
 #[cfg(target_os = "linux")]

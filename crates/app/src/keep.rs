@@ -213,13 +213,22 @@ pub fn read(file: &Path) -> io::Result<Option<String>> {
 /// Gives `change` the file's text (none: there is no file) and writes what
 /// it returns, with no other window's write in between. If the file cannot
 /// be read, nothing is written.
+pub fn update(file: &Path, change: impl FnOnce(Option<&str>) -> String) -> io::Result<()> {
+    update_within(file, LOCK_WAIT, change)
+}
+
+/// [`update`], waiting at most `wait` for another window's write.
 // On a writing thread, never the UI thread.
 #[allow(clippy::disallowed_methods)]
-pub fn update(file: &Path, change: impl FnOnce(Option<&str>) -> String) -> io::Result<()> {
+fn update_within(
+    file: &Path,
+    wait: Duration,
+    change: impl FnOnce(Option<&str>) -> String,
+) -> io::Result<()> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let _lock = lock(file);
+    let _lock = lock(file, wait);
     let old = read(file)?;
     let new = change(old.as_deref());
     if old.as_ref() == Some(&new) {
@@ -254,7 +263,7 @@ fn write_synced(file: &Path, text: &str) -> io::Result<()> {
 /// system lets go of it however we end. None where files cannot be locked,
 /// or when another window hangs: writing then beats losing the change.
 #[allow(clippy::disallowed_methods)] // For `update` only.
-fn lock(file: &Path) -> Option<std::fs::File> {
+fn lock(file: &Path, wait: Duration) -> Option<std::fs::File> {
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -265,7 +274,7 @@ fn lock(file: &Path) -> Option<std::fs::File> {
     loop {
         match lock.try_lock() {
             Ok(()) => return Some(lock),
-            Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < LOCK_WAIT => {
+            Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < wait => {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(_) => return None,
@@ -296,12 +305,16 @@ mod tests {
     fn writes_at_once_lose_nothing_and_leave_nothing_behind() {
         let dir = folder("many");
         let file = dir.join("list.txt");
+        // Eight writers at a slow disk wait for each other longer than two
+        // windows do.
+        let wait = Duration::from_secs(60);
         std::thread::scope(|s| {
             for n in 0..8 {
                 let file = &file;
                 s.spawn(move || {
                     for i in 0..5 {
-                        update(file, |old| format!("{}{n}.{i}\n", old.unwrap_or(""))).unwrap();
+                        update_within(file, wait, |old| format!("{}{n}.{i}\n", old.unwrap_or("")))
+                            .unwrap();
                     }
                 });
             }

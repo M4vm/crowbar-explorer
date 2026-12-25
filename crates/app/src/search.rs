@@ -667,19 +667,22 @@ fn run_job(inner: &Arc<Inner>, source: Source, job: Job) {
     if !needs_fill || !job.fill {
         return;
     }
-    for (i, mut entries) in chunks.into_iter().enumerate() {
-        if job.cancelled() {
-            return;
+    // Disk reads: not on rayon's shared threads, which the UI thread waits for.
+    let _ = on_walk_threads(|| {
+        for (i, mut entries) in chunks.into_iter().enumerate() {
+            if job.cancelled() {
+                return;
+            }
+            // Walked for, they came with it.
+            if entries.iter().all(|e| e.modified.is_some()) {
+                continue;
+            }
+            entries.par_iter_mut().for_each(fill);
+            if !job.send(SearchEvent::Filled { chunk: i, entries }) {
+                return;
+            }
         }
-        // Walked for, they came with it.
-        if entries.iter().all(|e| e.modified.is_some()) {
-            continue;
-        }
-        entries.par_iter_mut().for_each(fill);
-        if !job.send(SearchEvent::Filled { chunk: i, entries }) {
-            return;
-        }
-    }
+    });
 }
 
 /// No index: walk the folder (results come with metadata). All drives

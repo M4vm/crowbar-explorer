@@ -27,6 +27,7 @@
 //! The queue runs on its own thread ("crowbar-copy"); callers only read
 //! snapshots ([`CopyQueue::jobs`]) and send controls, never wait.
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -553,6 +554,9 @@ fn run(job: &Job, shared: &Shared) {
 fn plan(job: &Job, notify: &Notify) -> Result<Vec<Item>, Stop> {
     let mut items = Vec::new();
     let mut count = Count::default();
+    // Names given to earlier sources, which are not on the disk yet: search
+    // results can hold two items of one name.
+    let mut taken = HashSet::new();
     for (top, source) in job.sources.iter().enumerate() {
         job.gate()?;
         let Some(name) = source.file_name() else {
@@ -576,7 +580,7 @@ fn plan(job: &Job, notify: &Notify) -> Result<Vec<Item>, Stop> {
             continue;
         }
         let same_folder = source.parent().is_some_and(|p| imp::same(p, &job.dest));
-        let to = free_name(&job.dest, name, meta.dir, same_folder);
+        let to = free_name(&job.dest, name, meta.dir, same_folder, &taken);
         if job.kind == Kind::Move {
             match imp::rename(source, &to) {
                 Ok(()) => {
@@ -603,6 +607,7 @@ fn plan(job: &Job, notify: &Notify) -> Result<Vec<Item>, Stop> {
             p.created.push(to.clone());
             p.created_from.push(source.clone());
         }
+        taken.insert(imp::name_key(&to));
         count.add(&meta);
         items.push(Item {
             from: source.clone(),
@@ -718,18 +723,29 @@ fn copy_items(
     if verify.load(Ordering::Relaxed) {
         job.checking.store(true, Ordering::Relaxed);
     }
+    // Folders not made, and what is in them: somebody else's folder may have
+    // the name by now, and nothing goes into that.
+    let mut not_made: HashSet<&Path> = HashSet::new();
+    let skipped = |not_made: &HashSet<&Path>, item: &Item| {
+        item.to.parent().is_some_and(|p| not_made.contains(p))
+    };
     for (i, item) in items.iter().enumerate().filter(|(_, i)| i.dir) {
         job.gate()?;
+        if skipped(&not_made, item) {
+            not_made.insert(&item.to);
+            continue;
+        }
         match imp::create_dir(&item.from, &item.to) {
             Ok(()) => {
                 ok[i] = true;
                 dirs.push(i);
             }
-            Err(e) => job.problem(item.top, &item.to, &e, notify),
+            Err(e) => {
+                not_made.insert(&item.to);
+                job.problem(item.top, &item.to, &e, notify);
+            }
         }
     }
-    // A file whose folder could not be made is skipped (its problem says so).
-    let made = |item: &Item| item.to.parent().is_none_or(imp::exists);
     let small: Vec<usize> = (0..items.len())
         .filter(|&i| !items[i].dir && items[i].size < SMALL)
         .collect();
@@ -740,7 +756,8 @@ fn copy_items(
     let copy_one = |i: usize| -> Result<(), Stop> {
         job.gate()?;
         let item = &items[i];
-        if !made(item) {
+        // Its folder could not be made (whose problem says so).
+        if skipped(&not_made, item) {
             return Ok(());
         }
         job.progress().current = Some(item.from.clone());
@@ -908,8 +925,16 @@ fn fill(f: &mut impl io::Read, buf: &mut [u8], aligned: bool) -> io::Result<usiz
 }
 
 /// `name` in `dest`, or the first free "name (2)", "name (3)"... (" - Copy"
-/// first when copying into the same folder, as Explorer does).
-fn free_name(dest: &Path, name: &OsStr, dir: bool, same_folder: bool) -> PathBuf {
+/// first when copying into the same folder, as Explorer does). Not one of
+/// `taken` ([`imp::name_key`]) either.
+fn free_name(
+    dest: &Path,
+    name: &OsStr,
+    dir: bool,
+    same_folder: bool,
+    taken: &HashSet<OsString>,
+) -> PathBuf {
+    let is_free = |p: &Path| !taken.contains(&imp::name_key(p)) && !imp::exists(p);
     let (stem, ext) = split_ext(name, dir);
     let make = |n: u32| {
         let mut s = stem.clone();
@@ -927,12 +952,12 @@ fn free_name(dest: &Path, name: &OsStr, dir: bool, same_folder: bool) -> PathBuf
     } else {
         dest.join(name)
     };
-    if !imp::exists(&first) {
+    if is_free(&first) {
         return first;
     }
     (2..10_000)
         .map(make)
-        .find(|p| !imp::exists(p))
+        .find(|p| is_free(p))
         .unwrap_or_else(|| make(10_000))
 }
 
@@ -1004,6 +1029,16 @@ mod imp {
             out.push((entry.file_name(), meta));
         }
         Ok(out)
+    }
+
+    /// `path` as the file system compares names: ignoring case on Windows.
+    pub fn name_key(path: &Path) -> OsString {
+        if cfg!(windows) {
+            // Good enough to tell names apart; never used as a path.
+            path.as_os_str().to_string_lossy().to_lowercase().into()
+        } else {
+            path.as_os_str().to_owned()
+        }
     }
 
     pub fn exists(path: &Path) -> bool {
@@ -1692,6 +1727,66 @@ mod tests {
         assert_eq!(wait(&q, id).phase, Phase::Cancelled);
         q.clear_ended();
         assert!(q.jobs().is_empty());
+        clean(&root);
+    }
+
+    /// Search results: two folders and two files of one name, from
+    /// different places.
+    #[test]
+    fn sources_of_one_name_stay_apart() {
+        let root = temp("apart");
+        let (a, b) = (root.join("a"), root.join("b"));
+        for (dir, text) in [(&a, b"from a"), (&b, b"from b")] {
+            write(&dir.join("src").join("same.txt"), text);
+            write(&dir.join("note.txt"), text);
+        }
+        write(&b.join("src").join("only-b.txt"), b"b");
+        let dest = root.join("dest");
+        write(&dest.join("keep.txt"), b"x");
+        let q = CopyQueue::start(|| {}).unwrap();
+        let sources = vec![
+            a.join("src"),
+            b.join("src"),
+            a.join("note.txt"),
+            b.join("note.txt"),
+        ];
+        let job = wait(&q, q.add(Kind::Copy, sources, dest.clone()));
+        assert!(job.problems.is_empty(), "{:?}", job.problems);
+        assert_eq!(read(&dest.join("src").join("same.txt")), b"from a");
+        assert!(!exists(&dest.join("src").join("only-b.txt")));
+        assert_eq!(read(&dest.join("src (2)").join("same.txt")), b"from b");
+        assert!(exists(&dest.join("src (2)").join("only-b.txt")));
+        assert_eq!(read(&dest.join("note.txt")), b"from a");
+        assert_eq!(read(&dest.join("note (2).txt")), b"from b");
+        clean(&root);
+    }
+
+    /// A folder that appeared under the name meanwhile: nothing goes in.
+    #[test]
+    fn nothing_goes_into_a_folder_the_job_did_not_make() {
+        let root = temp("not-ours");
+        let src = tree(&root);
+        let dest = root.join("dest");
+        write(&dest.join("src").join("theirs.txt"), b"x");
+        let job = Job::new(1, Kind::Copy, vec![src.clone()], dest.clone());
+        let notify: Notify = Arc::new(|| {});
+        let mut items = Vec::new();
+        let item = |from: PathBuf, to: PathBuf, dir| Item {
+            from,
+            to,
+            size: 0,
+            dir,
+            top: 0,
+        };
+        let out = dest.join("src");
+        items.push(item(src.clone(), out.clone(), true));
+        items.push(item(src.join("a.txt"), out.join("a.txt"), false));
+        items.push(item(src.join("sub"), out.join("sub"), true));
+        items.push(item(src.join("sub/b.txt"), out.join("sub/b.txt"), false));
+        let ok = copy_all(&job, &items, &AtomicBool::new(false), &notify);
+        assert_eq!(ok.ok().unwrap(), [false; 4]);
+        assert_eq!(job.view().problem_count, 1);
+        assert!(!exists(&out.join("a.txt")) && !exists(&out.join("sub")));
         clean(&root);
     }
 

@@ -232,7 +232,7 @@ Once a day the app asks GitHub for the newest release: one HTTPS request to `api
 
 ### Network folders
 
-Listed on a thread like any other; after 2 s with nothing to show the list says what it waits for ("Waiting for \\\\server\\share · 5 s"), and a share that sends nothing for 15 s is given up on with a message and a Try again button (F5). The window never waits on the network
+Listed on a thread like any other; after 2 s with nothing to show the list says what it waits for ("Waiting for \\\\server\\share · 5 s"), and a share that sends nothing for 15 s is given up on with a message and a Try again button (F5). The size map of a network folder does the same. The window never waits on the network. On Linux these are the mounted shares (NFS, SMB, sshfs and the like) and what GNOME Files opened; a link to one elsewhere is not recognized for it. The folder a share is mounted in shows no date for it
 
 ### F12
 
@@ -283,7 +283,7 @@ The Linux build lists, sorts, tabs, splits, copies, moves, renames and opens arc
 - **Drag and drop**: onto a folder or into the other pane, and to and from other programs, on Wayland and X11. A drop on the same drive moves, on another drive copies; Ctrl copies, Shift moves, Esc cancels; the label at the pointer says which. In a root window, only inside Crowbar.
 - **Quick access** shows the GTK bookmarks, the ones GNOME Files shows; pinning and unpinning changes them there too.
 - **Properties** (Alt+Enter), laid out as in KDE's Dolphin. Nothing is written until OK; Cancel or Esc drops the edits.
-  - *General*: the name, to rename it (Ctrl+Z undoes that); type; the default program, Change… picks another for every file of that type; location, size (a folder's is totalled in the background), size on disk, dates.
+  - *General*: the name, to rename it (Ctrl+Z undoes that); type; the default program, Change… picks another for every file of that type; location, size (a folder's is totalled in the background; network shares and `/proc` and the like inside it are left out), size on disk, dates.
   - *Permissions*: what the owner, the group and others may do, whether a file runs as a program, every single permission under Advanced Permissions, and the group. For a folder, also for everything in it: files there keep whether they run. Only the owner (or a root window, which can change the owner too) may change them. Access rules beyond these (ACLs) are mentioned, not edited.
   - *Checksums* of a file: MD5, SHA1, SHA256, SHA512. Paste the one a website gives, and the right kind is made and compared.
   - *Details*: tags, rating and comment, kept on the file itself where Dolphin keeps them; a picture's dimensions.

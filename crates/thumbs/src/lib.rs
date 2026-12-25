@@ -312,7 +312,8 @@ pub enum Drive {
 /// How drives are told apart, and network files read.
 pub struct Drives {
     /// The kind of drive a root (the path's first component: `C:\`,
-    /// `\\server\share`) is on. Asked once per root, on a worker.
+    /// `\\server\share`, see [`root_of`]) is on. Asked once per root, on a
+    /// worker.
     pub classify: Box<dyn Fn(&Path) -> Drive + Send + Sync>,
     /// Runs network decodes with a timeout; a share that times out is
     /// skipped for the rest of the session.
@@ -333,8 +334,15 @@ impl Default for Drives {
     }
 }
 
-/// The first component of `path`: its drive or share, as a key.
+/// The first component of `path`: its drive or share, as a key. On Linux
+/// where the network share it is on is mounted, or `/`.
+///
+/// Asks no disk and no server.
 pub fn root_of(path: &Path) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    if let Some(share) = crowbar_fs_engine::network_share(path) {
+        return share;
+    }
     match path.components().next() {
         Some(Component::Prefix(p)) => {
             let mut root = PathBuf::from(p.as_os_str());
@@ -359,7 +367,7 @@ pub fn classify_root(root: &Path) -> Drive {
 }
 
 /// Whether `root` (from [`root_of`]) is a network drive: a share path, or a
-/// drive letter mapped to one.
+/// drive letter mapped to one; on Linux a mounted share.
 pub fn is_remote_root(root: &Path) -> bool {
     #[cfg(windows)]
     {
@@ -373,7 +381,11 @@ pub fn is_remote_root(root: &Path) -> bool {
             _ => false,
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        crowbar_fs_engine::network_share(root).is_some()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = root;
         false
@@ -526,7 +538,10 @@ impl Shared {
     /// waiting on the answer.
     fn classify(&self, root: PathBuf) {
         let drive = (self.drives.classify)(&root);
-        self.roots().insert(root.clone(), drive);
+        // Not kept for a share unmounted just now: it may come back there.
+        if root_of(&root) == root {
+            self.roots().insert(root.clone(), drive);
+        }
         self.lock().classifying.remove(&root);
         self.wake.notify_all();
     }

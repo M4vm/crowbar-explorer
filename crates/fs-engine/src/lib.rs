@@ -116,7 +116,9 @@ pub use find_first::FindFirstLister;
 #[cfg(target_os = "linux")]
 pub use index_mounts::IndexMounts;
 #[cfg(target_os = "linux")]
-pub use mounts::{disks, mount, mounts_stamp, shares, unmounted, Disk, Mounts, Share, Unmounted};
+pub use mounts::{
+    disks, mount, mounts_stamp, network_share, shares, unmounted, Disk, Mounts, Share, Unmounted,
+};
 #[cfg(windows)]
 pub use ntquery::NtQueryLister;
 #[cfg(windows)]
@@ -241,29 +243,55 @@ impl Lister for StdLister {
     }
 
     fn list(&self, dir: &Path, sink: &mut Sink<'_>) -> io::Result<()> {
-        let mut batcher = Batcher::new(sink);
-        for item in std::fs::read_dir(dir)? {
-            let item = item?;
-            let name = item.file_name();
-            // On Windows this comes from the directory listing itself, no extra syscall.
-            let meta = item.metadata()?;
-            let flags = std_flags(&name, &meta);
+        #[cfg(target_os = "linux")]
+        let shares = mounts::shares_in(dir);
+        #[cfg(not(target_os = "linux"))]
+        let shares = Vec::new();
+        std_list(dir, &shares, sink)
+    }
+}
+
+/// `shares`: the names in `dir` that are not looked at. They are network
+/// shares, and one that hangs would hold up the listing of the folder it is
+/// mounted in. They have no date.
+fn std_list(dir: &Path, shares: &[OsString], sink: &mut Sink<'_>) -> io::Result<()> {
+    let mut batcher = Batcher::new(sink);
+    for item in std::fs::read_dir(dir)? {
+        let item = item?;
+        let name = item.file_name();
+        if shares.contains(&name) {
             let entry = Entry {
+                is_dir: item.file_type().is_ok_and(|t| t.is_dir()),
+                size: 0,
+                modified: None,
+                hidden: name.as_encoded_bytes().starts_with(b"."),
+                link: false,
+                cloud: false,
                 name,
-                is_dir: flags.is_dir,
-                size: if flags.is_dir { 0 } else { meta.len() },
-                modified: meta.modified().ok(),
-                hidden: flags.hidden,
-                link: meta.file_type().is_symlink(),
-                cloud: flags.cloud,
             };
             if batcher.push(entry).is_break() {
                 return Ok(());
             }
+            continue;
         }
-        batcher.finish();
-        Ok(())
+        // On Windows this comes from the directory listing itself, no extra syscall.
+        let meta = item.metadata()?;
+        let flags = std_flags(&name, &meta);
+        let entry = Entry {
+            name,
+            is_dir: flags.is_dir,
+            size: if flags.is_dir { 0 } else { meta.len() },
+            modified: meta.modified().ok(),
+            hidden: flags.hidden,
+            link: meta.file_type().is_symlink(),
+            cloud: flags.cloud,
+        };
+        if batcher.push(entry).is_break() {
+            return Ok(());
+        }
     }
+    batcher.finish();
+    Ok(())
 }
 
 struct StdFlags {
@@ -378,6 +406,27 @@ mod tests {
             opened.recv_timeout(std::time::Duration::from_secs(10)),
             Ok([Ok("hello".into()), Ok("hello".into()), not(), not(), not()])
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The folder a dead share is mounted in is listed all the same.
+    #[test]
+    fn a_share_is_listed_without_asking_it() {
+        let dir = temp_dir("sharelist");
+        fs::create_dir(dir.join("nas")).unwrap();
+        fs::write(dir.join("a.txt"), b"hello").unwrap();
+        let mut got = Vec::new();
+        std_list(&dir, &["nas".into()], &mut |batch| {
+            got.extend(batch);
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        got.sort_by(|a, b| a.name.cmp(&b.name));
+        let seen: Vec<_> = got
+            .iter()
+            .map(|e| (e.is_dir, e.size, e.modified.is_some()))
+            .collect();
+        assert_eq!(seen, [(false, 5, true), (true, 0, false)]);
         fs::remove_dir_all(&dir).unwrap();
     }
 

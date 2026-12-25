@@ -914,7 +914,12 @@ fn header_row(
 fn waiting(ui: &mut Ui, rect: Rect, watch: &MapWatch) {
     let now = std::time::Instant::now();
     let (text, note) = if let Some(error) = watch.error() {
-        (error.to_owned(), "Trying again in a few seconds".to_owned())
+        let note = if watch.tries_again() {
+            "Trying again in a few seconds"
+        } else {
+            "Press F5 to try again"
+        };
+        (error.to_owned(), note.to_owned())
     } else {
         // An answer from the index is there before this would be read.
         let Some((waited, seen)) = watch.waiting(now) else {

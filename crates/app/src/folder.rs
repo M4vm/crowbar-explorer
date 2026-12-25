@@ -370,11 +370,7 @@ impl FolderModel {
         }
         if now.duration_since(self.last_heard) >= patience {
             self.listing = None;
-            self.state = LoadState::Failed(format!(
-                "{} did not answer in {} s",
-                root_name(&self.path),
-                patience.as_secs()
-            ));
+            self.state = LoadState::Failed(no_answer(&self.path, patience));
         }
     }
 
@@ -752,9 +748,16 @@ impl Rows for FolderModel {
 
 /// Whether `path` is on a network share or a drive letter mapped to one.
 /// A share path is known from its text; a letter asks Windows about the
-/// mapping (`GetDriveTypeW`), which does not reach the server.
-fn is_network(path: &Path) -> bool {
+/// mapping (`GetDriveTypeW`), which does not reach the server. On Linux the
+/// list of mounts says it.
+pub fn is_network(path: &Path) -> bool {
     crowbar_thumbs::is_remote_root(&crowbar_thumbs::root_of(path))
+}
+
+/// What is said of the network folder `path` when it is given up on.
+pub fn no_answer(path: &Path, patience: Duration) -> String {
+    let root = root_name(path);
+    format!("{root} did not answer in {} s", patience.as_secs())
 }
 
 /// The drive or share `path` is on, for display.

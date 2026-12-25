@@ -4,6 +4,8 @@
 //! subfolder it finds, and idle threads steal queued tasks from busy ones. Each
 //! task adds its folder's totals to shared atomics once, not once per file.
 
+#[cfg(target_os = "linux")]
+use crate::mounts::Mounts;
 use crate::{ControlFlow, Lister};
 use std::ffi::OsString;
 use std::io;
@@ -54,7 +56,9 @@ impl Totals {
 /// ([`on_walk_threads`]).
 ///
 /// Never follows links (symlinks, junctions), so it cannot loop and counts each
-/// file once. Blocks until done: call it from a background thread, never the UI.
+/// file once. On Linux network shares below `root` are not entered (one that
+/// hangs would never end), nor are `/proc` and the like; `root` itself may be
+/// on one. Blocks until done: call it from a background thread, never the UI.
 ///
 /// Errors if `root` itself cannot be listed, or with `ErrorKind::Interrupted` if
 /// `cancel` was set before the walk finished.
@@ -73,8 +77,26 @@ pub fn folder_size_here(
     root: &Path,
     cancel: &AtomicBool,
 ) -> io::Result<FolderSize> {
+    #[cfg(target_os = "linux")]
+    {
+        let mounts = crate::mounts::Mounts::read();
+        // Links resolved, so that mount points are met by their own path.
+        let root = std::fs::canonicalize(root)?;
+        let outside = mounts.outside(&root);
+        folder_size_skipping(lister, &root, &|dir| outside.contains(&dir), cancel)
+    }
+    #[cfg(not(target_os = "linux"))]
+    folder_size_skipping(lister, root, &|_| false, cancel)
+}
+
+fn folder_size_skipping(
+    lister: &dyn Lister,
+    root: &Path,
+    skip: Skip<'_>,
+    cancel: &AtomicBool,
+) -> io::Result<FolderSize> {
     let totals = Totals::default();
-    rayon::scope(|s| visit(s, lister, root.to_path_buf(), &totals, &|_| false, cancel))?;
+    rayon::scope(|s| visit(s, lister, root.to_path_buf(), &totals, skip, cancel))?;
     if cancel.load(Ordering::Relaxed) {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
@@ -160,19 +182,30 @@ pub fn size_tree(
 ) -> io::Result<SizeTree> {
     #[cfg(target_os = "linux")]
     {
-        let mounts = crate::mounts::Mounts::read();
         let root = std::fs::canonicalize(root)?;
-        size_tree_skipping(
-            lister,
-            &root,
-            &|dir| mounts.is_foreign_mount(dir),
-            NAMED_FILES,
-            seen,
-            cancel,
-        )
+        size_tree_among(&Mounts::read(), lister, &root, seen, cancel)
     }
     #[cfg(not(target_os = "linux"))]
     size_tree_skipping(lister, root, &|_| false, NAMED_FILES, seen, cancel)
+}
+
+/// [`size_tree`] of a `root` with its links resolved.
+#[cfg(target_os = "linux")]
+fn size_tree_among(
+    mounts: &Mounts,
+    lister: &dyn Lister,
+    root: &Path,
+    seen: &AtomicU64,
+    cancel: &AtomicBool,
+) -> io::Result<SizeTree> {
+    size_tree_skipping(
+        lister,
+        root,
+        &|dir| mounts.is_foreign_mount(dir),
+        NAMED_FILES,
+        seen,
+        cancel,
+    )
 }
 
 /// What the tasks of a [`size_tree`] share.
@@ -494,7 +527,8 @@ mod tests {
         let root = tree("sizetree");
         let (seen, no) = (AtomicU64::new(0), AtomicBool::new(false));
         let lister = crate::default_lister();
-        let got = size_tree_skipping(lister.as_ref(), &root, &|_| false, 200, &seen, &no).unwrap();
+        let all = &|_: &Path| false;
+        let got = size_tree_skipping(lister.as_ref(), &root, all, 200, &seen, &no).unwrap();
         assert_eq!((got.items[0].size, got.unread), (EXPECTED.bytes, 0));
         assert_eq!(seen.into_inner(), EXPECTED.files + EXPECTED.dirs);
         let find = |name: &str| {
@@ -524,6 +558,98 @@ mod tests {
         let lister = crate::default_lister();
         let err = child_sizes(lister.as_ref(), Path::new("/proc/self"), &no).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    }
+
+    /// The size of `/` does not hold what `/proc` says it has, but what was
+    /// asked for by name is entered.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folders_size_leaves_out_proc_below_it() {
+        /// `/` with three folders, each with a file.
+        struct Few(Mutex<Vec<PathBuf>>);
+        impl Lister for Few {
+            fn name(&self) -> &'static str {
+                "few"
+            }
+            fn list(&self, dir: &Path, sink: &mut crate::Sink<'_>) -> io::Result<()> {
+                self.0.lock().unwrap().push(dir.to_path_buf());
+                let entry = |name: &str, is_dir| crate::Entry {
+                    name: name.into(),
+                    is_dir,
+                    size: if is_dir { 0 } else { 1 },
+                    modified: None,
+                    hidden: false,
+                    link: false,
+                    cloud: false,
+                };
+                let entries = if dir == Path::new("/") {
+                    vec![entry("proc", true), entry("a", true), entry("b", true)]
+                } else {
+                    vec![entry("file", false)]
+                };
+                let _ = sink(entries);
+                Ok(())
+            }
+        }
+        let few = Few(Mutex::default());
+        let no = AtomicBool::new(false);
+        let all = folder_size(&few, Path::new("/"), &no).unwrap();
+        assert_eq!((all.bytes, all.dirs, all.errors), (2, 3, 0));
+        let proc = PathBuf::from("/proc");
+        assert!(!few.0.lock().unwrap().contains(&proc));
+        assert_eq!(folder_size(&few, &proc, &no).unwrap().bytes, 1);
+    }
+
+    /// Maps of a share that hangs, one after another, leave threads for the
+    /// sizes of a local folder.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_share_that_hangs_does_not_stop_other_sizes() {
+        /// Hangs until the test ends.
+        struct Dead(
+            crossbeam_channel::Receiver<()>,
+            crossbeam_channel::Sender<()>,
+        );
+        impl Lister for Dead {
+            fn name(&self) -> &'static str {
+                "dead"
+            }
+            fn list(&self, _: &Path, _: &mut crate::Sink<'_>) -> io::Result<()> {
+                let _ = self.1.send(());
+                let _ = self.0.recv();
+                Err(io::ErrorKind::TimedOut.into())
+            }
+        }
+        let root = tree("deadshare");
+        let (end, ended) = crossbeam_channel::bounded::<()>(0);
+        let (hung, hanging) = crossbeam_channel::unbounded();
+        let walks: Vec<_> = (0..SIZE_THREADS)
+            .map(|_| {
+                let dead = Dead(ended.clone(), hung.clone());
+                std::thread::spawn(move || {
+                    let mounts = Mounts::parse(b"nas:/x /mnt/nas nfs4 rw 0 0\n");
+                    let (seen, no) = (AtomicU64::new(0), AtomicBool::new(false));
+                    size_tree_among(&mounts, &dead, Path::new("/mnt/nas/a"), &seen, &no)
+                })
+            })
+            .collect();
+        let wait = std::time::Duration::from_secs(20);
+        for _ in &walks {
+            hanging.recv_timeout(wait).unwrap();
+        }
+        let (done, sized) = crossbeam_channel::bounded(1);
+        let at = root.clone();
+        std::thread::spawn(move || {
+            let lister = crate::default_lister();
+            let _ = done.send(child_sizes(lister.as_ref(), &at, &AtomicBool::new(false)));
+        });
+        let got = sized.recv_timeout(wait);
+        drop(end);
+        for walk in walks {
+            assert!(walk.join().unwrap().is_err());
+        }
+        assert_eq!(got.unwrap().unwrap().total, EXPECTED.bytes);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

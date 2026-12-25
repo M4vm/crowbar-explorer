@@ -170,6 +170,9 @@ pub struct CrowbarApp {
     /// Drags to and from other programs (Linux).
     #[cfg(target_os = "linux")]
     desktop: crate::shell::dragdrop::linux::Desktop,
+    /// The desktop's leave this was started with, until the window is there.
+    #[cfg(target_os = "linux")]
+    leave: Option<std::ffi::OsString>,
     /// A drag just ended: egui must hear the left button's release it took.
     release_left: bool,
     /// The logo in the title row.
@@ -468,6 +471,8 @@ impl CrowbarApp {
             carry: None,
             #[cfg(target_os = "linux")]
             desktop,
+            #[cfg(target_os = "linux")]
+            leave: None,
             release_left: false,
             logo: ui::title_bar::Logo::default(),
             zone,

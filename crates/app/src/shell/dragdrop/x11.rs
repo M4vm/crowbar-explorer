@@ -26,6 +26,7 @@ use crossbeam_channel::{Receiver, Sender};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use std::cell::Cell;
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -54,6 +55,8 @@ x11rb::atom_manager! {
         XdndLeave,
         XdndDrop,
         _NET_ACTIVE_WINDOW,
+        _NET_STARTUP_INFO_BEGIN,
+        _NET_STARTUP_INFO,
         TARGETS,
         UriList: b"text/uri-list",
     }
@@ -73,8 +76,10 @@ enum Command {
     Over,
     Left,
     Dropped,
-    /// The window comes to the front.
-    Raise,
+    /// The window comes to the front, for a start with this id.
+    Raise(Option<Vec<u8>>),
+    /// The start with this id is over: its window is there.
+    Started(Vec<u8>),
     Quit,
 }
 
@@ -126,10 +131,16 @@ impl Desktop {
 
     pub fn raiser(&self) -> impl Fn(Option<&std::ffi::OsStr>) + Send + 'static {
         let (commands, wake) = (self.commands.clone(), Arc::clone(&self.wake));
-        move |_| {
-            let _ = commands.send(Command::Raise);
+        move |id| {
+            let id = id.map(|id| id.as_bytes().to_vec());
+            let _ = commands.send(Command::Raise(id));
             nudge(&wake);
         }
+    }
+
+    /// The window is there: the start the desktop knows as `id` is over.
+    pub fn started(&self, id: &std::ffi::OsStr) {
+        self.send(Command::Started(id.as_bytes().to_vec()));
     }
 
     /// Hands a drag of `load` to the thread; `flight` tells how it goes.
@@ -224,6 +235,26 @@ struct Pointer {
     down: bool,
 }
 
+/// The message that the start `id` is over (startup-notification-spec), with
+/// the zero that ends it, in the parts it is sent in.
+fn start_is_over(id: &[u8]) -> Vec<[u8; 20]> {
+    let mut text = b"remove: ID=\"".to_vec();
+    for &b in id {
+        if matches!(b, b'"' | b'\\') {
+            text.push(b'\\');
+        }
+        text.push(b);
+    }
+    text.extend(b"\"\0");
+    text.chunks(20)
+        .map(|part| {
+            let mut whole = [0; 20];
+            whole[..part.len()].copy_from_slice(part);
+            whole
+        })
+        .collect()
+}
+
 /// A window our drag is over that takes drags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Under {
@@ -256,6 +287,29 @@ struct Theirs {
     /// Where on the app's window, and with which keys.
     at: Option<(i16, i16)>,
     keys: Keys,
+    grip: Grip,
+}
+
+/// Whether a drag from another program is still held. winit tells of a drop a
+/// frame after the button's release, and the pointer may have gone on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Grip {
+    /// The button was not seen held (a pen, a drag from a Wayland program):
+    /// the pointer is followed until the drop.
+    Unknown,
+    Held,
+    /// The files stay where the button was let go.
+    LetGo,
+}
+
+impl Grip {
+    fn next(self, down: bool) -> Grip {
+        match (self, down) {
+            (_, true) => Grip::Held,
+            (Grip::Unknown, false) => Grip::Unknown,
+            (_, false) => Grip::LetGo,
+        }
+    }
 }
 
 struct State {
@@ -333,6 +387,18 @@ impl State {
         Ok(())
     }
 
+    /// Tells the desktop that a start is over, so the pointer stops showing it.
+    fn end_start(&mut self, id: &[u8]) -> Result<(), Failed> {
+        let mut kind = self.atoms._NET_STARTUP_INFO_BEGIN;
+        for part in start_is_over(id) {
+            let event = ClientMessageEvent::new(8, self.me, kind, part);
+            self.conn
+                .send_event(false, self.root, EventMask::PROPERTY_CHANGE, event)?;
+            kind = self.atoms._NET_STARTUP_INFO;
+        }
+        Ok(())
+    }
+
     fn serve(&mut self, asked: &Receiver<Command>, woken: &UnixStream) -> Result<(), Failed> {
         loop {
             for command in asked.try_iter() {
@@ -345,7 +411,13 @@ impl State {
                         self.app.clear();
                     }
                     Command::Dropped => self.dropped()?,
-                    Command::Raise => self.raise()?,
+                    Command::Raise(id) => {
+                        self.raise()?;
+                        if let Some(id) = id {
+                            self.end_start(&id)?;
+                        }
+                    }
+                    Command::Started(id) => self.end_start(&id)?,
                     Command::Quit => return Ok(()),
                 }
             }
@@ -669,6 +741,7 @@ impl State {
             judge: self.app.judge(Arc::new(load)),
             at: None,
             keys: Keys::default(),
+            grip: Grip::Unknown,
         });
         Ok(())
     }
@@ -690,8 +763,11 @@ impl State {
             return Ok(());
         };
         let pointer = self.pointer()?;
-        theirs.at = self.in_app(pointer.x, pointer.y);
-        theirs.keys = pointer.keys;
+        theirs.grip = theirs.grip.next(pointer.down);
+        if theirs.grip != Grip::LetGo {
+            theirs.at = self.in_app(pointer.x, pointer.y);
+            theirs.keys = pointer.keys;
+        }
         if let Some(at) = theirs.at {
             self.app.show(&mut theirs.judge, at, theirs.keys);
         }
@@ -763,5 +839,31 @@ impl State {
         self.conn
             .send_event(false, to, EventMask::NO_EVENT, answer)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_drop_stays_where_the_button_was_let_go() {
+        let after = |downs: &[bool]| downs.iter().fold(Grip::Unknown, |g, &d| g.next(d));
+        assert_eq!(after(&[false, false]), Grip::Unknown, "followed");
+        assert_eq!(after(&[true, true]), Grip::Held);
+        assert_eq!(after(&[true, false, false]), Grip::LetGo);
+        assert_eq!(after(&[true, false, true]), Grip::Held, "taken up again");
+    }
+
+    #[test]
+    fn the_end_of_a_start_is_sent_in_parts_of_20_bytes() {
+        let whole = |id: &str| start_is_over(id.as_bytes()).concat();
+        assert_eq!(whole("a"), *b"remove: ID=\"a\"\0\0\0\0\0\0");
+        let long = whole(r#"kwin "x\_TIME123456"#);
+        assert_eq!(long.len(), 40);
+        let end = long.iter().position(|&b| b == 0).unwrap();
+        assert_eq!(&long[..end], br#"remove: ID="kwin \"x\\_TIME123456""#);
+        // The zero gets a part of its own if the others are full.
+        assert_eq!(start_is_over(b"1234567").len(), 2);
     }
 }

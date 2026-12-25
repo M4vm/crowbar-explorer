@@ -414,6 +414,12 @@ impl CrowbarApp {
         self.listener = Some(listener);
     }
 
+    /// The desktop's leave this window was started with.
+    #[cfg(target_os = "linux")]
+    pub fn started_with(&mut self, leave: Option<std::ffi::OsString>) {
+        self.leave = leave;
+    }
+
     /// Opens what other Crowbars were started on, each in a tab.
     pub(super) fn open_handed(&mut self, ctx: &egui::Context) {
         while let Some(ask) = self.listener.as_ref().and_then(|l| l.next()) {

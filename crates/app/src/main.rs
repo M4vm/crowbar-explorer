@@ -112,6 +112,10 @@ fn main() -> anyhow::Result<()> {
     for (name, value) in &args.root_env {
         std::env::set_var(name, value);
     }
+    #[cfg(target_os = "linux")]
+    let leave = one_window::take_leave();
+    #[cfg(not(target_os = "linux"))]
+    let leave: Option<OsString> = None;
     // Reads the time zone's and language's files now, so that no frame does.
     #[cfg(target_os = "linux")]
     let _ = crowbar_fs_engine::local_date_time(std::time::SystemTime::now());
@@ -128,7 +132,7 @@ fn main() -> anyhow::Result<()> {
         if let Some(place) = one_window::place() {
             let knock = args.can_join().then(|| one_window::Knock {
                 folder: (!args.restore).then(|| args.start.clone()),
-                token: std::env::var_os("XDG_ACTIVATION_TOKEN"),
+                token: leave.clone(),
             });
             if knock.is_some() {
                 one_window::let_others_in_front();
@@ -205,6 +209,8 @@ fn main() -> anyhow::Result<()> {
             if let Some(listener) = listener {
                 app.listen(&cc.egui_ctx, listener);
             }
+            #[cfg(target_os = "linux")]
+            app.started_with(leave);
             // After the settings: they say whether, and when it last ran.
             // Not as root: nothing goes online or starts programs there.
             if !bench && !crowbar_fs_engine::is_root() {

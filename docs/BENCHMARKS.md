@@ -1427,3 +1427,10 @@ Not measured on Windows yet, nor with a cold disk cache.
 `crowbar <folder>` with a Crowbar already open, from its start to its end, release build, Linux
 (KWin on a virtual screen): 3 ms, five runs; 10 ms the one time the window had only just taken
 the door over from one that closed. Not measured on Windows yet.
+
+## Copies that keep dates, permissions and tags (Linux)
+
+5,000 files of 1-64 KB in 50 folders, copied by the queue on one ext4 NVMe disk, sources in the
+cache, release build, the versions before and after in turn, 7 runs each, median: 76 ms before,
+81 ms with dates, permissions, extended attributes and links kept. Not in these numbers: a
+move to another disk now waits until the copies are written out to it.

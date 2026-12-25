@@ -2,6 +2,20 @@
 
 Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
+## Not released yet: file safety
+
+- **Closing Crowbar during a copy, an extraction or a compression** no longer leaves a cut-off file under its final name
+- **Split view**: a click on a menu, the palette or a dialog lying over the other pane runs its command on the pane it belongs to; it could hit the other one's files
+- **Selecting**: after a delete, Shift+Down and Shift+click start where you were, not at the top of the list. What a finished paste, extraction or undo made is selected only if you have not selected something else meanwhile. A Ctrl or Shift selection box survives the folder changing under it
+- **"Open folders in Crowbar?"** (Windows): Del, Enter and the other keys no longer reach the list behind it
+- **Shift+Del on Linux asks first**
+- **"Verify copies" on Linux** reads the copy from the disk, not from memory, and a move to another disk deletes the originals only once the copies are written to it
+- **Copies on Linux keep their dates, permissions and tags**, and a link stays a link; pipes, sockets and devices are listed as problems (a pipe stopped the queue)
+- **Archives**: a `.tar.gz` made of several gzip streams is read to its end; a file packed more than once comes out in its last version; files whose names clash are all kept
+- **Copying items of the same name together** (from search results) keeps them apart; folders were merged
+- **Undo** only touches what Crowbar itself made, takes moves between disks back on Linux too, and a step that fails twice no longer blocks the older ones. Retry on Linux copies just the files that failed
+- **Two windows** keep each other's settings and saved searches
+
 ## 1.14.0: one window for many folders
 
 - **One window for many folders**: a folder opened from another program, or from the desktop with "Open folders in Crowbar" on, comes to the Crowbar already open as a tab, and that window comes to the front; one already open in a tab is shown. The command palette switches back to a window for each

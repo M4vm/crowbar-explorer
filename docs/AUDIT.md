@@ -9,6 +9,11 @@ Windows, so everything that is only on Windows is *read*. Timings were taken on 
 (i7 of the 11th generation, Iris Xe) that was often busy with builds: take ratios, not
 absolute times.
 
+**State.** A is fixed on the branch `fix/file-safety`, one commit each, with tests; the rest
+is open. Fixed with it: extracting and compressing left half files on closing as copies did
+(A1); a named pipe no longer stops the copy queue (from B2); Retry on Linux copies just the
+files that failed (from the smaller ones in D).
+
 **Order of work**: A and the Shift+Del question; B and C; O1-O5, O7, O8, O10; D, then O6, O9,
 O11, O12. One branch a step; bugs get tests, speed changes get before and after numbers.
 
@@ -16,25 +21,25 @@ O11, O12. One branch a step; bugs get tests, speed changes get before and after 
 
 | # | Problem | Where | Evidence | State |
 |---|---|---|---|---|
-| A1 | Closing the app during a copy leaves a cut-off file under its final name (10 of 10 tries, 35-83 MB of a 600 MB file): the queue is told to cancel, but the process ends before the copy thread can delete the file | `fs-engine/src/queue.rs:267`, `app/src/app.rs:1162` | tested | open |
-| A2 | Split view: a press on a menu, the palette or a dialog lying over the other pane gives that pane the keys first, so the command (Move to Trash, Cut, Paste) runs on the wrong pane's selection | `app/src/app.rs:2117` | read | open |
-| A3 | With no anchor left (its file was deleted, or hidden by the filter; also after Ctrl+A), Shift+Down or Shift+click selects from the top of the list | `app/src/selection.rs:281` | tested | open |
-| A4 | When a copy ends, its files replace the selection made since; Del at that moment deletes them. A Ctrl or Shift selection box also keeps old row numbers when the folder refreshes under it (`app.rs:2045`) | `app/src/app/commands.rs:1636` | read | open |
-| A5 | Windows: Del, Enter and Ctrl+V still work behind the "Open folders in Crowbar?" dialog | `app/src/app/commands.rs:95` | read | open |
-| A6 | Linux: "Verify copies" compares with the page cache, not the disk; a move to another disk deletes the originals without flushing the copies | `fs-engine/src/queue.rs:992`, `:1035`, `:766` | read | open |
-| A7 | Archives: a `.tar.gz` of several gzip members loses all but the first, silently; a tar holding a path twice (`tar -r`, `tar -u`) gives the old version, or stops with "File exists" and skips the rest | `fs-engine/src/archive.rs:621`, `:203`, `:818` | tested | open |
-| A8 | Linux: copies, and moves to another disk, lose the modified date, folder permissions and extended attributes; links to files become full copies, broken links fail | `fs-engine/src/queue.rs:938`, `:1020` | tested (attributes: read) | open |
-| A9 | Two items of the same name in one job (from search results) get the same target and are merged | `fs-engine/src/queue.rs:551` | tested | open |
-| A10 | Undo can trash a file the job never made: targets are recorded while planning. Linux: undoing a move between disks always fails, and the failed step blocks the older ones | `fs-engine/src/queue.rs:573`, `ops.rs:866`, `app/src/undo.rs:276` | read / tested | open |
-| A11 | Two windows overwrite each other's settings and saved searches, share one `.tmp` file, and a read error counts as an empty list that the next save writes | `app/src/keep.rs:219`, `saved.rs:104`, `:190` | read | open |
-| A12 | Linux: Shift+Del deletes for good without a question (known, but it makes A2-A4 final) | `app/src/app/commands.rs:1348` | read | open |
+| A1 | Closing the app during a copy leaves a cut-off file under its final name (10 of 10 tries, 35-83 MB of a 600 MB file): the queue is told to cancel, but the process ends before the copy thread can delete the file | `fs-engine/src/queue.rs:267`, `app/src/app.rs:1162` | tested | fixed |
+| A2 | Split view: a press on a menu, the palette or a dialog lying over the other pane gives that pane the keys first, so the command (Move to Trash, Cut, Paste) runs on the wrong pane's selection | `app/src/app.rs:2117` | read | fixed |
+| A3 | With no anchor left (its file was deleted, or hidden by the filter; also after Ctrl+A), Shift+Down or Shift+click selects from the top of the list | `app/src/selection.rs:281` | tested | fixed |
+| A4 | When a copy ends, its files replace the selection made since; Del at that moment deletes them. A Ctrl or Shift selection box also keeps old row numbers when the folder refreshes under it (`app.rs:2045`) | `app/src/app/commands.rs:1636` | read | fixed |
+| A5 | Windows: Del, Enter and Ctrl+V still work behind the "Open folders in Crowbar?" dialog | `app/src/app/commands.rs:95` | read | fixed |
+| A6 | Linux: "Verify copies" compares with the page cache, not the disk; a move to another disk deletes the originals without flushing the copies | `fs-engine/src/queue.rs:992`, `:1035`, `:766` | read | fixed |
+| A7 | Archives: a `.tar.gz` of several gzip members loses all but the first, silently; a tar holding a path twice (`tar -r`, `tar -u`) gives the old version, or stops with "File exists" and skips the rest | `fs-engine/src/archive.rs:621`, `:203`, `:818` | tested | fixed |
+| A8 | Linux: copies, and moves to another disk, lose the modified date, folder permissions and extended attributes; links to files become full copies, broken links fail | `fs-engine/src/queue.rs:938`, `:1020` | tested (attributes: read) | fixed |
+| A9 | Two items of the same name in one job (from search results) get the same target and are merged | `fs-engine/src/queue.rs:551` | tested | fixed |
+| A10 | Undo can trash a file the job never made: targets are recorded while planning. Linux: undoing a move between disks always fails, and the failed step blocks the older ones | `fs-engine/src/queue.rs:573`, `ops.rs:866`, `app/src/undo.rs:276` | read / tested | fixed |
+| A11 | Two windows overwrite each other's settings and saved searches, share one `.tmp` file, and a read error counts as an empty list that the next save writes | `app/src/keep.rs:219`, `saved.rs:104`, `:190` | read | fixed |
+| A12 | Linux: Shift+Del deletes for good without a question (known, but it makes A2-A4 final) | `app/src/app/commands.rs:1348` | read | fixed |
 
 ## B. Freezes and hangs
 
 | # | Problem | Where | Evidence |
 |---|---|---|---|
 | B1 | Folder Properties, walking searches and "Who's using it?" (Windows) run on rayon's global pool, which the quick filter (UI thread) and the sorting also use: they wait for the whole walk (1.07-1.37 s for 837,000 files). Use `size_pool` or a pool of its own | `fs-engine/src/walk.rs:67`, `app/src/properties.rs:831`, `search.rs:1264`, `fs-engine/src/locks.rs:183` | blocking tested, UI path read |
-| B2 | Linux: a named pipe blocks the copy queue (Cancel does not help), a thumbnail worker (and the exit), and the preview. Open regular files only | `queue.rs:1023`, `thumbs/src/freedesktop.rs:610`, `programs.rs:247`, `app/src/text_preview.rs:195` | tested |
+| B2 | Linux: a named pipe blocks the copy queue (Cancel does not help; fixed with A8), a thumbnail worker (and the exit), and the preview. Open regular files only | `queue.rs:1023`, `thumbs/src/freedesktop.rs:610`, `programs.rs:247`, `app/src/text_preview.rs:195` | tested |
 | B3 | Linux: dead network shares. The 15 s give-up never applies (`is_remote_root` is always false), F5 does nothing until the folder is left; the size map and thumbnails have no limit either; Properties enters network and FUSE mounts and `/proc` (`kcore` adds 128 TiB) | `thumbs/src/lib.rs:376`, `app/src/folder.rs:756`, `walk.rs:67`, `:145` | read |
 | B4 | Linux: only the pixel count of a picture is limited, so a 9.8 MB PNG took 2.9 GB, by being listed. Check `total_bytes()` against about 512 MB | `thumbs/src/freedesktop.rs:607` | tested |
 | B5 | F2, then scrolling the row out of view: the field is gone but the rename goes on, so file keys are dead; scrolling back commits the half-typed name | `app/src/ui/table.rs:400`, `ui/rename.rs:87` | read |
@@ -84,8 +89,7 @@ Smaller ones, all *read* unless noted:
   probably sticks (`f32` offset).
 - **Addresses**: `~/Docs` is taken as below the current folder (`nav.rs:131`); the palette's
   "Go to typed path" knows no `/home/...` (`palette.rs:224`).
-- **Linux file operations**: Retry cannot work for a folder (`commands.rs:1681`, tested);
-  a rename onto a broken link replaces it, the check is not atomic (`ops.rs:871`, tested);
+- **Linux file operations**: a rename onto a broken link replaces it, the check is not atomic (`ops.rs:871`, tested);
   one unreadable entry skips its whole folder (`queue.rs:923`); extraction drops the execute
   bit and skips tar links silently (`archive.rs:444`, tested); the archive temp folder is
   shared between users (`archive.rs:1208`); the shared thumbnail cache can keep a stale

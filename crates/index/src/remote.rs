@@ -4,17 +4,23 @@
 //! A connection starts with `Hello`. The helper checks the client's account,
 //! answers with its protocol version, and closes if the versions differ.
 //! After that, requests are read on one thread while searches run on another,
-//! so a `Cancel` or a newer `Search` stops the one in progress. A search
+//! one after the other, so a `Cancel` stops the one in progress. A search
 //! answers with `Hits` frames of about [`BATCH_BYTES`] each, the last marked
-//! `done`, or with one `Error`; a cancelled search sends nothing more.
+//! `done`, or with one `Error`; only a cancelled search sends nothing more.
+//! A new search cancels none: it can come from another pane.
+//!
+//! The connection is a named pipe on Windows. Everything here only needs a
+//! [`Link`], so that the tests also run elsewhere, over a socket.
 
 use crate::engine::Engine;
+#[cfg(windows)]
 use crate::pipe::{connect, current_user_sid, pipe_name, Pipe, Server};
 use crate::proto::{
     read_frame, write_frame, Request, Response, Scope, MAX_LIMIT, MAX_REQUEST, MAX_RESPONSE,
     PROTOCOL_VERSION,
 };
-use std::io;
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
@@ -22,24 +28,110 @@ use std::time::{Duration, Instant};
 
 /// Results per `Hits` frame, in bytes (about 2,500 typical paths).
 pub const BATCH_BYTES: usize = 256 * 1024;
+/// Searches of one client that may wait for their turn; more are refused.
+const MAX_WAITING: usize = 64;
 
-/// Accepts clients on `server` until [`Server::stop`], each on its own
+/// One end of a connection. A read and a write may run at the same time from
+/// two threads.
+pub trait Link: Send + Sync {
+    fn read(&self, buf: &mut [u8]) -> io::Result<usize>;
+    fn write(&self, buf: &[u8]) -> io::Result<usize>;
+    /// Ends every read and write, now and later, from any thread.
+    fn cancel(&self);
+}
+
+#[cfg(windows)]
+impl Link for Pipe {
+    fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        Read::read(&mut &*self, buf)
+    }
+
+    fn write(&self, buf: &[u8]) -> io::Result<usize> {
+        Write::write(&mut &*self, buf)
+    }
+
+    fn cancel(&self) {
+        Pipe::cancel(self);
+    }
+}
+
+/// For tests: the helper itself is Windows only.
+#[cfg(unix)]
+impl Link for std::os::unix::net::UnixStream {
+    fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        Read::read(&mut &*self, buf)
+    }
+
+    fn write(&self, buf: &[u8]) -> io::Result<usize> {
+        Write::write(&mut &*self, buf)
+    }
+
+    fn cancel(&self) {
+        let _ = self.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+/// A [`Link`] to read and write frames on.
+struct Stream<'a>(&'a dyn Link);
+
+impl Read for Stream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Write for Stream<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Where clients come in.
+pub trait Listener: Send + Sync {
+    type Link: Link;
+    /// Waits for the next client; `None` once stopped.
+    fn accept(&self) -> io::Result<Option<Self::Link>>;
+    /// Whether that client may ask anything. Called after its first request.
+    fn check(&self, link: &Self::Link) -> io::Result<()>;
+}
+
+#[cfg(windows)]
+impl Listener for Server {
+    type Link = Pipe;
+
+    fn accept(&self) -> io::Result<Option<Pipe>> {
+        Server::accept(self)
+    }
+
+    fn check(&self, pipe: &Pipe) -> io::Result<()> {
+        let (client, allowed) = (pipe.client_sid()?, self.allowed());
+        if client != allowed {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("client {client} is not {allowed}"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Accepts clients on `server` until it is stopped, each on its own
 /// thread, then ends their connections (waiting up to 2 s for them).
-pub fn serve(engine: Arc<Engine>, server: Arc<Server>) -> io::Result<()> {
+pub fn serve<L: Listener + 'static>(engine: Arc<Engine>, server: Arc<L>) -> io::Result<()> {
     // Weak, so a finished session's pipe closes and its client sees the end.
-    let mut sessions: Vec<(Weak<Pipe>, JoinHandle<()>)> = Vec::new();
+    let mut sessions: Vec<(Weak<L::Link>, JoinHandle<()>)> = Vec::new();
     while let Some(pipe) = server.accept()? {
         sessions.retain(|(_, thread)| !thread.is_finished());
         let pipe = Arc::new(pipe);
-        let (p, e, allowed) = (
-            Arc::clone(&pipe),
-            Arc::clone(&engine),
-            server.allowed().to_owned(),
-        );
+        let (p, e, s) = (Arc::clone(&pipe), Arc::clone(&engine), Arc::clone(&server));
         let spawned = std::thread::Builder::new()
             .name("crowbar-client".into())
             .spawn(move || {
-                let _ = session(&e, &p, &allowed);
+                let _ = session(&e, &*p, &|| s.check(&p));
             });
         // Out of threads: drop this client, keep serving the others.
         if let Ok(thread) = spawned {
@@ -65,15 +157,10 @@ struct Job {
 }
 
 /// One client, from `Hello` until it leaves or the connection is cancelled.
-fn session(engine: &Engine, pipe: &Pipe, allowed: &str) -> io::Result<()> {
-    let first = Request::decode(&read_frame(&mut &*pipe, MAX_REQUEST)?)?;
-    let client = pipe.client_sid()?;
-    if client != allowed {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("client {client} is not {allowed}"),
-        ));
-    }
+/// `check` says whether it may ask anything.
+fn session(engine: &Engine, pipe: &dyn Link, check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+    let first = Request::decode(&read_frame(&mut Stream(pipe), MAX_REQUEST)?)?;
+    check()?;
     let Request::Hello { version } = first else {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "no Hello first"));
     };
@@ -88,23 +175,32 @@ fn session(engine: &Engine, pipe: &Pipe, allowed: &str) -> io::Result<()> {
     if version != PROTOCOL_VERSION {
         return Ok(());
     }
-    let current: Mutex<(u32, Arc<AtomicBool>)> = Mutex::new((0, Arc::new(AtomicBool::new(false))));
-    let lock = || current.lock().unwrap_or_else(PoisonError::into_inner);
+    // The searches waiting or running, by id.
+    let searches: Mutex<HashMap<u32, Arc<AtomicBool>>> = Mutex::new(HashMap::new());
+    let lock = || searches.lock().unwrap_or_else(PoisonError::into_inner);
     let (jobs, queue) = crossbeam_channel::unbounded::<Job>();
     std::thread::scope(|scope| {
         scope.spawn(|| {
+            // Should a search panic, the client must not wait for ever.
+            let _close = Close(pipe);
             for job in queue {
                 if !job.cancel.load(Ordering::Relaxed) {
                     run_search(engine, pipe, &out, &job);
                 }
+                let mut searches = lock();
+                let its_own = |c: &Arc<AtomicBool>| Arc::ptr_eq(c, &job.cancel);
+                if searches.get(&job.id).is_some_and(its_own) {
+                    searches.remove(&job.id);
+                }
             }
         });
         let result = loop {
-            let request =
-                match read_frame(&mut &*pipe, MAX_REQUEST).and_then(|f| Request::decode(&f)) {
-                    Ok(r) => r,
-                    Err(e) => break Err(e),
-                };
+            let request = match read_frame(&mut Stream(pipe), MAX_REQUEST)
+                .and_then(|f| Request::decode(&f))
+            {
+                Ok(r) => r,
+                Err(e) => break Err(e),
+            };
             match request {
                 Request::Hello { .. } => {
                     break Err(io::Error::new(io::ErrorKind::InvalidData, "a second Hello"));
@@ -121,9 +217,18 @@ fn session(engine: &Engine, pipe: &Pipe, allowed: &str) -> io::Result<()> {
                     scope,
                     limit,
                 } => {
+                    if jobs.len() >= MAX_WAITING {
+                        let message = "too many searches at once".to_owned();
+                        if let Err(e) = send(pipe, &out, &Response::Error { id, message }) {
+                            break Err(e);
+                        }
+                        continue;
+                    }
                     let cancel = Arc::new(AtomicBool::new(false));
-                    let old = std::mem::replace(&mut *lock(), (id, Arc::clone(&cancel)));
-                    old.1.store(true, Ordering::Relaxed);
+                    // The same number again: the client gave the first one up.
+                    if let Some(old) = lock().insert(id, Arc::clone(&cancel)) {
+                        old.store(true, Ordering::Relaxed);
+                    }
                     let job = Job {
                         id,
                         query: crate::Query::parse(&text).with_filter(filter),
@@ -136,9 +241,8 @@ fn session(engine: &Engine, pipe: &Pipe, allowed: &str) -> io::Result<()> {
                     }
                 }
                 Request::Cancel { id } => {
-                    let current = lock();
-                    if current.0 == id {
-                        current.1.store(true, Ordering::Relaxed);
+                    if let Some(cancel) = lock().remove(&id) {
+                        cancel.store(true, Ordering::Relaxed);
                     }
                 }
                 // Answered here: one pass over the folder's volume, a few ms.
@@ -169,7 +273,9 @@ fn session(engine: &Engine, pipe: &Pipe, allowed: &str) -> io::Result<()> {
                 }
             }
         };
-        lock().1.store(true, Ordering::Relaxed);
+        for cancel in lock().values() {
+            cancel.store(true, Ordering::Relaxed);
+        }
         drop(jobs);
         // Ends a write blocked on a client that stopped reading.
         pipe.cancel();
@@ -177,7 +283,16 @@ fn session(engine: &Engine, pipe: &Pipe, allowed: &str) -> io::Result<()> {
     })
 }
 
-fn run_search(engine: &Engine, pipe: &Pipe, out: &Mutex<()>, job: &Job) {
+/// Ends the connection when dropped.
+struct Close<'a>(&'a dyn Link);
+
+impl Drop for Close<'_> {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+fn run_search(engine: &Engine, pipe: &dyn Link, out: &Mutex<()>, job: &Job) {
     let limit = job.limit.min(MAX_LIMIT) as usize;
     let cancelled = || job.cancel.load(Ordering::Relaxed);
     let (total, items) = match engine.search(&job.query, job.scope, limit, &job.cancel) {
@@ -227,15 +342,15 @@ fn run_search(engine: &Engine, pipe: &Pipe, out: &Mutex<()>, job: &Job) {
     }
 }
 
-fn send(pipe: &Pipe, out: &Mutex<()>, response: &Response) -> io::Result<()> {
+fn send(pipe: &dyn Link, out: &Mutex<()>, response: &Response) -> io::Result<()> {
     let _one_at_a_time = out.lock().unwrap_or_else(PoisonError::into_inner);
-    write_frame(&mut &*pipe, &response.encode())
+    write_frame(&mut Stream(pipe), &response.encode())
 }
 
 /// The app's end of a connection to the helper. [`Self::send`] and
 /// [`Self::recv`] may be called from different threads at once.
 pub struct Client {
-    pipe: Pipe,
+    pipe: Box<dyn Link>,
     out: Mutex<()>,
 }
 
@@ -268,19 +383,26 @@ impl std::error::Error for ConnectError {}
 
 impl Client {
     /// Connects to this user's helper.
+    #[cfg(windows)]
     pub fn connect(timeout: Duration) -> Result<Self, ConnectError> {
         let sid = current_user_sid().map_err(ConnectError::Other)?;
         Self::connect_to(&pipe_name(&sid), timeout)
     }
 
     /// Connects to the helper at pipe `name` and says hello.
+    #[cfg(windows)]
     pub fn connect_to(name: &str, timeout: Duration) -> Result<Self, ConnectError> {
         let pipe = connect(name, timeout).map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => ConnectError::NotRunning(e),
             _ => ConnectError::Other(e),
         })?;
+        Self::over(pipe)
+    }
+
+    /// Says hello to the helper at the other end of `link`.
+    pub fn over(link: impl Link + 'static) -> Result<Self, ConnectError> {
         let client = Self {
-            pipe,
+            pipe: Box::new(link),
             out: Mutex::new(()),
         };
         let hello = Request::Hello {
@@ -299,12 +421,12 @@ impl Client {
 
     pub fn send(&self, request: &Request) -> io::Result<()> {
         let _one_at_a_time = self.out.lock().unwrap_or_else(PoisonError::into_inner);
-        write_frame(&mut &self.pipe, &request.encode())
+        write_frame(&mut Stream(&*self.pipe), &request.encode())
     }
 
     /// The next response; blocks until one comes or the connection ends.
     pub fn recv(&self) -> io::Result<Response> {
-        Response::decode(&read_frame(&mut &self.pipe, MAX_RESPONSE)?)
+        Response::decode(&read_frame(&mut Stream(&*self.pipe), MAX_RESPONSE)?)
     }
 
     /// Ends a [`Self::recv`] blocked on another thread.
@@ -318,7 +440,6 @@ mod tests {
     use super::*;
     use crate::proto::{Item, VolumeState};
     use crate::store::{Builder, JournalPos};
-    use std::sync::atomic::AtomicU32;
 
     const ROOT: u64 = 5 | 5 << 48;
 
@@ -356,16 +477,22 @@ mod tests {
         Arc::new(Engine::with_indexes(vec![ix]))
     }
 
-    /// A helper serving `engine` on a fresh pipe, stopped on drop.
+    /// A helper serving `engine` on a fresh pipe (elsewhere than on Windows,
+    /// on sockets), stopped on drop.
     struct Helper {
+        #[cfg(windows)]
         name: String,
-        server: Arc<Server>,
+        server: Arc<Place>,
         thread: Option<JoinHandle<io::Result<()>>>,
     }
 
+    #[cfg(windows)]
+    type Place = Server;
+
+    #[cfg(windows)]
     impl Helper {
         fn start(engine: Arc<Engine>) -> Self {
-            static N: AtomicU32 = AtomicU32::new(0);
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let name = format!(
                 r"\\.\pipe\crowbar-remote-test-{}-{}",
                 std::process::id(),
@@ -381,8 +508,65 @@ mod tests {
             }
         }
 
+        fn connect(&self) -> Pipe {
+            connect(&self.name, Duration::from_secs(5)).unwrap()
+        }
+    }
+
+    #[cfg(unix)]
+    use std::os::unix::net::UnixStream;
+
+    /// Hands over one end of a socket pair for each client.
+    #[cfg(unix)]
+    struct Place {
+        clients: Mutex<Option<crossbeam_channel::Sender<UnixStream>>>,
+        waiting: crossbeam_channel::Receiver<UnixStream>,
+    }
+
+    #[cfg(unix)]
+    impl Place {
+        fn stop(&self) {
+            *self.clients.lock().unwrap() = None;
+        }
+    }
+
+    #[cfg(unix)]
+    impl Listener for Place {
+        type Link = UnixStream;
+
+        fn accept(&self) -> io::Result<Option<UnixStream>> {
+            Ok(self.waiting.recv().ok())
+        }
+
+        fn check(&self, _: &UnixStream) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    impl Helper {
+        fn start(engine: Arc<Engine>) -> Self {
+            let (clients, waiting) = crossbeam_channel::unbounded();
+            let server = Arc::new(Place {
+                clients: Mutex::new(Some(clients)),
+                waiting,
+            });
+            let s = Arc::clone(&server);
+            let thread = Some(std::thread::spawn(move || serve(engine, s)));
+            Self { server, thread }
+        }
+
+        fn connect(&self) -> UnixStream {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let clients = self.server.clients.lock().unwrap();
+            clients.as_ref().unwrap().send(theirs).unwrap();
+            ours
+        }
+    }
+
+    impl Helper {
         fn client(&self) -> Client {
-            Client::connect_to(&self.name, Duration::from_secs(5)).unwrap()
+            Client::over(self.connect()).unwrap()
         }
     }
 
@@ -606,55 +790,92 @@ mod tests {
     }
 
     #[test]
-    fn a_newer_search_replaces_the_one_before() {
+    fn a_newer_search_leaves_the_others_alone() {
         let helper = Helper::start(engine(20_000));
         let c = helper.client();
-        for id in 1..=20 {
+        let ask = |id, text: &str, limit| {
+            c.send(&Request::Search {
+                id,
+                text: text.into(),
+                filter: Default::default(),
+                scope: None,
+                limit,
+            })
+            .unwrap();
+        };
+        // Two panes and the drop-down at once: each gets its whole answer.
+        ask(1, "bulk", 20_000);
+        ask(2, "bulk-1", 20_000);
+        ask(3, "notes", 10);
+        let mut found = HashMap::new();
+        let mut done = Vec::new();
+        while done.len() < 3 {
+            let Response::Hits {
+                id,
+                total,
+                done: last,
+                items,
+            } = c.recv().unwrap()
+            else {
+                panic!("not hits")
+            };
+            let so_far = found.entry(id).or_insert((0, total));
+            so_far.0 += items.len();
+            if last {
+                done.push(id);
+            }
+        }
+        assert_eq!(done, [1, 2, 3]);
+        assert_eq!((found[&1], found[&3]), ((20_000, 20_000), (1, 1)));
+        assert!(found[&2].0 >= 10_000 && found[&2].0 as u64 == found[&2].1);
+    }
+
+    #[test]
+    fn cancel_stops_only_the_search_it_names() {
+        let helper = Helper::start(engine(20_000));
+        let c = helper.client();
+        let ask = |id| {
             c.send(&Request::Search {
                 id,
                 text: "bulk".into(),
                 filter: Default::default(),
                 scope: None,
-                limit: 20_000,
+                limit: 1,
             })
             .unwrap();
-        }
-        // Whatever earlier searches got out, the last one always finishes.
-        let (total, items) = search(&c, 21, "notes", None, 10).unwrap();
-        assert_eq!((total, items.len()), (1, 1));
-        // And a cancelled search sends nothing more: Status answers next.
-        c.send(&Request::Search {
-            id: 22,
-            text: "bulk".into(),
-            filter: Default::default(),
-            scope: None,
-            limit: 1,
-        })
-        .unwrap();
-        c.send(&Request::Cancel { id: 22 }).unwrap();
-        c.send(&Request::Status).unwrap();
+        };
+        ask(1);
+        ask(2);
+        c.send(&Request::Cancel { id: 1 }).unwrap();
+        c.send(&Request::Cancel { id: 77 }).unwrap();
+        // The first may have been done before the cancel came.
         loop {
             match c.recv().unwrap() {
-                Response::Status(_) => break,
-                Response::Hits { id: 22, .. } => {} // finished before the cancel landed
+                Response::Hits { id: 1, .. } => {}
+                Response::Hits {
+                    id: 2, done: true, ..
+                } => break,
                 other => panic!("{other:?}"),
             }
         }
+        c.send(&Request::Status).unwrap();
+        assert!(matches!(c.recv().unwrap(), Response::Status(_)));
     }
 
     #[test]
     fn a_wrong_version_gets_the_helpers_and_is_closed() {
         let helper = Helper::start(engine(0));
-        let pipe = connect(&helper.name, Duration::from_secs(5)).unwrap();
-        write_frame(&mut &pipe, &Request::Hello { version: 99 }.encode()).unwrap();
-        let hello = Response::decode(&read_frame(&mut &pipe, MAX_RESPONSE).unwrap()).unwrap();
+        let pipe = helper.connect();
+        write_frame(&mut Stream(&pipe), &Request::Hello { version: 99 }.encode()).unwrap();
+        let hello =
+            Response::decode(&read_frame(&mut Stream(&pipe), MAX_RESPONSE).unwrap()).unwrap();
         assert_eq!(
             hello,
             Response::Hello {
                 version: PROTOCOL_VERSION
             }
         );
-        assert!(read_frame(&mut &pipe, MAX_RESPONSE).is_err());
+        assert!(read_frame(&mut Stream(&pipe), MAX_RESPONSE).is_err());
     }
 
     #[test]
@@ -662,15 +883,15 @@ mod tests {
         let helper = Helper::start(engine(0));
         let good = helper.client();
         // No Hello first.
-        let pipe = connect(&helper.name, Duration::from_secs(5)).unwrap();
-        write_frame(&mut &pipe, &Request::Status.encode()).unwrap();
-        assert!(read_frame(&mut &pipe, MAX_RESPONSE).is_err());
+        let pipe = helper.connect();
+        write_frame(&mut Stream(&pipe), &Request::Status.encode()).unwrap();
+        assert!(read_frame(&mut Stream(&pipe), MAX_RESPONSE).is_err());
         // Garbage after Hello, and a frame over the cap.
         let bad = helper.client();
-        write_frame(&mut &bad.pipe, &[0xEE, 1, 2]).unwrap();
+        write_frame(&mut Stream(&*bad.pipe), &[0xEE, 1, 2]).unwrap();
         assert!(bad.recv().is_err());
         let big = helper.client();
-        let _ = write_frame(&mut &big.pipe, &vec![2u8; MAX_REQUEST + 1]);
+        let _ = write_frame(&mut Stream(&*big.pipe), &vec![2u8; MAX_REQUEST + 1]);
         assert!(big.recv().is_err());
         // The first client is unaffected.
         assert_eq!(search(&good, 1, "note", None, 10).unwrap().0, 2);
@@ -684,6 +905,7 @@ mod tests {
         drop(helper);
         assert!(c.recv().is_err());
         assert!(t.elapsed() < Duration::from_secs(3));
+        #[cfg(windows)]
         match Client::connect_to(
             r"\\.\pipe\crowbar-no-such-helper",
             Duration::from_millis(50),

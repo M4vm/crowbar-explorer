@@ -36,6 +36,11 @@ use std::sync::OnceLock;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
+/// Elsewhere than on Windows only its tests use it.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod hub;
+
 /// Results asked for per search; the total says how many match in all.
 pub const LIMIT: u32 = 10_000;
 /// Results the search drop-down asks for: it shows a few, minus those in
@@ -598,7 +603,7 @@ fn run_job(inner: &Arc<Inner>, source: Source, job: Job) {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
             match hub {
-                Some(hub) => hub::search(&hub, &job, found),
+                Some(hub) => helper_search(&hub, &job, found),
                 None => walk_or_refuse(inner, &job, found),
             }
         }
@@ -753,6 +758,24 @@ fn local_search(
     }
 }
 
+/// Has the helper search. Returns true: index results need their metadata
+/// filled in.
+#[cfg(windows)]
+fn helper_search(hub: &Arc<hub::Hub>, job: &Job, found: Sender<Found>) -> bool {
+    let scope = match &job.scope {
+        Scope::AllDrives => None,
+        Scope::Folder(path) => match index_scope(path) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                let _ = found.send(Found::Done(Err(e)));
+                return true;
+            }
+        },
+    };
+    hub.search(job, scope, found);
+    true
+}
+
 /// Searches the in-process index.
 #[cfg(not(target_os = "linux"))]
 fn engine_search(
@@ -846,7 +869,7 @@ fn index_sizes(inner: &Arc<Inner>, source: Source, path: &Path) -> Result<Folder
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone()
                 .ok_or("the index helper is not connected")?;
-            hub::sizes(&hub, scope)?
+            hub.sizes(scope)?
         }
         Source::InProcess => inner
             .engine
@@ -1009,7 +1032,7 @@ fn indexed_map(
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone()
                 .ok_or("the index helper is not connected")?;
-            hub::map(&hub, scope, disk_map::LIMIT as u32)
+            hub.map(scope, disk_map::LIMIT as u32)
         }
         Source::InProcess => inner
             .engine
@@ -1035,7 +1058,7 @@ fn recent_of(
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone()
                 .ok_or("the index helper is not connected")?;
-            hub::recent(&hub, limit)?
+            hub.recent(limit)?
         }
         #[cfg(target_os = "linux")]
         Source::InProcess => inner
@@ -1347,260 +1370,6 @@ pub fn is_elevated() -> bool {
 #[cfg(not(windows))]
 pub fn is_elevated() -> bool {
     false
-}
-
-/// The connection to the helper service: one writer and one reader thread,
-/// answers sent to each search by id.
-#[cfg(windows)]
-mod hub {
-    use super::{entry_of, index_scope, Found, Inner, Job, NoIndex, Scope, Source};
-    use crossbeam_channel::{RecvTimeoutError, Sender};
-    use crowbar_index::map::MapItem;
-    use crowbar_index::proto::{FolderSize, Request, Response};
-    use crowbar_index::remote::{Client, ConnectError};
-    use std::collections::HashMap;
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::{Arc, Mutex, PoisonError, Weak};
-    use std::time::Duration;
-
-    /// How often the helper is asked for its drives' status.
-    const STATUS_EVERY: Duration = Duration::from_secs(3);
-    /// How long a folder-sizes answer may take before it is given up.
-    const SIZES_TIMEOUT: Duration = Duration::from_secs(5);
-
-    type SizesAnswer = Result<(u64, Vec<FolderSize>), String>;
-    type MapAnswer = Result<Vec<MapItem>, String>;
-    type RecentAnswer = Result<Vec<crowbar_index::proto::RecentChange>, String>;
-
-    pub struct Hub {
-        client: Arc<Client>,
-        requests: Sender<Request>,
-        sinks: Mutex<HashMap<u32, Sender<Found>>>,
-        sizes: Mutex<HashMap<u32, Sender<SizesAnswer>>>,
-        maps: Mutex<HashMap<u32, Sender<MapAnswer>>>,
-        recent: Mutex<HashMap<u32, Sender<RecentAnswer>>>,
-        next_id: AtomicU32,
-    }
-
-    impl Hub {
-        pub fn close(&self) {
-            self.client.close();
-        }
-
-        fn sinks(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Sender<Found>>> {
-            self.sinks.lock().unwrap_or_else(PoisonError::into_inner)
-        }
-
-        fn sizes(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Sender<SizesAnswer>>> {
-            self.sizes.lock().unwrap_or_else(PoisonError::into_inner)
-        }
-
-        fn maps(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Sender<MapAnswer>>> {
-            self.maps.lock().unwrap_or_else(PoisonError::into_inner)
-        }
-
-        fn recent(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Sender<RecentAnswer>>> {
-            self.recent.lock().unwrap_or_else(PoisonError::into_inner)
-        }
-    }
-
-    /// Asks the helper for recent changes and waits for the answer.
-    pub fn recent(hub: &Hub, limit: u32) -> RecentAnswer {
-        let id = hub.next_id.fetch_add(1, Ordering::Relaxed);
-        let (reply, answer) = crossbeam_channel::bounded(1);
-        hub.recent().insert(id, reply);
-        let _ = hub.requests.send(Request::Recent { id, limit });
-        let result = answer.recv_timeout(SIZES_TIMEOUT);
-        hub.recent().remove(&id);
-        result.unwrap_or_else(|_| Err("the index helper did not answer".into()))
-    }
-
-    /// Asks the helper for a folder's sizes and waits for the answer.
-    pub fn sizes(hub: &Hub, folder: crowbar_index::proto::Scope) -> SizesAnswer {
-        let id = hub.next_id.fetch_add(1, Ordering::Relaxed);
-        let (reply, answer) = crossbeam_channel::bounded(1);
-        hub.sizes().insert(id, reply);
-        let _ = hub.requests.send(Request::Sizes { id, folder });
-        let result = answer.recv_timeout(SIZES_TIMEOUT);
-        hub.sizes().remove(&id);
-        result.unwrap_or_else(|_| Err("the index helper did not answer".into()))
-    }
-
-    /// Asks the helper for a folder's map and waits for the answer.
-    pub fn map(hub: &Hub, folder: crowbar_index::proto::Scope, limit: u32) -> MapAnswer {
-        let id = hub.next_id.fetch_add(1, Ordering::Relaxed);
-        let (reply, answer) = crossbeam_channel::bounded(1);
-        hub.maps().insert(id, reply);
-        let _ = hub.requests.send(Request::Map { id, folder, limit });
-        let result = answer.recv_timeout(SIZES_TIMEOUT);
-        hub.maps().remove(&id);
-        result.unwrap_or_else(|_| Err("the index helper did not answer".into()))
-    }
-
-    /// Connects (on a background thread) and starts the hub, or records why not.
-    pub fn connect(inner: &Arc<Inner>) {
-        let client = match Client::connect(Duration::from_secs(2)) {
-            Ok(c) => Arc::new(c),
-            Err(ConnectError::NotRunning(_)) => return inner.no_helper(NoIndex::NotRunning),
-            Err(ConnectError::Version { helper }) => {
-                return inner.no_helper(NoIndex::Version { helper })
-            }
-            Err(e) => return inner.no_helper(NoIndex::Failed(e.to_string())),
-        };
-        let (requests, queue) = crossbeam_channel::unbounded::<Request>();
-        let hub = Arc::new(Hub {
-            client: Arc::clone(&client),
-            requests,
-            sinks: Mutex::new(HashMap::new()),
-            sizes: Mutex::new(HashMap::new()),
-            maps: Mutex::new(HashMap::new()),
-            recent: Mutex::new(HashMap::new()),
-            next_id: AtomicU32::new(1),
-        });
-        // Writer: requests in order, and a status request every few seconds.
-        let writer = Arc::clone(&client);
-        let _ = std::thread::Builder::new()
-            .name("crowbar-helper-write".into())
-            .spawn(move || {
-                let _ = writer.send(&Request::Status);
-                loop {
-                    let request = match queue.recv_timeout(STATUS_EVERY) {
-                        Ok(r) => r,
-                        Err(RecvTimeoutError::Timeout) => Request::Status,
-                        Err(RecvTimeoutError::Disconnected) => return,
-                    };
-                    if writer.send(&request).is_err() {
-                        return;
-                    }
-                }
-            });
-        let (weak_inner, weak_hub) = (Arc::downgrade(inner), Arc::downgrade(&hub));
-        let _ = std::thread::Builder::new()
-            .name("crowbar-helper-read".into())
-            .spawn(move || read_loop(&client, &weak_inner, &weak_hub));
-        *inner.hub.lock().unwrap_or_else(PoisonError::into_inner) = Some(hub);
-        inner.set_source(Source::Helper);
-    }
-
-    fn read_loop(client: &Client, inner: &Weak<Inner>, hub: &Weak<Hub>) {
-        loop {
-            let response = client.recv();
-            let (Some(inner), Some(hub)) = (inner.upgrade(), hub.upgrade()) else {
-                return;
-            };
-            match response {
-                Ok(Response::Status(volumes)) => inner.set_volumes(volumes),
-                Ok(Response::Hits {
-                    id,
-                    total,
-                    done,
-                    items,
-                }) => {
-                    let sink = hub.sinks().get(&id).cloned();
-                    if let Some(sink) = sink {
-                        let entries = items
-                            .iter()
-                            .map(|i| entry_of(&i.path, i.attributes))
-                            .collect();
-                        let _ = sink.send(Found::Items(entries, total));
-                        if done {
-                            let _ = sink.send(Found::Done(Ok(())));
-                            hub.sinks().remove(&id);
-                        }
-                    }
-                }
-                Ok(Response::Error { id, message }) => {
-                    let sink = hub.sinks().remove(&id);
-                    if let Some(sink) = sink {
-                        let _ = sink.send(Found::Done(Err(message)));
-                    } else if let Some(sink) = hub.sizes().remove(&id) {
-                        let _ = sink.send(Err(message));
-                    } else if let Some(sink) = hub.maps().remove(&id) {
-                        let _ = sink.send(Err(message));
-                    } else if let Some(sink) = hub.recent().remove(&id) {
-                        let _ = sink.send(Err(message));
-                    }
-                }
-                Ok(Response::Map { id, items }) => {
-                    if let Some(sink) = hub.maps().remove(&id) {
-                        let _ = sink.send(Ok(items));
-                    }
-                }
-                Ok(Response::Recent { id, items }) => {
-                    if let Some(sink) = hub.recent().remove(&id) {
-                        let _ = sink.send(Ok(items));
-                    }
-                }
-                Ok(Response::Sizes { id, total, folders }) => {
-                    if let Some(sink) = hub.sizes().remove(&id) {
-                        let _ = sink.send(Ok((total, folders)));
-                    }
-                }
-                Ok(Response::Hello { .. }) => {}
-                Err(e) => {
-                    let lost = format!("the index helper stopped answering ({e})");
-                    for (_, sink) in hub.sinks().drain() {
-                        let _ = sink.send(Found::Done(Err(lost.clone())));
-                    }
-                    for (_, sink) in hub.sizes().drain() {
-                        let _ = sink.send(Err(lost.clone()));
-                    }
-                    for (_, sink) in hub.maps().drain() {
-                        let _ = sink.send(Err(lost.clone()));
-                    }
-                    for (_, sink) in hub.recent().drain() {
-                        let _ = sink.send(Err(lost.clone()));
-                    }
-                    *inner.hub.lock().unwrap_or_else(PoisonError::into_inner) = None;
-                    inner.set_volumes(Vec::new());
-                    inner.set_source(Source::Walk(NoIndex::Failed(lost)));
-                    return;
-                }
-            }
-        }
-    }
-
-    /// Sends one search; answers arrive through `found`. Returns true: index
-    /// results need their metadata filled in.
-    pub fn search(hub: &Arc<Hub>, job: &Job, found: Sender<Found>) -> bool {
-        let scope = match &job.scope {
-            Scope::AllDrives => None,
-            Scope::Folder(path) => match index_scope(path) {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    let _ = found.send(Found::Done(Err(e)));
-                    return true;
-                }
-            },
-        };
-        let id = hub.next_id.fetch_add(1, Ordering::Relaxed);
-        hub.sinks().insert(id, found);
-        let request = Request::Search {
-            id,
-            text: job.parsed.words.clone(),
-            filter: job.parsed.filter.clone(),
-            scope,
-            limit: job.limit,
-        };
-        let _ = hub.requests.send(request);
-        // Tell the helper to stop once the run is dropped before it is done.
-        let (hub, cancel) = (Arc::downgrade(hub), Arc::clone(&job.cancel));
-        std::thread::spawn(move || loop {
-            let Some(h) = hub.upgrade() else { return };
-            if !h.sinks().contains_key(&id) {
-                return; // finished
-            }
-            if cancel.load(Ordering::Relaxed) {
-                if h.sinks().remove(&id).is_some() {
-                    let _ = h.requests.send(Request::Cancel { id });
-                }
-                return;
-            }
-            drop(h);
-            std::thread::sleep(Duration::from_millis(20));
-        });
-        true
-    }
 }
 
 // Tests make their own files to search.

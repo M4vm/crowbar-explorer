@@ -29,7 +29,9 @@ pub enum Request {
         version: u32,
     },
     Status,
-    /// Starts search `id`, replacing (cancelling) any search before it.
+    /// Starts search `id`, once those before it are done (answered with
+    /// `Hits` or `Error`, unless it is cancelled). Helpers up to 1.14 drop the
+    /// one before it without an answer: the app sends one at a time.
     Search {
         id: u32,
         /// Words only: the app has taken the filters out.

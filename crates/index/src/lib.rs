@@ -38,7 +38,6 @@ mod persist;
 pub mod pipe;
 pub mod proto;
 mod record;
-#[cfg(windows)]
 pub mod remote;
 mod search;
 mod sizes;

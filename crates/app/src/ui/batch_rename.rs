@@ -41,7 +41,7 @@ pub fn show(ctx: &egui::Context, batch: &mut BatchRename) -> Option<RenameAsk> {
                         }
                     }
                     Stage::Renaming | Stage::Undoing => {
-                        ui.spinner();
+                        crate::ui::spinner(ui);
                     }
                     _ => {}
                 }

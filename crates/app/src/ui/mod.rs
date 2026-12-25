@@ -28,6 +28,7 @@ pub mod title_bar;
 pub mod trash;
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// The font family Segoe UI Semibold is installed under.
 pub const SEMIBOLD: &str = "semibold";
@@ -52,6 +53,43 @@ pub fn semibold(size: f32) -> egui::FontId {
 pub fn strong(ui: &egui::Ui, text: impl Into<String>) -> egui::RichText {
     let size = egui::TextStyle::Body.resolve(ui.style()).size;
     egui::RichText::new(text).font(semibold(size))
+}
+
+/// How often a spinner, or how far a job is, is drawn: 12 times a second,
+/// not as often as the display can.
+pub const TICK: Duration = Duration::from_millis(80);
+
+/// A spinner as large as a button is high.
+pub fn spinner(ui: &mut egui::Ui) {
+    let size = ui.spacing().interact_size.y;
+    spinner_of(ui, size);
+}
+
+/// A spinner of `size`.
+pub fn spinner_of(ui: &mut egui::Ui, size: f32) {
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::new(egui::Role::ProgressIndicator));
+    paint_spinner(ui, rect);
+}
+
+/// Paints a spinner in `rect`: it looks as egui's own, which draws the
+/// window again as often as the display can.
+pub fn paint_spinner(ui: &egui::Ui, rect: egui::Rect) {
+    use std::f64::consts::TAU;
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    ui.ctx().request_repaint_after(TICK);
+    let radius = rect.height().min(rect.width()) / 2.0 - 2.0;
+    let points = (radius.round() as u32).clamp(8, 128);
+    let time = ui.input(|i| i.time);
+    let (start, length) = (time * TAU, 240f64.to_radians() * time.sin());
+    let arc = (0..points).map(|i| {
+        let angle = start + length * f64::from(i) / f64::from(points);
+        rect.center() + radius * egui::Vec2::angled(angle as f32)
+    });
+    let stroke = egui::Stroke::new(3.0, ui.visuals().strong_text_color());
+    ui.painter().add(egui::Shape::line(arc.collect(), stroke));
 }
 
 /// What draws a file's picture: its thumbnail, else its type's icon.
@@ -214,6 +252,37 @@ pub fn row_mark(painter: &egui::Painter, row: egui::Rect, visuals: &egui::Visual
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// It looks as egui's, and is drawn at the pace of a [`TICK`].
+    #[test]
+    fn a_spinner_does_not_draw_at_the_displays_rate() {
+        let ctx = egui::Context::default();
+        let frame = |time: f64, draw: &dyn Fn(&mut egui::Ui)| {
+            let input = egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| draw(ui));
+            out.textures_delta.clear();
+            let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            let line = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Path(p) => Some(p.clone()),
+                _ => None,
+            });
+            (delay, line.unwrap())
+        };
+        for time in [0.5, 1.7, 100.25] {
+            let (_, theirs) = frame(time, &|ui| drop(ui.spinner()));
+            let _ = frame(time, &|ui| spinner(ui));
+            let (delay, ours) = frame(time, &|ui| spinner(ui));
+            assert_eq!(delay, TICK);
+            assert_eq!(ours.stroke, theirs.stroke);
+            assert_eq!(ours.points.len(), theirs.points.len());
+            for (a, b) in ours.points.iter().zip(&theirs.points) {
+                assert!(a.distance(*b) < 0.01, "{a} is not {b}");
+            }
+        }
+    }
 
     /// A press on a menu over a pane is the menu's; beside it, the pane's.
     /// Under a dialog nothing is the pane's.

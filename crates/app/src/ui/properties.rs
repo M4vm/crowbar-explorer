@@ -84,7 +84,7 @@ pub fn show(
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         if props.applying() {
-                            ui.spinner();
+                            crate::ui::spinner(ui);
                             ui.label("Applying\u{2026}");
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -219,7 +219,7 @@ fn text_rows(ui: &mut Ui) {
 /// A spinner where something is still being read.
 fn waiting(ui: &mut Ui, on: bool) {
     if on {
-        ui.vertical_centered(|ui| ui.spinner());
+        ui.vertical_centered(crate::ui::spinner);
     }
 }
 
@@ -312,7 +312,7 @@ fn general(ui: &mut Ui, props: &mut Properties, icon: Option<egui::TextureId>) -
                 text_rows(ui);
                 row(ui, "Size", |ui| {
                     ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(14.0));
+                        crate::ui::spinner_of(ui, 14.0);
                         let muted = crate::theme::muted(ui.visuals());
                         ui.label(RichText::new("Adding up\u{2026}").color(muted));
                     });

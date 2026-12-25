@@ -937,7 +937,7 @@ fn waiting(ui: &mut Ui, rect: Rect, watch: &MapWatch) {
     let center = rect.center();
     if watch.error().is_none() {
         let spinner = Rect::from_center_size(center - Vec2::new(0.0, 34.0), Vec2::splat(22.0));
-        egui::Spinner::new().paint_at(ui, spinner);
+        crate::ui::paint_spinner(ui, spinner);
     }
     let (ink, muted) = (ui.visuals().text_color(), theme::muted(ui.visuals()));
     let text = line(ui, &text, crate::ui::semibold(15.0), ink, rect.width());

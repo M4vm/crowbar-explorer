@@ -416,7 +416,7 @@ fn draw_apps(ui: &mut Ui, open_with: &OpenWith) -> Option<Pick> {
         OpenWith::None => None,
         OpenWith::Loading => {
             ui.horizontal(|ui| {
-                ui.spinner();
+                crate::ui::spinner(ui);
                 ui.label(RichText::new("Looking for programs\u{2026}").color(weak));
             });
             None

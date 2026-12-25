@@ -98,7 +98,9 @@ impl Extractions {
                 let mut progress = |d: u64, t: u64| {
                     done.store(d, Ordering::Relaxed);
                     total.store(t, Ordering::Relaxed);
-                    repaint.request_repaint();
+                    // Once a tick however often this runs, and once more
+                    // after the last: egui keeps the earliest frame due.
+                    repaint.request_repaint_after(crate::ui::TICK);
                     if stop.load(Ordering::Relaxed) {
                         ControlFlow::Break(())
                     } else {
@@ -229,6 +231,47 @@ fn run(
             .and_then(|dest| archive::extract(archive, items, &dest, progress)),
     };
     made.map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod pace {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Progress draws once a tick, however often it comes; the end at once.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Test setup.
+    fn progress_waits_for_a_tick_and_the_end_does_not() {
+        let dir = std::env::temp_dir().join(format!("crowbar-pace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let items: Vec<PathBuf> = (0..50).map(|i| dir.join(format!("{i}.txt"))).collect();
+        for item in &items {
+            std::fs::write(item, vec![b'x'; 100_000]).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let (send, asked) = crossbeam_channel::unbounded();
+        ctx.set_request_repaint_callback(move |info| {
+            let _ = send.send(info.delay);
+        });
+        let mut jobs = Extractions::new(&ctx);
+        jobs.start(
+            Purpose::Compress,
+            dir.clone(),
+            items,
+            "50 files".into(),
+            Stamp::default(),
+        );
+        // No frame is drawn here, so egui passes on each earlier time once.
+        let wait = Duration::from_secs(20);
+        assert_eq!(asked.recv_timeout(wait), Ok(crate::ui::TICK));
+        assert_eq!(asked.recv_timeout(wait), Ok(Duration::ZERO));
+        let t = Instant::now();
+        while jobs.poll().is_empty() {
+            assert!(t.elapsed() < wait, "asked for a frame before the end");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 // The archive paths here are Windows paths (`a\readme.txt`).

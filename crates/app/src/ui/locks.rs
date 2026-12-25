@@ -20,7 +20,7 @@ pub fn show(ctx: &egui::Context, locks: &Locks) -> Option<LocksAsk> {
             match &locks.found {
                 None => {
                     ui.horizontal(|ui| {
-                        ui.spinner();
+                        crate::ui::spinner(ui);
                         ui.label(looking_text(locks.progress));
                     });
                 }
@@ -70,7 +70,7 @@ pub fn show(ctx: &egui::Context, locks: &Locks) -> Option<LocksAsk> {
                     ask = Some(LocksAsk::Refresh);
                 }
                 if locks.looking && locks.found.is_some() {
-                    ui.spinner();
+                    crate::ui::spinner(ui);
                     ui.weak(looking_text(locks.progress));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

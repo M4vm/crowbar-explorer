@@ -92,7 +92,7 @@ pub fn show(
     match folder.state() {
         LoadState::Loading => {
             ui.add_space(gap);
-            ui.spinner();
+            crate::ui::spinner(ui);
             ui.label("Loading");
         }
         LoadState::Done if folder.len() > 0 && !folder.fully_sorted() => {
@@ -120,7 +120,7 @@ pub fn show(
     }
     if let Some(busy) = busy {
         ui.add_space(gap);
-        ui.spinner();
+        crate::ui::spinner(ui);
         ui.label(busy);
     }
     match said {

@@ -110,7 +110,7 @@ impl Locks {
         self.spawn(move || {
             let mut progress = |done, total| {
                 let _ = tx.send(Answer::Progress(generation, done, total));
-                repaint.request_repaint();
+                repaint.request_repaint_after(crate::ui::TICK);
                 if stop.load(Ordering::Relaxed) {
                     ControlFlow::Break(())
                 } else {

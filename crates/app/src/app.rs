@@ -1907,7 +1907,7 @@ impl CrowbarApp {
             let root = self.pane.folder.root_name();
             ui.vertical_centered(|ui| {
                 ui.add_space((area.height() * 0.4 - 30.0).max(0.0));
-                ui.spinner();
+                ui::spinner(ui);
                 ui.add_space(8.0);
                 ui.weak(format!("Waiting for {root} \u{B7} {} s", waited.as_secs()));
             });

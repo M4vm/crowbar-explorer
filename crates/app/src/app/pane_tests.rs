@@ -293,3 +293,66 @@ fn a_moved_tab_is_found_and_a_closed_one_is_no_trouble() {
     b.listed(&["sub", "x (2).txt", "x.txt"]);
     assert!(selected_in(&b.app.pane).is_empty());
 }
+
+/// "Extract all" on `photos.zip`, which holds `photos/a.txt`, asked for in
+/// the pane with the keys. The archive is selected.
+fn extract_all(b: &mut Bench) {
+    let file = b.write("photos/a.txt");
+    let zip = b.dir.join("photos.zip");
+    let go_on = &mut |_, _| crowbar_fs_engine::ControlFlow::Continue(());
+    crowbar_fs_engine::archive::compress_zip(&[file], &zip, go_on).unwrap();
+    b.listed(&["photos", "photos.zip"]);
+    b.app.choose_named("photos.zip".as_ref());
+    let ctx = b.ctx.clone();
+    b.app.command_bar(&ctx, Ask::ExtractAll);
+}
+
+/// Waits for the extraction, whose end is taken where the window is drawn.
+fn extracted(b: &mut Bench) {
+    let ctx = b.ctx.clone();
+    b.until("extracted", |app| {
+        let ended = app.extractions.poll();
+        let any = !ended.is_empty();
+        for finished in ended {
+            app.extracted(&ctx, finished);
+        }
+        any
+    });
+}
+
+#[test]
+fn extract_all_goes_there_in_the_tab_that_started_it() {
+    let mut b = Bench::new("extract-tab");
+    extract_all(&mut b);
+    b.key(TabKey::New);
+    extracted(&mut b);
+    assert_eq!(b.app.active, 1);
+    assert_eq!(b.app.pane.history.current(), b.dir);
+    assert!(b.app.notice.is_none());
+    b.key(TabKey::Show(0));
+    assert_eq!(b.app.pane.history.current(), b.dir.join("photos (2)"));
+    b.listed(&["a.txt"]);
+}
+
+#[test]
+fn extract_all_leaves_a_pane_that_went_elsewhere() {
+    let mut b = Bench::new("extract-gone");
+    extract_all(&mut b);
+    let elsewhere = b.dir.join("photos");
+    b.go(&elsewhere, &["a.txt"]);
+    extracted(&mut b);
+    assert_eq!(b.app.pane.history.current(), elsewhere);
+    assert!(b.app.notice.is_some(), "says where it is");
+}
+
+#[test]
+fn extract_all_of_a_closed_tab_moves_nobody() {
+    let mut b = Bench::new("extract-closed");
+    b.key(TabKey::New);
+    b.listed(&[]);
+    extract_all(&mut b);
+    b.key(TabKey::Close);
+    extracted(&mut b);
+    assert_eq!(b.app.pane.history.current(), b.dir);
+    assert!(b.app.notice.is_some());
+}

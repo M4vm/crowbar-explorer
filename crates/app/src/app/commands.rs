@@ -499,6 +499,7 @@ impl CrowbarApp {
     fn starter(&self) -> Starter {
         Starter {
             pane: self.pane.id,
+            place: self.pane.place(),
             selection: self.pane.selection.stamp(),
         }
     }
@@ -551,11 +552,11 @@ impl CrowbarApp {
     }
 
     /// Acts on a finished extraction: opens, puts on the clipboard, or goes
-    /// to the new folder.
-    pub(super) fn extracted(&mut self, finished: Finished) -> Option<NavCommand> {
+    /// to the new folder, in the pane that asked for it.
+    pub(super) fn extracted(&mut self, ctx: &egui::Context, finished: Finished) {
         let made = match finished.result {
             Ok(made) => made,
-            Err(e) if e == "stopped" => return None,
+            Err(e) if e == "stopped" => return,
             Err(e) => {
                 let what = if finished.purpose == Purpose::Compress {
                     "compress"
@@ -563,7 +564,7 @@ impl CrowbarApp {
                     "extract"
                 };
                 self.message = Some(format!("Cannot {what}: {e}"));
-                return None;
+                return;
             }
         };
         match finished.purpose {
@@ -571,18 +572,31 @@ impl CrowbarApp {
                 for item in made {
                     self.submit(Op::Open { item });
                 }
-                None
             }
             Purpose::Copy => {
                 if let Err(e) = clipboard::put_files(self.hwnd, &made, Effect::Copy) {
                     self.message = Some(format!("Cannot use the clipboard: {e}"));
                 }
                 self.pane.cut = None;
-                None
             }
             Purpose::All => {
-                let folder = made.into_iter().next()?;
-                Some(NavCommand::Go(folder))
+                let starter = finished.starter;
+                self.changed_by_user(&Folders::with(&made), starter.pane, Instant::now());
+                let Some(folder) = made.into_iter().next() else {
+                    return;
+                };
+                let note = format!("Extracted to {}", plain_path(&folder).display());
+                let went = self.on_pane(starter.pane, |app| {
+                    let still_there = app.pane.place() == starter.place;
+                    if still_there {
+                        app.run(ctx, NavCommand::Go(folder));
+                    }
+                    still_there
+                });
+                // Closed, or the user is somewhere else in it by now.
+                if went != Some(true) {
+                    self.notice = Some(Notice::new(note, Instant::now()));
+                }
             }
             // Selected once the folder shows them.
             Purpose::Here | Purpose::Compress => {
@@ -591,7 +605,6 @@ impl CrowbarApp {
                 self.on_pane(pane, |app| {
                     app.select_landed(&made, Some(finished.starter.selection));
                 });
-                None
             }
         }
     }

@@ -137,6 +137,11 @@ impl Pane {
         }
     }
 
+    /// Where the user is in it: the folder, and the search in it.
+    pub(super) fn place(&self) -> (PathBuf, Option<(String, Scope)>) {
+        (self.history.current().to_path_buf(), self.query.clone())
+    }
+
     /// What its tab and the window title say: the folder's name, or the
     /// search shown.
     pub(super) fn title(&self) -> String {

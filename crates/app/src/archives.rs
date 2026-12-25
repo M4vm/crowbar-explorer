@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::search::Scope;
 use crate::selection::Stamp;
 use crossbeam_channel::{Receiver, Sender};
 use crowbar_fs_engine::{archive, ControlFlow};
@@ -45,7 +46,9 @@ pub struct Finished {
 #[derive(Debug, Clone, Default)]
 pub struct Starter {
     pub pane: u64,
-    /// That pane's selection.
+    /// The folder that pane was in, and the search it showed there.
+    pub place: (PathBuf, Option<(String, Scope)>),
+    /// Its selection.
     pub selection: Stamp,
 }
 

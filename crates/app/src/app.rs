@@ -1623,9 +1623,7 @@ impl eframe::App for CrowbarApp {
             }
         }
         for finished in self.extractions.poll() {
-            if let Some(c) = self.extracted(finished) {
-                command = Some(c);
-            }
+            self.extracted(&ctx, finished);
         }
         let mut renamed = Vec::new();
         if let Some(batch) = &mut self.batch_rename {

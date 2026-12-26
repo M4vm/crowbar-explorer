@@ -1,17 +1,18 @@
 //! "Recent changes" for the nav pane: files changed lately on every drive,
 //! from the index's change journal. Asked again every few seconds while the
-//! list is shown in the window being used, off the UI thread; nothing without
-//! an index.
+//! list is shown in the window being used, off the UI thread (a frame is drawn
+//! only when it changed: [`crate::asking`]); nothing without an index.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crossbeam_channel::Receiver;
-
+use crate::asking::{Asking, Round, Said};
 use crate::search::{Searcher, Source};
 
 /// How often the list is asked for.
 const REFRESH: Duration = Duration::from_secs(5);
+/// How often the list is drawn again for its ages ("5 min").
+const AGES: Duration = Duration::from_secs(30);
 /// How many the nav pane shows.
 pub const SHOWN: u32 = 8;
 
@@ -23,14 +24,11 @@ pub struct Recent {
     pub time: i64,
 }
 
-/// The index's answer: (path, change time) newest first, or why not.
-type Answer = Result<Vec<(PathBuf, i64)>, String>;
-
 #[derive(Default)]
 pub struct RecentWatch {
     /// None before the first answer.
     items: Option<Vec<Recent>>,
-    asking: Option<Receiver<Answer>>,
+    asking: Option<Asking<Vec<Recent>>>,
     next: Option<Instant>,
 }
 
@@ -39,34 +37,54 @@ impl RecentWatch {
     /// the list is `shown`; one there already waits until the window is used
     /// again (which draws a frame).
     pub fn step(&mut self, searcher: &Searcher, shown: bool, ctx: &egui::Context, now: Instant) {
+        let focused = ctx.input(|i| i.focused);
+        if shown && focused && !self.items().is_empty() {
+            ctx.request_repaint_after(AGES);
+        }
+        if self
+            .asking
+            .as_ref()
+            .is_some_and(|a| !shown && a.is_resting())
+        {
+            self.asking = None;
+        }
         if let Some(asking) = &self.asking {
-            match asking.try_recv() {
-                Ok(answer) => {
-                    if let Ok(items) = answer {
-                        let items = items.into_iter();
-                        let items = items.map(|(path, time)| Recent { path, time });
-                        self.items = Some(items.collect());
-                    }
-                    self.asking = None;
+            match asking.take() {
+                Some(Said::News(items)) => {
+                    self.items = Some(items);
                     self.next = Some(now + REFRESH);
                 }
-                Err(crossbeam_channel::TryRecvError::Empty) => return,
-                Err(crossbeam_channel::TryRecvError::Disconnected) => self.asking = None,
+                Some(Said::Paused) => self.next = None,
+                None => return,
             }
+            self.asking = None;
         }
         if !matches!(searcher.source(), Source::Helper | Source::InProcess) {
             return;
         }
-        if !shown || (self.items.is_some() && !ctx.input(|i| i.focused)) {
+        let needed = self.items.is_none();
+        if !shown || (!needed && !focused) {
             return;
         }
-        let due = self.next.unwrap_or(now);
-        if now < due {
-            ctx.request_repaint_after(due - now);
-            return;
-        }
-        let notify = ctx.clone();
-        self.asking = Some(searcher.recent_changes(SHOWN, move || notify.request_repaint()));
+        let first = self.next.map(|due| due.saturating_duration_since(now));
+        let (asker, before) = (searcher.asker(), self.items.clone());
+        self.asking = Asking::start(
+            "crowbar-recent-watch",
+            ctx,
+            first.unwrap_or_default(),
+            needed,
+            move || match asker.recent_changes(SHOWN) {
+                Ok(items) => {
+                    let items = items.into_iter();
+                    let items: Vec<_> = items.map(|(path, time)| Recent { path, time }).collect();
+                    if before.as_ref() == Some(&items) {
+                        return Round::Again(REFRESH);
+                    }
+                    Round::News(items)
+                }
+                _ => Round::Again(REFRESH),
+            },
+        );
     }
 
     pub fn items(&self) -> &[Recent] {
@@ -112,30 +130,37 @@ mod tests {
         watch.asking.is_some()
     }
 
+    /// Lets `watch` find `items` as its answer.
+    fn answer(watch: &mut RecentWatch, items: Vec<Recent>) {
+        let ctx = egui::Context::default();
+        let news = move || Round::News(items.clone());
+        watch.asking = Asking::start("test-recent", &ctx, Duration::ZERO, true, news);
+        let t = Instant::now();
+        while !watch.asking.as_ref().unwrap().is_over() {
+            assert!(t.elapsed() < Duration::from_secs(20), "no answer");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn asked_for_only_while_it_is_looked_at() {
         let mut watch = RecentWatch::default();
         let t0 = Instant::now();
         assert!(!asks(&mut watch, false, true, t0), "folded");
         assert!(asks(&mut watch, true, false, t0), "the first list comes");
-        let answer = |watch: &mut RecentWatch, items: Vec<(PathBuf, i64)>| {
-            let (send, asking) = crossbeam_channel::bounded(1);
-            send.send(Ok(items)).unwrap();
-            watch.asking = Some(asking);
+        let one = Recent {
+            path: "/a".into(),
+            time: 1,
         };
-        answer(&mut watch, vec![("/a".into(), 1)]);
-        assert!(!asks(&mut watch, true, true, t0));
+        answer(&mut watch, vec![one]);
+        assert!(asks(&mut watch, true, true, t0), "and is kept current");
         assert_eq!(watch.items().len(), 1);
-        let later = t0 + REFRESH;
-        assert!(!asks(&mut watch, true, true, t0 + REFRESH / 2), "not due");
-        assert!(!asks(&mut watch, true, false, later), "a window behind");
-        assert!(!asks(&mut watch, false, true, later), "folded again");
-        assert!(asks(&mut watch, true, true, later), "at once when due");
-        // An answer that comes once it is folded is kept.
+        // An answer that comes once it is folded is kept, and it ends.
         answer(&mut watch, Vec::new());
-        assert!(!asks(&mut watch, false, true, later + REFRESH));
+        assert!(!asks(&mut watch, false, true, t0));
         assert!(watch.items().is_empty());
-        assert!(asks(&mut watch, true, true, later + REFRESH * 2));
+        assert!(!asks(&mut watch, true, false, t0), "a window behind");
+        assert!(asks(&mut watch, true, true, t0), "used again");
     }
 
     #[test]

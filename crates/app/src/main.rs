@@ -28,6 +28,7 @@
 
 mod app;
 mod archives;
+mod asking;
 mod atlas;
 mod batch_rename;
 mod disk_map;

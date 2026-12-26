@@ -1544,3 +1544,19 @@ An encode takes 1.5-2 ms for a photo, 7 ms with transparency, at most 19 ms; two
 after what is on screen. Quality at 256 px: 42 dB median, 38 dB lowest; at 32 px 37 and 28 dB.
 The program grows by 1.4 MB (4%). On llvmpipe, which draws from BC7 six times slower, and on GPUs
 without BC7 thumbnails stay RGBA. AMD and NVIDIA were not tried.
+
+## Frames only for news
+
+Linux, release build, 8 threads, saved index (1.5M items), an idle window of 1100 x 720 in use,
+drawn on the processor (llvmpipe with 4 threads, standing in for Windows' WARP), 15 s, before and
+after side by side:
+
+| | Before | After |
+|---|---|---|
+| Processor time | 5.1% of a core | 0.7% |
+| Bursts of 80 ms and more | every 2 s | one (at 6 s) |
+
+What drew was the answer about the folder's sizes, the same each time. On Windows the index
+service's file count did so too, every 3 s that any program had made or deleted a file; that, and
+WARP itself, were not measured. Scrolled past 2,000 programs with their icon thread held up: 20
+icons are left to make, not 2,000 (a test, no timing).

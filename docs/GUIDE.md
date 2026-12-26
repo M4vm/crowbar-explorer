@@ -102,7 +102,7 @@ Ctrl+P (or Ctrl+Shift+P): type a few letters of any command, place or recent fil
 
 ### Nav pane
 
-Quick access (Windows' own pins: right-click a folder → Pin to Quick access; right-click a pin → Unpin), drives with usage bars and their free space (red past 90%), Saved searches, and under Activity, Recent changes: a click unfolds the last 8 files you changed, from the index; a click on one opens the folder with the file selected. Right-click a drive for [What's eating my disk?](#whats-eating-my-disk). View ▾ → Navigation pane hides it
+Quick access (Windows' own pins: right-click a folder → Pin to Quick access; right-click a pin → Unpin), drives with usage bars and their free space (red past 90%), Saved searches, and under Activity, Recent changes: a click unfolds the last 8 files you changed, from the index; a click on one opens the folder with the file selected. Right-click a drive for [What's eating my disk?](#whats-eating-my-disk). Recycle Bin (also in the palette: "Go to Recycle Bin") opens it in File Explorer; on Linux, Trash opens [here](#linux). View ▾ → Navigation pane hides it
 
 ### Window
 

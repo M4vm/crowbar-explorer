@@ -41,6 +41,8 @@ pub enum Pick {
     DiskMap(PathBuf),
     /// Empty a trash, by its folder (its context menu).
     EmptyTrash(PathBuf),
+    /// Open Windows' Recycle Bin, in File Explorer.
+    RecycleBin,
 }
 
 /// What the window shows, to highlight it.
@@ -118,6 +120,20 @@ pub fn show(
                         ui.close();
                     }
                 });
+            }
+            if cfg!(windows) {
+                let row = Row {
+                    name: "Recycle Bin",
+                    tip: "Opens in File Explorer".to_owned(),
+                    here: false,
+                    space: None,
+                    icon: None,
+                    glyph: Some(glyph::DELETE),
+                    side: None,
+                };
+                if row_response(ui, row).clicked() {
+                    pick = Some(Pick::RecycleBin);
+                }
             }
             heading(ui, "This PC", false);
             for drive in &places.drives {

@@ -291,6 +291,14 @@ impl CrowbarApp {
         for t in &places.trash {
             e.push(place(format!("Go to {}", t.name), &t.path));
         }
+        if cfg!(windows) {
+            e.push(Entry::command(
+                "Go to Recycle Bin",
+                "",
+                true,
+                Action::Ask(Ask::RecycleBin),
+            ));
+        }
         if state.has_trash {
             e.push(Entry::command(
                 "Empty Trash",

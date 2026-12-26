@@ -1543,6 +1543,7 @@ impl eframe::App for CrowbarApp {
                             self.places.mount(device);
                         }
                         Some(ui::nav_pane::Pick::EmptyTrash(path)) => empty_trash = Some(path),
+                        Some(ui::nav_pane::Pick::RecycleBin) => commands::open_recycle_bin(),
                         Some(ui::nav_pane::Pick::File(path)) => {
                             if let Some(c) = self.reveal(&path) {
                                 command = Some(c);

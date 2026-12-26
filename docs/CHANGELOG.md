@@ -2,6 +2,10 @@
 
 Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
+## Not released yet
+
+- **Recycle Bin** (Windows): it is in the navigation pane and the command palette ("Go to Recycle Bin"), and opens in File Explorer; Crowbar had no way to open it
+
 ## 1.15.0: safer files, fewer freezes, and more speed
 
 - **Closing Crowbar during a copy, an extraction or a compression** no longer leaves a cut-off file under its final name

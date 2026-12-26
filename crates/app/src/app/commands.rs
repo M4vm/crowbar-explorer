@@ -285,6 +285,7 @@ impl CrowbarApp {
                 None => {}
             },
             Ask::OpenInExplorer => self.open_in_explorer(),
+            Ask::RecycleBin => open_recycle_bin(),
             Ask::PutBack => self.put_back(),
             Ask::EmptyTrash => self.ask_empty_trash(None),
         }
@@ -2292,6 +2293,12 @@ impl CrowbarApp {
         self.pane.want = None;
         self.message = None;
     }
+}
+
+/// The Recycle Bin, in File Explorer: it is no folder Crowbar could list.
+pub(super) fn open_recycle_bin() {
+    #[cfg(windows)]
+    crate::explorer_default::show_recycle_bin();
 }
 
 /// The question to ask before deleting `items`, if the app has to. In the

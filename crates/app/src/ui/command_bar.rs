@@ -98,6 +98,8 @@ pub enum Ask {
     ExplorerDefault,
     /// The folder shown, or the one item selected, in File Explorer.
     OpenInExplorer,
+    /// Windows' Recycle Bin, in File Explorer.
+    RecycleBin,
     /// Put the selected items in the trash back where they were.
     PutBack,
     /// Delete everything in the trash for good (asks first).
@@ -157,6 +159,7 @@ pub fn enabled(ask: &Ask, state: &State) -> bool {
         Ask::Delete | Ask::Share | Ask::WhoUses => any && writable,
         Ask::PutBack => any && state.trash_shown,
         Ask::EmptyTrash => state.has_trash,
+        Ask::RecycleBin => cfg!(windows),
         Ask::Copy | Ask::CopyPath => any,
         Ask::Paste => state.in_folder && state.can_paste && editable,
         Ask::Properties => (any || state.in_folder) && writable,

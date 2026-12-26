@@ -151,6 +151,19 @@ pub(super) struct SelectAfter {
     pub unless_touched: Option<Stamp>,
 }
 
+impl SelectAfter {
+    /// Items the user asked to be shown, in a folder that may have to be
+    /// listed first.
+    pub fn shown(folder: PathBuf, names: Vec<OsString>) -> SelectAfter {
+        SelectAfter {
+            folder,
+            names,
+            until: Instant::now() + Duration::from_secs(5),
+            unless_touched: None,
+        }
+    }
+}
+
 /// A queue job not ended yet, and what to do when it ends.
 pub(super) struct QueueWatch {
     job: JobWatch,
@@ -2140,9 +2153,11 @@ impl CrowbarApp {
             self.pane.select_after = None;
             return;
         }
+        // While it is read, the rows are not in their order yet, and the list
+        // would scroll to where the items are not going to be.
         let found = Selection::find_names(&self.pane.folder, names);
-        if found.len() < names.len() && !over {
-            return; // not all listed yet
+        if (found.len() < names.len() || !self.pane.folder.is_settled()) && !over {
+            return;
         }
         let background = after.unless_touched.is_some();
         self.pane.select_after = None;

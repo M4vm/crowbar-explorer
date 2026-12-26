@@ -3,14 +3,13 @@
 //! thread of its own (explorer_default.rs). The registry is the only record:
 //! nothing of this is kept in settings.txt, so `--unset-explorer`, the
 //! uninstaller and another copy of Crowbar always agree with what shows.
+//! On Linux it is the desktop's settings instead (file_manager.rs).
 //!
 //! Keys left behind are offered to be fixed: pointing at a Crowbar that is
 //! gone (moved or deleted: a double-click then shows "Application not
 //! found" and the folder does not open), or half there.
 
-// Reads and changes run on Windows only; the rest builds everywhere so
-// its tests also run on Linux.
-#![cfg_attr(not(windows), allow(dead_code))]
+#![cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 
 use crate::explorer_default::Status;
 use std::ffi::OsString;
@@ -26,6 +25,9 @@ pub struct Read {
     pub taken_by: Option<OsString>,
     /// Keys left behind, to offer to fix.
     pub stale: Option<Stale>,
+    /// Turned on, but another program answers "Show in folder" until the
+    /// next login (Linux).
+    pub later: bool,
 }
 
 /// Keys that break opening folders, or may.
@@ -58,7 +60,7 @@ pub enum Note {
 }
 
 pub struct ExplorerSwitch {
-    /// Last read; `None` until the first read lands, and always on Linux.
+    /// Last read; `None` until the first read lands.
     status: Option<Status>,
     /// Another program's default for folders or Win+E, read with it.
     taken_by: Option<OsString>,
@@ -91,7 +93,7 @@ impl ExplorerSwitch {
     }
 
     /// Whether the switch shows, and whether it is on: `None` before the
-    /// first read, or where there is no File Explorer.
+    /// first read, or if it failed.
     pub fn on(&self) -> Option<bool> {
         self.status.as_ref().map(|s| *s == Status::On)
     }
@@ -123,7 +125,9 @@ impl ExplorerSwitch {
     pub fn read(&mut self, ctx: &egui::Context) {
         #[cfg(windows)]
         self.start(ctx, None, read_registry);
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        self.start(ctx, None, crate::file_manager::read);
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = ctx;
     }
 
@@ -139,7 +143,9 @@ impl ExplorerSwitch {
             }
             read_registry()
         });
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        self.start(ctx, Some(on), move || crate::file_manager::turn(on));
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = (ctx, on);
     }
 
@@ -188,23 +194,42 @@ impl ExplorerSwitch {
                 self.stale = read.stale;
                 match change {
                     None => None,
-                    Some(_) if !reached => Some(Note::Failed(
-                        "Open folders in Crowbar: the registry does not match afterwards".into(),
-                    )),
-                    Some(true) => Some(Note::Done(
-                        "Folders, drives and Win+E now open in Crowbar. \
-                         To undo: View \u{25B8} Open folders in Crowbar"
-                            .into(),
-                    )),
-                    Some(false) => Some(Note::Done(
-                        "Folders, drives and Win+E open in File Explorer again".into(),
-                    )),
+                    Some(_) if !reached => Some(Note::Failed(format!(
+                        "Open folders in Crowbar: {} not match afterwards",
+                        if cfg!(windows) {
+                            "the registry does"
+                        } else {
+                            "the settings do"
+                        }
+                    ))),
+                    Some(on) => Some(Note::Done(done(on, read.later))),
                 }
             }
             // A failed first read hides the switch; say nothing.
             (None, Err(_)) => None,
             (Some(_), Err(e)) => Some(Note::Failed(format!("Open folders in Crowbar: {e}"))),
         }
+    }
+}
+
+/// What turning it on or off did, in words.
+#[cfg(target_os = "linux")]
+fn done(on: bool, later: bool) -> String {
+    let said = crate::file_manager::said(on, later);
+    if on && !later {
+        return format!("{said} To undo: View \u{25B8} Open folders in Crowbar");
+    }
+    said.into()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn done(on: bool, _later: bool) -> String {
+    if on {
+        "Folders, drives and Win+E now open in Crowbar. \
+         To undo: View \u{25B8} Open folders in Crowbar"
+            .into()
+    } else {
+        "Folders, drives and Win+E open in File Explorer again".into()
     }
 }
 
@@ -230,6 +255,7 @@ fn read_registry() -> io::Result<Read> {
         status,
         taken_by,
         stale,
+        later: false,
     })
 }
 
@@ -243,6 +269,7 @@ mod tests {
             status,
             taken_by,
             stale,
+            later: false,
         }
     }
 
@@ -285,7 +312,9 @@ mod tests {
         assert!(text.contains("now open in Crowbar"), "{text}");
         assert_eq!(s.on(), Some(true));
         s.start(&ctx, Some(false), || Ok(read(Status::Off, None, None)));
-        assert!(matches!(wait(&mut s), Some(Note::Done(t)) if t.contains("File Explorer again")));
+        assert!(
+            matches!(wait(&mut s), Some(Note::Done(t)) if t.ends_with("again") || t.ends_with("again."))
+        );
         assert_eq!(s.on(), Some(false));
     }
 
@@ -305,7 +334,7 @@ mod tests {
         assert_eq!(s.on(), None, "nothing known: still hidden");
         // Written but not what was asked: said too.
         s.start(&ctx, Some(true), || Ok(read(Status::Partial, None, None)));
-        assert!(matches!(wait(&mut s), Some(Note::Failed(t)) if t.contains("does not match")));
+        assert!(matches!(wait(&mut s), Some(Note::Failed(t)) if t.contains("not match")));
         assert_eq!(s.on(), Some(false));
         // A failed first read says nothing.
         let mut quiet = ExplorerSwitch::new();

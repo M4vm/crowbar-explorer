@@ -38,15 +38,22 @@ pub struct App {
 /// The programs that open all of `items`, the default one first. Reads the
 /// disk: call it from a background thread.
 pub fn apps_for(items: &[PathBuf]) -> Vec<App> {
-    let dirs = Dirs::from_env();
-    let mime = MimeDb::load(&dirs.data);
-    let mut types: Vec<String> = Vec::new();
-    for item in items.iter().take(64) {
-        let t = mime.type_of(item);
-        if !types.contains(&t) {
-            types.push(t);
+    apps_for_types(&Dirs::from_env(), |mime| {
+        let mut types: Vec<String> = Vec::new();
+        for item in items.iter().take(64) {
+            let t = mime.type_of(item);
+            if !types.contains(&t) {
+                types.push(t);
+            }
         }
-    }
+        types
+    })
+}
+
+/// The programs that open all of `types`, the default one first.
+fn apps_for_types(dirs: &Dirs, types: impl FnOnce(&MimeDb) -> Vec<String>) -> Vec<App> {
+    let mime = MimeDb::load(&dirs.data);
+    let types = types(&mime);
     // Programs and settings may name a type by an alias (audio/mp3 for
     // audio/mpeg): compared by the canonical name, as files are.
     let mut entries = desktop_entries(&dirs.data);
@@ -55,7 +62,7 @@ pub fn apps_for(items: &[PathBuf]) -> Vec<App> {
             *t = mime.canonical(t);
         }
     }
-    let mut lists = MimeApps::load(&dirs);
+    let mut lists = MimeApps::load(dirs);
     lists.canonicalize(&mime);
     choose(&types, &mime, &entries, &lists)
 }
@@ -179,10 +186,30 @@ fn type_comment(xml: &str, lang: &str) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// The desktop file id of the default program for `mime`.
+#[cfg(target_os = "linux")]
+pub fn default_for(mime: &str) -> Option<String> {
+    let apps = apps_for_types(&Dirs::from_env(), |_| vec![mime.to_owned()]);
+    apps.into_iter().find(|a| a.default).map(|a| a.id)
+}
+
 /// Makes the program with desktop file `id` the default for `mime`, in the
 /// user's `mimeapps.list`, where the desktop's own settings keep it.
 #[cfg(target_os = "linux")]
 pub fn set_default(mime: &str, id: &str) -> io::Result<()> {
+    change_lists(|old| with_default(old, mime, id))
+}
+
+/// Takes `id` out of the user's defaults for `mime`: the program that was
+/// the default before, or the desktop's own, is it again.
+#[cfg(target_os = "linux")]
+pub fn unset_default(mime: &str, id: &str) -> io::Result<()> {
+    change_lists(|old| without_default(old, mime, id))
+}
+
+/// Puts what `change` makes of the user's `mimeapps.list` in its place.
+#[cfg(target_os = "linux")]
+fn change_lists(change: impl FnOnce(&str) -> String) -> io::Result<()> {
     let dirs = Dirs::from_env();
     let dir = dirs
         .config
@@ -199,7 +226,7 @@ pub fn set_default(mime: &str, id: &str) -> io::Result<()> {
     };
     // Through a temporary file: a crash leaves the old one or the new.
     let new = file.with_extension(format!("crowbar-{}", std::process::id()));
-    std::fs::write(&new, with_default(&old, mime, id))
+    std::fs::write(&new, change(&old))
         .and_then(|()| match std::fs::metadata(&file) {
             Ok(m) => std::fs::set_permissions(&new, m.permissions()),
             Err(_) => Ok(()),
@@ -219,8 +246,26 @@ fn with_default(text: &str, mime: &str, id: &str) -> String {
         ("[Removed Associations]", false),
         ("[Default Applications]", true),
     ];
+    with_places(text, mime, id, &GROUPS)
+}
+
+/// `text` (a `mimeapps.list`) with `id` neither a default for `mime` nor
+/// added to it.
+#[cfg(target_os = "linux")]
+fn without_default(text: &str, mime: &str, id: &str) -> String {
+    const GROUPS: [(&str, bool); 2] = [
+        ("[Added Associations]", false),
+        ("[Default Applications]", false),
+    ];
+    with_places(text, mime, id, &GROUPS)
+}
+
+/// `text` with `id` first for `mime` in the groups that want it, and not in
+/// the others given.
+#[cfg(target_os = "linux")]
+fn with_places(text: &str, mime: &str, id: &str, groups: &[(&str, bool)]) -> String {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    for (group, wanted) in GROUPS {
+    for &(group, wanted) in groups {
         let start = lines.iter().position(|l| l.trim() == group);
         let Some(start) = start else {
             if wanted {
@@ -1252,6 +1297,24 @@ mod tests {
         assert_eq!(
             with_default("", "a/b", "x.desktop"),
             "[Added Associations]\na/b=x.desktop;\n\n[Default Applications]\na/b=x.desktop;\n"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_default_taken_back_gives_way_to_the_one_before() {
+        let old = "[Added Associations]\na/b=y.desktop;\n\n\
+                   [Default Applications]\na/b=y.desktop;\nc/d=x.desktop;\n";
+        let set = with_default(old, "a/b", "x.desktop");
+        assert_eq!(without_default(&set, "a/b", "x.desktop"), old);
+        // The only one: the desktop's own list decides again.
+        assert_eq!(
+            without_default(
+                "[Default Applications]\na/b=x.desktop\n",
+                "a/b",
+                "x.desktop"
+            ),
+            "[Default Applications]\n"
         );
     }
 

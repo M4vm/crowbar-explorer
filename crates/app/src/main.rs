@@ -1,7 +1,8 @@
 //! Crowbar Explorer: a GPU-rendered file explorer.
 //!
 //! Usage: `crowbar [folder] [--no-vsync] [--scroll-bench] [--grid] [--wait-sizes]
-//! [--split] [--theme light|dark] [--windows-icons] [--new-window]`
+//! [--split] [--theme light|dark] [--windows-icons] [--new-window]`, or
+//! `crowbar --select <item>...`: the folder they are in, with them selected.
 //!
 //! Without a folder, the tabs open when the app last closed come back
 //! (session.rs), and are kept again; with one, just that folder opens, and
@@ -33,6 +34,8 @@ mod batch_rename;
 mod disk_map;
 mod explorer_default;
 mod explorer_switch;
+#[cfg(target_os = "linux")]
+mod file_manager;
 mod folder;
 mod format;
 mod icons;
@@ -75,6 +78,8 @@ static ALLOC: perf::CountingAlloc = perf::CountingAlloc;
 
 struct Args {
     start: PathBuf,
+    /// Names in it to select (`--select`).
+    select: Vec<OsString>,
     /// No folder was given: the last tabs come back, and are kept again
     /// (not for `--scroll-bench`).
     restore: bool,
@@ -98,6 +103,9 @@ struct Args {
     /// `--set-explorer` (true) or `--unset-explorer` (false): change the
     /// registry (explorer_default.rs) and exit, no window.
     set_explorer: Option<bool>,
+    /// Run as the desktop's service, no window (file_manager.rs).
+    #[cfg(target_os = "linux")]
+    file_manager: bool,
     /// The user's display, for a window opened as root (shell/elevate.rs).
     #[cfg(target_os = "linux")]
     root_env: Vec<(&'static str, OsString)>,
@@ -116,6 +124,10 @@ fn main() -> anyhow::Result<()> {
     let leave = one_window::take_leave();
     #[cfg(not(target_os = "linux"))]
     let leave: Option<OsString> = None;
+    #[cfg(target_os = "linux")]
+    if args.file_manager {
+        return file_manager::serve();
+    }
     // Reads the time zone's and language's files now, so that no frame does.
     #[cfg(target_os = "linux")]
     let _ = crowbar_fs_engine::local_date_time(std::time::SystemTime::now());
@@ -132,6 +144,7 @@ fn main() -> anyhow::Result<()> {
         if let Some(place) = one_window::place() {
             let knock = args.can_join().then(|| one_window::Knock {
                 folder: (!args.restore).then(|| args.start.clone()),
+                select: args.select.clone(),
                 token: leave.clone(),
             });
             if knock.is_some() {
@@ -160,8 +173,9 @@ fn main() -> anyhow::Result<()> {
         .map(session::SessionLoad::spawn);
     let fonts = load_fonts();
     let options = native_options(&args);
-    let (start, bench, grid, wait_sizes, theme, windows_icons, split) = (
+    let (start, select, bench, grid, wait_sizes, theme, windows_icons, split) = (
         args.start,
+        args.select,
         args.scroll_bench,
         args.grid,
         args.wait_sizes,
@@ -202,6 +216,9 @@ fn main() -> anyhow::Result<()> {
             if keep_tabs {
                 app.keep_tabs();
             }
+            if !select.is_empty() {
+                app.select_here(select);
+            }
             if windows_icons {
                 app.use_windows_icons();
             }
@@ -237,6 +254,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
     let mut windows_icons = false;
     let mut split = false;
     let mut new_window = false;
+    let mut selects = false;
     let mut set_explorer = None;
     #[cfg(target_os = "linux")]
     let mut root_env = Vec::new();
@@ -263,6 +281,14 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
             Some("--windows-icons") => windows_icons = true,
             Some("--split") => split = true,
             Some("--new-window") => new_window = true,
+            Some("--select") => selects = true,
+            #[cfg(target_os = "linux")]
+            Some(file_manager::FLAG) => {
+                return Ok(Args {
+                    file_manager: true,
+                    ..Args::empty()
+                })
+            }
             Some("--set-explorer") => set_explorer = Some(true),
             Some("--unset-explorer") => set_explorer = Some(false),
             Some("--version" | "-V") => {
@@ -274,8 +300,14 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
                     "usage: crowbar [folder] [--no-vsync] [--scroll-bench] [--grid] \
                      [--wait-sizes] [--split] [--theme light|dark] [--windows-icons] \
                      [--new-window]\n       \
-                     crowbar --set-explorer | --unset-explorer   (open folders, drives \
-                     and Win+E in Crowbar, or in File Explorer again)"
+                     crowbar --select item...   (their folder, with them selected)\n       \
+                     crowbar --set-explorer | --unset-explorer   ({})",
+                    if cfg!(windows) {
+                        "open folders, drives and Win+E in Crowbar, or in File Explorer again"
+                    } else {
+                        "open folders from other programs in Crowbar, or in the desktop's \
+                         file manager again"
+                    }
                 )
             }
             Some(flag) if flag.starts_with("--") => bail!("unknown option {flag}"),
@@ -299,6 +331,11 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
             ..Args::empty()
         });
     }
+    let mut select = Vec::new();
+    if selects {
+        let (folder, names) = to_select(given)?;
+        (given, select) = (vec![folder.into_os_string()], names);
+    }
     if given.len() > 1 {
         bail!("only one folder can be given");
     }
@@ -317,6 +354,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
         .with_context(|| format!("bad path {}", start.display()))?;
     Ok(Args {
         start,
+        select,
         restore,
         no_vsync,
         scroll_bench,
@@ -329,8 +367,28 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
         explorer: Vec::new(),
         set_explorer: None,
         #[cfg(target_os = "linux")]
+        file_manager: false,
+        #[cfg(target_os = "linux")]
         root_env,
     })
+}
+
+/// The folder `items` are in, and their names there.
+fn to_select(items: Vec<OsString>) -> anyhow::Result<(PathBuf, Vec<OsString>)> {
+    let mut folder = None;
+    let mut names = Vec::new();
+    for item in items {
+        // String-only on Windows: no disk access.
+        let item = std::path::absolute(repair_quote(item)).context("bad path to select")?;
+        let (Some(parent), Some(name)) = (item.parent(), item.file_name()) else {
+            bail!("{} is in no folder", item.display());
+        };
+        if folder.get_or_insert_with(|| parent.to_path_buf()) != parent {
+            bail!("--select takes items of one folder");
+        }
+        names.push(name.to_owned());
+    }
+    Ok((folder.context("--select takes the items to select")?, names))
 }
 
 impl Args {
@@ -350,6 +408,7 @@ impl Args {
     fn empty() -> Self {
         Self {
             start: PathBuf::new(),
+            select: Vec::new(),
             restore: false,
             no_vsync: false,
             scroll_bench: false,
@@ -361,6 +420,8 @@ impl Args {
             new_window: false,
             explorer: Vec::new(),
             set_explorer: None,
+            #[cfg(target_os = "linux")]
+            file_manager: false,
             #[cfg(target_os = "linux")]
             root_env: Vec::new(),
         }
@@ -638,6 +699,20 @@ mod tests {
         assert!(a.start.ends_with("some/dir") || a.start.ends_with(r"some\dir"));
         assert!(parse(&["--bogus"]).is_err());
         assert!(parse(&["a", "b"]).is_err());
+    }
+
+    #[test]
+    fn items_to_select_open_their_folder() {
+        let a = parse(&["--select", "some/dir/a b", "some/dir/c"]).unwrap();
+        assert_eq!(a.start, parse(&["some/dir"]).unwrap().start);
+        assert_eq!(a.select, ["a b", "c"]);
+        assert!(!a.restore && a.can_join());
+        assert!(parse(&["some/dir"]).unwrap().select.is_empty());
+        for bad in [&["--select"][..], &["--select", "a/b", "c/d"]] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        let root = if cfg!(windows) { r"C:\" } else { "/" };
+        assert!(parse(&["--select", root]).is_err());
     }
 
     #[test]

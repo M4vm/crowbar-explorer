@@ -237,7 +237,11 @@ pub fn stale_offer(ui: &mut Ui, stale: &crate::explorer_switch::Stale) -> Option
     }
     if ui
         .link("Turn off")
-        .on_hover_text("Folders, drives and Win+E open in File Explorer again")
+        .on_hover_text(if cfg!(windows) {
+            "Folders, drives and Win+E open in File Explorer again"
+        } else {
+            "Folders open in the desktop's file manager again"
+        })
         .clicked()
     {
         ask = Some(StaleAsk::TurnOff);
@@ -245,7 +249,11 @@ pub fn stale_offer(ui: &mut Ui, stale: &crate::explorer_switch::Stale) -> Option
     let accent = crate::theme::accent(ui.visuals());
     if ui
         .link(egui::RichText::new("Fix").color(accent))
-        .on_hover_text("Open folders, drives and Win+E in this Crowbar")
+        .on_hover_text(if cfg!(windows) {
+            "Open folders, drives and Win+E in this Crowbar"
+        } else {
+            "Open folders from other programs in this Crowbar"
+        })
         .clicked()
     {
         ask = Some(StaleAsk::Fix);
@@ -254,14 +262,24 @@ pub fn stale_offer(ui: &mut Ui, stale: &crate::explorer_switch::Stale) -> Option
         Stale::Gone(exe) => (
             "Folders are set to open in a Crowbar that is gone".to_owned(),
             format!(
-                "{} is not there any more: opening a folder or drive shows \
-                 \"Application not found\".",
-                exe.display()
+                "{} is not there any more: {}.",
+                exe.display(),
+                if cfg!(windows) {
+                    "opening a folder or drive shows \"Application not found\""
+                } else {
+                    "\"Show in folder\" in other programs may do nothing"
+                }
             ),
         ),
         Stale::Partial => (
             "Open folders in Crowbar is half set up".to_owned(),
-            "Some of its registry keys are missing or were changed since.".to_owned(),
+            if cfg!(windows) {
+                "Some of its registry keys are missing or were changed since."
+            } else {
+                "\"Show in folder\" in other programs comes to Crowbar, but another \
+                 program opens folders."
+            }
+            .to_owned(),
         ),
     };
     let warn = ui.visuals().warn_fg_color;

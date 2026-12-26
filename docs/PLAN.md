@@ -294,6 +294,10 @@ After v1, in order:
 - **v1.15**: the fixes and speed-ups from the audit of v1.14.0 ([AUDIT.md](AUDIT.md)): file
   safety, freezes, the index service, display bugs, less work in the background. Search
   results carry sizes and dates (protocol 6). To do: try the Windows parts by hand
+- **"Show in folder" on Linux** (not released): `crowbar --file-manager` answers
+  `org.freedesktop.FileManager1` on the session bus and starts `crowbar --select <file>`
+  (`app/src/file_manager.rs`). The packages bring no service file, as which of several in
+  `/usr/share` wins is not defined: "Open folders in Crowbar" writes one for the user
 - **Next** (planned, not started; one branch a step, in this order):
   - **Dragging out of archives** (refused now; Ctrl+C already unpacks). Always a copy
     1. Drops inside Crowbar (the other pane, a folder row): unpacked straight into the

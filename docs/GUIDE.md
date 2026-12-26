@@ -52,6 +52,7 @@ Windows run as root or as administrator stay apart: they take no folders and han
 | `--theme light` / `--theme dark` | override the system's mode for this run |
 | `--windows-icons` | Windows' icons (on Linux, the desktop's) instead of the Material ones, for this run |
 | `--new-window` | a window of its own, though Crowbar is [already open](#one-window); the flags above do the same |
+| `--select <item>...` | open the folder the items are in, with them selected |
 | `--set-explorer` / `--unset-explorer` | turn [Open folders in Crowbar](#open-folders-in-crowbar) on or off, no window |
 | `--version` | print the version |
 
@@ -59,7 +60,7 @@ It follows Windows' light/dark mode and accent colour, also when you change them
 
 ### Open folders in Crowbar
 
-Off until you turn it on (Windows only). On, these open in Crowbar instead of File Explorer:
+Off until you turn it on. On Linux: [see there](#show-in-folder-linux). On Windows, these then open in Crowbar instead of File Explorer:
 
 - Win+E (the last tabs come back)
 - a folder or drive opened through Windows: double-clicked on the desktop, or opened by another program; each comes as a tab in the [one window](#one-window)
@@ -71,6 +72,14 @@ These stay with File Explorer: This PC, the Recycle Bin, Control Panel and other
 - **Open in File Explorer** (View menu, palette): the folder shown, in File Explorer, with the one selected item selected
 
 It is per Windows account and needs no administrator: a few keys under `HKEY_CURRENT_USER\Software\Classes`, and only those are removed when turned off (other programs' right-click entries, such as VS Code's, stay). Nothing is kept in settings.txt: the registry is the only record, so the app, the command line and the uninstaller always agree. The folder's right-click menu gets "Open in Crowbar Explorer" in bold, as the default.
+
+#### Show in folder (Linux)
+
+Making Crowbar the default file manager in the desktop's settings covers opening folders, but not "Show in folder" in browsers: they call a service of the desktop (`org.freedesktop.FileManager1`), which Dolphin or GNOME Files answers. View → Open folders in Crowbar (or the palette, or `crowbar-explorer --set-explorer`) sets both, for you only: the file is then shown selected in Crowbar.
+
+- If another file manager is answering at that moment, "Show in folder" comes to Crowbar from the next login; the message says so. A Dolphin that is open before the first "Show in folder" of a session answers it too
+- It writes `~/.local/share/dbus-1/services/org.freedesktop.FileManager1.service` and Crowbar's place in `~/.config/mimeapps.list`. Turning it off removes both, and the program from before opens folders again
+- **Turn it off before you uninstall Crowbar** (the `.deb` and `.rpm` cannot; `crowbar-explorer-uninstall` does it for you)
 
 If Crowbar is moved or deleted while it is on, opening a folder shows "Application not found". The next Crowbar to start says so in the status bar ("Folders are set to open in a Crowbar that is gone"), with Fix (point them at this Crowbar) and Turn off. Another copy that is still there (an installed one and one you built) is no fault: the switch just shows off in the one that is not set
 

@@ -844,6 +844,7 @@ dependencies = [
  "winresource",
  "wl-clipboard-rs",
  "x11rb",
+ "zbus",
  "zip",
 ]
 

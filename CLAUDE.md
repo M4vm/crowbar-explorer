@@ -20,9 +20,9 @@ Data flow: `fs-engine` / `index` / `thumbs` → channels (crossbeam or flume) �
 
 ## Where the project is
 
-**Current phase: the fixes and speed-ups from the audit of v1.14.0 are released; what is only on Windows passed the tests on
-GitHub but was not tried by hand (docs/AUDIT.md). Next: dragging out of archives, then the duplicate finder (docs/PLAN.md). Latest
-release: v1.15.0; what each version holds is in docs/CHANGELOG.md.** Update this line when
+**Current phase: the Recycle Bin in the app on Windows and fewer frames while idle are released. Of the audit of v1.14.0, what is
+only on Windows passed the tests on GitHub but was not tried by hand (docs/AUDIT.md). Next: dragging out of archives, then the duplicate finder (docs/PLAN.md). Latest
+release: v1.16.0; what each version holds is in docs/CHANGELOG.md.** Update this line when
 a phase is done or a version is released. (Phase 1–5 results: docs/BENCHMARKS.md.)
 
 ## Commands

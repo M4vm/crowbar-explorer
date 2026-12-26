@@ -294,6 +294,9 @@ After v1, in order:
 - **v1.15**: the fixes and speed-ups from the audit of v1.14.0 ([AUDIT.md](AUDIT.md)): file
   safety, freezes, the index service, display bugs, less work in the background. Search
   results carry sizes and dates (protocol 6). To do: try the Windows parts by hand
+- **v1.16**: the Recycle Bin opens in the app on Windows (`fs-engine/src/recycle_bin.rs`),
+  restoring and emptying tried by hand; the window is drawn only for news
+  ([BENCHMARKS.md](BENCHMARKS.md), "Frames only for news")
 - **Next** (planned, not started; one branch a step, in this order):
   - **Dragging out of archives** (refused now; Ctrl+C already unpacks). Always a copy
     1. Drops inside Crowbar (the other pane, a folder row): unpacked straight into the

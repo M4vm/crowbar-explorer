@@ -2,7 +2,7 @@
 
 Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
-## Not released yet
+## 1.16.0: the Recycle Bin in the app, and no work while idle
 
 - **Recycle Bin** (Windows): it is in the navigation pane and the command palette ("Go to Recycle Bin"), and opens in Crowbar like any folder: deleted items with the names they had, and where each was in the preview pane. Restore puts them back; Del deletes for good and Empty Recycle Bin empties it, both after a question. Another drive's bin has a row of its own while there is something in it
 - **Less work while nothing happens**: the window is drawn again only when something in it changed. The folder sizes, the recent changes and the index's file count drew it every few seconds even so, which showed as processor load where Windows draws on the processor (no usable graphics card, a virtual machine). The file count in the status bar is now as of the last time the window was drawn

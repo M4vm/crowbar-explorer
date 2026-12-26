@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs and uninstalls the .deb and the tarball, checking what each
 # leaves, and starts the app once on a virtual screen (a screenshot is kept).
-#   packaging/linux/test-install.sh 1.14.0
+#   packaging/linux/test-install.sh 1.15.0
 set -eu
 version="${1:?usage: $0 VERSION}"
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)

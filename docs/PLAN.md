@@ -291,6 +291,9 @@ After v1, in order:
   `$XDG_RUNTIME_DIR` on Linux. Claimed before the window opens, so several folders opened
   at once still make one window; another window takes over when the owner closes. Root and
   administrator windows stay apart. Tried by hand on Windows
+- **v1.15**: the fixes and speed-ups from the audit of v1.14.0 ([AUDIT.md](AUDIT.md)): file
+  safety, freezes, the index service, display bugs, less work in the background. Search
+  results carry sizes and dates (protocol 6). To do: try the Windows parts by hand
 - **Next** (planned, not started; one branch a step, in this order):
   - **Dragging out of archives** (refused now; Ctrl+C already unpacks). Always a copy
     1. Drops inside Crowbar (the other pane, a folder row): unpacked straight into the

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Packs target/release/crowbar with install.sh and uninstall.sh:
-#   packaging/linux/make-tarball.sh 1.14.0
+#   packaging/linux/make-tarball.sh 1.15.0
 # Output: target/installer/crowbar-explorer-<version>-linux-x86_64.tar.gz
 set -eu
 version="${1:?usage: $0 VERSION}"

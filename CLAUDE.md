@@ -20,9 +20,9 @@ Data flow: `fs-engine` / `index` / `thumbs` → channels (crossbeam or flume) �
 
 ## Where the project is
 
-**Current phase: search filters, the quick filter, the size map ("What's eating my disk?") and one window for many folders
-are released and work on Windows, speed there not measured yet (docs/SEARCH_FILTERS.md, docs/PLAN.md); next not decided (open ideas and the roadmap in docs/PLAN.md). Latest
-release: v1.14.0; what each version holds is in docs/CHANGELOG.md.** Update this line when
+**Current phase: the fixes and speed-ups from the audit of v1.14.0 are released; what is only on Windows passed the tests on
+GitHub but was not tried by hand (docs/AUDIT.md). Next: dragging out of archives, then the duplicate finder (docs/PLAN.md). Latest
+release: v1.15.0; what each version holds is in docs/CHANGELOG.md.** Update this line when
 a phase is done or a version is released. (Phase 1–5 results: docs/BENCHMARKS.md.)
 
 ## Commands

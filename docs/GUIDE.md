@@ -236,7 +236,7 @@ Listed on a thread like any other; after 2 s with nothing to show the list says 
 
 ### F12
 
-Frame times and the last right-click menu's build time
+Frame times, what draws the window (the graphics card, or the processor where Windows has none to use), and the last right-click menu's build time
 
 ## Instant search: the index service
 

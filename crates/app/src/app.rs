@@ -99,6 +99,8 @@ pub struct CrowbarApp {
     last_app_ms: Option<f32>,
     /// F12 frame-time overlay.
     overlay: bool,
+    /// The graphics card, by name, or the processor (F12).
+    drawn_by: Option<String>,
     /// `--scroll-bench`: scroll the folder, print frame times, quit.
     bench: Option<ScrollBench>,
     /// The window (an `HWND`), for the clipboard and shell dialogs; 0 if unknown.
@@ -439,6 +441,7 @@ impl CrowbarApp {
             times: FrameTimes::new(),
             last_app_ms: None,
             overlay: false,
+            drawn_by: cc.wgpu_render_state.as_ref().map(drawn_by),
             bench: scroll_bench.then(ScrollBench::new),
             hwnd,
             ops,
@@ -2381,6 +2384,9 @@ impl CrowbarApp {
                     ui.label(format!("last {} frames (F12)", FrameTimes::WINDOW));
                     ui.label(line("frame", self.times.frame.summary()));
                     ui.label(line("app  ", self.times.app.summary()));
+                    if let Some(drawn_by) = &self.drawn_by {
+                        ui.label(format!("drawn by {drawn_by}"));
+                    }
                     let (count, bytes) = self.thumbs.usage();
                     ui.label(format!(
                         "thumbs {count} on the GPU, {:.1} MB",
@@ -2395,6 +2401,17 @@ impl CrowbarApp {
                 });
             });
     }
+}
+
+/// What draws the window, for the overlay: the graphics card, or the
+/// processor where there is none to use (each frame costs far more there).
+fn drawn_by(state: &eframe::egui_wgpu::RenderState) -> String {
+    let info = state.adapter.get_info();
+    let how = match info.device_type {
+        eframe::egui_wgpu::wgpu::DeviceType::Cpu => " (on the processor)",
+        _ => "",
+    };
+    format!("{}{how}", info.name)
 }
 
 /// Explorer's view keys, Ctrl+Shift+1/2/3/6: extra large, large and medium

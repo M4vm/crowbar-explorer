@@ -5,6 +5,9 @@ Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and 
 ## Not released yet
 
 - **Recycle Bin** (Windows): it is in the navigation pane and the command palette ("Go to Recycle Bin"), and opens in File Explorer; Crowbar had no way to open it
+- **Less work while nothing happens**: the window is drawn again only when something in it changed. The folder sizes, the recent changes and the index's file count drew it every few seconds even so, which showed as processor load where Windows draws on the processor (no usable graphics card, a virtual machine). The file count in the status bar is now as of the last time the window was drawn
+- **Scrolling past many programs or shortcuts** no longer makes the icons of all of them, only of those on screen
+- **F12** says what draws the window: the graphics card, or the processor
 
 ## 1.15.0: safer files, fewer freezes, and more speed
 

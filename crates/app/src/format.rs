@@ -53,7 +53,7 @@ pub fn type_name(entry: &Entry) -> String {
         }
         .into();
     }
-    match Path::new(&entry.name).extension() {
+    match Path::new(crate::search::shown(entry)).extension() {
         Some(ext) if !ext.is_empty() => {
             format!("{} File", ext.to_string_lossy().to_uppercase())
         }
@@ -247,6 +247,7 @@ mod tests {
             hidden: false,
             link: false,
             cloud: false,
+            shown: None,
         }
     }
 

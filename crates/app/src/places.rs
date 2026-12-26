@@ -110,8 +110,8 @@ impl Drive {
 pub struct Places {
     pub quick: Vec<Place>,
     pub drives: Vec<Drive>,
-    /// The trash, then those of other disks with something in them. Empty
-    /// on Windows, whose Recycle Bin File Explorer shows.
+    /// The trash (Windows: the Recycle Bin), then those of other disks with
+    /// something in them.
     pub trash: Vec<Place>,
     /// Disks that are there but not mounted (Linux).
     pub unmounted: Vec<Unmounted>,
@@ -539,9 +539,40 @@ mod imp {
         Some(text)
     }
 
-    /// File Explorer shows the Recycle Bin.
+    /// The Recycle Bin of the drive Windows is on, there or not yet, then
+    /// those of other disks here with something in them.
     pub fn trash() -> Vec<Place> {
-        Vec::new()
+        use crowbar_fs_engine::recycle_bin;
+        let place = |name: String, path| Place {
+            name,
+            path,
+            pinned: false,
+        };
+        let mut home = std::env::var_os("SystemDrive").unwrap_or_else(|| "C:".into());
+        home.push(r"\");
+        let home = PathBuf::from(home);
+        let mask = drive_mask();
+        let others = ('A'..='Z')
+            .enumerate()
+            .filter(|(i, _)| mask & (1 << i) != 0)
+            .map(|(_, letter)| (letter, format!(r"{letter}:\")))
+            .filter(|(_, root)| !home.as_os_str().eq_ignore_ascii_case(root))
+            .filter(|(_, root)| {
+                matches!(
+                    kind_of(&wide(root)),
+                    Some(DriveKind::Fixed | DriveKind::Removable)
+                )
+            })
+            .filter_map(|(letter, root)| {
+                let bin =
+                    recycle_bin::bin_on(root.as_ref()).filter(|b| recycle_bin::has_items(b))?;
+                Some(place(format!("Recycle Bin on {letter}:"), bin))
+            });
+        recycle_bin::bin_on(&home)
+            .map(|bin| place("Recycle Bin".to_owned(), bin))
+            .into_iter()
+            .chain(others)
+            .collect()
     }
 
     /// The home folder, then what is pinned to Windows' Quick access, in its

@@ -131,8 +131,35 @@ pub fn parse(text: &str) -> Parsed {
 }
 
 /// The search sources, started in the background. Cheap to call from the UI.
+/// Dropping it ends them: threads that only ask get an [`Asker`].
 pub struct Searcher {
     inner: Arc<Inner>,
+}
+
+/// Asks a [`Searcher`]'s sources from another thread, and waits for the
+/// answers. Dropping it ends nothing.
+pub struct Asker {
+    inner: Arc<Inner>,
+}
+
+impl Asker {
+    fn source(&self) -> Source {
+        let source = self.inner.source.lock();
+        source.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The total size of `folder` and of each folder in it, from the index;
+    /// where there is no index to be had, by walking until `stop` is set. An
+    /// error says why there is none (no index, a folder the index does not
+    /// cover, sizes still being read).
+    pub fn folder_sizes(&self, folder: &Path, stop: &AtomicBool) -> Result<FolderSizes, String> {
+        sizes_of(&self.inner, self.source(), folder, stop)
+    }
+
+    /// The files changed last, newest first, from the index.
+    pub fn recent_changes(&self, limit: u32) -> Result<Vec<(PathBuf, i64)>, String> {
+        recent_of(&self.inner, self.source(), limit)
+    }
 }
 
 struct Inner {
@@ -190,6 +217,20 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Whether `now` says something new enough to draw a frame for. How many
+/// files a drive has, and the memory they take, change all the time (any
+/// program's temporary file): while the index is up to date they are only
+/// kept, and show with the next frame there is.
+fn is_news(before: &[VolumeStatus], now: &[VolumeStatus]) -> bool {
+    use crowbar_index::proto::VolumeState::Ready;
+    before.len() != now.len()
+        || before.iter().zip(now).any(|(a, b)| {
+            let counted = |v: &VolumeStatus| (v.records, v.memory);
+            (&a.root, a.state, &a.detail) != (&b.root, b.state, &b.detail)
+                || (b.state != Ready && counted(a) != counted(b))
+        })
+}
+
 impl Inner {
     fn new(source: Source, lister: Arc<dyn Lister>, notify: Notify) -> Self {
         Self {
@@ -219,9 +260,10 @@ impl Inner {
     #[cfg_attr(not(windows), allow(dead_code))]
     fn set_volumes(&self, volumes: Vec<VolumeStatus>) {
         let mut known = self.volumes.lock().unwrap_or_else(PoisonError::into_inner);
-        if *known != volumes {
-            *known = volumes;
-            drop(known);
+        let news = is_news(&known, &volumes);
+        *known = volumes;
+        drop(known);
+        if news {
             (self.notify)();
         }
     }
@@ -483,32 +525,11 @@ impl Searcher {
         self.inner.set_source(Source::Walk(NoIndex::Unsupported));
     }
 
-    /// Asks the index for the total size of `folder` and of each folder in it
-    /// (where there is no index to be had, walks it until `stop` is set),
-    /// on a thread of its own; the answer arrives on the returned channel and
-    /// `notify` runs then. An error says why there is none (no index, a
-    /// folder the index does not cover, sizes still being read).
-    pub fn folder_sizes(
-        &self,
-        folder: &Path,
-        stop: &Arc<AtomicBool>,
-        notify: impl Fn() + Send + 'static,
-    ) -> Receiver<Result<FolderSizes, String>> {
-        let (reply, answer) = crossbeam_channel::bounded(1);
-        let inner = Arc::clone(&self.inner);
-        let source = self.source();
-        let path = folder.to_path_buf();
-        let stop = Arc::clone(stop);
-        let spawned = std::thread::Builder::new()
-            .name("crowbar-sizes".into())
-            .spawn(move || {
-                let _ = reply.send(sizes_of(&inner, source, &path, &stop));
-                notify();
-            });
-        if spawned.is_err() {
-            return crossbeam_channel::never();
+    /// For a thread that asks for folder sizes or recent changes.
+    pub fn asker(&self) -> Asker {
+        Asker {
+            inner: Arc::clone(&self.inner),
         }
-        answer
     }
 
     /// The largest files and folders below a folder, for its map: from the
@@ -526,28 +547,6 @@ impl Searcher {
             .name("crowbar-map".into())
             .spawn(move || {
                 let _ = reply.send(map_of(&inner, source, ask));
-                notify();
-            });
-        if spawned.is_err() {
-            return crossbeam_channel::never();
-        }
-        answer
-    }
-
-    /// Asks the index for files changed lately on every drive, newest first,
-    /// with their change time (100 ns since 1601), on a thread of its own.
-    pub fn recent_changes(
-        &self,
-        limit: u32,
-        notify: impl Fn() + Send + 'static,
-    ) -> Receiver<Result<Vec<(PathBuf, i64)>, String>> {
-        let (reply, answer) = crossbeam_channel::bounded(1);
-        let inner = Arc::clone(&self.inner);
-        let source = self.source();
-        let spawned = std::thread::Builder::new()
-            .name("crowbar-recent".into())
-            .spawn(move || {
-                let _ = reply.send(recent_of(&inner, source, limit));
                 notify();
             });
         if spawned.is_err() {
@@ -1262,6 +1261,7 @@ fn entry_of(path: &[u8], attributes: u32) -> Entry {
         hidden: attributes & HIDDEN != 0,
         link: attributes & REPARSE != 0,
         cloud: crowbar_fs_engine::is_cloud(attributes),
+        shown: None,
     }
 }
 
@@ -1295,6 +1295,15 @@ pub fn leaf(name: &OsStr) -> &OsStr {
         // valid OsStr encoding.
         Some(at) => unsafe { OsStr::from_encoded_bytes_unchecked(&bytes[at + 1..]) },
         None => name,
+    }
+}
+
+/// The name `entry` is shown with, sorted and found by: display only, its
+/// path is made of [`Entry::name`].
+pub fn shown(entry: &Entry) -> &OsStr {
+    match &entry.shown {
+        Some(name) => name,
+        None => leaf(&entry.name),
     }
 }
 
@@ -1791,11 +1800,14 @@ mod tests {
         let (entries, _, _) = collect(&searcher.search("report", &scope, || {}));
         assert_eq!(entries[0].size, 5);
         let sizes = |path: &Path| {
-            let stop = Arc::new(AtomicBool::new(false));
-            let answer = searcher.folder_sizes(path, &stop, || {});
-            answer.recv().unwrap().unwrap()
+            let stop = AtomicBool::new(false);
+            searcher.asker().folder_sizes(path, &stop).unwrap()
         };
         let known = sizes(&disk);
+        assert!(
+            searcher.inner.local.engine().is_some(),
+            "who asked and left ended the index"
+        );
         assert_eq!((known.total, known.walked), (4, false));
         assert_eq!(known.of(OsStr::new("sub")), 4);
         // The map: the disk's from the index, the stick's walked for.
@@ -1939,6 +1951,19 @@ mod tests {
         assert_eq!(frames.load(Ordering::Relaxed), 1);
         inner.set_volumes(status(VolumeState::Ready));
         assert_eq!(frames.load(Ordering::Relaxed), 2);
+        // A temporary file somewhere: known, but no frame for it.
+        let mut one_more = status(VolumeState::Ready);
+        one_more[0].records += 1;
+        one_more[0].memory += 64;
+        inner.set_volumes(one_more.clone());
+        assert_eq!(frames.load(Ordering::Relaxed), 2);
+        assert_eq!(*inner.volumes.lock().unwrap(), one_more);
+        // While a drive is read, its count is how far it is.
+        one_more[0].state = VolumeState::Rebuilding;
+        inner.set_volumes(one_more.clone());
+        one_more[0].records += 1;
+        inner.set_volumes(one_more);
+        assert_eq!(frames.load(Ordering::Relaxed), 4);
     }
 
     /// The helper's service restarts while the app runs.
@@ -1967,6 +1992,10 @@ mod tests {
         searcher.inner.connect_helper(dial.clone());
         wait(&|s| s == Source::Helper);
         let helper = connected.recv().unwrap();
+        // Who only asks leaves the connection as it is.
+        drop(searcher.asker());
+        assert!(lock(&searcher.inner.hub).is_some());
+        assert!(lock(&searcher.inner.connecting).is_some());
         helper.leave();
         wait(&|s| matches!(s, Source::Walk(NoIndex::Failed(_))));
         wait(&|s| s == Source::Helper);

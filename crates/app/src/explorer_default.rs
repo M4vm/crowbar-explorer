@@ -285,8 +285,12 @@ pub fn explorer_exe() -> std::path::PathBuf {
 /// from a thread of its own; a failure has nowhere to go but is rare.
 #[cfg(windows)]
 pub fn show_in_file_explorer(folder: &Path, item: Option<&Path>) {
+    open_explorer(explorer_args(folder, item));
+}
+
+#[cfg(windows)]
+fn open_explorer(args: OsString) {
     use std::os::windows::process::CommandExt;
-    let args = explorer_args(folder, item);
     let _ = std::thread::Builder::new()
         .name("open-explorer".into())
         .spawn(move || {

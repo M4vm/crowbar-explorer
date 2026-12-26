@@ -8,18 +8,18 @@
 //! within seconds. A folder off screen, or in a window behind, is asked about
 //! once; what is due by then is asked when it is looked at again. Each answer
 //! takes a few milliseconds of the helper's time (one pass over the volume's
-//! folders) and nothing of the UI thread's: asking, and comparing the answer
-//! with the last one, run on threads of their own, and the folder model is
-//! updated only when something changed (29,000 folders take the UI thread
-//! about 6 ms to update: docs/BENCHMARKS.md).
+//! folders) and nothing of the UI thread's: waiting, asking, and comparing the
+//! answer with the last one, run on a thread of their own ([`crate::asking`]).
+//! Only when something changed is a frame drawn and the folder model updated
+//! (29,000 folders take the UI thread about 6 ms: docs/BENCHMARKS.md).
 //!
 //! A walk costs disk reads, so it is done for the panes on screen only, stops
 //! when its folder is left, and is repeated so that it takes at most a
 //! twentieth of the time ([`walk_again`]), and only while the window is used.
 
+use crate::asking::{Asking, Round, Said};
 use crate::folder::FolderModel;
 use crate::search::{Searcher, Source};
-use crossbeam_channel::Receiver;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
@@ -27,17 +27,46 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// How often the open folder's sizes are asked for again.
-pub const REFRESH: Duration = Duration::from_secs(2);
-/// How long to wait after an error (folder not indexed, drive still loading).
-const RETRY: Duration = Duration::from_secs(3);
-/// The least time between two walks of a folder.
-const WALK_REFRESH: Duration = Duration::from_secs(10);
-
-/// How long to leave a folder alone after a walk that took `took`.
-fn walk_again(took: Duration) -> Duration {
-    (took * 20).max(WALK_REFRESH)
+/// How long the open folder is left alone between two asks.
+#[derive(Debug, Clone, Copy)]
+struct Pace {
+    /// After an answer from the index.
+    refresh: Duration,
+    /// After an error (folder not indexed, drive still loading).
+    retry: Duration,
+    /// The least time between two walks of a folder.
+    walk: Duration,
 }
+
+impl Default for Pace {
+    fn default() -> Pace {
+        Pace {
+            refresh: REFRESH,
+            retry: Duration::from_secs(3),
+            walk: Duration::from_secs(10),
+        }
+    }
+}
+
+impl Pace {
+    /// How long to leave a folder alone after a walk that took `took`.
+    fn walk_again(self, took: Duration) -> Duration {
+        (took * 20).max(self.walk)
+    }
+
+    fn after(self, walked: bool, took: Duration) -> Duration {
+        if walked {
+            self.walk_again(took)
+        } else {
+            self.refresh
+        }
+    }
+}
+
+/// How often the open folder's sizes are asked for again.
+const REFRESH: Duration = Duration::from_secs(2);
+/// How often to look whether the index is done with a folder we left.
+const LOOK_AGAIN: Duration = Duration::from_millis(100);
 
 /// A folder's total and its subfolders' totals, by name, and the
 /// subfolders that hold a project (see [`crowbar_index::Badge`]).
@@ -59,18 +88,13 @@ impl FolderSizes {
     }
 }
 
-/// What came back, already compared with the last answer.
-enum Answer {
-    /// As before; whether it was walked for.
-    Same(bool),
-    New(FolderSizes),
-    Failed,
-}
+/// New sizes, and how long they took from asking to arriving.
+type Answer = (FolderSizes, Duration);
 
 struct Ask {
     model: u64,
     path: PathBuf,
-    answer: Receiver<Answer>,
+    answer: Asking<Answer>,
     stop: Arc<AtomicBool>,
 }
 
@@ -90,11 +114,9 @@ pub struct SizesWatch {
     /// The last sizes, for the folder they belong to: a refreshed listing of
     /// the same folder shows them at once, before its own answer.
     last: Option<(PathBuf, Arc<FolderSizes>)>,
-    /// How long the last answer took to arrive, for the benchmark line.
+    /// How long the last new answer took to arrive, for the benchmark line.
     took: Option<Duration>,
-    asked_at: Option<Instant>,
-    /// The last answer was walked for.
-    walked: bool,
+    pace: Pace,
 }
 
 impl SizesWatch {
@@ -108,13 +130,17 @@ impl SizesWatch {
         now: Instant,
     ) {
         let source = searcher.source();
-        // A walk may answer here: not worth it for a folder off screen.
         let walks = source.may_walk();
-        if walks {
-            let left = |ask: &Ask| !shown || folder.is_results() || ask.path != folder.path();
-            if self.ask.as_ref().is_some_and(left) {
-                self.ask = None;
-            }
+        // A walk answers for its folder, listed again or not.
+        let ours = self
+            .ask
+            .as_ref()
+            .is_some_and(|ask| ask.model == folder.id() || (walks && ask.path == folder.path()));
+        // Not worth a walk, nor asking again, once the folder is off screen.
+        // An index that is at it answers in a moment: that one is waited for.
+        let ends = |ask: &Ask| walks || ask.answer.is_resting();
+        if (!shown || folder.is_results() || !ours) && self.ask.as_ref().is_some_and(ends) {
+            self.ask = None;
         }
         // Inside an archive there is no disk to size.
         if folder.is_results()
@@ -131,41 +157,25 @@ impl SizesWatch {
             }
         }
         if let Some(ask) = &self.ask {
-            match ask.answer.try_recv() {
-                Ok(result) => {
-                    let ask = self.ask.take();
-                    self.took = self.asked_at.map(|at| now - at);
-                    self.walked = match &result {
-                        Answer::Same(walked) => *walked,
-                        Answer::New(sizes) => sizes.walked,
-                        Answer::Failed => walks,
-                    };
-                    let (again, retry) = if self.walked {
-                        (walk_again(self.took.unwrap_or_default()), WALK_REFRESH)
-                    } else {
-                        (REFRESH, RETRY)
-                    };
-                    // A walk answers for its folder, listed again or not.
-                    let ours = |ask: &Ask| {
-                        ask.model == folder.id() || (walks && ask.path == folder.path())
-                    };
-                    let wait = match (result, ask) {
-                        (Answer::Same(_), Some(ask)) if ours(&ask) => again,
-                        (Answer::New(sizes), Some(ask)) if ours(&ask) => {
-                            folder.set_folder_sizes(&sizes);
-                            self.last = Some((ask.path.clone(), Arc::new(sizes)));
-                            again
-                        }
-                        (Answer::Failed, _) => retry,
-                        _ => Duration::ZERO, // for a folder we left
-                    };
-                    self.next = Some((folder.id(), folder.path().to_path_buf(), now + wait));
+            let Some(said) = ask.answer.take() else {
+                // Nothing new is not told: look whether it is over.
+                if !(shown && ours) {
+                    ctx.request_repaint_after(LOOK_AGAIN);
                 }
-                Err(crossbeam_channel::TryRecvError::Empty) => return,
-                Err(crossbeam_channel::TryRecvError::Disconnected) => self.ask = None,
+                return;
+            };
+            let mut wait = Duration::ZERO; // for a folder we left, or a pause
+            if let (Said::News((sizes, took)), true) = (said, ours) {
+                folder.set_folder_sizes(&sizes);
+                wait = self.pace.after(sizes.walked, took);
+                self.took = Some(took);
+                self.last = Some((ask.path.clone(), Arc::new(sizes)));
             }
+            self.next = Some((folder.id(), folder.path().to_path_buf(), now + wait));
+            self.ask = None;
         }
         if !walks && !matches!(source, Source::Helper | Source::InProcess) {
+            self.ask = None;
             return;
         }
         // A folder that keeps changing is listed again and again: that must
@@ -179,17 +189,14 @@ impl SizesWatch {
         // draws a frame), and off screen until the folder is shown again.
         // A new listing of a folder in sight is asked about all the same.
         let last = self.next.as_ref();
+        let same = walks || last.is_some_and(|(model, _, _)| *model == folder.id());
+        let needed = shown && !(same && folder.totals().is_some());
         let idle = if shown {
-            let same = walks || last.is_some_and(|(model, _, _)| *model == folder.id());
-            same && folder.totals().is_some() && !ctx.input(|i| i.focused)
+            !needed && !ctx.input(|i| i.focused)
         } else {
             walks || last.is_some_and(|(_, path, _)| path == folder.path())
         };
         if idle {
-            return;
-        }
-        if now < due {
-            ctx.request_repaint_after(due - now);
             return;
         }
         let path = folder.path().to_path_buf();
@@ -201,25 +208,31 @@ impl SizesWatch {
             .filter(|(p, _)| *p == path && folder.totals().is_some())
             .map(|(_, sizes)| Arc::clone(sizes));
         let stop = Arc::new(AtomicBool::new(false));
-        let sizes = searcher.folder_sizes(&path, &stop, || {});
-        let (reply, answer) = crossbeam_channel::bounded(1);
-        let notify = ctx.clone();
-        let spawned = std::thread::Builder::new()
-            .name("crowbar-sizes-compare".into())
-            .spawn(move || {
-                let answer = match sizes.recv() {
-                    Ok(Ok(s)) if previous.as_deref() == Some(&s) => Answer::Same(s.walked),
-                    Ok(Ok(s)) => Answer::New(s),
-                    _ => Answer::Failed,
-                };
-                let _ = reply.send(answer);
-                notify.request_repaint();
-            });
-        if spawned.is_err() {
-            self.next = Some((folder.id(), path, now + RETRY));
+        let (pace, stopped) = (self.pace, Arc::clone(&stop));
+        let (asker, at) = (searcher.asker(), path.clone());
+        let answer = Asking::start(
+            "crowbar-sizes-watch",
+            ctx,
+            due.saturating_duration_since(now),
+            needed,
+            move || {
+                let asked_at = Instant::now();
+                let answer = asker.folder_sizes(&at, &stopped);
+                let took = asked_at.elapsed();
+                match answer {
+                    Ok(s) if previous.as_deref() == Some(&s) => {
+                        Round::Again(pace.after(s.walked, took))
+                    }
+                    Ok(s) => Round::News((s, took)),
+                    _ if walks => Round::Again(pace.after(true, took)),
+                    _ => Round::Again(pace.retry),
+                }
+            },
+        );
+        let Some(answer) = answer else {
+            self.next = Some((folder.id(), path, now + self.pace.retry));
             return;
-        }
-        self.asked_at = Some(now);
+        };
         self.ask = Some(Ask {
             model: folder.id(),
             answer,
@@ -240,11 +253,15 @@ mod tests {
 
     #[test]
     fn long_walks_are_repeated_less_often() {
-        assert_eq!(walk_again(Duration::from_millis(5)), WALK_REFRESH);
-        assert_eq!(walk_again(Duration::from_secs(6)), Duration::from_secs(120));
+        let pace = Pace::default();
+        assert_eq!(pace.walk_again(Duration::from_millis(5)), pace.walk);
+        assert_eq!(
+            pace.walk_again(Duration::from_secs(6)),
+            Duration::from_secs(120)
+        );
     }
 
-    /// A folder with one subfolder in a window, its time and focus played.
+    /// A folder with one subfolder in a window, its focus played.
     /// The source is one that is asked again and again (as on Windows); here
     /// it answers by walking.
     #[cfg(unix)]
@@ -254,7 +271,6 @@ mod tests {
         searcher: Searcher,
         watch: SizesWatch,
         ctx: egui::Context,
-        now: Instant,
     }
 
     #[cfg(unix)]
@@ -269,9 +285,15 @@ mod tests {
                 folder: listed(&root),
                 root,
                 searcher: Searcher::played(Source::Helper),
-                watch: SizesWatch::default(),
+                watch: SizesWatch {
+                    pace: Pace {
+                        refresh: WAIT,
+                        retry: WAIT,
+                        walk: WAIT,
+                    },
+                    ..Default::default()
+                },
                 ctx: egui::Context::default(),
-                now: Instant::now(),
             }
         }
 
@@ -284,28 +306,32 @@ mod tests {
             let mut out = self.ctx.clone().run_ui(input, |ui| {
                 let (folder, searcher) = (&mut self.folder, &self.searcher);
                 let ctx = ui.ctx().clone();
-                self.watch.step(folder, searcher, shown, &ctx, self.now);
+                self.watch
+                    .step(folder, searcher, shown, &ctx, Instant::now());
             });
             out.textures_delta.clear();
             out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
         }
 
-        /// Whether the sizes are asked for in a frame `later`; the answer is
-        /// taken before this returns.
-        fn asks(&mut self, later: Duration, shown: bool, focused: bool) -> bool {
-            self.now += later;
-            self.frame(shown, focused);
-            let Some(ask) = &self.watch.ask else {
-                return false;
-            };
+        /// Draws frames until the folder's total is `total`.
+        fn until(&mut self, total: u64, shown: bool, focused: bool) {
             let t = Instant::now();
-            while ask.answer.is_empty() {
-                assert!(t.elapsed() < Duration::from_secs(20), "no answer");
+            while self.folder.totals().map(|t| t.total) != Some(total) {
+                assert!(t.elapsed() < Duration::from_secs(20), "not {total}");
+                self.frame(shown, focused);
                 std::thread::sleep(Duration::from_millis(1));
             }
+        }
+
+        /// Whether the sizes are still asked for, frame or no frame.
+        fn asks(&mut self, shown: bool, focused: bool) -> bool {
+            // Asked for meanwhile, or told that the window is not used.
+            for _ in 0..3 {
+                self.frame(shown, focused);
+                std::thread::sleep(WAIT * 3);
+            }
             self.frame(shown, focused);
-            assert!(self.watch.ask.is_none());
-            true
+            self.watch.ask.is_some()
         }
     }
 
@@ -335,44 +361,85 @@ mod tests {
         folder
     }
 
-    /// Longer than any wait between two asks.
+    /// The wait between two asks.
     #[cfg(unix)]
-    const LATER: Duration = Duration::from_secs(60);
+    const WAIT: Duration = Duration::from_millis(5);
+
+    #[test]
+    #[cfg(unix)]
+    #[allow(clippy::disallowed_methods)] // Test setup.
+    fn sizes_that_stay_the_same_draw_no_frame() {
+        use std::sync::atomic::AtomicU32;
+        let mut s = Stage::new("sizes-same");
+        s.until(3, true, true);
+        for _ in 0..3 {
+            s.frame(true, true);
+        }
+        let frames: Arc<AtomicU32> = crate::asking::tests::count_frames(&s.ctx);
+        std::thread::sleep(WAIT * 40);
+        assert!(s.watch.ask.is_some(), "asked all the while");
+        assert_eq!(frames.load(Ordering::Relaxed), 0);
+        assert_eq!(s.frame(true, true), Duration::MAX, "no frame is due");
+        // A change deep inside shows, by a frame of its own.
+        std::fs::write(s.root.join("sub/b"), b"de").unwrap();
+        let t = Instant::now();
+        while frames.load(Ordering::Relaxed) == 0 {
+            assert!(t.elapsed() < Duration::from_secs(20), "not told");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        s.frame(true, true);
+        assert_eq!(s.folder.totals().map(|t| t.total), Some(5));
+    }
 
     #[test]
     #[cfg(unix)]
     #[allow(clippy::disallowed_methods)] // Test setup.
     fn a_hidden_folder_is_asked_about_once() {
         let mut s = Stage::new("sizes-hidden");
-        assert!(s.asks(LATER, false, true), "ready when it is shown");
-        assert_eq!(s.folder.totals().map(|t| t.total), Some(3));
-        assert!(!s.asks(LATER, false, true));
+        s.until(3, false, true); // ready when it is shown
+        assert!(!s.asks(false, true));
         // Changed while hidden: still not asked, and no frame is due.
         s.folder = listed(&s.root);
-        assert!(!s.asks(LATER, false, true));
+        assert!(!s.asks(false, true));
         assert_eq!(s.frame(false, true), Duration::MAX);
-        // Shown: what is due is asked at once, and goes on.
+        // Shown: asked again, and it goes on.
         std::fs::write(s.root.join("sub/b"), b"de").unwrap();
-        assert!(s.asks(Duration::ZERO, true, true));
-        assert_eq!(s.folder.totals().map(|t| t.total), Some(5));
-        assert!(!s.asks(Duration::ZERO, true, true), "not due yet");
-        assert!(s.asks(LATER, true, true));
+        s.until(5, true, true);
+        assert!(s.asks(true, true));
+        // Hidden again: it ends.
+        assert!(!s.asks(false, true));
     }
 
     #[test]
     #[cfg(unix)]
+    #[allow(clippy::disallowed_methods)] // Test setup.
     fn an_unused_window_asks_for_the_first_sizes_only() {
         let mut s = Stage::new("sizes-behind");
-        assert!(s.asks(LATER, true, false), "the first sizes still come");
-        assert!(s.folder.totals().is_some());
-        assert!(!s.asks(LATER, true, false));
+        s.until(3, true, false); // the first sizes still come
+        assert!(!s.asks(true, false));
         assert_eq!(s.frame(true, false), Duration::MAX);
         // Its listing changed: a new subfolder has no size otherwise.
+        std::fs::create_dir(s.root.join("new")).unwrap();
+        std::fs::write(s.root.join("new/c"), b"fghi").unwrap();
         s.folder = listed(&s.root);
-        assert!(s.asks(Duration::ZERO, true, false));
-        assert!(!s.asks(LATER, true, false));
-        // Used again: at once.
-        assert!(s.asks(Duration::ZERO, true, true));
-        assert!(s.frame(true, true) < Duration::MAX, "and again later");
+        s.until(7, true, false);
+        assert!(!s.asks(true, false));
+        // Used again: they come, and go on.
+        std::fs::write(s.root.join("new/d"), b"j").unwrap();
+        s.until(8, true, true);
+        assert!(s.asks(true, true));
+        // Left alone while it rests: it ends by itself.
+        assert!(!s.asks(true, false));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_folder_left_while_it_is_asked_about_holds_nothing_up() {
+        let mut s = Stage::new("sizes-left");
+        let other = Stage::new("sizes-left-for");
+        s.until(3, true, true);
+        s.folder = listed(&other.root);
+        s.until(3, true, true);
+        assert!(s.asks(true, true));
     }
 }

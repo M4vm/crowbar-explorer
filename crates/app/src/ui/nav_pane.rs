@@ -113,7 +113,7 @@ pub fn show(
                     pick = Some(p);
                 }
                 response.context_menu(|ui| {
-                    if ui.button("Empty Trash").clicked() {
+                    if ui.button(crate::ui::trash::EMPTY).clicked() {
                         pick = Some(Pick::EmptyTrash(bin.path.clone()));
                         ui.close();
                     }

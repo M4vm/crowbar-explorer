@@ -157,7 +157,9 @@ pub fn enabled(ask: &Ask, state: &State) -> bool {
         Ask::Delete | Ask::Share | Ask::WhoUses => any && writable,
         Ask::PutBack => any && state.trash_shown,
         Ask::EmptyTrash => state.has_trash,
-        Ask::Copy | Ask::CopyPath => any,
+        // Windows' bin: see `refuse_in_bin`.
+        Ask::Copy => any && !(cfg!(windows) && state.in_trash),
+        Ask::CopyPath => any,
         Ask::Paste => state.in_folder && state.can_paste && editable,
         Ask::Properties => (any || state.in_folder) && writable,
         Ask::ExtractAll => state.in_archive || state.archive_selected,
@@ -276,9 +278,9 @@ pub fn show(ui: &mut Ui, state: &State) -> Option<Ask> {
                 "",
             ));
             actions.push((
-                "Empty Trash",
+                crate::ui::trash::EMPTY,
                 Ask::EmptyTrash,
-                "Delete everything in the trash for good",
+                "Delete everything in it for good",
                 "",
             ));
         }

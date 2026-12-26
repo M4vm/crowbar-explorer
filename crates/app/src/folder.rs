@@ -25,7 +25,7 @@
 //! The quick filter ([`FolderModel::set_narrow`]) hides rows, not entries: flat
 //! indices stay, `len()` counts the rows shown and `count()` every entry.
 
-use crate::search::{is_rough, leaf, SearchEvent, SearchRun};
+use crate::search::{is_rough, SearchEvent, SearchRun};
 use crate::selection::Rows;
 use crate::sizes::FolderSizes;
 use crate::sort::{Column, SortKey, SortRequest, SortResult};
@@ -266,7 +266,7 @@ impl FolderModel {
                 .par_iter()
                 .flat_map(|chunk| chunk.par_iter().with_min_len(4096))
                 .map_init(Vec::new, |folded, e| {
-                    let name = leaf(&e.name).as_encoded_bytes();
+                    let name = crate::search::shown(e).as_encoded_bytes();
                     let size = self.size_known(e).then_some(e.size);
                     let modified = e.modified.map(crate::search::seconds);
                     narrow.filter.matches(name, e.is_dir, size, modified)
@@ -760,7 +760,7 @@ impl Rows for FolderModel {
 
     fn name(&self, row: usize) -> Option<&OsStr> {
         // The file name in search results, for type-to-select.
-        self.row(row).map(|(_, entry)| leaf(&entry.name))
+        self.row(row).map(|(_, entry)| crate::search::shown(entry))
     }
 
     fn flat_name(&self, flat: usize) -> Option<&OsStr> {
@@ -809,6 +809,7 @@ mod tests {
             hidden: false,
             link: false,
             cloud: false,
+            shown: None,
         }
     }
 

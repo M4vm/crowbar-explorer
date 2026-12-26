@@ -693,7 +693,7 @@ fn paint_arrow(ui: &Ui, rect: Rect, ascending: bool) {
 /// Draws the name; where it went.
 fn name_label(ui: &mut Ui, entry: &Entry, dimmed: bool) -> Rect {
     // Display only: the OsString in `entry` is what navigation uses.
-    let name = crate::search::leaf(&entry.name);
+    let name = crate::search::shown(entry);
     let label = egui::Label::new(name.to_string_lossy()).truncate();
     if dimmed {
         ui.add_enabled(false, label).rect

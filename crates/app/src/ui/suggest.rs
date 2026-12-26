@@ -670,6 +670,7 @@ mod tests {
             hidden: false,
             link: false,
             cloud: false,
+            shown: None,
         };
         let batch = SearchEvent::Batch {
             entries: vec![found],
@@ -700,6 +701,7 @@ mod tests {
                     hidden: false,
                     link: false,
                     cloud: false,
+                    shown: None,
                 })
                 .into(),
         );

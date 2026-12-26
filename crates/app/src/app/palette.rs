@@ -293,13 +293,13 @@ impl CrowbarApp {
         }
         if state.has_trash {
             e.push(Entry::command(
-                "Empty Trash",
+                crate::ui::trash::EMPTY,
                 "",
                 true,
                 Action::Ask(Ask::EmptyTrash),
             ));
             e.push(Entry::command(
-                "Restore from the Trash",
+                &format!("Restore from the {}", crate::ui::trash::BIN),
                 "",
                 command_bar::enabled(&Ask::PutBack, &state),
                 Action::Ask(Ask::PutBack),
@@ -378,7 +378,7 @@ impl CrowbarApp {
             explorer_busy: self.explorer_switch.busy(),
             in_trash: self.in_trash(),
             trash_shown: self.trash_shown(),
-            has_trash: cfg!(target_os = "linux"),
+            has_trash: cfg!(any(windows, target_os = "linux")),
         }
     }
 

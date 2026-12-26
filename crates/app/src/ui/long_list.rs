@@ -163,6 +163,7 @@ mod tests {
             hidden: false,
             link: false,
             cloud: false,
+            shown: None,
         };
         FolderModel::for_test("x".as_ref(), vec![entry; rows])
     }

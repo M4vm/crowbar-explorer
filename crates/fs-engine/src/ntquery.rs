@@ -267,6 +267,7 @@ fn parse_records(
                 hidden: attrs & FILE_ATTRIBUTE_HIDDEN.0 != 0,
                 link: win::is_link(attrs, tag),
                 cloud: crate::is_cloud(attrs),
+                shown: None,
             });
             if flow.is_break() {
                 return Ok(ControlFlow::Break(()));

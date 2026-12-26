@@ -386,7 +386,9 @@ mod imp {
             // No folder (search results' background): nowhere to drop.
             // Nor into an archive: read-only here.
             let into = Some(&dest)
-                .filter(|d| !d.as_os_str().is_empty() && !crowbar_fs_engine::archive::is_inside(d));
+                .filter(|d| !d.as_os_str().is_empty() && !crowbar_fs_engine::archive::is_inside(d))
+                // Nor into the Recycle Bin: Del does that.
+                .filter(|d| crowbar_fs_engine::recycle_bin::bin_of(d).is_none());
             let dropped = into.and(paths.first()).and_then(|first| {
                 let kind = choose(keys, allowed, same_volume(first, &dest))?;
                 let op = drop_op(&paths, &dest, kind)?;

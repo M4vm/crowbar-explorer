@@ -57,10 +57,11 @@ pub enum Op {
     Renames { pairs: Vec<(PathBuf, PathBuf)> },
     /// Put items back from the Recycle Bin, each at the path it had.
     Restore { items: Vec<(BinItem, PathBuf)> },
-    /// Put items shown in a trash (in its `files/`) back where each says
-    /// it was (Linux).
+    /// Put items shown in a trash (on Linux in its `files/`, on Windows in
+    /// its folder in `$Recycle.Bin`) back where each says it was.
     PutBack { items: Vec<PathBuf> },
-    /// Delete everything in the trash shown as `folder` for good (Linux).
+    /// Delete everything in the trash shown as `folder` for good. The caller
+    /// asks first: nothing more is asked.
     EmptyTrash { folder: PathBuf },
     /// Open `items` with `app` ("Open with"; Linux).
     OpenWith {
@@ -251,6 +252,7 @@ pub fn shell_path(path: &std::path::Path) -> PathBuf {
 #[cfg(windows)]
 mod shell {
     use super::{cancelled, shell_path, BinItem, Notify, Op, OpEvent, OpId, OpsOptions};
+    use crate::recycle_bin;
     use crossbeam_channel::Sender;
     use std::ffi::OsString;
     use std::io;
@@ -267,11 +269,12 @@ mod shell {
     use windows::Win32::UI::Shell::{
         BHID_EnumItems, BHID_SFUIObject, FileOperation, IContextMenu, IEnumShellItems,
         IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem,
-        SHCreateItemFromParsingName, ShellExecuteExW, CMF_NORMAL, CMINVOKECOMMANDINFO,
-        COPYENGINE_E_USER_CANCELLED, FILEOPERATION_FLAGS, FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO,
-        FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOF_SILENT,
-        FOF_WANTNUKEWARNING, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
-        SIGDN_FILESYSPATH,
+        SHCreateItemFromParsingName, SHEmptyRecycleBinW, ShellExecuteExW, CMF_NORMAL,
+        CMINVOKECOMMANDINFO, COPYENGINE_E_USER_CANCELLED, FILEOPERATION_FLAGS,
+        FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI,
+        FOF_RENAMEONCOLLISION, FOF_SILENT, FOF_WANTNUKEWARNING, SEE_MASK_FLAG_NO_UI,
+        SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI,
+        SHERB_NOSOUND, SIGDN_FILESYSPATH,
     };
     use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, SW_SHOWNORMAL};
 
@@ -309,14 +312,33 @@ mod shell {
         if let Op::Restore { items } = op {
             return restore(id, items, options, events, notify);
         }
+        if let Op::PutBack { items } = op {
+            let origin = |item: &PathBuf| {
+                let to = recycle_bin::origin(item)?;
+                Ok((BinItem(shell_path(item)), to))
+            };
+            let items = items.iter().map(origin).collect::<io::Result<Vec<_>>>()?;
+            return restore(id, &items, options, events, notify);
+        }
+        if let Op::EmptyTrash { folder } = op {
+            return empty(folder, options);
+        }
+        // In the bin there is only deleting for good, which the caller asks
+        // about: the shell would, with the name the file has in there.
+        if let Op::Delete { items, .. } = op {
+            if !items.is_empty() && items.iter().all(|i| recycle_bin::bin_of(i).is_some()) {
+                let mut first = None;
+                for item in items {
+                    if let Err(e) = recycle_bin::erase(item) {
+                        first.get_or_insert(e);
+                    }
+                }
+                return first.map_or(Ok(()), Err);
+            }
+        }
         if matches!(
             op,
-            Op::NewFile { .. }
-                | Op::OpenWith { .. }
-                | Op::Terminal { .. }
-                | Op::Run { .. }
-                | Op::PutBack { .. }
-                | Op::EmptyTrash { .. }
+            Op::NewFile { .. } | Op::OpenWith { .. } | Op::Terminal { .. } | Op::Run { .. }
         ) {
             // The shell's own menu does these on Windows.
             return Err(io::Error::new(
@@ -471,7 +493,7 @@ mod shell {
                     )?;
                     added += 1;
                 }
-                // Run elsewhere: `open`, `restore` and `renames`.
+                // Run elsewhere: `open`, `restore`, `empty` and `renames`.
                 Op::Open { .. }
                 | Op::Restore { .. }
                 | Op::PutBack { .. }
@@ -527,6 +549,42 @@ mod shell {
             }
         }
         first.map_or(Ok(()), Err)
+    }
+
+    /// Empties `bin`, this user's Recycle Bin on its drive, without asking.
+    fn empty(bin: &Path, options: OpsOptions) -> io::Result<()> {
+        // The shell is told the drive, and empties this user's bin on it: it
+        // must be the one that was shown.
+        let root = bin
+            .ancestors()
+            .last()
+            .filter(|_| recycle_bin::bin_of(bin) == Some(bin));
+        let root = root.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not your Recycle Bin", bin.display()),
+            )
+        })?;
+        // Emptying an empty one is an error to the shell.
+        if !recycle_bin::has_items(bin) {
+            return Ok(());
+        }
+        let root = wide(shell_path(root).as_os_str());
+        let mut flags = SHERB_NOCONFIRMATION;
+        if options.quiet {
+            flags |= SHERB_NOPROGRESSUI | SHERB_NOSOUND;
+        }
+        let owner = (options.owner != 0).then_some(HWND(options.owner as *mut _));
+        // SAFETY: `root` is NUL-terminated and lives until the call returns.
+        let done = unsafe { SHEmptyRecycleBinW(owner, PCWSTR(root.as_ptr()), flags) };
+        match done {
+            Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => Err(cancelled()),
+            Err(e) => Err(e.into()),
+            Ok(()) if recycle_bin::has_items(bin) => {
+                Err(io::Error::other("some items could not be deleted"))
+            }
+            Ok(()) => Ok(()),
+        }
     }
 
     /// Runs the "undelete" command of a Recycle Bin item.
@@ -1551,6 +1609,48 @@ mod tests {
             !in_bin(&name),
             "restored, not copied: the bin no longer lists it"
         );
+    }
+
+    /// The same through the bin as the app shows it: listed by the name it
+    /// had, put back, and deleted for good. Ignored: as above. The bin is not
+    /// emptied: that is the user's.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "uses the Recycle Bin"]
+    fn recycled_items_are_listed_put_back_and_erased() {
+        use crate::{recycle_bin, Lister};
+        let s = Scratch::new("bin-shown");
+        let name = format!("crowbar-shown-{}.txt", std::process::id());
+        let file = s.0.join(&name);
+        write(&file, "keep me");
+        let root = s.0.ancestors().last().unwrap();
+        let bin = recycle_bin::bin_on(root).unwrap();
+        let lister = recycle_bin::WithBin(crate::default_lister());
+        let mut ops = quiet_ops();
+        let recycle = |ops: &mut FileOps| {
+            let items = vec![file.clone()];
+            let recycle = true;
+            run(ops, Op::Delete { items, recycle }).1.unwrap();
+            assert!(!file.exists());
+            let items = lister.list_all(&bin).unwrap();
+            let shown = |e: &crate::Entry| e.shown.as_deref().is_some_and(|n| *n == *name);
+            bin.join(&items.iter().find(|e| shown(e)).expect("listed").name)
+        };
+        let item = recycle(&mut ops);
+        assert_eq!(
+            recycle_bin::origin(&item).unwrap().file_name(),
+            file.file_name()
+        );
+        let items = vec![item];
+        let (made, result) = run(&mut ops, Op::PutBack { items });
+        result.unwrap();
+        assert_eq!(names(&made), [name.as_str()]);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "keep me");
+        let item = recycle(&mut ops);
+        let items = vec![item.clone()];
+        let recycle = false;
+        run(&mut ops, Op::Delete { items, recycle }).1.unwrap();
+        assert!(!item.exists() && !in_bin(&name));
     }
 
     /// Whether the Recycle Bin on C: lists `name`: a `$I` record holds the

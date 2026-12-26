@@ -176,6 +176,7 @@ mod tests {
                     hidden: false,
                     link: false,
                     cloud: false,
+                    shown: None,
                 };
                 if sink(vec![entry]).is_break() {
                     return Ok(());

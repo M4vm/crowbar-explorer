@@ -348,7 +348,7 @@ fn paint_name(
     visuals: &egui::Visuals,
 ) {
     // Display only: the OsString in `entry` is what navigation uses.
-    let name = crate::search::leaf(&entry.name).to_string_lossy();
+    let name = crate::search::shown(entry).to_string_lossy();
     let color = if dimmed {
         visuals.weak_text_color()
     } else {

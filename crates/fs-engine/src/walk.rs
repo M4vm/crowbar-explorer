@@ -569,6 +569,7 @@ mod tests {
                     hidden: false,
                     link: false,
                     cloud: false,
+                    shown: None,
                 };
                 let entries = if dir == Path::new("/") {
                     vec![entry("proc", true), entry("a", true), entry("b", true)]

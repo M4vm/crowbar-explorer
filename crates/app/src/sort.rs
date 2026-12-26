@@ -273,7 +273,7 @@ impl NameKeys {
             .map(|entries| {
                 let mut keys = NameKeys::default();
                 for entry in entries {
-                    push_name_key(crate::search::leaf(&entry.name), &mut keys.bytes);
+                    push_name_key(crate::search::shown(entry), &mut keys.bytes);
                     keys.ends.push(keys.bytes.len());
                 }
                 keys
@@ -538,6 +538,7 @@ mod tests {
             hidden: false,
             link: false,
             cloud: false,
+            shown: None,
         }
     }
 

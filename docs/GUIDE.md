@@ -64,7 +64,7 @@ Off until you turn it on (Windows only). On, these open in Crowbar instead of Fi
 - Win+E (the last tabs come back)
 - a folder or drive opened through Windows: double-clicked on the desktop, or opened by another program; each comes as a tab in the [one window](#one-window)
 
-These stay with File Explorer: This PC, the Recycle Bin, Control Panel and other places that are not folders, `shell:` paths and Explorer's own `/select` (the app hands them over and closes), and `explorer.exe` started by name.
+These stay with File Explorer: This PC, the Recycle Bin when another program or the desktop opens it, Control Panel and other places that are not folders, `shell:` paths and Explorer's own `/select` (the app hands them over and closes), and `explorer.exe` started by name.
 
 - **Turn on**: View → Open folders in Crowbar, or the command palette (Ctrl+P): "Open folders in Crowbar: Turn on". It asks first, and says so when it would replace another program that opens folders (that program's setting does not come back when you turn this off). Or `crowbar --set-explorer`
 - **Turn off**: the same menu item again (no question), "Open folders in Crowbar: Turn off", `crowbar --unset-explorer`, or uninstalling Crowbar
@@ -102,7 +102,7 @@ Ctrl+P (or Ctrl+Shift+P): type a few letters of any command, place or recent fil
 
 ### Nav pane
 
-Quick access (Windows' own pins: right-click a folder → Pin to Quick access; right-click a pin → Unpin), drives with usage bars and their free space (red past 90%), Saved searches, and under Activity, Recent changes: a click unfolds the last 8 files you changed, from the index; a click on one opens the folder with the file selected. Right-click a drive for [What's eating my disk?](#whats-eating-my-disk). Recycle Bin (also in the palette: "Go to Recycle Bin") opens it in File Explorer; on Linux, Trash opens [here](#linux). View ▾ → Navigation pane hides it
+Quick access (Windows' own pins: right-click a folder → Pin to Quick access; right-click a pin → Unpin), drives with usage bars and their free space (red past 90%), Saved searches, and under Activity, Recent changes: a click unfolds the last 8 files you changed, from the index; a click on one opens the folder with the file selected. Right-click a drive for [What's eating my disk?](#whats-eating-my-disk). The Recycle Bin (also in the palette: "Go to Recycle Bin") shows deleted items with the names they had: right-click one, or use the command bar, for Restore, which puts it back where it was; Del there deletes for good, after asking. A file is opened, copied or dragged out only once it is restored. Empty Recycle Bin is on the row's right-click menu, in the command bar while the bin is shown, and in the palette; it asks first. Each drive has a bin of its own, with its own row while there is something in it, emptied on its own. On Linux, see [Trash](#linux). View ▾ → Navigation pane hides it
 
 ### Window
 

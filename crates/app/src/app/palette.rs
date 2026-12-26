@@ -291,23 +291,15 @@ impl CrowbarApp {
         for t in &places.trash {
             e.push(place(format!("Go to {}", t.name), &t.path));
         }
-        if cfg!(windows) {
-            e.push(Entry::command(
-                "Go to Recycle Bin",
-                "",
-                true,
-                Action::Ask(Ask::RecycleBin),
-            ));
-        }
         if state.has_trash {
             e.push(Entry::command(
-                "Empty Trash",
+                crate::ui::trash::EMPTY,
                 "",
                 true,
                 Action::Ask(Ask::EmptyTrash),
             ));
             e.push(Entry::command(
-                "Restore from the Trash",
+                &format!("Restore from the {}", crate::ui::trash::BIN),
                 "",
                 command_bar::enabled(&Ask::PutBack, &state),
                 Action::Ask(Ask::PutBack),
@@ -386,7 +378,7 @@ impl CrowbarApp {
             explorer_busy: self.explorer_switch.busy(),
             in_trash: self.in_trash(),
             trash_shown: self.trash_shown(),
-            has_trash: cfg!(target_os = "linux"),
+            has_trash: cfg!(any(windows, target_os = "linux")),
         }
     }
 

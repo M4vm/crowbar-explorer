@@ -20,7 +20,7 @@ use crate::ui::queue::QueueAsk;
 use crate::ui::rename::{validate, Rename, RenameEnd};
 use crate::ui::status::Notice;
 use crate::ui::table::Scroll;
-use crate::ui::trash::{Answer, Question};
+use crate::ui::trash::{Answer, Question, BIN};
 use crate::undo::{Action, Ended, Origin, Plan, Track};
 use crowbar_fs_engine::{
     archive, CopyKind, CopyOutcome, CopyPhase, FileOps, JobId, JobView, JobWatch, Op, OpEvent, OpId,
@@ -285,7 +285,6 @@ impl CrowbarApp {
                 None => {}
             },
             Ask::OpenInExplorer => self.open_in_explorer(),
-            Ask::RecycleBin => open_recycle_bin(),
             Ask::PutBack => self.put_back(),
             Ask::EmptyTrash => self.ask_empty_trash(None),
         }
@@ -321,7 +320,7 @@ impl CrowbarApp {
     /// Runs the shell menu's `verb` for the selection, or for the folder
     /// when nothing is selected, without showing the menu.
     fn shell_verb(&mut self, verb: &str, what: &str) {
-        if self.read_only(what) {
+        if self.read_only(what) || self.refuse_in_trash(what) {
             return;
         }
         let items = self.pane.selection.count() > 0;
@@ -419,9 +418,16 @@ impl CrowbarApp {
     fn refuse_in_trash(&mut self, what: &str) -> bool {
         let refuse = self.in_trash();
         if refuse {
-            self.message = Some(format!("{what}: not in the trash; restore items first"));
+            self.message = Some(format!("{what}: not in the {BIN}; restore items first"));
         }
         refuse
+    }
+
+    /// [`Self::refuse_in_trash`] on Windows only, for what would take an item
+    /// as it is there: its file has a name of the bin's own, and File Explorer
+    /// opens and copies none either.
+    fn refuse_in_bin(&mut self, what: &str) -> bool {
+        cfg!(windows) && self.refuse_in_trash(what)
     }
 
     /// Puts the selected items of the trash shown back where they were.
@@ -439,7 +445,7 @@ impl CrowbarApp {
         let home = || self.places.get().trash.first().map(|t| t.path.clone());
         match folder.or(shown).or_else(home) {
             Some(folder) => self.trash_question = Some(Question::Empty(folder)),
-            None => self.message = Some("The trash cannot be opened".to_owned()),
+            None => self.message = Some(format!("The {BIN} cannot be opened")),
         }
     }
 
@@ -793,7 +799,14 @@ impl CrowbarApp {
         // The menu waits for the user inside this frame.
         self.times.skip_frame();
         self.message = None;
-        match context_menu::show(&request) {
+        // The shell's menu is for files, and would call these by the names
+        // they have in the Recycle Bin: the app's own has what is for there.
+        let menu = if self.in_trash() {
+            Err(io::ErrorKind::Unsupported.into())
+        } else {
+            context_menu::show(&request)
+        };
+        match menu {
             Ok(outcome) => {
                 self.menu_build = Some(outcome.build);
                 match outcome.choice {
@@ -822,19 +835,20 @@ impl CrowbarApp {
                     Choice::ToOtherPane { moving } => self.send_to_other_pane(moving),
                 }
             }
-            // No system menu here (Linux): the app draws its own.
+            // No system menu here (Linux, a trash): the app draws its own.
             Err(e) if e.kind() == io::ErrorKind::Unsupported => {
                 let pinned = self.pin_state(&self.pin_targets(ask.items));
                 let real_folder = !self.in_archive() && !self.pane.folder.is_results();
                 // A root window starts no programs (fs-engine refuses them).
                 let root = crowbar_fs_engine::is_root();
-                let open_with = if ask.items && !self.in_archive() && !root {
+                let desktop = cfg!(not(windows));
+                let open_with = if ask.items && !self.in_archive() && !root && desktop {
                     self.look_up_apps(ctx);
                     OpenWith::Loading
                 } else {
                     OpenWith::None
                 };
-                if !ask.items {
+                if !ask.items && desktop {
                     self.look_up_templates(ctx);
                 }
                 self.app_menu = Some(AppMenu {
@@ -1208,7 +1222,7 @@ impl CrowbarApp {
     /// A drag started on a row: an unselected row becomes the selection,
     /// then the selection is dragged.
     pub(super) fn row_drag(&mut self, ctx: &egui::Context, row: usize) {
-        if self.read_only("Dragging out") {
+        if self.read_only("Dragging out") || self.refuse_in_bin("Dragging out") {
             return;
         }
         let flat = self.pane.folder.flat(row);
@@ -1331,7 +1345,9 @@ impl CrowbarApp {
             self.extract(Purpose::Open, vec![path]);
             return None;
         }
-        self.submit(Op::Open { item: path });
+        if !self.refuse_in_bin("Open") {
+            self.submit(Op::Open { item: path });
+        }
         None
     }
 
@@ -1360,6 +1376,9 @@ impl CrowbarApp {
         }
         if self.in_archive() {
             self.extract(Purpose::Open, files);
+            return None;
+        }
+        if self.refuse_in_bin("Open") {
             return None;
         }
         for item in files {
@@ -1411,7 +1430,7 @@ impl CrowbarApp {
         } else {
             "Copy to other pane"
         };
-        if moving && self.refuse_in_trash(what) {
+        if moving && self.refuse_in_trash(what) || self.refuse_in_bin(what) {
             return;
         }
         let Some(dest) = self.other_pane_folder() else {
@@ -1467,7 +1486,7 @@ impl CrowbarApp {
         } else if crowbar_fs_engine::archive::is_inside(folder) {
             Err("the other pane is inside an archive, which is read-only")
         } else if bin_of(folder).is_some() {
-            Err("the other pane shows the trash; press Del to put items there")
+            Err("the other pane shows deleted items; press Del to put items there")
         } else if same_path(folder, self.pane.folder.path()) {
             Err("both panes show the same folder")
         } else {
@@ -1617,7 +1636,7 @@ impl CrowbarApp {
             }
             return;
         }
-        if effect == Effect::Move && self.refuse_in_trash("Cut") {
+        if effect == Effect::Move && self.refuse_in_trash("Cut") || self.refuse_in_bin("Copy") {
             return;
         }
         self.message = None;
@@ -2088,7 +2107,7 @@ impl CrowbarApp {
             }
             Ok(()) => {
                 if what == Some(EMPTY_TRASH) {
-                    self.notice = Some(Notice::new("The Trash is empty", now));
+                    self.notice = Some(Notice::new(format!("The {BIN} is empty"), now));
                 }
                 // Explorer empties the clipboard once cut files are pasted.
                 if let Some((op, sequence)) = self.paste_move {
@@ -2295,12 +2314,6 @@ impl CrowbarApp {
     }
 }
 
-/// The Recycle Bin, in File Explorer: it is no folder Crowbar could list.
-pub(super) fn open_recycle_bin() {
-    #[cfg(windows)]
-    crate::explorer_default::show_recycle_bin();
-}
-
 /// The question to ask before deleting `items`, if the app has to. In the
 /// trash there is only deleting for good, and the app asks; elsewhere it asks
 /// before a permanent delete, unless the shell does (`shell_asks`).
@@ -2333,15 +2346,20 @@ pub(super) fn spawn_ops(ctx: &egui::Context, hwnd: isize) -> io::Result<FileOps>
     FileOps::spawn(options, move || ctx.request_repaint())
 }
 
-const EMPTY_TRASH: &str = "Empty Trash";
+const EMPTY_TRASH: &str = crate::ui::trash::EMPTY;
 
-/// The trash `path` is in, or is: its `files/` folder. From the path alone.
-pub(super) fn bin_of(path: &Path) -> Option<&Path> {
+/// The trash `path` is in, or is: its `files/` folder on Linux, the user's
+/// folder in `$Recycle.Bin` on Windows. From the path alone.
+pub(crate) fn bin_of(path: &Path) -> Option<&Path> {
     #[cfg(target_os = "linux")]
     {
         crowbar_fs_engine::trash::bin_of(path)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        crowbar_fs_engine::recycle_bin::bin_of(path)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = path;
         None

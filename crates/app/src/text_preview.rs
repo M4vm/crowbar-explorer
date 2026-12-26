@@ -632,6 +632,7 @@ mod tests {
             hidden: false,
             link: false,
             cloud: false,
+            shown: None,
         };
         assert!(matches!(preview.look(&dir, &entry), Some(Look::Reading(_))));
         told.recv_timeout(Duration::from_secs(5)).unwrap();

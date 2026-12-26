@@ -263,19 +263,24 @@ fn trash_rows(menu: &Menu) -> Vec<Row> {
             rows.push(item(Pick::PutBack, "Restore", ""));
             rows.push(Row::Line);
         }
-        rows.push(item(Pick::Open, "Open", "Enter"));
-        rows.push(item(Pick::Copy, "Copy", "Ctrl+C"));
-        rows.push(item(Pick::CopyPath, "Copy path", "Ctrl+Shift+C"));
-        rows.push(Row::Line);
+        // Windows' bin gives its files out only by restoring them.
+        if cfg!(not(windows)) {
+            rows.push(item(Pick::Open, "Open", "Enter"));
+            rows.push(item(Pick::Copy, "Copy", "Ctrl+C"));
+            rows.push(item(Pick::CopyPath, "Copy path", "Ctrl+Shift+C"));
+            rows.push(Row::Line);
+        }
         rows.push(item(Pick::DeleteForever, "Delete permanently", "Del"));
     } else {
-        rows.push(item(Pick::EmptyTrash, "Empty Trash", ""));
+        rows.push(item(Pick::EmptyTrash, crate::ui::trash::EMPTY, ""));
         rows.push(Row::Line);
         rows.push(item(Pick::Refresh, "Refresh", "F5"));
         rows.push(item(Pick::CopyPath, "Copy folder path", ""));
     }
-    rows.push(Row::Line);
-    rows.push(item(Pick::Properties, "Properties", "Alt+Enter"));
+    if cfg!(not(windows)) {
+        rows.push(Row::Line);
+        rows.push(item(Pick::Properties, "Properties", "Alt+Enter"));
+    }
     rows
 }
 

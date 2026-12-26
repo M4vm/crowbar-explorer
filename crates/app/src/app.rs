@@ -14,6 +14,7 @@
 //! with its selection when the search ends (Esc, Back, or any navigation).
 
 mod commands;
+pub(crate) use commands::bin_of;
 mod disk_map;
 #[cfg(target_os = "linux")]
 mod drag;
@@ -383,7 +384,7 @@ impl CrowbarApp {
         crate::shell::clipboard::set_repaint(&cc.egui_ctx);
         // Archives list as folders.
         let lister: Arc<dyn Lister> =
-            Arc::new(crowbar_fs_engine::archive::WithArchives(default_lister()));
+            Arc::new(crowbar_fs_engine::archive::WithArchives(disk_lister()));
         let ctx = cc.egui_ctx.clone();
         let sort = SortWorker::spawn(move || ctx.request_repaint())?;
         let view = if grid {
@@ -1546,7 +1547,6 @@ impl eframe::App for CrowbarApp {
                             self.places.mount(device);
                         }
                         Some(ui::nav_pane::Pick::EmptyTrash(path)) => empty_trash = Some(path),
-                        Some(ui::nav_pane::Pick::RecycleBin) => commands::open_recycle_bin(),
                         Some(ui::nav_pane::Pick::File(path)) => {
                             if let Some(c) = self.reveal(&path) {
                                 command = Some(c);
@@ -2490,11 +2490,28 @@ fn window_handle(_cc: &eframe::CreationContext<'_>) -> isize {
     0
 }
 
+/// Lists what is on disks; on Windows the Recycle Bin as it shows it.
+fn disk_lister() -> Box<dyn Lister> {
+    #[cfg(windows)]
+    {
+        Box::new(crowbar_fs_engine::recycle_bin::WithBin(default_lister()))
+    }
+    #[cfg(not(windows))]
+    {
+        default_lister()
+    }
+}
+
 /// A folder's name for display: the last component, or the whole path for a
 /// drive root.
 pub(crate) fn folder_name(path: &std::path::Path) -> String {
     if commands::bin_of(path) == Some(path) {
-        return "Trash".to_owned(); // its folder is called "files"
+        return ui::trash::BIN.to_owned(); // its folder is called otherwise
+    }
+    #[cfg(windows)]
+    if let Some(origin) = crowbar_fs_engine::recycle_bin::listed_origin(path) {
+        let name = origin.file_name().unwrap_or(origin.as_os_str());
+        return name.to_string_lossy().into_owned();
     }
     path.file_name().map_or_else(
         || path.display().to_string(),

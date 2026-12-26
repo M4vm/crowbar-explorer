@@ -207,7 +207,7 @@ fn details(ui: &mut Ui, folder: &FolderModel, entry: &Entry, tight: bool) {
     let visuals = ui.visuals().clone();
     ui.add_space(if tight { 10.0 } else { 16.0 });
     // Display only: the OsString in `entry` is what commands use.
-    let name = crate::search::leaf(&entry.name).to_string_lossy();
+    let name = crate::search::shown(entry).to_string_lossy();
     ui.add(egui::Label::new(RichText::new(name).font(crate::ui::semibold(15.0))).wrap());
     ui.add_space(2.0);
     ui.label(RichText::new(format::type_name(entry)).color(visuals.weak_text_color()));
@@ -239,7 +239,15 @@ fn details(ui: &mut Ui, folder: &FolderModel, entry: &Entry, tight: bool) {
         facts.push(("Size", b, true));
     }
     facts.push(("Modified", format::modified(entry), true));
-    facts.push(("Folder", place, false));
+    // Of a deleted item, where Restore puts it.
+    #[cfg(windows)]
+    let was = crowbar_fs_engine::recycle_bin::listed_origin(&folder.path().join(&entry.name));
+    #[cfg(not(windows))]
+    let was: Option<std::path::PathBuf> = None;
+    match was.as_deref().and_then(std::path::Path::parent) {
+        Some(was) => facts.push(("Was in", was.display().to_string(), false)),
+        None => facts.push(("Folder", place, false)),
+    }
     if !notes.is_empty() {
         facts.push(("Note", notes.join(", "), false));
     }

@@ -76,7 +76,7 @@ impl Kind {
             return Kind::Folder;
         }
         // Display only: the name decides the type, nothing more.
-        let leaf = crate::search::leaf(&entry.name);
+        let leaf = crate::search::shown(entry);
         #[cfg(not(windows))]
         if let Some(mime) = imp::named(leaf) {
             return Kind::Named(mime);
@@ -252,7 +252,7 @@ impl Icons {
     /// time it is wanted): its own icon for the types in [`OWN`], with the
     /// type's icon until then or when it has none.
     pub fn get(&mut self, folder: &FolderModel, entry: &Entry, size: Size) -> Option<TextureId> {
-        let leaf = crate::search::leaf(&entry.name);
+        let leaf = crate::search::shown(entry);
         let badge = entry.is_dir.then(|| folder.badge(&entry.name)).flatten();
         if let Some(id) = self.material(leaf, entry.is_dir, badge, size) {
             return Some(id);
@@ -832,6 +832,7 @@ mod tests {
             hidden: false,
             link: false,
             cloud: false,
+            shown: None,
         }
     }
 

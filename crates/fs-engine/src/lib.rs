@@ -97,6 +97,8 @@ pub mod properties;
 mod queue;
 #[cfg(target_os = "linux")]
 mod readers;
+#[cfg(any(windows, test))]
+pub mod recycle_bin;
 pub mod rename;
 mod stream;
 pub mod templates;
@@ -165,6 +167,9 @@ pub struct Entry {
     /// placeholder, or an offline file): reading it would start a download.
     /// Nothing may open it for its contents (thumbnails, previews, hashes).
     pub cloud: bool,
+    /// The name to show, where it is not the item's own: in Windows' Recycle
+    /// Bin (see `recycle_bin`). `name` stays what its path is made of.
+    pub shown: Option<Box<OsString>>,
 }
 
 /// Whether Windows file attributes mark a file whose data is elsewhere:
@@ -366,6 +371,7 @@ fn look_at(item: &std::fs::DirEntry, shares: &[OsString], links: Option<&links::
         hidden: flags.hidden,
         link: meta.file_type().is_symlink(),
         cloud: flags.cloud,
+        shown: None,
     };
     if let Some(links) = links.filter(|_| entry.link) {
         match links.look(&entry.name) {
@@ -444,6 +450,7 @@ fn unknown(item: &std::fs::DirEntry, name: OsString) -> Entry {
         link: kind.is_some_and(|t| t.is_symlink()),
         cloud: false,
         name,
+        shown: None,
     }
 }
 

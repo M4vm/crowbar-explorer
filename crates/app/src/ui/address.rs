@@ -2,7 +2,7 @@
 //! for typing a path (click the empty part of the bar, Ctrl+L or Alt+D).
 //! Refresh is F5 (and the palette).
 
-use crate::nav::{crumbs, parse_typed_path};
+use crate::nav::{crumbs, parse_typed_path, Crumb};
 use crate::ui::command_bar::glyph;
 use egui::text::{CCursor, CCursorRange};
 use egui::{
@@ -182,10 +182,26 @@ const CHEVRON: &str = "\u{203A}";
 /// One frameless button per segment, separated by chevrons. When the path is
 /// too long for the bar, the first segments give way to a "«" button (one level
 /// above the first segment shown), so the current folder always stays visible.
+/// Windows' Recycle Bin by its name, and what is in it by the name it had:
+/// `C:`, "Recycle Bin", "Holiday photos". Anything else as it is.
+fn in_bin(mut crumbs: Vec<Crumb>, current: &Path) -> Vec<Crumb> {
+    if !cfg!(windows) {
+        return crumbs;
+    }
+    if let Some(bin) = crate::app::bin_of(current) {
+        // The folder around it holds the bins of all users.
+        crumbs.retain(|c| Some(c.target.as_path()) != bin.parent());
+        for crumb in crumbs.iter_mut().filter(|c| c.target.starts_with(bin)) {
+            crumb.label = crate::app::folder_name(&crumb.target);
+        }
+    }
+    crumbs
+}
+
 fn breadcrumbs(ui: &mut Ui, current: &Path) -> Option<NavCommand> {
     let mut command = None;
     ui.spacing_mut().item_spacing.x = 2.0;
-    let segments = crumbs(current);
+    let segments = in_bin(crumbs(current), current);
     let last = segments.len().checked_sub(1)?;
     let texts: Vec<RichText> = segments
         .iter()

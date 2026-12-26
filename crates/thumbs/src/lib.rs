@@ -1994,6 +1994,7 @@ mod tests {
             hidden: false,
             link: false,
             cloud: true,
+            shown: None,
         };
         let r = Request::new(Path::new("pics"), &entry, 256);
         assert_eq!(r.path, Path::new("pics").join("x.jpg"));

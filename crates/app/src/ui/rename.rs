@@ -164,6 +164,7 @@ mod tests {
                 hidden: false,
                 link: false,
                 cloud: false,
+                shown: None,
             };
             let _ = sink((0..500).map(file).collect());
             Ok(())

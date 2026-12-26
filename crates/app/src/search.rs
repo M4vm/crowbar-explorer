@@ -1261,6 +1261,7 @@ fn entry_of(path: &[u8], attributes: u32) -> Entry {
         hidden: attributes & HIDDEN != 0,
         link: attributes & REPARSE != 0,
         cloud: crowbar_fs_engine::is_cloud(attributes),
+        shown: None,
     }
 }
 
@@ -1294,6 +1295,15 @@ pub fn leaf(name: &OsStr) -> &OsStr {
         // valid OsStr encoding.
         Some(at) => unsafe { OsStr::from_encoded_bytes_unchecked(&bytes[at + 1..]) },
         None => name,
+    }
+}
+
+/// The name `entry` is shown with, sorted and found by: display only, its
+/// path is made of [`Entry::name`].
+pub fn shown(entry: &Entry) -> &OsStr {
+    match &entry.shown {
+        Some(name) => name,
+        None => leaf(&entry.name),
     }
 }
 

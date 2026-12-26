@@ -1122,6 +1122,7 @@ pub fn list(dir: &Path) -> Option<io::Result<Vec<Entry>>> {
                 hidden: false,
                 link: matches!(n.what, What::Link | What::OtherLink),
                 cloud: false,
+                shown: None,
             })
             .collect()
     }))

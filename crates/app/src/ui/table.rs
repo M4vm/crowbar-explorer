@@ -217,6 +217,18 @@ pub enum Scroll {
 }
 
 impl Scroll {
+    /// What to ask for in the next frame too, after one that started with
+    /// the list at `last` and left it at `now`. A list never drawn before has
+    /// no height yet, so egui scrolls to the row over some frames; if the
+    /// columns change meanwhile (the preview pane shows what was selected),
+    /// that is another table to egui, and the row is never reached.
+    pub fn again(self, last: Option<Viewport>, now: Option<Viewport>) -> Scroll {
+        match self {
+            Scroll::Row(_) if last.is_none() && now.is_some() => self,
+            _ => Scroll::Keep,
+        }
+    }
+
     /// This, but with display row `row` in view too.
     pub fn with_row(self, row: usize, last: Option<Viewport>) -> Scroll {
         match (self, last) {

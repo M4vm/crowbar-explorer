@@ -15,14 +15,19 @@ use crate::folder::FolderModel;
 use crossbeam_channel::{Receiver, Sender};
 use crowbar_fs_engine::Entry;
 use egui::{ColorImage, TextureHandle, TextureId, TextureOptions};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 /// Extensions whose files each have an icon of their own, as in Explorer.
 const OWN: [&str; 7] = ["exe", "lnk", "ico", "cur", "url", "cpl", "scr"];
 
 /// Per-file icons kept before the oldest finished ones are dropped.
 const OWN_CAP: usize = 1024;
+
+/// Icons that come within this long show in one frame, not one each.
+const TOGETHER: Duration = Duration::from_millis(30);
 
 /// The shell's icon sizes, in pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -113,6 +118,14 @@ type Key = (Kind, Size, bool);
 
 type Answer = (Key, Option<Pixels>);
 
+/// The per-file icons still waited for by a row on screen. A list scrolled
+/// past thousands of programs leaves the rest unmade: each opens its file.
+type Wanted = Arc<Mutex<HashSet<Key>>>;
+
+fn lock(wanted: &Wanted) -> MutexGuard<'_, HashSet<Key>> {
+    wanted.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Linux themes' one-colour icons are drawn in the mode's text colour;
 /// Windows' icons are the same in both.
 const BY_MODE: bool = cfg!(not(windows));
@@ -125,6 +138,11 @@ pub struct Icons {
     own_asks: Option<Sender<Key>>,
     answers: Receiver<Answer>,
     known: HashMap<Key, Slot>,
+    wanted: Wanted,
+    /// Per-file icons asked for and not there yet, and which of them the
+    /// last frame showed a row of.
+    pending: HashSet<Key>,
+    seen: HashSet<Key>,
     /// Per-file entries in `known`, oldest first.
     own_order: Vec<Key>,
     /// Material icons in front of the shell's, when they are on.
@@ -137,10 +155,17 @@ impl Icons {
     /// Starts the icon threads; `ctx` repaints when icons arrive.
     pub fn new(ctx: &egui::Context) -> Self {
         let (send, answers) = crossbeam_channel::unbounded();
+        let wanted = Wanted::default();
+        let still = Arc::clone(&wanted);
         Self {
             ctx: ctx.clone(),
-            asks: spawn("crowbar-icons", send.clone(), ctx.clone()),
-            own_asks: spawn("crowbar-file-icons", send, ctx.clone()),
+            asks: spawn("crowbar-icons", send.clone(), ctx.clone(), |_| true),
+            own_asks: spawn("crowbar-file-icons", send, ctx.clone(), move |key| {
+                lock(&still).remove(key)
+            }),
+            wanted,
+            pending: HashSet::new(),
+            seen: HashSet::new(),
             answers,
             known: HashMap::new(),
             own_order: Vec::new(),
@@ -190,8 +215,37 @@ impl Icons {
                 }
                 None => Slot::None,
             };
+            // One that was given up while it was being made comes all the same.
+            if matches!(key.0, Kind::Own(_)) && !self.pending.remove(&key) {
+                if self.known.contains_key(&key) {
+                    continue;
+                }
+                self.own_order.push(key.clone());
+            }
             self.known.insert(key, slot);
         }
+        self.give_up_unseen();
+    }
+
+    /// Gives up the per-file icons whose rows the last frame did not show
+    /// any more; they are asked for again when they come back.
+    fn give_up_unseen(&mut self) {
+        let seen = std::mem::take(&mut self.seen);
+        if self.pending.iter().all(|key| seen.contains(key)) {
+            return;
+        }
+        let mut wanted = lock(&self.wanted);
+        self.pending.retain(|key| {
+            let keep = seen.contains(key);
+            if !keep {
+                wanted.remove(key);
+                self.known.remove(key);
+            }
+            keep
+        });
+        drop(wanted);
+        let known = &self.known;
+        self.own_order.retain(|key| known.contains_key(key));
     }
 
     /// The icon for `entry` in `folder`, once it is made (asked for the first
@@ -239,10 +293,21 @@ impl Icons {
         let key = (kind, size, BY_MODE && self.light);
         match self.known.get(&key) {
             Some(Slot::Ready(texture)) => Some(texture.id()),
-            Some(Slot::Asked | Slot::None) => None,
+            Some(Slot::Asked) => {
+                if matches!(key.0, Kind::Own(_)) {
+                    self.seen.insert(key);
+                }
+                None
+            }
+            Some(Slot::None) => None,
             None => {
                 let own = matches!(key.0, Kind::Own(_));
                 let asks = if own { &self.own_asks } else { &self.asks };
+                if own {
+                    lock(&self.wanted).insert(key.clone());
+                    self.pending.insert(key.clone());
+                    self.seen.insert(key.clone());
+                }
                 if let Some(asks) = asks {
                     let _ = asks.send(key.clone());
                 }
@@ -275,19 +340,25 @@ impl Icons {
     }
 }
 
-/// Starts one icon thread, answering on `send`; None if it cannot start.
-fn spawn(name: &str, send: Sender<Answer>, notify: egui::Context) -> Option<Sender<Key>> {
+/// Starts one icon thread, answering on `send` for the asks that are still
+/// `wanted` when their turn comes; None if it cannot start.
+fn spawn(
+    name: &str,
+    send: Sender<Answer>,
+    notify: egui::Context,
+    wanted: impl Fn(&Key) -> bool + Send + 'static,
+) -> Option<Sender<Key>> {
     let (asks, work) = crossbeam_channel::unbounded::<Key>();
     std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
             let _com = imp::Com::init();
-            for key in work {
+            for key in work.iter().filter(wanted) {
                 let pixels = imp::icon(&key.0, key.1, key.2);
                 if send.send((key, pixels)).is_err() {
                     return;
                 }
-                notify.request_repaint();
+                notify.request_repaint_after(TOGETHER);
             }
         })
         .ok()
@@ -804,6 +875,52 @@ mod tests {
             None,
             "cloud files are never opened"
         );
+    }
+
+    #[test]
+    fn icons_of_rows_scrolled_past_are_not_made() {
+        let ctx = egui::Context::default();
+        let mut icons = Icons::new(&ctx);
+        // Its thread is played: it is at the first one all the while.
+        let (asks, work) = crossbeam_channel::unbounded();
+        icons.own_asks = Some(asks);
+        let of = |i: usize| Kind::Own(PathBuf::from(format!("{i}.exe")));
+        // 100 frames of 20 rows, each showing the next 20.
+        for first in (0..2000).step_by(20) {
+            icons.poll();
+            for i in first..first + 20 {
+                assert!(icons.lookup(of(i), Size::S16).is_none());
+            }
+        }
+        // The next frame shows the last rows still.
+        icons.poll();
+        for i in 1980..2000 {
+            icons.lookup(of(i), Size::S16);
+        }
+        icons.poll();
+        let mut made: Vec<Key> = work
+            .try_iter()
+            .filter(|key| lock(&icons.wanted).remove(key))
+            .collect();
+        made.sort_by_key(|key| format!("{:?}", key.0));
+        assert_eq!(made.len(), 20, "of 2000 scrolled past");
+        assert!(made.iter().all(|key| icons.pending.contains(key)));
+        assert_eq!((icons.known.len(), icons.own_order.len()), (20, 20));
+        // Back at the top: asked for again.
+        icons.lookup(of(0), Size::S16);
+        assert_eq!(work.try_iter().count(), 1);
+        // One given up while it was made is kept, and counts once.
+        let (send, answers) = crossbeam_channel::unbounded();
+        icons.answers = answers;
+        icons.lookup(of(0), Size::S16);
+        icons.poll(); // The last rows are given up, not this one.
+        icons.poll(); // Now this one is, too.
+        assert_eq!(icons.known.len(), 0);
+        send.send(((of(0), Size::S16, false), None)).unwrap();
+        icons.poll();
+        assert_eq!((icons.known.len(), icons.own_order.len()), (1, 1));
+        icons.lookup(of(0), Size::S16);
+        assert_eq!(work.try_iter().count(), 0, "it is known");
     }
 
     #[test]

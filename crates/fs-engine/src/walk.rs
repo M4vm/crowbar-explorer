@@ -50,11 +50,13 @@ impl Totals {
     }
 }
 
-/// Totals the folder tree under `root` in parallel on the current rayon pool
-/// (run it inside `ThreadPool::install` to choose the pool).
+/// Totals the folder tree under `root` in parallel, on threads of its own
+/// ([`on_walk_threads`]).
 ///
 /// Never follows links (symlinks, junctions), so it cannot loop and counts each
-/// file once. Blocks until done: call it from a background thread, never the UI.
+/// file once. On Linux network shares below `root` are not entered (one that
+/// hangs would never end), nor are `/proc` and the like; `root` itself may be
+/// on one. Blocks until done: call it from a background thread, never the UI.
 ///
 /// Errors if `root` itself cannot be listed, or with `ErrorKind::Interrupted` if
 /// `cancel` was set before the walk finished.
@@ -63,8 +65,36 @@ pub fn folder_size(
     root: &Path,
     cancel: &AtomicBool,
 ) -> io::Result<FolderSize> {
+    on_walk_threads(|| folder_size_here(lister, root, cancel))?
+}
+
+/// [`folder_size`] on the current rayon pool: for the benchmark, which runs
+/// it inside `ThreadPool::install` to choose the number of threads.
+pub fn folder_size_here(
+    lister: &dyn Lister,
+    root: &Path,
+    cancel: &AtomicBool,
+) -> io::Result<FolderSize> {
+    #[cfg(target_os = "linux")]
+    {
+        let mounts = crate::mounts::Mounts::read();
+        // Links resolved, so that mount points are met by their own path.
+        let root = std::fs::canonicalize(root)?;
+        let outside = mounts.outside(&root);
+        folder_size_skipping(lister, &root, &|dir| outside.contains(&dir), cancel)
+    }
+    #[cfg(not(target_os = "linux"))]
+    folder_size_skipping(lister, root, &|_| false, cancel)
+}
+
+fn folder_size_skipping(
+    lister: &dyn Lister,
+    root: &Path,
+    skip: Skip<'_>,
+    cancel: &AtomicBool,
+) -> io::Result<FolderSize> {
     let totals = Totals::default();
-    rayon::scope(|s| visit(s, lister, root.to_path_buf(), &totals, &|_| false, cancel))?;
+    rayon::scope(|s| visit(s, lister, root.to_path_buf(), &totals, skip, cancel))?;
     if cancel.load(Ordering::Relaxed) {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
@@ -140,8 +170,9 @@ const NAMED_FILES: usize = 2_000;
 
 /// Walks everything below `root` for a map of its sizes, where no index has
 /// them. `seen` counts the files and folders met so far. Links are not
-/// followed, and other file systems mounted below `root` are not entered.
-/// Blocks until done, on the threads of [`child_sizes`].
+/// followed, and other disks mounted below `root` are not entered (on Linux,
+/// see [`crate::other_disks`]).
+/// Blocks until done, on threads of its own ([`on_walk_threads`]).
 pub fn size_tree(
     lister: &dyn Lister,
     root: &Path,
@@ -150,12 +181,12 @@ pub fn size_tree(
 ) -> io::Result<SizeTree> {
     #[cfg(target_os = "linux")]
     {
-        let mounts = crate::mounts::Mounts::read();
         let root = std::fs::canonicalize(root)?;
+        let others = crate::other_disks(&root);
         size_tree_skipping(
             lister,
             &root,
-            &|dir| mounts.is_foreign_mount(dir),
+            &|dir| others.contains(dir),
             NAMED_FILES,
             seen,
             cancel,
@@ -200,7 +231,7 @@ fn size_tree_skipping(
         items: Mutex::new(vec![top]),
         unread: AtomicU64::new(0),
     };
-    size_pool()?.scope(|s| grow(s, &growing, root.to_path_buf(), 0))?;
+    on_walk_threads(|| rayon::scope(|s| grow(s, &growing, root.to_path_buf(), 0)))??;
     if cancel.load(Ordering::Relaxed) {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
@@ -230,7 +261,7 @@ fn size_tree_skipping(
 fn grow<'s>(scope: &rayon::Scope<'s>, g: &'s Growing<'s>, dir: PathBuf, at: u32) -> io::Result<()> {
     let (mut files, mut folders) = (Vec::new(), Vec::new());
     let mut bytes = 0u64;
-    let listed = g.lister.list(&dir, &mut |batch| {
+    let listed = g.lister.list_in_walk(&dir, &mut |batch| {
         g.seen.fetch_add(batch.len() as u64, Ordering::Relaxed);
         for entry in batch {
             if !entry.is_dir {
@@ -283,6 +314,25 @@ fn grow<'s>(scope: &rayon::Scope<'s>, g: &'s Growing<'s>, dir: PathBuf, at: u32)
     listed
 }
 
+/// The most threads one walk gets: more than this was not measured.
+const WALK_THREADS: usize = 12;
+
+/// Runs `work`, a walk the user waits for, with threads of its own for the
+/// rayon calls in it. Not rayon's global pool, which the UI thread waits for
+/// when it filters or sorts: a walk would hold it up to its end. Nor a pool
+/// shared with other walks: rayon starts new work only once the work before
+/// it is done, so a long walk (or a disk that hangs) would hold up all others.
+/// The threads end with the walk; starting them takes well under a millisecond.
+pub fn on_walk_threads<T: Send>(work: impl FnOnce() -> T + Send) -> io::Result<T> {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(cores.min(WALK_THREADS))
+        .thread_name(|i| format!("crowbar-walk-{i}"))
+        .build()
+        .map_err(io::Error::other)?;
+    Ok(pool.install(work))
+}
+
 /// Threads for [`child_sizes`]: enough to keep an SSD busy, few enough to
 /// leave the rest of the computer alone.
 const SIZE_THREADS: usize = 4;
@@ -293,7 +343,7 @@ fn size_pool() -> io::Result<&'static rayon::ThreadPool> {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         rayon::ThreadPoolBuilder::new()
             .num_threads(cores.min(SIZE_THREADS))
-            .thread_name(|i| format!("crowbar-walk-{i}"))
+            .thread_name(|i| format!("crowbar-sizes-{i}"))
             .build()
             .ok()
     })
@@ -309,7 +359,7 @@ fn child_sizes_skipping(
 ) -> io::Result<ChildSizes> {
     let mut total = 0;
     let mut names = Vec::new();
-    lister.list(root, &mut |batch| {
+    lister.list_in_walk(root, &mut |batch| {
         for entry in batch {
             if !entry.is_dir {
                 total += entry.size;
@@ -365,7 +415,7 @@ fn visit<'s>(
         return Ok(());
     }
     let (mut bytes, mut files, mut dirs) = (0u64, 0u64, 0u64);
-    let result = lister.list(&dir, &mut |batch| {
+    let result = lister.list_in_walk(&dir, &mut |batch| {
         for entry in batch {
             if !entry.is_dir {
                 files += 1;
@@ -465,7 +515,8 @@ mod tests {
         let root = tree("sizetree");
         let (seen, no) = (AtomicU64::new(0), AtomicBool::new(false));
         let lister = crate::default_lister();
-        let got = size_tree_skipping(lister.as_ref(), &root, &|_| false, 200, &seen, &no).unwrap();
+        let all = &|_: &Path| false;
+        let got = size_tree_skipping(lister.as_ref(), &root, all, 200, &seen, &no).unwrap();
         assert_eq!((got.items[0].size, got.unread), (EXPECTED.bytes, 0));
         assert_eq!(seen.into_inner(), EXPECTED.files + EXPECTED.dirs);
         let find = |name: &str| {
@@ -497,6 +548,98 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     }
 
+    /// The size of `/` does not hold what `/proc` says it has, but what was
+    /// asked for by name is entered.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folders_size_leaves_out_proc_below_it() {
+        /// `/` with three folders, each with a file.
+        struct Few(Mutex<Vec<PathBuf>>);
+        impl Lister for Few {
+            fn name(&self) -> &'static str {
+                "few"
+            }
+            fn list(&self, dir: &Path, sink: &mut crate::Sink<'_>) -> io::Result<()> {
+                self.0.lock().unwrap().push(dir.to_path_buf());
+                let entry = |name: &str, is_dir| crate::Entry {
+                    name: name.into(),
+                    is_dir,
+                    size: if is_dir { 0 } else { 1 },
+                    modified: None,
+                    hidden: false,
+                    link: false,
+                    cloud: false,
+                };
+                let entries = if dir == Path::new("/") {
+                    vec![entry("proc", true), entry("a", true), entry("b", true)]
+                } else {
+                    vec![entry("file", false)]
+                };
+                let _ = sink(entries);
+                Ok(())
+            }
+        }
+        let few = Few(Mutex::default());
+        let no = AtomicBool::new(false);
+        let all = folder_size(&few, Path::new("/"), &no).unwrap();
+        assert_eq!((all.bytes, all.dirs, all.errors), (2, 3, 0));
+        let proc = PathBuf::from("/proc");
+        assert!(!few.0.lock().unwrap().contains(&proc));
+        assert_eq!(folder_size(&few, &proc, &no).unwrap().bytes, 1);
+    }
+
+    /// Maps of a share that hangs, one after another, leave threads for the
+    /// sizes of a local folder.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_share_that_hangs_does_not_stop_other_sizes() {
+        /// Hangs until the test ends.
+        struct Dead(
+            crossbeam_channel::Receiver<()>,
+            crossbeam_channel::Sender<()>,
+        );
+        impl Lister for Dead {
+            fn name(&self) -> &'static str {
+                "dead"
+            }
+            fn list(&self, _: &Path, _: &mut crate::Sink<'_>) -> io::Result<()> {
+                let _ = self.1.send(());
+                let _ = self.0.recv();
+                Err(io::ErrorKind::TimedOut.into())
+            }
+        }
+        let root = tree("deadshare");
+        let (end, ended) = crossbeam_channel::bounded::<()>(0);
+        let (hung, hanging) = crossbeam_channel::unbounded();
+        let walks: Vec<_> = (0..SIZE_THREADS)
+            .map(|_| {
+                let dead = Dead(ended.clone(), hung.clone());
+                std::thread::spawn(move || {
+                    let (seen, no) = (AtomicU64::new(0), AtomicBool::new(false));
+                    let root = Path::new("/mnt/nas/a");
+                    size_tree_skipping(&dead, root, &|_| false, NAMED_FILES, &seen, &no)
+                })
+            })
+            .collect();
+        let wait = std::time::Duration::from_secs(20);
+        for _ in &walks {
+            hanging.recv_timeout(wait).unwrap();
+        }
+        let (done, sized) = crossbeam_channel::bounded(1);
+        let at = root.clone();
+        std::thread::spawn(move || {
+            let lister = crate::default_lister();
+            let _ = done.send(child_sizes(lister.as_ref(), &at, &AtomicBool::new(false)));
+        });
+        let got = sized.recv_timeout(wait);
+        drop(end);
+        for walk in walks {
+            assert!(walk.join().unwrap().is_err());
+        }
+        assert_eq!(got.unwrap().unwrap().total, EXPECTED.bytes);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn single_thread_pool_gives_the_same_totals() {
         let root = tree("onethread");
@@ -505,8 +648,44 @@ mod tests {
             .build()
             .unwrap();
         let no = AtomicBool::new(false);
-        let got = pool.install(|| folder_size(crate::default_lister().as_ref(), &root, &no));
+        let got = pool.install(|| folder_size_here(crate::default_lister().as_ref(), &root, &no));
         assert_eq!(got.unwrap(), EXPECTED);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Lists as the default does, noting which threads it ran on.
+    struct Noting(Box<dyn Lister>, Mutex<Vec<String>>);
+
+    impl Lister for Noting {
+        fn name(&self) -> &str {
+            "noting"
+        }
+
+        fn list(&self, dir: &Path, sink: &mut crate::Sink<'_>) -> io::Result<()> {
+            let thread = std::thread::current();
+            let name = thread.name().unwrap_or("unnamed").to_owned();
+            self.1.lock().unwrap().push(name);
+            self.0.list(dir, sink)
+        }
+    }
+
+    /// The UI thread waits for rayon's shared threads, and the sizes shown
+    /// for those of [`child_sizes`]: a long walk runs on neither.
+    #[test]
+    fn long_walks_run_on_threads_of_their_own() {
+        let root = tree("threads");
+        let no = AtomicBool::new(false);
+        let lister = Noting(crate::default_lister(), Mutex::default());
+        let ran_on = || std::mem::take(&mut *lister.1.lock().unwrap());
+        folder_size(&lister, &root, &no).unwrap();
+        let sized = ran_on();
+        size_tree(&lister, &root, &AtomicU64::new(0), &no).unwrap();
+        let mapped = ran_on();
+        for threads in [sized, mapped] {
+            assert_eq!(threads.len(), 5, "each folder once");
+            let own = |t: &String| t.starts_with("crowbar-walk-");
+            assert!(threads.iter().all(own), "{threads:?}");
+        }
         fs::remove_dir_all(&root).unwrap();
     }
 

@@ -205,6 +205,26 @@ pub enum Track {
     Job(JobId),
 }
 
+/// How an operation ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    Done,
+    /// The user stopped it.
+    Cancelled,
+    /// With an error; perhaps after doing a part.
+    Failed,
+}
+
+impl Ended {
+    pub fn of(result: &std::io::Result<()>) -> Ended {
+        match result {
+            Ok(()) => Ended::Done,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ended::Cancelled,
+            Err(_) => Ended::Failed,
+        }
+    }
+}
+
 /// One item an operation changed.
 #[derive(Debug, Clone)]
 enum Change {
@@ -224,6 +244,8 @@ pub struct History {
     undo: Vec<Action>,
     redo: Vec<Action>,
     pending: Vec<Pending>,
+    /// The step whose undo failed last: failing again drops it.
+    failed: Option<Action>,
 }
 
 impl History {
@@ -250,9 +272,9 @@ impl History {
         }
     }
 
-    /// The operation ended (`done`: without an error). Records what it did;
-    /// for an undo or a redo, says what it took back or did again.
-    pub fn finished(&mut self, track: Track, done: bool) -> Option<String> {
+    /// The operation ended. Records what it did; for an undo or a redo, says
+    /// what it took back or did again.
+    pub fn finished(&mut self, track: Track, ended: Ended) -> Option<String> {
         let at = self.pending.iter().position(|p| p.track == track)?;
         let Pending {
             origin, changes, ..
@@ -272,13 +294,23 @@ impl History {
                 Some(note)
             }
             // Something came back: it can be done again. Nothing at all
-            // (cancelled, or it failed outright): it is still to undo.
+            // (cancelled, or it failed outright): it is still to undo, but
+            // one that keeps failing must not stand before the older ones.
             Origin::Undo(action) => {
-                if done || !changes.is_empty() {
+                if ended == Ended::Done || !changes.is_empty() {
                     let note = format!("Undone: {}", action.describe());
                     self.redo.push(action);
                     Some(note)
+                } else if ended == Ended::Failed && self.failed.as_ref() == Some(&action) {
+                    self.failed = None;
+                    Some(format!(
+                        "Skipped: the {} cannot be undone",
+                        action.describe()
+                    ))
                 } else {
+                    if ended == Ended::Failed {
+                        self.failed = Some(action.clone());
+                    }
                     self.push_undo(action);
                     None
                 }
@@ -374,7 +406,7 @@ mod tests {
         };
         history.track(Track::Op(id), Origin::New(Plan::of(&op).unwrap()));
         history.made(Track::Op(id), Some(p(from)), p(to));
-        history.finished(Track::Op(id), true);
+        history.finished(Track::Op(id), Ended::Done);
     }
 
     #[test]
@@ -395,7 +427,7 @@ mod tests {
         h.track(Track::Op(2), Origin::Undo(undo));
         assert!(h.next_undo().is_none() && h.next_redo().is_none());
         h.made(Track::Op(2), Some(p("C:/a/y.txt")), p("C:/a/x.txt"));
-        let note = h.finished(Track::Op(2), true);
+        let note = h.finished(Track::Op(2), Ended::Done);
         assert_eq!(
             note.as_deref(),
             Some("Undone: rename of \u{201C}x.txt\u{201D}")
@@ -407,7 +439,7 @@ mod tests {
         let op = redo.redo_op();
         h.track(Track::Op(3), Origin::Redo(Plan::of(&op).unwrap()));
         h.made(Track::Op(3), Some(p("C:/a/x.txt")), p("C:/a/y.txt"));
-        let note = h.finished(Track::Op(3), true);
+        let note = h.finished(Track::Op(3), Ended::Done);
         assert_eq!(
             note.as_deref(),
             Some("Redone: rename of \u{201C}x.txt\u{201D}")
@@ -417,7 +449,7 @@ mod tests {
         // Undo again, then something new: nothing left to redo.
         let undo = h.take_undo().unwrap();
         h.track(Track::Op(4), Origin::Undo(undo));
-        h.finished(Track::Op(4), true);
+        h.finished(Track::Op(4), Ended::Done);
         assert!(h.next_redo().is_some());
         rename(&mut h, 5, "C:/a/z.txt", "C:/a/w.txt");
         assert!(h.next_redo().is_none());
@@ -429,8 +461,30 @@ mod tests {
         rename(&mut h, 1, "C:/a/x.txt", "C:/a/y.txt");
         let undo = h.take_undo().unwrap();
         h.track(Track::Op(2), Origin::Undo(undo));
-        assert_eq!(h.finished(Track::Op(2), false), None); // cancelled
+        assert_eq!(h.finished(Track::Op(2), Ended::Cancelled), None);
         assert!(h.next_undo().is_some());
+        assert!(h.next_redo().is_none());
+    }
+
+    #[test]
+    fn an_undo_that_keeps_failing_lets_the_older_ones_through() {
+        let mut h = History::default();
+        rename(&mut h, 1, "C:/a/x.txt", "C:/a/y.txt");
+        rename(&mut h, 2, "C:/a/1.txt", "C:/a/2.txt");
+        let older = h.undo[0].clone();
+        // Once may be a disk not plugged in: it can be tried again.
+        for (id, ended, left) in [
+            (3, Ended::Failed, 2),
+            (4, Ended::Cancelled, 2),
+            (5, Ended::Failed, 1),
+        ] {
+            let undo = h.take_undo().unwrap();
+            h.track(Track::Op(id), Origin::Undo(undo));
+            let note = h.finished(Track::Op(id), ended);
+            assert_eq!(note.is_some(), left == 1);
+            assert_eq!(h.undo.len(), left);
+        }
+        assert_eq!(h.next_undo(), Some(&older));
         assert!(h.next_redo().is_none());
     }
 
@@ -444,7 +498,7 @@ mod tests {
         h.track(Track::Job(7), Origin::New(Plan::of(&copy).unwrap()));
         h.made(Track::Job(7), Some(p("C:/src/a")), p("C:/dst/a"));
         // "b" failed: only "a" was made.
-        h.finished(Track::Job(7), false);
+        h.finished(Track::Job(7), Ended::Failed);
         let step = h.next_undo().unwrap();
         assert_eq!(step.what(), "\u{201C}a\u{201D}");
         assert_eq!(
@@ -468,7 +522,7 @@ mod tests {
         };
         h.track(Track::Op(8), Origin::New(Plan::of(&folder).unwrap()));
         h.made(Track::Op(8), None, p("C:/dst/New folder (2)"));
-        h.finished(Track::Op(8), true);
+        h.finished(Track::Op(8), Ended::Done);
         let step = h.next_undo().unwrap();
         assert_eq!(step.verb(), "new folder");
         assert_eq!(
@@ -491,7 +545,7 @@ mod tests {
             };
             h.track(Track::Op(1), Origin::New(Plan::of(&op).unwrap()));
             h.made(Track::Op(1), None, p("C:/dst/letter.odt"));
-            h.finished(Track::Op(1), true);
+            h.finished(Track::Op(1), Ended::Done);
             let step = h.next_undo().unwrap();
             assert_eq!(step.redo_op(), op);
             assert_eq!(
@@ -513,7 +567,7 @@ mod tests {
         };
         h.track(Track::Op(1), Origin::New(Plan::of(&op).unwrap()));
         h.made(Track::Op(1), Some(p("C:/a/one.txt")), p("C:/b/one (2).txt"));
-        h.finished(Track::Op(1), true);
+        h.finished(Track::Op(1), Ended::Done);
         assert_eq!(
             h.next_undo().unwrap().undo_op(),
             Op::MoveTo {
@@ -535,7 +589,7 @@ mod tests {
             dest: p("C:/b"),
         };
         h.track(Track::Op(1), Origin::New(Plan::of(&op).unwrap()));
-        h.finished(Track::Op(1), false);
+        h.finished(Track::Op(1), Ended::Failed);
         assert!(h.next_undo().is_none());
     }
 

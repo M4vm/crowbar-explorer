@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 use windows::core::{PCWSTR, PWSTR};
@@ -22,6 +22,9 @@ use windows::Win32::System::Services::{
 
 /// The status handle from RegisterServiceCtrlHandlerExW, as an address.
 static STATUS: AtomicUsize = AtomicUsize::new(0);
+/// Windows asked for the stop: an error on the way out is then no failure
+/// that it should answer with a restart (an update may be replacing the exe).
+static ASKED_TO_STOP: AtomicBool = AtomicBool::new(false);
 static CHECKPOINT: AtomicU32 = AtomicU32::new(0);
 /// Win32 code for "the service failed with its own error code".
 const ERROR_SERVICE_SPECIFIC_ERROR: u32 = 1066;
@@ -63,7 +66,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
         Ok(()) => 0,
         Err(e) => {
             log.line(&format!("error: {e:#}"));
-            1
+            u32::from(!ASKED_TO_STOP.load(Ordering::SeqCst))
         }
     };
     report(SERVICE_STOPPED, code, 0);
@@ -81,7 +84,7 @@ fn options() -> Result<RunOptions> {
     }
     Ok(RunOptions {
         user,
-        index: Where::Dir(index_dir()),
+        index: Where::Dir(index_dir()?),
         drives: None,
     })
 }
@@ -94,6 +97,7 @@ unsafe extern "system" fn on_control(
 ) -> u32 {
     match control {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+            ASKED_TO_STOP.store(true, Ordering::SeqCst);
             report(SERVICE_STOP_PENDING, 0, 30_000);
             stop();
             NO_ERROR.0
@@ -144,15 +148,17 @@ struct Log {
 
 impl Log {
     fn open() -> Self {
-        let path = data_dir().join("helper.log");
-        let fresh = std::fs::metadata(&path).is_ok_and(|m| m.len() > 1 << 20);
-        let file = OpenOptions::new()
-            .create(true)
-            .append(!fresh)
-            .write(true)
-            .truncate(fresh)
-            .open(path)
-            .ok();
+        let file = data_dir().ok().and_then(|dir| {
+            let path = dir.join("helper.log");
+            let fresh = std::fs::metadata(&path).is_ok_and(|m| m.len() > 1 << 20);
+            OpenOptions::new()
+                .create(true)
+                .append(!fresh)
+                .write(true)
+                .truncate(fresh)
+                .open(path)
+                .ok()
+        });
         Self {
             file: Mutex::new(file),
             started: Instant::now(),

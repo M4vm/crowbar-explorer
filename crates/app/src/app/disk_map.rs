@@ -18,6 +18,7 @@ impl CrowbarApp {
     /// The map of drive `root`, in a tab of its own.
     pub(super) fn open_map(&mut self, ctx: &egui::Context, root: PathBuf) {
         if self.insert_tab(ctx, root) {
+            self.leave_pane();
             self.focus_on(self.active + 1, 0);
             self.set_view(View::Map);
         }

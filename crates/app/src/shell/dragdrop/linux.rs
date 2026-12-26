@@ -356,12 +356,23 @@ impl Desktop {
     }
 
     /// What brings the window to the front, from any thread, given the
-    /// desktop's leave (Wayland's activation token).
+    /// desktop's leave.
     pub fn raiser(&self) -> crate::one_window::Raise {
         match self {
             Desktop::Wayland(desktop) => Box::new(desktop.raiser()),
             Desktop::X11(desktop) => Box::new(desktop.raiser()),
             Desktop::None => Box::new(|_| {}),
+        }
+    }
+
+    /// The window is there, after a start the desktop gave `leave` for
+    /// ([`crate::one_window::take_leave`]): it comes to the front, and the
+    /// pointer no longer shows a program starting.
+    pub fn started(&self, leave: &std::ffi::OsStr) {
+        match self {
+            Desktop::Wayland(desktop) => desktop.raiser()(Some(leave)),
+            Desktop::X11(desktop) => desktop.started(leave),
+            Desktop::None => {}
         }
     }
 

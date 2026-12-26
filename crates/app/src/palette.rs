@@ -197,14 +197,20 @@ pub fn rank(entries: &[Entry], query: &str, used: &[String]) -> Vec<Found> {
 }
 
 /// An entry for the typed text when it looks like a path ("C:\\x",
-/// "\\\\server\\share", quoted or not): go there.
+/// "\\\\server\\share", "~/x", elsewhere than on Windows "/x"; quoted or not):
+/// go there.
 pub fn path_entry(query: &str) -> Option<Entry> {
     let q = query.trim().trim_matches('"');
-    let looks = q.len() >= 2 && (q.as_bytes()[1] == b':' || q.starts_with(r"\\"));
-    if !looks {
+    let typed = std::path::Path::new(q);
+    let from_home = typed.starts_with("~") && crate::nav::home().is_some();
+    let path = if from_home || (cfg!(not(windows)) && typed.is_absolute()) {
+        // Read as the address bar does; no relative path gets here.
+        crate::nav::parse_typed_path(q, std::path::Path::new(""))?
+    } else if q.len() >= 2 && (q.as_bytes()[1] == b':' || q.starts_with(r"\\")) {
+        crate::nav::drive_root_if_bare(typed).into_owned()
+    } else {
         return None;
-    }
-    let path = crate::nav::drive_root_if_bare(std::path::Path::new(q)).into_owned();
+    };
     Some(Entry {
         title: format!("Go to {q}"),
         detail: "the typed path".into(),
@@ -369,6 +375,18 @@ mod tests {
         assert!(path_entry("\"E:\\project\"").is_some());
         assert!(path_entry("new folder").is_none());
         assert!(path_entry("c").is_none());
+        assert!(path_entry("home/me").is_none());
+        let goes = |typed: &str| path_entry(typed).map(|e| e.action);
+        let to = |path: PathBuf| Some(Action::Nav(NavCommand::Go(path)));
+        let home = crate::nav::home().unwrap();
+        assert_eq!(goes("~"), to(home.clone()));
+        assert_eq!(goes("~/Docs"), to(home.join("Docs")));
+        assert_eq!(goes("~x"), None);
+        if cfg!(not(windows)) {
+            assert_eq!(goes("/"), to(PathBuf::from("/")));
+            assert_eq!(goes(" /home/me "), to(PathBuf::from("/home/me")));
+            assert_eq!(goes("\"/a b/../c\""), to(PathBuf::from("/c")));
+        }
     }
 
     #[test]

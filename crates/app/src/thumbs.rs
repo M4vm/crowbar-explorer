@@ -13,6 +13,7 @@ use egui::{Rect, TextureId, Vec2};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Video memory for thumbnails: about 4,000 at 256 px in BC7.
 pub const BUDGET: usize = 256 << 20;
@@ -29,6 +30,9 @@ pub const GPU_TEXTURE_VIEWS: u32 = 65_536;
 /// Thumbnails that could not be made, remembered so they are not asked for
 /// again every frame. Forgotten all at once past this many.
 const MAX_FAILED: usize = 50_000;
+/// A thumbnail that could not be made for a reason that may pass (a share
+/// that did not answer, no permission) is asked for again after this.
+const TRY_AGAIN: Duration = Duration::from_secs(30);
 /// A file type is no longer asked for after this many files of it had no
 /// thumbnail and none had one (DLLs, INIs: in a details view of System32,
 /// trying each one kept 11 workers busy and slowed scrolling).
@@ -95,7 +99,8 @@ pub struct Thumbs {
     pool: Pool,
     gpu: Option<Box<dyn Upload>>,
     shown: HashMap<Request, Slot>,
-    failed: HashSet<Request>,
+    /// Known to have none, and when to ask again (if ever).
+    failed: HashMap<Request, Option<Instant>>,
     /// Per lower-case extension.
     types: HashMap<OsString, Tally>,
     /// The requests last given to the pool.
@@ -132,7 +137,7 @@ impl Thumbs {
             pool,
             gpu,
             shown: HashMap::new(),
-            failed: HashSet::new(),
+            failed: HashMap::new(),
             types: HashMap::new(),
             asked: HashSet::new(),
             bytes: 0,
@@ -206,13 +211,18 @@ impl Thumbs {
                         place,
                         used,
                     };
+                    self.failed.remove(&done.request);
                     self.shown.insert(done.request, slot);
                 }
                 None => {
                     if self.failed.len() >= MAX_FAILED {
                         self.failed.clear();
                     }
-                    self.failed.insert(done.request);
+                    let again = done
+                        .result
+                        .is_err_and(|e| may_pass(&e))
+                        .then(|| Instant::now() + TRY_AGAIN);
+                    self.failed.insert(done.request, again);
                 }
             }
         }
@@ -222,8 +232,8 @@ impl Thumbs {
     }
 
     /// Counts a made thumbnail, or a file that has none, for its type. Cloud
-    /// files, timeouts, oversized pictures and files skipped for where they
-    /// are say nothing about the type.
+    /// files, timeouts, oversized pictures, files that cannot be read and
+    /// files skipped for where they are say nothing about the type.
     fn tally(&mut self, done: &Done) {
         let made = match &done.result {
             Ok(_) => true,
@@ -235,6 +245,22 @@ impl Thumbs {
             tally.made += 1;
         } else {
             tally.none = tally.none.saturating_add(1);
+        }
+    }
+
+    /// Whether `request` is known to have no thumbnail, as of `now`.
+    fn has_failed(&self, request: &Request, now: Instant) -> bool {
+        self.failed
+            .get(request)
+            .is_some_and(|again| again.is_none_or(|at| now < at))
+    }
+
+    /// Asks again at once for what could not be made for a reason that may
+    /// have passed, and for files skipped (F5).
+    pub fn retry(&mut self) {
+        self.failed.retain(|_, again| again.is_none());
+        if let Pool::Ready(pool, _) = &self.pool {
+            pool.retry();
         }
     }
 
@@ -258,10 +284,11 @@ impl Thumbs {
     /// and only when something new is wanted: answers arriving alone do not
     /// restart the pool's queue. Then frees textures over the budget.
     pub fn want(&mut self, wanted: impl IntoIterator<Item = Request>) {
+        let now = Instant::now();
         let missing: Vec<Request> = wanted
             .into_iter()
             .filter(|r| {
-                !self.shown.contains_key(r) && !self.failed.contains(r) && self.worth_asking(r)
+                !self.shown.contains_key(r) && !self.has_failed(r, now) && self.worth_asking(r)
             })
             .collect();
         if let Pool::Ready(pool, _) = &self.pool {
@@ -280,8 +307,9 @@ impl Thumbs {
     /// Whether every one of `requests` is shown, known to have none, or of a
     /// type not asked for.
     pub fn settled<'a>(&self, mut requests: impl Iterator<Item = &'a Request>) -> bool {
-        requests
-            .all(|r| self.shown.contains_key(r) || self.failed.contains(r) || !self.worth_asking(r))
+        requests.all(|r| {
+            self.shown.contains_key(r) || self.failed.contains_key(r) || !self.worth_asking(r)
+        })
     }
 
     /// Frees the textures off screen longest until under the budget and
@@ -320,18 +348,35 @@ impl Thumbs {
 
 /// The pool the app uses: all cores but one, the disk cache in
 /// %LOCALAPPDATA% (none if it cannot be opened), `notify` after each answer.
-pub fn start_pool(notify: impl Fn() + Send + Sync + 'static) -> (Thumbnailer, Receiver<Done>) {
+/// `bc7`: the GPU takes it ([`Gpu::takes_bc7`]), so the cache keeps it.
+pub fn start_pool(
+    bc7: bool,
+    notify: impl Fn() + Send + Sync + 'static,
+) -> (Thumbnailer, Receiver<Done>) {
     let cache = crowbar_thumbs::Cache::default_dir()
         .and_then(|dir| {
             crowbar_thumbs::Cache::open(&dir, crowbar_thumbs::cache::DEFAULT_BYTES).ok()
         })
-        .map(Arc::new);
+        .map(|cache| Arc::new(cache.rgba_only(!bc7)));
     Thumbnailer::new(
         crowbar_thumbs::default_threads(),
         crowbar_thumbs::default_decoder(),
         cache,
         notify,
     )
+}
+
+/// What to ask of `adapter` for BC7 thumbnails: nothing if it has none, nor
+/// on Linux if it is the processor (llvmpipe), which draws from BC7 six times
+/// slower than from RGBA and has no video memory to save.
+pub fn bc7_feature(
+    adapter: &eframe::egui_wgpu::wgpu::Adapter,
+) -> eframe::egui_wgpu::wgpu::Features {
+    use eframe::egui_wgpu::wgpu::{DeviceType, Features};
+    if cfg!(not(windows)) && adapter.get_info().device_type == DeviceType::Cpu {
+        return Features::empty();
+    }
+    adapter.features() & Features::TEXTURE_COMPRESSION_BC
 }
 
 /// Uploads through egui's wgpu renderer into atlas pages ([`crate::atlas`]),
@@ -385,6 +430,11 @@ impl Gpu {
             staging: Vec::new(),
             copies: Vec::new(),
         }
+    }
+
+    /// Whether thumbnails can go to the GPU as BC7.
+    pub fn takes_bc7(&self) -> bool {
+        self.bc
     }
 
     /// Makes the texture of a new page.
@@ -579,6 +629,14 @@ fn stage(staging: &mut Vec<u8>, data: &[u8], row: u32, rows: u32) -> (usize, u32
     (offset, pitch)
 }
 
+/// Whether a thumbnail not made for this reason may be made later.
+fn may_pass(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::TimedOut | Error::Refused | Error::Unreadable(_) | Error::Skipped(_)
+    )
+}
+
 /// A request's file type: its extension, lower-cased ("" for none).
 fn type_of(request: &Request) -> OsString {
     request
@@ -594,7 +652,6 @@ mod tests {
     use crowbar_thumbs::{Decoder, Error, Image};
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
-    use std::time::{Duration, Instant};
 
     /// Pretends to upload: 1,000 bytes a thumbnail, each in a slot of its
     /// own; keeps what was freed and counts the flushes.
@@ -635,13 +692,17 @@ mod tests {
         }
     }
 
-    /// Files named "bad*" have no thumbnail; others are 2x2.
+    /// Files named "bad*" have no thumbnail, "denied*" cannot be read;
+    /// others are 2x2.
     struct Fake;
 
     impl Decoder for Fake {
         fn decode(&self, path: &Path, _edge: u32) -> Result<Image, Error> {
             if path.to_string_lossy().starts_with("bad") {
                 return Err(Error::Unsupported);
+            }
+            if path.to_string_lossy().starts_with("denied") {
+                return Err(Error::Unreadable("permission denied".into()));
             }
             Ok(Image {
                 width: 2,
@@ -675,7 +736,7 @@ mod tests {
             t.want(names.iter().map(|n| req(n)));
             let done = names
                 .iter()
-                .all(|n| t.shown.contains_key(&req(n)) || t.failed.contains(&req(n)));
+                .all(|n| t.shown.contains_key(&req(n)) || t.failed.contains_key(&req(n)));
             if done {
                 return;
             }
@@ -693,7 +754,7 @@ mod tests {
         let a = t.get(&req("a")).unwrap();
         assert_eq!(a.size, Vec2::new(2.0, 2.0));
         assert!(t.get(&req("bad")).is_none());
-        assert!(t.failed.contains(&req("bad")));
+        assert!(t.failed.contains_key(&req("bad")));
         // Nothing missing now: nothing waits in the pool.
         t.want([req("a"), req("b"), req("bad")]);
         assert!(t.asked.is_empty());
@@ -717,6 +778,43 @@ mod tests {
         settle(&mut t, &more);
         t.want([req("bad-next.png")]);
         assert!(t.asked.contains(&req("bad-next.png")));
+    }
+
+    #[test]
+    fn files_that_cannot_be_read_do_not_give_up_their_type() {
+        let mut t = thumbs(FakeGpu::default());
+        let denied: Vec<String> = (0..2 * GIVE_UP).map(|i| format!("denied{i}.jpg")).collect();
+        let denied: Vec<&str> = denied.iter().map(String::as_str).collect();
+        settle(&mut t, &denied);
+        settle(&mut t, &["fine.jpg"]);
+        assert!(t.get(&req("fine.jpg")).is_some());
+        for e in [Error::Refused, Error::TimedOut] {
+            let mut t = thumbs(FakeGpu::default());
+            for i in 0..2 * GIVE_UP {
+                t.tally(&Done {
+                    request: req(&format!("{i}.jpg")),
+                    generation: 1,
+                    result: Err(e.clone()),
+                    from_cache: false,
+                });
+            }
+            assert!(t.worth_asking(&req("fine.jpg")), "{e}");
+        }
+    }
+
+    #[test]
+    fn what_may_have_passed_is_asked_for_again() {
+        let mut t = thumbs(FakeGpu::default());
+        settle(&mut t, &["denied.jpg", "bad.jpg"]);
+        let (denied, bad, now) = (req("denied.jpg"), req("bad.jpg"), Instant::now());
+        assert!(t.has_failed(&denied, now) && t.has_failed(&bad, now));
+        // After a while...
+        let later = now + TRY_AGAIN;
+        assert!(!t.has_failed(&denied, later) && t.has_failed(&bad, later));
+        // ...or on F5.
+        t.retry();
+        t.want([denied.clone(), bad.clone()]);
+        assert!(t.asked.contains(&denied) && !t.asked.contains(&bad));
     }
 
     #[test]
@@ -789,5 +887,170 @@ mod tests {
         t.poll();
         t.want([req("a")]);
         assert!(t.get(&req("a")).is_none());
+    }
+
+    /// Thumbnails put on every GPU there is through [`Gpu`], and read back
+    /// from their atlas pages by a shader: the pixels must be those the CPU
+    /// decodes.
+    /// `cargo test -p crowbar-app --release -- --ignored on_the_gpu --nocapture`.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn thumbnails_arrive_whole_on_the_gpu() {
+        use eframe::egui_wgpu::{wgpu, RenderState, Renderer, RendererOptions};
+        fn wait<F: std::future::Future>(f: F) -> F::Output {
+            let mut f = std::pin::pin!(f);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            loop {
+                match f.as_mut().poll(&mut cx) {
+                    std::task::Poll::Ready(out) => return out,
+                    std::task::Poll::Pending => std::thread::yield_now(),
+                }
+            }
+        }
+        const READ: &str = "
+            @group(0) @binding(0) var page: texture_2d<f32>;
+            @group(0) @binding(1) var<storage, read_write> out: array<u32>;
+            @compute @workgroup_size(8, 8)
+            fn load(@builtin(global_invocation_id) at: vec3u) {
+                let size = textureDimensions(page);
+                if (at.x < size.x && at.y < size.y) {
+                    out[at.y * size.x + at.x] = pack4x8unorm(textureLoad(page, at.xy, 0));
+                }
+            }";
+        // Soft and sharp parts, premultiplied, sides that are no multiple of 4.
+        let (w, h) = (255u32, 190u32);
+        let image = Image {
+            width: w,
+            height: h,
+            rgba: (0..h)
+                .flat_map(|y| {
+                    (0..w).flat_map(move |x| {
+                        let a = if y < 60 { 255 - x as u8 / 2 } else { 255 };
+                        let dark = y > 120 && (x / 3 + y / 5) % 2 == 0;
+                        [x as u8, y as u8, 90]
+                            .map(|c| if dark { 0 } else { c.min(a) })
+                            .into_iter()
+                            .chain([a])
+                    })
+                })
+                .collect(),
+        };
+        let Some(blocks) = crowbar_thumbs::bc7::encode(&image) else {
+            return;
+        };
+        let bc7 = Thumb {
+            width: w,
+            height: h,
+            pixels: Pixels::Bc7(blocks),
+        };
+        let rgba = Thumb {
+            width: w,
+            height: h,
+            pixels: Pixels::Rgba(bc7.to_rgba()),
+        };
+        let instance = wgpu::Instance::default();
+        for adapter in wait(instance.enumerate_adapters(wgpu::Backends::all())) {
+            let info = adapter.get_info();
+            let name = format!("{} ({:?}, {:?})", info.name, info.backend, info.device_type);
+            let bc = bc7_feature(&adapter);
+            let made = wait(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features: bc,
+                required_limits: adapter.limits(),
+                ..Default::default()
+            }));
+            let (device, queue) = match made {
+                Ok(made) => made,
+                Err(e) => {
+                    println!("{name}: {e}");
+                    continue;
+                }
+            };
+            let target_format = wgpu::TextureFormat::Rgba8Unorm;
+            let renderer = Renderer::new(&device, target_format, RendererOptions::default());
+            let mut gpu = Gpu::new(&RenderState {
+                adapter,
+                available_adapters: Vec::new(),
+                instance: instance.clone(),
+                device: device.clone(),
+                queue: queue.clone(),
+                target_format,
+                renderer: Arc::new(egui::mutex::RwLock::new(renderer)),
+            });
+            assert_eq!(gpu.takes_bc7(), !bc.is_empty());
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: None,
+                source: wgpu::ShaderSource::Wgsl(READ.into()),
+            });
+            for thumb in [&bc7, &rgba] {
+                // The second slot of the page: one with neighbours.
+                gpu.upload(thumb).unwrap();
+                let place = gpu.upload(thumb).unwrap().place;
+                gpu.flush();
+                assert_eq!(
+                    place.rgba,
+                    bc.is_empty() || matches!(thumb.pixels, Pixels::Rgba(_))
+                );
+                let page = &gpu.page(place).unwrap().texture;
+                let side = page.width();
+                let size = u64::from(side * side * 4);
+                let buffer = |usage| {
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: None,
+                        size,
+                        usage,
+                        mapped_at_creation: false,
+                    })
+                };
+                let out = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+                let read = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+                let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: None,
+                    layout: None,
+                    module: &shader,
+                    entry_point: Some("load"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+                let view = page.create_view(&Default::default());
+                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: out.as_entire_binding(),
+                        },
+                    ],
+                });
+                let mut encoder = device.create_command_encoder(&Default::default());
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(side.div_ceil(8), side.div_ceil(8), 1);
+                drop(pass);
+                encoder.copy_buffer_to_buffer(&out, 0, &read, 0, size);
+                queue.submit([encoder.finish()]);
+                read.slice(..)
+                    .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                let pixels = read.slice(..).get_mapped_range().unwrap().to_vec();
+                read.unmap();
+                let (left, top) = place.spot.origin();
+                let mut most = 0;
+                for y in 0..h {
+                    let at = (((top + y) * side + left) * 4) as usize;
+                    let want = &rgba.to_rgba()[(y * w * 4) as usize..][..(w * 4) as usize];
+                    for (a, b) in pixels[at..at + want.len()].iter().zip(want) {
+                        most = most.max(a.abs_diff(*b));
+                    }
+                }
+                println!("{name}: {thumb:?} off by {most} at most");
+                assert!(most <= 1, "{name}: {thumb:?}");
+            }
+        }
     }
 }

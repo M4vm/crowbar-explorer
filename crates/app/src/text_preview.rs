@@ -188,11 +188,11 @@ pub fn kind(name: &Path) -> Kind {
 }
 
 /// Reads the first [`LIMIT`] bytes of `path`, and whether there is more.
-/// std opens with every share mode, so a log being written still reads.
+/// Opened with every share mode, so a log being written still reads.
 // On a "crowbar-text-read" thread, never the UI thread.
 #[allow(clippy::disallowed_methods)]
 fn read(path: &Path) -> std::io::Result<(Vec<u8>, bool)> {
-    let file = std::fs::File::open(path)?;
+    let file = crowbar_fs_engine::open_regular(path)?;
     let mut bytes = Vec::with_capacity(LIMIT + 1);
     file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
     let cut = bytes.len() > LIMIT;
@@ -592,6 +592,25 @@ mod tests {
         assert_eq!(read(&small).unwrap(), (b"hi\n".to_vec(), false));
         let (bytes, cut) = read(&big).unwrap();
         assert_eq!((bytes.len(), cut), (LIMIT, true));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A named pipe is not waited for: it is no text.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Test setup and cleanup.
+    fn a_pipe_is_not_read() {
+        let dir = std::env::temp_dir().join(format!("crowbar-text-pipe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pipe = dir.join("log.txt");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let (done, got) = crossbeam_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = done.send(read(&pipe).is_err());
+        });
+        assert_eq!(got.recv_timeout(Duration::from_secs(10)), Ok(true));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

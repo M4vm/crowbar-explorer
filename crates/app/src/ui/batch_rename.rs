@@ -3,7 +3,7 @@
 //! over a live preview of every item's old and new name. Esc closes it.
 
 use crate::batch_rename::{BatchRename, Counts, RenameAsk, Stage};
-use crowbar_fs_engine::rename::{Case, Part};
+use crowbar_fs_engine::rename::{Case, Part, Rules};
 use egui::{Color32, RichText, Ui};
 use std::path::PathBuf;
 
@@ -17,6 +17,7 @@ pub fn show(ctx: &egui::Context, batch: &mut BatchRename) -> Option<RenameAsk> {
     let mut ask = None;
     let editing = batch.stage == Stage::Editing;
     let frame = crate::ui::dialog_frame(&ctx.global_style());
+    let edges = frame.total_margin().sum().y;
     let modal = egui::Modal::new(egui::Id::unique("batch rename"))
         .frame(frame)
         .show(ctx, |ui| {
@@ -24,12 +25,20 @@ pub fn show(ctx: &egui::Context, batch: &mut BatchRename) -> Option<RenameAsk> {
             let width = WIDTH.min(ctx.content_rect().width() - 64.0);
             ui.set_width(width);
             crate::ui::dialog_title(ui, title(batch.items.len()));
-            ui.add_enabled_ui(editing, |ui| rules(ui, batch, width));
-            if let Some(e) = &batch.error {
-                ui.colored_label(ui.visuals().error_fg_color, format!("Find: {e}"));
-            }
-            ui.add_space(12.0);
-            preview(ui, batch, width);
+            // In a short window the names get less room, then the rules
+            // scroll with them: the buttons are always there.
+            let list = crate::ui::dialog_list(ui, edges, f32::INFINITY);
+            crate::ui::list_area(list.height)
+                .id_salt("batch rename rules and names")
+                .show(ui, |ui| {
+                    ui.add_enabled_ui(editing, |ui| rules(ui, batch, width));
+                    if let Some(e) = &batch.error {
+                        ui.colored_label(ui.visuals().error_fg_color, format!("Find: {e}"));
+                    }
+                    ui.add_space(12.0);
+                    preview(ui, batch, width, list.height);
+                });
+            let list_end = ui.min_rect().height();
             ui.add_space(8.0);
             status(ui, batch);
             ui.add_space(16.0);
@@ -41,7 +50,7 @@ pub fn show(ctx: &egui::Context, batch: &mut BatchRename) -> Option<RenameAsk> {
                         }
                     }
                     Stage::Renaming | Stage::Undoing => {
-                        ui.spinner();
+                        crate::ui::spinner(ui);
                     }
                     _ => {}
                 }
@@ -65,6 +74,7 @@ pub fn show(ctx: &egui::Context, batch: &mut BatchRename) -> Option<RenameAsk> {
                     }
                 });
             });
+            list.end(ui, list_end);
         });
     if modal.should_close() && ask.is_none() {
         ask = Some(RenameAsk::Dismiss);
@@ -89,6 +99,8 @@ fn rule_label(ui: &mut Ui, text: &str) {
 fn rules(ui: &mut Ui, batch: &mut BatchRename, width: f32) {
     let r = &mut batch.rules;
     let field = width - 96.0;
+    // In a narrow window the last rule is two rows.
+    let wide = width >= 640.0;
     egui::Grid::new("batch rename rules")
         .num_columns(2)
         .min_col_width(72.0)
@@ -121,21 +133,33 @@ fn rules(ui: &mut Ui, batch: &mut BatchRename, width: f32) {
                 ui.radio_value(&mut r.part, Part::Name, "Name");
                 ui.radio_value(&mut r.part, Part::Extension, "Extension");
                 ui.radio_value(&mut r.part, Part::Both, "Both");
-                ui.add_space(16.0);
-                rule_label(ui, "Case");
-                egui::ComboBox::from_id_salt("batch rename case")
-                    .selected_text(case_name(r.case))
-                    .show_ui(ui, |ui| {
-                        for case in [Case::Keep, Case::Lower, Case::Upper, Case::Title] {
-                            ui.selectable_value(&mut r.case, case, case_name(case));
-                        }
-                    });
-                ui.add_space(16.0);
-                rule_label(ui, "Count from");
-                ui.add(egui::DragValue::new(&mut r.start).range(0..=999_999_999));
+                if wide {
+                    ui.add_space(16.0);
+                    rule_label(ui, "Case");
+                    case_and_count(ui, r);
+                }
             });
             ui.end_row();
+            if !wide {
+                rule_label(ui, "Case");
+                ui.horizontal(|ui| case_and_count(ui, r));
+                ui.end_row();
+            }
         });
+}
+
+/// The change of case, and the counter's first number.
+fn case_and_count(ui: &mut Ui, r: &mut Rules) {
+    egui::ComboBox::from_id_salt("batch rename case")
+        .selected_text(case_name(r.case))
+        .show_ui(ui, |ui| {
+            for case in [Case::Keep, Case::Lower, Case::Upper, Case::Title] {
+                ui.selectable_value(&mut r.case, case, case_name(case));
+            }
+        });
+    ui.add_space(16.0);
+    rule_label(ui, "Count from");
+    ui.add(egui::DragValue::new(&mut r.start).range(0..=999_999_999));
 }
 
 fn case_name(case: Case) -> &'static str {
@@ -147,8 +171,10 @@ fn case_name(case: Case) -> &'static str {
     }
 }
 
-/// Every item's old and new name, only the visible rows drawn.
-fn preview(ui: &mut Ui, batch: &BatchRename, width: f32) {
+/// Every item's old and new name, only the visible rows drawn; as many as
+/// fit when what `ui` has is to be `room` high, but some.
+fn preview(ui: &mut Ui, batch: &BatchRename, width: f32, room: f32) {
+    let above = ui.min_rect().height();
     // Rows sit flush: each is ROW tall, so the list scrolls by whole rows.
     ui.spacing_mut().item_spacing.y = 0.0;
     let column = (width - ARROW - 2.0 * 8.0 - 16.0) / 2.0;
@@ -172,10 +198,10 @@ fn preview(ui: &mut Ui, batch: &BatchRename, width: f32) {
         egui::Stroke::new(1.0, crate::theme::hairline(ui.visuals())),
     );
     ui.add_space(4.0);
-    let height = (batch.items.len() as f32 * (ROW + ui.spacing().item_spacing.y)).clamp(ROW, 300.0);
-    egui::ScrollArea::vertical()
-        .max_height(height)
-        .min_scrolled_height(height)
+    let heads = ui.min_rect().height() - above;
+    let most = (room - above - heads).clamp(3.0 * ROW, 300.0);
+    let height = (batch.items.len() as f32 * (ROW + ui.spacing().item_spacing.y)).clamp(ROW, most);
+    crate::ui::list_area(height)
         .auto_shrink([false, true])
         .show_rows(ui, ROW, batch.items.len(), |ui, rows| {
             for i in rows {

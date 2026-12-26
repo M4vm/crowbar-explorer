@@ -112,6 +112,10 @@ fn main() -> anyhow::Result<()> {
     for (name, value) in &args.root_env {
         std::env::set_var(name, value);
     }
+    #[cfg(target_os = "linux")]
+    let leave = one_window::take_leave();
+    #[cfg(not(target_os = "linux"))]
+    let leave: Option<OsString> = None;
     // Reads the time zone's and language's files now, so that no frame does.
     #[cfg(target_os = "linux")]
     let _ = crowbar_fs_engine::local_date_time(std::time::SystemTime::now());
@@ -128,7 +132,7 @@ fn main() -> anyhow::Result<()> {
         if let Some(place) = one_window::place() {
             let knock = args.can_join().then(|| one_window::Knock {
                 folder: (!args.restore).then(|| args.start.clone()),
-                token: std::env::var_os("XDG_ACTIVATION_TOKEN"),
+                token: leave.clone(),
             });
             if knock.is_some() {
                 one_window::let_others_in_front();
@@ -139,7 +143,8 @@ fn main() -> anyhow::Result<()> {
             }
         }
     }
-    let keep_tabs = args.restore;
+    #[cfg(windows)]
+    tell_uninstaller();
     // The settings: read unless benchmarking (runs stay comparable), kept
     // unless a flag set one for this run only.
     let settings_load = (!args.scroll_bench)
@@ -168,7 +173,10 @@ fn main() -> anyhow::Result<()> {
         "Crowbar Explorer",
         options,
         Box::new(move |cc| {
-            let restored = restore.and_then(|r| r.take(std::time::Duration::from_millis(50)));
+            let restored = restore.map(|r| r.take(std::time::Duration::from_millis(50)));
+            // Tabs that are there but not read (in time) are left as they are.
+            let keep_tabs = matches!(restored, Some(Ok(_)));
+            let restored = restored.and_then(|r| r.ok().flatten());
             // The first pane opens where the restored tabs had the keys.
             let start = restored
                 .as_ref()
@@ -176,7 +184,8 @@ fn main() -> anyhow::Result<()> {
                 .map(|p| p.to_path_buf())
                 .unwrap_or(start);
             let mut app = app::CrowbarApp::new(cc, start, fonts, bench, grid, wait_sizes, accent)?;
-            let settings = settings_load.and_then(|s| s.take(std::time::Duration::from_millis(50)));
+            let settings =
+                settings_load.and_then(|s| s.take(std::time::Duration::from_millis(50)).ok()?);
             if let Some(settings) = &settings {
                 app.apply_settings(&cc.egui_ctx, settings);
             }
@@ -202,6 +211,8 @@ fn main() -> anyhow::Result<()> {
             if let Some(listener) = listener {
                 app.listen(&cc.egui_ctx, listener);
             }
+            #[cfg(target_os = "linux")]
+            app.started_with(leave);
             // After the settings: they say whether, and when it last ran.
             // Not as root: nothing goes online or starts programs there.
             if !bench && !crowbar_fs_engine::is_root() {
@@ -396,7 +407,10 @@ fn for_explorer(arg: &std::ffi::OsStr) -> bool {
 #[cfg_attr(not(windows), allow(dead_code))] // Tested everywhere, used on Windows.
 fn explorer_command_line(args: &[OsString]) -> Vec<OsString> {
     let quote = |s: &str| {
-        if s.contains(' ') && !s.starts_with('"') {
+        // Explorer splits its line at commas too; more switches may follow
+        // one (`/root,C:\,/select,C:\x`).
+        let comma = s.contains(',') && !s.contains(",/");
+        if (s.contains(' ') || comma) && !s.starts_with('"') {
             format!("\"{s}\"")
         } else {
             s.to_owned()
@@ -471,7 +485,8 @@ fn native_options(args: &Args) -> eframe::NativeOptions {
             wgpu::Backends::from_env().unwrap_or(wgpu::Backends::DX12);
     }
     // BC7 textures for thumbnails (docs/BENCHMARKS.md, "Thumbnails"): every
-    // DirectX 12 GPU has them; without them thumbnails are uploaded as RGBA.
+    // DirectX 12 GPU has them, and most on Linux; without them thumbnails are
+    // kept and uploaded as RGBA.
     // Less private memory (BENCHMARKS.md, "Process memory"): small allocator
     // blocks (8-64 MB, not 128-256 MB) save 180 MB, and a descriptor heap for
     // 65,536 texture views, not 1,000,000, saves 30 MB. Thumbnails share
@@ -481,8 +496,7 @@ fn native_options(args: &Args) -> eframe::NativeOptions {
         let base = std::sync::Arc::clone(&setup.device_descriptor);
         setup.device_descriptor = std::sync::Arc::new(move |adapter| {
             let mut descriptor = base(adapter);
-            descriptor.required_features |=
-                adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC;
+            descriptor.required_features |= thumbs::bc7_feature(adapter);
             descriptor.memory_hints = wgpu::MemoryHints::MemoryUsage;
             descriptor.required_limits.max_non_sampler_bindings = thumbs::GPU_TEXTURE_VIEWS;
             descriptor
@@ -505,6 +519,16 @@ fn use_parent_console() {
         // SAFETY: no pointers; fails harmlessly without a parent console.
         let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     }
+}
+
+/// Lets the uninstaller know that a Crowbar is open, whose files it could not
+/// remove (packaging/windows/crowbar.iss looks for this name).
+#[cfg(windows)]
+fn tell_uninstaller() {
+    use windows::Win32::System::Threading::CreateMutexW;
+    // SAFETY: a constant name and no attributes. The handle is left open:
+    // Windows closes it with the process, which is what it tells of.
+    let _ = unsafe { CreateMutexW(None, false, windows::core::w!("CrowbarExplorerIsOpen")) };
 }
 
 /// Reads Segoe UI from the Windows fonts folder (not bundled: it is a system font).
@@ -686,6 +710,14 @@ mod tests {
         assert_eq!(
             line(r"/select,C:\x.txt"),
             [OsString::from(r"/select,C:\x.txt")]
+        );
+        assert_eq!(
+            line(r"/select,C:\a,b.txt"),
+            [OsString::from(r#"/select,"C:\a,b.txt""#)]
+        );
+        assert_eq!(
+            line(r"/root,C:\,/select,C:\x"),
+            [OsString::from(r"/root,C:\,/select,C:\x")]
         );
         assert_eq!(
             line("shell:My Music"),

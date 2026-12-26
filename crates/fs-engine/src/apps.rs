@@ -92,6 +92,7 @@ pub fn file_type(items: &[PathBuf]) -> FileType {
     let mut names: HashSet<String> = apps.iter().map(|a| a.name.clone()).collect();
     let mut others: Vec<App> = desktop_entries(&dirs.data)
         .into_iter()
+        .filter(|e| !e.no_display)
         .filter(|e| ["%f", "%F", "%u", "%U"].iter().any(|c| e.exec.contains(c)))
         .filter(|e| names.insert(e.name.clone()))
         .map(|e| App {
@@ -590,10 +591,12 @@ struct Entry {
     name: String,
     exec: String,
     terminal: bool,
+    /// Not in menus: only there for the types it opens.
+    no_display: bool,
     types: Vec<String>,
 }
 
-/// Every application in `data`'s `applications` folders that can be shown;
+/// Every application in `data`'s `applications` folders;
 /// an id found in an earlier folder hides the later ones.
 fn desktop_entries(data: &[PathBuf]) -> Vec<Entry> {
     let lang = language();
@@ -642,7 +645,7 @@ impl Names {
         // How many arguments the entry naming a program has: the plainest
         // command names it (a browser, not a web page kept as a program).
         let mut plain: HashMap<String, usize> = HashMap::new();
-        for e in entries {
+        for e in entries.into_iter().filter(|e| !e.no_display) {
             let mut args = split_exec(&e.exec)
                 .unwrap_or_default()
                 .into_iter()
@@ -696,7 +699,7 @@ fn collect_desktop_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf
 }
 
 /// The `[Desktop Entry]` group of a desktop file, if it is an application
-/// to show.
+/// (`Hidden` means that it was removed).
 fn parse_desktop(id: &str, text: &str, lang: &str) -> Option<Entry> {
     let mut in_group = false;
     let mut keys: HashMap<&str, &str> = HashMap::new();
@@ -714,7 +717,7 @@ fn parse_desktop(id: &str, text: &str, lang: &str) -> Option<Entry> {
         }
     }
     let flag = |key: &str| keys.get(key).is_some_and(|v| *v == "true");
-    if keys.get("Type") != Some(&"Application") || flag("Hidden") || flag("NoDisplay") {
+    if keys.get("Type") != Some(&"Application") || flag("Hidden") {
         return None;
     }
     let exec = unescape(keys.get("Exec")?);
@@ -742,6 +745,7 @@ fn parse_desktop(id: &str, text: &str, lang: &str) -> Option<Entry> {
         name,
         exec,
         terminal: flag("Terminal"),
+        no_display: flag("NoDisplay"),
         types,
     })
 }
@@ -770,7 +774,8 @@ pub fn unescape(value: &str) -> String {
 /// What the `mimeapps.list` files say.
 #[derive(Debug, Default)]
 struct MimeApps {
-    /// Per type, the default programs in order of preference.
+    /// Per type, the default programs in order of preference, but for those
+    /// removed by a file that takes precedence.
     defaults: HashMap<String, Vec<String>>,
     /// Added by a file and not removed by one that takes precedence.
     added: HashMap<String, Vec<String>>,
@@ -817,14 +822,15 @@ impl MimeApps {
                 .map(str::to_owned);
             let mime = mime.trim().to_owned();
             match group {
-                "[Default Applications]" => self.defaults.entry(mime).or_default().extend(ids),
-                "[Added Associations]" => {
+                "[Default Applications]" | "[Added Associations]" => {
                     // A file before this one removed it: it stays removed.
                     let removed = self.removed.get(&mime);
-                    let ids: Vec<String> = ids
-                        .filter(|id| !removed.is_some_and(|r| r.contains(id)))
-                        .collect();
-                    self.added.entry(mime).or_default().extend(ids);
+                    let ids = ids.filter(|id| !removed.is_some_and(|r| r.contains(id)));
+                    let list = match group {
+                        "[Default Applications]" => &mut self.defaults,
+                        _ => &mut self.added,
+                    };
+                    list.entry(mime).or_default().extend(ids);
                 }
                 "[Removed Associations]" => self.removed.entry(mime).or_default().extend(ids),
                 _ => {}
@@ -873,7 +879,13 @@ fn choose(types: &[String], mime: &MimeDb, entries: &[Entry], lists: &MimeApps) 
         let mut here: HashMap<&str, usize> = HashMap::new();
         for (distance, member) in family.iter().enumerate() {
             let removed = lists.removed.get(member);
-            let added = lists.added.get(member).into_iter().flatten();
+            // The spec wants a default program to be associated with the type
+            // some way. The desktops do not check, and open files with it all
+            // the same (Okular, whose main file names no PDF): so it is.
+            let added = [&lists.added, &lists.defaults]
+                .into_iter()
+                .filter_map(|list| list.get(member))
+                .flatten();
             let listed = entries
                 .iter()
                 .filter(|e| e.types.iter().any(|x| x == member))
@@ -910,7 +922,7 @@ fn choose(types: &[String], mime: &MimeDb, entries: &[Entry], lists: &MimeApps) 
             .find(|id| rank.contains_key(id.as_str()))
             .cloned()
     });
-    let mut apps: Vec<(bool, usize, App)> = rank
+    let mut apps: Vec<(bool, usize, bool, App)> = rank
         .into_iter()
         .filter_map(|(id, distance)| {
             let e = by_id.get(id)?;
@@ -918,6 +930,7 @@ fn choose(types: &[String], mime: &MimeDb, entries: &[Entry], lists: &MimeApps) 
             Some((
                 is_default,
                 distance.min(1),
+                e.no_display,
                 App {
                     id: e.id.clone(),
                     name: e.name.clone(),
@@ -931,12 +944,14 @@ fn choose(types: &[String], mime: &MimeDb, entries: &[Entry], lists: &MimeApps) 
     apps.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then(a.1.cmp(&b.1))
-            .then_with(|| a.2.name.to_lowercase().cmp(&b.2.name.to_lowercase()))
+            .then_with(|| a.3.name.to_lowercase().cmp(&b.3.name.to_lowercase()))
+            .then_with(|| (a.2, &a.3.id).cmp(&(b.2, &b.3.id)))
     });
-    // Two desktop files with the same name (a Flatpak and a package): one.
+    // Two desktop files with the same name (a Flatpak and a package): one,
+    // rather one that is in the menus.
     let mut names = HashSet::new();
     apps.into_iter()
-        .map(|(_, _, app)| app)
+        .map(|(_, _, _, app)| app)
         .filter(|app| names.insert(app.name.clone()))
         .collect()
 }
@@ -1254,6 +1269,7 @@ mod tests {
         assert_eq!(split_exec("  "), None);
     }
 
+    #[cfg(unix)] // Paths as Linux has them.
     #[test]
     fn field_codes_are_filled() {
         let items = vec![PathBuf::from("/a b.txt"), PathBuf::from("/c.txt")];
@@ -1309,8 +1325,13 @@ mod tests {
             parse_desktop("e.desktop", text, "fr_FR").unwrap().name,
             "Text Editor"
         );
-        let hidden = "[Desktop Entry]\nType=Application\nName=X\nExec=x\nNoDisplay=true\n";
-        assert_eq!(parse_desktop("x.desktop", hidden, ""), None);
+        let with = |line: &str| {
+            let text = format!("[Desktop Entry]\nType=Application\nName=X\nExec=x\n{line}\n");
+            parse_desktop("x.desktop", &text, "")
+        };
+        assert_eq!(with("Hidden=true"), None);
+        assert!(with("NoDisplay=true").unwrap().no_display);
+        assert!(!with("NoDisplay=false").unwrap().no_display);
         assert_eq!(unescape(r"a\sb\\c"), r"a b\c");
     }
 
@@ -1334,6 +1355,7 @@ mod tests {
             name: name.into(),
             exec: format!("{id} %F"),
             terminal: false,
+            no_display: false,
             types: s(types),
         }
     }
@@ -1374,6 +1396,52 @@ mod tests {
         assert_eq!(ids(apps), ["vim.desktop", "zed.desktop"]);
         // A C file and a PNG: nothing opens both.
         assert!(choose(&s(&["text/x-csrc", "image/png"]), &db, &entries, &lists).is_empty());
+    }
+
+    /// KDE's Okular: its main desktop file is the default for PDFs and does
+    /// not name them; another, not in menus, does.
+    #[test]
+    fn a_default_that_does_not_name_the_type_is_offered_first() {
+        let hidden = |id: &str, name: &str| Entry {
+            no_display: true,
+            ..entry(id, name, &["application/pdf"])
+        };
+        let entries = vec![
+            entry("evince.desktop", "Evince", &["application/pdf"]),
+            entry("okular.desktop", "Okular", &["application/x-okular"]),
+            hidden("okular_pdf.desktop", "Okular"),
+            hidden("import.desktop", "Import"),
+        ];
+        let db = MimeDb::default();
+        let chosen = |lists: &MimeApps| {
+            let apps = choose(&s(&["application/pdf"]), &db, &entries, lists);
+            let of = |a: App| (a.id, a.default);
+            apps.into_iter().map(of).collect::<Vec<_>>()
+        };
+        let of = |id: &str, default| (id.to_owned(), default);
+        let default = "[Default Applications]\napplication/pdf=okular.desktop\n";
+        let mut lists = MimeApps::default();
+        lists.add(default);
+        assert_eq!(
+            chosen(&lists),
+            [
+                of("okular.desktop", true),
+                of("evince.desktop", false),
+                of("import.desktop", false)
+            ]
+        );
+        // Removed by the user: the system's default does not count.
+        let mut lists = MimeApps::default();
+        lists.add("[Removed Associations]\napplication/pdf=okular.desktop\n");
+        lists.add(default);
+        assert_eq!(
+            chosen(&lists),
+            [
+                of("evince.desktop", false),
+                of("import.desktop", false),
+                of("okular_pdf.desktop", false)
+            ]
+        );
     }
 
     #[test]

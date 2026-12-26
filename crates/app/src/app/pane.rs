@@ -25,9 +25,8 @@ use crowbar_fs_engine::{Lister, Watcher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
 
-use super::commands::{CutMarks, WantSelect};
+use super::commands::{CutMarks, Folders, WantSelect};
 
 /// The most tabs open at once.
 pub const MAX_TABS: usize = 30;
@@ -85,7 +84,7 @@ pub(super) struct Pane {
     pub(super) sizes: crate::sizes::SizesWatch,
     /// A file to select once its folder (just opened) lists it, and when to
     /// stop waiting.
-    pub(super) select_after: Option<(PathBuf, Vec<std::ffi::OsString>, Instant)>,
+    pub(super) select_after: Option<super::commands::SelectAfter>,
     /// A selection box being drawn.
     pub(super) marquee: Option<ui::marquee::Marquee>,
 }
@@ -138,6 +137,11 @@ impl Pane {
         }
     }
 
+    /// Where the user is in it: the folder, and the search in it.
+    pub(super) fn place(&self) -> (PathBuf, Option<(String, Scope)>) {
+        (self.history.current().to_path_buf(), self.query.clone())
+    }
+
     /// What its tab and the window title say: the folder's name, or the
     /// search shown.
     pub(super) fn title(&self) -> String {
@@ -151,6 +155,16 @@ impl Pane {
             format!("What's eating {place}")
         } else {
             place
+        }
+    }
+
+    /// Whether a change in `folders` shows here, so that it is to be read
+    /// again. A search runs again in the pane that `started` the change, and
+    /// on screen if it looks in such a folder.
+    pub(super) fn shows_change(&self, folders: &Folders, started: bool, on_screen: bool) -> bool {
+        match &self.query {
+            None => folders.has(self.folder.path()),
+            Some((_, scope)) => started || (on_screen && folders.any_in(scope)),
         }
     }
 
@@ -249,6 +263,52 @@ impl CrowbarApp {
         if let Some(t) = self.tabs.get_mut(tab) {
             t.focus = slot;
         }
+    }
+
+    /// Every pane, in no order.
+    pub(super) fn panes_mut(&mut self) -> impl Iterator<Item = &mut Pane> {
+        let others = self.tabs.iter_mut().flat_map(|t| t.panes.iter_mut());
+        others.flatten().chain([&mut self.pane])
+    }
+
+    /// The tab and slot of pane `id`, wherever its tab was moved; none once
+    /// it is closed.
+    fn place_of(&self, id: u64) -> Option<(usize, usize)> {
+        if self.pane.id == id {
+            return Some((self.active, self.tab().focus));
+        }
+        self.tabs.iter().enumerate().find_map(|(t, tab)| {
+            let is_it = |p: &Option<Pane>| p.as_ref().is_some_and(|p| p.id == id);
+            Some((t, tab.panes.iter().position(is_it)?))
+        })
+    }
+
+    pub(super) fn is_open(&self, id: u64) -> bool {
+        self.place_of(id).is_some()
+    }
+
+    /// Runs `f` with pane `id` swapped in, then puts the focused one back:
+    /// the keys stay where they are. None if that pane is closed. (`f` must
+    /// not open, close or show tabs.)
+    pub(super) fn on_pane<R>(
+        &mut self,
+        id: u64,
+        f: impl FnOnce(&mut CrowbarApp) -> R,
+    ) -> Option<R> {
+        let (tab, slot) = self.place_of(id)?;
+        let (active, focus) = (self.active, self.tab().focus);
+        if (tab, slot) == (active, focus) {
+            return Some(f(self));
+        }
+        let kept = self.tabs[tab].focus;
+        // About to open in the pane with the keys: `f` may drop its own only.
+        let (menu, drag) = (self.menu.take(), self.drag.take());
+        self.focus_on(tab, slot);
+        let done = f(self);
+        (self.menu, self.drag) = (menu, drag);
+        self.focus_on(active, focus);
+        self.tabs[tab].focus = kept;
+        Some(done)
     }
 
     /// Runs `f` with each pane in turn swapped in, then puts the focused
@@ -415,21 +475,32 @@ impl CrowbarApp {
         self.listener = Some(listener);
     }
 
+    /// The desktop's leave this window was started with.
+    #[cfg(target_os = "linux")]
+    pub fn started_with(&mut self, leave: Option<std::ffi::OsString>) {
+        self.leave = leave;
+    }
+
     /// Opens what other Crowbars were started on, each in a tab.
     pub(super) fn open_handed(&mut self, ctx: &egui::Context) {
         while let Some(ask) = self.listener.as_ref().and_then(|l| l.next()) {
+            let before = self.active;
             self.leave_pane();
             match ask {
                 Ask::Open(folder) => match self.tab_on(&folder) {
                     Some(tab) => self.show_tab(tab),
                     None => self.new_tab(ctx, folder),
                 },
-                // The window that has the user's tabs only comes to the front.
-                Ask::Tabs(kept) if !self.session.is_on() => {
+                // The window that has the user's tabs only comes to the front;
+                // so does this one when they could not be read.
+                Ask::Tabs(Some(kept)) if !self.session.is_on() => {
                     self.add_tabs(ctx, kept);
                     self.keep_tabs();
                 }
                 Ask::Tabs(_) => {}
+            }
+            if self.active != before {
+                self.catch_up(ctx);
             }
         }
     }
@@ -473,16 +544,18 @@ impl CrowbarApp {
     }
 
     /// A second window, on the folder shown here.
-    pub(super) fn new_window(&mut self) {
+    pub(super) fn new_window(&mut self, ctx: &egui::Context) {
         if crowbar_fs_engine::is_root() {
             self.message = Some("A root window starts no programs".into());
             return;
         }
+        self.message = None;
         let folder = self.pane.history.current().to_path_buf();
+        let (trouble, notify) = (self.window_trouble.0.clone(), ctx.clone());
         let spawned = std::thread::Builder::new()
             .name("crowbar-new-window".into())
             .spawn(move || {
-                let child = std::env::current_exe().and_then(|exe| {
+                let child = crate::shell::program::path().and_then(|exe| {
                     std::process::Command::new(exe)
                         .arg("--new-window")
                         .arg(folder)
@@ -494,7 +567,10 @@ impl CrowbarApp {
                 // Waited for, so that none is left behind as a zombie.
                 match child {
                     Ok(mut child) => drop(child.wait()),
-                    Err(e) => eprintln!("cannot open a window: {e}"),
+                    Err(e) => {
+                        let _ = trouble.send(format!("Cannot open a window: {e}"));
+                        notify.request_repaint();
+                    }
                 }
             });
         if let Err(e) = spawned {
@@ -659,6 +735,10 @@ impl CrowbarApp {
     pub(super) fn leave_pane(&mut self) {
         self.pane.rename = None;
         self.pane.marquee = None;
+        // A new folder is selected there, but its name would take the keys.
+        if let Some(want) = &mut self.pane.want {
+            want.rename = false;
+        }
         self.menu = None;
         self.drag = None;
     }
@@ -681,7 +761,7 @@ impl CrowbarApp {
                 let here = self.pane.history.current().to_path_buf();
                 self.new_tab(ctx, here);
             }
-            TabKey::NewWindow => self.new_window(),
+            TabKey::NewWindow => self.new_window(ctx),
             TabKey::Close => self.close_tab(ctx, self.active),
             TabKey::CloseAt(i) => self.close_tab(ctx, i),
             TabKey::Next => self.cycle_tab(false),
@@ -692,6 +772,9 @@ impl CrowbarApp {
             TabKey::OtherPane => self.switch_pane(),
             TabKey::Move(from, to) => self.move_tab(from, to),
             TabKey::ToOtherPane { moving } => self.send_to_other_pane(moving),
+        }
+        if moves {
+            self.catch_up(ctx);
         }
     }
 

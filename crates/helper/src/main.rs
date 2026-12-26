@@ -3,7 +3,9 @@
 //!
 //! ```text
 //! crowbar-helper install [--user SID]     (admin) copy to Program Files, create and start the service
-//! crowbar-helper uninstall                (admin) stop and remove the service, its copy and its index
+//!                                         for SID, or the account signed in to this desktop
+//! crowbar-helper uninstall [--keep-exe]   (admin) stop and remove the service, its copy and its index;
+//!                                         --keep-exe: but not the exe that runs this
 //! crowbar-helper run [--user SID] [--index-dir DIR | --memory] [--drives C:,E:]
 //!                                         (admin) the same work in this console; Ctrl+C stops
 //! crowbar-helper status                   ask the running helper how its drives are doing
@@ -12,6 +14,8 @@
 //! crowbar-helper service --user SID       (started by Windows, not by hand)
 //! ```
 
+#[cfg(windows)]
+mod account;
 #[cfg(windows)]
 mod install;
 #[cfg(windows)]
@@ -43,7 +47,7 @@ mod imp {
     use std::time::{Duration, Instant};
 
     const USAGE: &str =
-        "usage: crowbar-helper install [--user SID] | uninstall | run [--user SID] \
+        "usage: crowbar-helper install [--user SID] | uninstall [--keep-exe] | run [--user SID] \
                          [--index-dir DIR | --memory] [--drives C:,E:] | status | search TEXT... \
                          [--in FOLDER] [--limit N] | recent [--limit N]";
 
@@ -53,8 +57,8 @@ mod imp {
             bail!(USAGE);
         };
         match command.as_str() {
-            "install" => crate::install::install(&user(rest)?),
-            "uninstall" => crate::install::uninstall(),
+            "install" => crate::install::install(&install_user(rest)?),
+            "uninstall" => crate::install::uninstall(rest.iter().any(|a| a == "--keep-exe")),
             "run" => run(rest),
             "service" => crate::service::dispatch(),
             "status" => status(),
@@ -85,6 +89,18 @@ mod imp {
             bail!("not a SID: {sid}");
         }
         Ok(sid)
+    }
+
+    /// `--user SID`, or the account signed in here: with an administrator's
+    /// password typed into the prompt, this process is that administrator's,
+    /// and the service would refuse the person who installed it.
+    fn install_user(args: &[String]) -> Result<String> {
+        if value(args, "--user")?.is_none() {
+            if let Some(sid) = crate::account::signed_in_sid() {
+                return Ok(sid);
+            }
+        }
+        user(args)
     }
 
     fn run(args: &[String]) -> Result<()> {
@@ -221,8 +237,9 @@ mod imp {
             println!("  … {} more sent", items.len() - 20);
         }
         let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        let detailed = items.iter().filter(|i| i.details.is_some()).count();
         println!(
-            "{total} matches, {} sent; connect {:.1} ms, first results {:.1} ms, all {:.1} ms",
+            "{total} matches, {} sent, {detailed} with size and date; connect {:.1} ms, first results {:.1} ms, all {:.1} ms",
             items.len(),
             ms(connected),
             ms(first.unwrap_or(all)),

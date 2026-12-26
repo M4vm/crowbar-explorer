@@ -6,10 +6,12 @@ use crate::folder::FolderModel;
 use crate::icons;
 use crate::selection::Selection;
 use crate::thumbs::Shown;
+use crate::ui::long_list;
 use crate::ui::table::{click_mods, paint_icon, Marks, Scroll, TableOutput, Viewport};
 use crate::ui::Art;
 use crowbar_fs_engine::Entry;
 use crowbar_thumbs::Request;
+use egui::scroll_area::ScrollBarVisibility;
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{Align, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2};
 
@@ -85,9 +87,12 @@ pub fn thumb_edge(edge_px: f32) -> u32 {
         .unwrap_or(sizes[sizes.len() - 1])
 }
 
-/// The request for `entry`'s thumbnail, or `None` for folders.
+/// The request for `entry`'s thumbnail, or `None` for folders, and for search
+/// results whose size and date are still to come: with those the request is
+/// another one, and the picture would be made twice.
 pub fn request(folder: &FolderModel, entry: &Entry, edge: u32) -> Option<Request> {
-    (!entry.is_dir).then(|| Request::new(folder.path(), entry, edge))
+    (!entry.is_dir && !folder.awaits_details(entry))
+        .then(|| Request::new(folder.path(), entry, edge))
 }
 
 /// Draws the grid for `folder`, tiles `edge` points square.
@@ -125,41 +130,53 @@ pub fn show(
             "grid"
         })
         .auto_shrink(false);
-    let row_top = |item: usize| (item / layout.columns) as f32 * stride;
-    match scroll {
-        Scroll::Keep => {}
-        Scroll::Top => area = area.vertical_scroll_offset(0.0),
-        Scroll::Offset(offset) => area = area.vertical_scroll_offset(offset),
-        Scroll::Anchor(item) => area = area.vertical_scroll_offset(row_top(item)),
-        Scroll::Row(item) => {
-            if let Some(v) = last {
-                let top = row_top(item);
-                if top < v.offset {
-                    area = area.vertical_scroll_offset(top);
-                } else if top + stride > v.offset + v.height {
-                    area = area.vertical_scroll_offset(top + stride - v.height);
-                }
-            } else {
-                area = area.vertical_scroll_offset(row_top(item));
+    let row_top = |item: usize| (item / layout.columns) as f64 * f64::from(stride);
+    let jump = match scroll {
+        Scroll::Keep => None,
+        Scroll::Top => Some(0.0),
+        Scroll::Offset(offset) => Some(offset),
+        Scroll::Anchor(item) => Some(row_top(item)),
+        Scroll::Row(item) => match last {
+            Some(v) => {
+                let v = Viewport {
+                    stride,
+                    columns: layout.columns,
+                    ..v
+                };
+                v.offset_to_show(item)
             }
-        }
+            None => Some(row_top(item)),
+        },
+    };
+    let list_id = ui.scope_id().with(("grid list", folder.is_results()));
+    let part = long_list::part(ui, list_id, layout.rows(items), stride, jump);
+    // The part's first item, and how many are in it.
+    let first = part.base * layout.columns;
+    let within = (part.lines * layout.columns).min(items - first);
+    if let Some(offset) = part.offset {
+        area = area.vertical_scroll_offset(offset);
+    }
+    if part.long {
+        area = area.scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden);
     }
     let visuals = ui.visuals().clone();
     let focus = selection.focus();
     let drop_on = marks.drop_on;
     let mut origin_seen = None;
+    let mut field_drawn = false;
     let shown = area.show_viewport(ui, |ui, viewport| {
         ui.style_mut().interaction.selectable_labels = false;
-        let total = Vec2::new(ui.available_width(), layout.rows(items) as f32 * stride);
+        let total = Vec2::new(ui.available_width(), part.lines as f32 * stride);
         ui.set_min_size(total);
         let origin = ui.max_rect().min;
         origin_seen = Some(origin);
-        let range = layout.items_between(viewport.min.y, viewport.max.y, items);
+        let range = layout.items_between(viewport.min.y, viewport.max.y, within);
+        let range = first + range.start..first + range.end;
         for item in range.clone() {
             let Some((flat, entry)) = folder.row(item) else {
                 continue;
             };
-            let rect = layout.rect(origin, item);
+            let rect = layout.rect(origin, item - first);
             let response = ui.interact(
                 rect,
                 ui.scope_id().with(("tile", flat)),
@@ -215,10 +232,11 @@ pub fn show(
             let mut renaming = marks.rename.as_deref_mut().filter(|r| r.flat == flat);
             match renaming.as_deref_mut() {
                 Some(rename) => {
+                    field_drawn = true;
                     let field =
                         Rect::from_min_size(label.min, Vec2::new(label.width(), line_height + 6.0));
                     let mut child = ui.new_child(UiBuilder::new().max_rect(field));
-                    if let Some(end) = rename.show(&mut child) {
+                    if let Some(end) = rename.show(&mut child, item) {
                         out.rename_end = Some(end);
                     }
                 }
@@ -249,17 +267,22 @@ pub fn show(
         }
         range
     });
+    let offset = part.scrolled(ui, shown.state.unclamped_offset().y, shown.inner_rect);
     out.viewport = Some(Viewport {
-        offset: shown.state.clamped_offset().y,
+        offset: offset.max(0.0),
         height: shown.inner_rect.height(),
         stride,
         columns: layout.columns,
         table: None,
     });
+    if !field_drawn {
+        out.rename_end = marks.rename.and_then(|r| r.undrawn());
+    }
     out.visible = shown.inner;
     out.thumb_edge = size;
     out.space = origin_seen.map(|origin| crate::ui::marquee::Space {
         origin,
+        above: row_top(first),
         clip: shown.inner_rect,
         kind: crate::ui::marquee::Kind::Tiles(layout),
         items,

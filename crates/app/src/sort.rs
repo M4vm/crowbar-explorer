@@ -9,15 +9,18 @@
 //!
 //! Name order matches Explorer: on Windows, sort keys come from `LCMapStringEx`
 //! with `SORT_DIGITSASNUMBERS | NORM_IGNORECASE` (the user's locale, digits as
-//! numbers, so "file2" < "file10"), and comparing keys is a byte compare.
-//! Elsewhere a natural, case-insensitive compare stands in.
+//! numbers, so "file2" < "file10"). Elsewhere a natural, case-insensitive order
+//! stands in (`push_natural_key`). Either way comparing keys is a byte compare.
 
 use crate::format;
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use crowbar_fs_engine::Entry;
 use rayon::prelude::*;
-use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::hash::Hash;
 use std::io;
+use std::path::Path;
 use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -98,6 +101,10 @@ pub fn invert(order: &[u32]) -> Arc<[u32]> {
     rows.into()
 }
 
+/// How long the name keys of the last sorted folder are kept for the next sort.
+/// Making them again on all threads is quick, so there is little use in more.
+const KEEP_KEYS: Duration = Duration::from_secs(10);
+
 /// The sort thread. Dropping it ends the thread once its current sort is done.
 pub struct SortWorker {
     requests: Sender<SortRequest>,
@@ -114,7 +121,7 @@ impl SortWorker {
             .spawn(move || {
                 let mut cache = NameKeyCache::default();
                 // Ends when the SortWorker (the sender) is dropped.
-                while let Ok(first) = req_rx.recv() {
+                while let Some(first) = next_request(&req_rx, &mut cache, KEEP_KEYS) {
                     let mut queue = vec![first];
                     queue.extend(req_rx.try_iter());
                     for req in newest_per_folder(queue) {
@@ -152,6 +159,44 @@ impl SortWorker {
     }
 }
 
+/// Waits for the next request; `None` once the [`SortWorker`] is gone. If none
+/// comes for `keep`, the name keys are freed: one timed wait after a sort, so an
+/// idle thread is not woken again.
+fn next_request(
+    requests: &Receiver<SortRequest>,
+    cache: &mut NameKeyCache,
+    keep: Duration,
+) -> Option<SortRequest> {
+    if cache.keys.len() > 0 {
+        match requests.recv_timeout(keep) {
+            Ok(req) => return Some(req),
+            Err(RecvTimeoutError::Disconnected) => return None,
+            Err(RecvTimeoutError::Timeout) => {
+                let large = cache.keys.bytes.capacity() > 1 << 20;
+                *cache = NameKeyCache::default();
+                if large {
+                    give_back_memory();
+                }
+            }
+        }
+    }
+    requests.recv().ok()
+}
+
+/// Sorting a huge folder leaves free memory behind that glibc would keep, in
+/// every thread that took part.
+fn give_back_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: glibc's own function, declared as in malloc.h; it frees unused
+        // pages and is safe to call at any time.
+        unsafe { malloc_trim(0) };
+    }
+}
+
 /// The requests worth doing, in arrival order: the newest per folder model,
 /// and none for models that no longer exist.
 fn newest_per_folder(queue: Vec<SortRequest>) -> Vec<SortRequest> {
@@ -173,7 +218,7 @@ fn newest_per_folder(queue: Vec<SortRequest>) -> Vec<SortRequest> {
 #[derive(Default)]
 struct NameKeyCache {
     folder_id: u64,
-    keys: Vec<NameKey>,
+    keys: NameKeys,
 }
 
 impl NameKeyCache {
@@ -182,9 +227,66 @@ impl NameKeyCache {
             self.folder_id = folder_id;
             self.keys.clear();
         }
-        let start = self.keys.len();
-        self.keys
-            .par_extend(entries[start..].par_iter().map(|e| NameKey::new(e)));
+        self.keys.extend(&entries[self.keys.len()..]);
+    }
+}
+
+/// Keys whose byte order is Explorer's name order, one after the other in one
+/// buffer: a box for each would take more memory than the keys themselves.
+#[derive(Default)]
+struct NameKeys {
+    bytes: Vec<u8>,
+    /// Where each key ends (and the next one starts).
+    ends: Vec<usize>,
+}
+
+impl NameKeys {
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.ends.clear();
+    }
+
+    fn get(&self, i: usize) -> &[u8] {
+        let start = if i == 0 { 0 } else { self.ends[i - 1] };
+        &self.bytes[start..self.ends[i]]
+    }
+
+    /// The first eight bytes as a number, which orders like the keys do except
+    /// that different keys can have the same start.
+    fn start(&self, i: usize) -> u64 {
+        let key = self.get(i);
+        let mut start = [0; 8];
+        let len = key.len().min(8);
+        start[..len].copy_from_slice(&key[..len]);
+        u64::from_be_bytes(start)
+    }
+
+    /// Adds the keys of the entries' names (their file names, for search
+    /// results), made on all threads.
+    fn extend(&mut self, entries: &[&Entry]) {
+        let pieces: Vec<NameKeys> = entries
+            .par_chunks(4096)
+            .map(|entries| {
+                let mut keys = NameKeys::default();
+                for entry in entries {
+                    push_name_key(crate::search::leaf(&entry.name), &mut keys.bytes);
+                    keys.ends.push(keys.bytes.len());
+                }
+                keys
+            })
+            .collect();
+        self.bytes
+            .reserve(pieces.iter().map(|p| p.bytes.len()).sum());
+        self.ends.reserve(entries.len());
+        for piece in pieces {
+            let start = self.bytes.len();
+            self.bytes.extend_from_slice(&piece.bytes);
+            self.ends.extend(piece.ends.iter().map(|end| start + end));
+        }
     }
 }
 
@@ -205,113 +307,165 @@ fn sort_order(
     }
     cache.update(folder_id, &entries);
     let names = &cache.keys;
-    let types: Vec<String> = match key.column {
-        Column::Type => entries.iter().map(|e| format::type_name(e)).collect(),
-        _ => Vec::new(),
-    };
-    let folders: Vec<NameKey> = match key.column {
-        Column::Folder => entries
-            .par_iter()
-            .map(|e| NameKey::of(crate::search::parent(&e.name)))
-            .collect(),
-        _ => Vec::new(),
-    };
-    let column_cmp = |a: usize, b: usize| -> Ordering {
-        let (ea, eb) = (entries[a], entries[b]);
-        match key.column {
-            Column::Name | Column::Relevance => Ordering::Equal,
-            Column::Folder => folders[a].cmp(&folders[b]),
-            Column::Modified => ea.modified.cmp(&eb.modified),
-            Column::Type => types[a].cmp(&types[b]),
-            Column::Size => ea.size.cmp(&eb.size),
+    let asc = key.ascending;
+    match key.column {
+        Column::Name | Column::Relevance => sorted_by(&entries, names, asc, |_| ()),
+        Column::Folder => {
+            let parents = entries.iter().map(|e| crate::search::parent(&e.name));
+            let folders = ranks(parents, |_, parent| name_key(parent));
+            sorted_by(&entries, names, asc, |i| folders[i])
         }
-    };
-    let mut order: Vec<u32> = (0..entries.len() as u32).collect();
-    order.par_sort_unstable_by(|&a, &b| {
-        let (a, b) = (a as usize, b as usize);
-        let ord = entries[b]
-            .is_dir
-            .cmp(&entries[a].is_dir)
-            .then_with(|| column_cmp(a, b))
-            .then_with(|| names[a].cmp(&names[b]))
-            .then_with(|| a.cmp(&b));
-        if key.ascending {
+        Column::Modified => sorted_by(&entries, names, asc, |i| entries[i].modified),
+        Column::Type => {
+            // All that `type_name` looks at.
+            let kinds = entries
+                .iter()
+                .map(|e| (e.is_dir, e.link, Path::new(&e.name).extension()));
+            let types = ranks(kinds, |i, _| format::type_name(entries[i]));
+            sorted_by(&entries, names, asc, |i| types[i])
+        }
+        Column::Size => sorted_by(&entries, names, asc, |i| entries[i].size),
+    }
+}
+
+/// The order of [`sort_order`], where `column` gives an entry's value in the
+/// column. That and the start of the name are sorted along with the index: most
+/// comparisons end there, and need not look up two entries all over the memory.
+fn sorted_by<C: Ord + Copy + Send>(
+    entries: &[&Entry],
+    names: &NameKeys,
+    ascending: bool,
+    column: impl Fn(usize) -> C + Sync,
+) -> Vec<u32> {
+    let mut rows: Vec<(bool, C, u64, u32)> = (0..entries.len())
+        .into_par_iter()
+        .map(|i| (!entries[i].is_dir, column(i), names.start(i), i as u32))
+        .collect();
+    rows.par_sort_unstable_by(|a, b| {
+        let ord = (a.0, a.1, a.2)
+            .cmp(&(b.0, b.1, b.2))
+            .then_with(|| names.get(a.3 as usize).cmp(names.get(b.3 as usize)))
+            .then_with(|| a.3.cmp(&b.3));
+        if ascending {
             ord
         } else {
             ord.reverse()
         }
     });
-    order
+    rows.into_iter().map(|row| row.3).collect()
 }
 
-/// A precomputed key whose plain `Ord` is Explorer's name order.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct NameKey(
-    #[cfg(windows)] Box<[u8]>,
-    #[cfg(not(windows))] Box<[NaturalPart]>,
-);
-
-impl NameKey {
-    /// The key of an entry's name (its file name, for search results).
-    fn new(entry: &Entry) -> Self {
-        Self::of(crate::search::leaf(&entry.name))
-    }
-
-    fn of(name: &std::ffi::OsStr) -> Self {
-        #[cfg(windows)]
-        {
-            use std::os::windows::ffi::OsStrExt;
-            let wide: Vec<u16> = name.encode_wide().collect();
-            Self(win::sort_key(&wide).unwrap_or_else(|| {
-                // Fallback keeps the order total: raw UTF-16 bytes.
-                wide.iter().flat_map(|c| c.to_be_bytes()).collect()
-            }))
+/// Each item's place in the order of `name`, equal for equal names. Many entries
+/// share a type or a folder, so `name` is only made, and compared, once for each
+/// different item; it also gets the index of the first of them.
+fn ranks<T: Copy + Eq + Hash + Sync, N: Ord + Send>(
+    items: impl Iterator<Item = T>,
+    name: impl Fn(usize, T) -> N + Sync,
+) -> Vec<u32> {
+    let mut ids = HashMap::new();
+    let mut different: Vec<(usize, T)> = Vec::new();
+    let mut ranks: Vec<u32> = items
+        .enumerate()
+        .map(|(i, item)| {
+            *ids.entry(item).or_insert_with(|| {
+                different.push((i, item));
+                different.len() as u32 - 1
+            })
+        })
+        .collect();
+    let mut names: Vec<(N, usize)> = (different.par_iter().enumerate())
+        .map(|(id, &(i, item))| (name(i, item), id))
+        .collect();
+    names.par_sort_unstable();
+    let mut rank_of = vec![0; names.len()];
+    let mut rank = 0;
+    for (i, (name, id)) in names.iter().enumerate() {
+        // Two items can have one name: "jpg" and "JPG" are one type.
+        if i > 0 && *name != names[i - 1].0 {
+            rank += 1;
         }
-        #[cfg(not(windows))]
-        {
-            Self(natural_parts(&name.to_string_lossy()))
+        rank_of[*id] = rank;
+    }
+    for rank in &mut ranks {
+        *rank = rank_of[*rank as usize];
+    }
+    ranks
+}
+
+fn name_key(name: &OsStr) -> Vec<u8> {
+    let mut key = Vec::new();
+    push_name_key(name, &mut key);
+    key
+}
+
+/// Adds the sort key of `name` to `key`.
+fn push_name_key(name: &OsStr, key: &mut Vec<u8>) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = name.encode_wide().collect();
+        match win::sort_key(&wide) {
+            Some(made) => key.extend_from_slice(&made),
+            // Fallback keeps the order total: raw UTF-16 bytes.
+            None => key.extend(wide.iter().flat_map(|c| c.to_be_bytes())),
         }
     }
+    #[cfg(not(windows))]
+    push_natural_key(&name.to_string_lossy(), key);
 }
 
-/// One run of a name split for natural ordering: text (lowercased) or a number.
-/// Numbers sort before text, and compare by value, then by digit count, so
-/// "a1" < "a01" < "a2" < "a10" < "ab".
+/// Adds a key whose byte order is the natural order of names, ignoring case
+/// (portable fallback): numbers sort before text, by value, then by digit
+/// count, so "a1" < "a01" < "a2" < "a10" < "ab".
+///
+/// The key is the name in lowercase with each number replaced by
+/// - how many bytes its value takes (0 to 16),
+/// - the value in those bytes, highest first,
+/// - its digit count: one byte, or 255 and eight bytes.
+///
+/// What ends a run of text (the end of the key, or a number's first byte) is
+/// thus lower than any byte that goes on with it: the few control characters
+/// that are not get a `CONTROL` in front.
 #[cfg(any(not(windows), test))]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub enum NaturalPart {
-    Number { value: u128, digits: usize },
-    Text(String),
-}
-
-/// Splits a name into lowercase text runs and number runs (portable fallback).
-#[cfg(any(not(windows), test))]
-pub fn natural_parts(name: &str) -> Box<[NaturalPart]> {
-    let mut parts = Vec::new();
+fn push_natural_key(name: &str, key: &mut Vec<u8>) {
+    /// Higher than a number's first byte; itself the last byte it stands before.
+    const CONTROL: u8 = 17;
+    let push_text = |key: &mut Vec<u8>, byte: u8| {
+        if byte <= CONTROL {
+            key.push(CONTROL);
+        }
+        key.push(byte);
+    };
     let mut chars = name.chars().peekable();
-    while let Some(&c) = chars.peek() {
-        if c.is_ascii_digit() {
-            let mut digits = String::new();
-            while let Some(&d) = chars.peek().filter(|d| d.is_ascii_digit()) {
-                digits.push(d);
+    while let Some(c) = chars.next() {
+        if let Some(first) = c.to_digit(10) {
+            let (mut value, mut digits) = (u128::from(first), 1usize);
+            while let Some(d) = chars.peek().and_then(|c| c.to_digit(10)) {
+                // Over 38 digits saturates; such names are not worth more.
+                value = value.saturating_mul(10).saturating_add(d.into());
+                digits += 1;
                 chars.next();
             }
-            // Over 38 digits saturates; such names are not worth more.
-            let value = digits.parse().unwrap_or(u128::MAX);
-            parts.push(NaturalPart::Number {
-                value,
-                digits: digits.len(),
-            });
+            let unused = value.leading_zeros() as usize / 8;
+            key.push(16 - unused as u8);
+            key.extend_from_slice(&value.to_be_bytes()[unused..]);
+            match u8::try_from(digits) {
+                Ok(digits) if digits < 255 => key.push(digits),
+                _ => {
+                    key.push(255);
+                    key.extend_from_slice(&(digits as u64).to_be_bytes());
+                }
+            }
+        } else if c.is_ascii() {
+            push_text(key, c.to_ascii_lowercase() as u8);
         } else {
-            let mut text = String::new();
-            while let Some(&t) = chars.peek().filter(|t| !t.is_ascii_digit()) {
-                text.extend(t.to_lowercase());
-                chars.next();
+            for lower in c.to_lowercase() {
+                for &byte in lower.encode_utf8(&mut [0; 4]).as_bytes() {
+                    push_text(key, byte);
+                }
             }
-            parts.push(NaturalPart::Text(text));
         }
     }
-    parts.into_boxed_slice()
 }
 
 #[cfg(windows)]
@@ -372,6 +526,7 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cmp::Ordering;
     use std::time::{Duration, SystemTime};
 
     fn entry(name: &str, is_dir: bool, size: u64, age_secs: u64) -> Entry {
@@ -473,11 +628,175 @@ mod tests {
         assert_eq!(k.clicked(Column::Size), key(Column::Size, true));
     }
 
+    /// Numbers below the one asked for, the same ones in each run.
+    fn random_numbers() -> impl FnMut(usize) -> usize {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        move |below| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 32) as usize % below
+        }
+    }
+
+    fn natural_key(name: &str) -> Vec<u8> {
+        let mut key = Vec::new();
+        push_natural_key(name, &mut key);
+        key
+    }
+
     #[test]
-    fn natural_parts_order() {
+    fn natural_key_order() {
         let mut names = ["a10", "a2", "B1", "a01", "a1", "ab", "a"];
-        names.sort_by_key(|n| natural_parts(n));
+        names.sort_by_key(|n| natural_key(n));
         assert_eq!(names, ["a", "a1", "a01", "a2", "a10", "ab", "B1"]);
+    }
+
+    /// The order the byte keys stand for, spelled out: a name as runs of text
+    /// (lowercased) and numbers.
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum NaturalPart {
+        Number { value: u128, digits: usize },
+        Text(String),
+    }
+
+    fn natural_parts(name: &str) -> Vec<NaturalPart> {
+        let mut parts = Vec::new();
+        let mut chars = name.chars().peekable();
+        while let Some(&c) = chars.peek() {
+            if c.is_ascii_digit() {
+                let mut digits = String::new();
+                while let Some(&d) = chars.peek().filter(|d| d.is_ascii_digit()) {
+                    digits.push(d);
+                    chars.next();
+                }
+                parts.push(NaturalPart::Number {
+                    value: digits.parse().unwrap_or(u128::MAX),
+                    digits: digits.len(),
+                });
+            } else {
+                let mut text = String::new();
+                while let Some(&t) = chars.peek().filter(|t| !t.is_ascii_digit()) {
+                    text.extend(t.to_lowercase());
+                    chars.next();
+                }
+                parts.push(NaturalPart::Text(text));
+            }
+        }
+        parts
+    }
+
+    #[test]
+    fn natural_keys_order_like_natural_parts() {
+        let same_order = |names: &[String]| {
+            let keys: Vec<_> = names.iter().map(|n| natural_key(n)).collect();
+            let parts: Vec<_> = names.iter().map(|n| natural_parts(n)).collect();
+            for (a, b) in (0..names.len()).flat_map(|a| (0..a).map(move |b| (a, b))) {
+                let (ours, right) = (keys[a].cmp(&keys[b]), parts[a].cmp(&parts[b]));
+                assert_eq!(ours, right, "{:?} and {:?}", names[a], names[b]);
+            }
+        };
+
+        // Around the largest value, and digit counts that need more than a byte.
+        let max = u128::MAX.to_string();
+        let mut names = vec![max.replace("455", "454"), max.replace("455", "456")];
+        for n in [1, 2, 37, 38, 39, 40, 254, 255, 256, 257, 512, 70_000] {
+            names.extend(["0", "9"].map(|digit| digit.repeat(n)));
+            names.push("0".repeat(n) + "7");
+            names.push("0".repeat(n) + &max);
+        }
+        names.extend(
+            "255 256 65535 65536 a ß ẞ k \u{212a} ς σ Σ \u{fffd}"
+                .split(' ')
+                .map(String::from),
+        );
+        names.extend(names.clone().iter().map(|n| format!("a{n}b")));
+        names.push(max);
+        same_order(&names);
+
+        let chars: Vec<char> = "001199aAbBzZ .-_\0\u{1}\u{2}\u{10}\u{11}\u{12}\u{1f}éÉİΣ日😀٣"
+            .chars()
+            .collect();
+        let mut random = random_numbers();
+        for _ in 0..200 {
+            let mut names = vec![String::new()];
+            for _ in 0..80 {
+                // Each goes on where another one, or a part of it, stops.
+                let other = &names[random(names.len())];
+                let keep = random(other.chars().count() + 1);
+                let mut name: String = other.chars().take(keep).collect();
+                name.extend((0..random(6)).map(|_| chars[random(chars.len())]));
+                names.push(name);
+            }
+            same_order(&names);
+        }
+    }
+
+    /// The order of [`sort_order`] spelled out: folders first, then the column,
+    /// then the name, then as they arrived.
+    #[test]
+    fn every_column_orders_like_comparing_entries() {
+        let mut random = random_numbers();
+        let mut one_of = |all: &str| {
+            let all: Vec<&str> = all.split('|').collect();
+            all[random(all.len())].to_string()
+        };
+        let names: Vec<String> = (0..3_000)
+            .map(|_| {
+                one_of("/a|/A|/a2|/a10|/a 1|/b/c")
+                    + "/"
+                    + &one_of("x|X|photo|Photo 2|photo 10|long name 7|long name 12||é")
+                    + &one_of("|.|.txt|.TXT|.jpg|.é|.É|.tar.gz")
+            })
+            .collect();
+        let entries: Vec<Entry> = names
+            .iter()
+            .map(|name| {
+                let at = Duration::new(random(3) as u64, random(3) as u32);
+                Entry {
+                    is_dir: random(4) == 0,
+                    link: random(4) == 0,
+                    size: [0, 1, 256, u64::MAX][random(4)],
+                    modified: match random(4) {
+                        0 => None,
+                        1 => SystemTime::UNIX_EPOCH.checked_sub(at),
+                        _ => Some(SystemTime::UNIX_EPOCH + at),
+                    },
+                    ..entry(name, false, 0, 0)
+                }
+            })
+            .collect();
+        let chunks: Vec<Arc<[Entry]>> = entries.chunks(700).map(|c| c.into()).collect();
+        let folder = |e: &Entry| name_key(crate::search::parent(&e.name));
+        for column in [
+            Column::Name,
+            Column::Folder,
+            Column::Modified,
+            Column::Type,
+            Column::Size,
+        ] {
+            let mut expected: Vec<u32> = (0..entries.len() as u32).collect();
+            expected.sort_by(|&a, &b| {
+                let (a, b) = (&entries[a as usize], &entries[b as usize]);
+                let by_column = match column {
+                    Column::Name | Column::Relevance => Ordering::Equal,
+                    Column::Folder => folder(a).cmp(&folder(b)),
+                    Column::Modified => a.modified.cmp(&b.modified),
+                    Column::Type => format::type_name(a).cmp(&format::type_name(b)),
+                    Column::Size => a.size.cmp(&b.size),
+                };
+                let name = |e: &Entry| name_key(crate::search::leaf(&e.name));
+                (b.is_dir.cmp(&a.is_dir))
+                    .then(by_column)
+                    .then_with(|| name(a).cmp(&name(b)))
+            });
+            let mut cache = NameKeyCache::default();
+            let up = sort_order(&chunks, key(column, true), 1, &mut cache);
+            assert!(up == expected, "{column:?}");
+            expected.reverse();
+            let down = sort_order(&chunks, key(column, false), 1, &mut cache);
+            assert!(down == expected, "{column:?}, descending");
+        }
     }
 
     #[test]
@@ -490,7 +809,60 @@ mod tests {
         assert_eq!(cache.keys.len(), 2);
         cache.update(8, &[&b]);
         assert_eq!((cache.folder_id, cache.keys.len()), (8, 1));
-        assert_eq!(cache.keys[0], NameKey::new(&b));
+        assert_eq!(cache.keys.get(0), name_key(&b.name));
+    }
+
+    /// Keys made in several goes, and in several pieces, are each entry's own.
+    #[test]
+    fn keys_stay_with_their_entries() {
+        let entries: Vec<Entry> = (0..10_000)
+            .map(|i| entry(&format!("{}{i}", "x".repeat(i % 7)), false, 0, 0))
+            .collect();
+        let entries: Vec<&Entry> = entries.iter().collect();
+        let mut cache = NameKeyCache::default();
+        for loaded in [1, 2, 5_000, 5_000, 10_000] {
+            cache.update(1, &entries[..loaded]);
+            assert_eq!(cache.keys.len(), loaded);
+        }
+        for (i, entry) in entries.iter().enumerate() {
+            assert_eq!(cache.keys.get(i), name_key(&entry.name));
+        }
+    }
+
+    #[test]
+    fn keys_are_freed_when_no_sort_follows() {
+        let chunks: Vec<Arc<[Entry]>> = vec![sample().into()];
+        let alive = Arc::new(());
+        let req = || SortRequest {
+            folder_id: 1,
+            generation: 1,
+            chunks: chunks.clone(),
+            key: SortKey::default(),
+            alive: Arc::downgrade(&alive),
+        };
+        let (requests, waiting) = crossbeam_channel::unbounded();
+        let mut cache = NameKeyCache::default();
+        let before = sort_order(&chunks, SortKey::default(), 1, &mut cache);
+
+        // A request in time finds the keys still there.
+        requests.send(req()).unwrap();
+        assert!(next_request(&waiting, &mut cache, Duration::from_secs(60)).is_some());
+        assert_eq!(cache.keys.len(), 5);
+
+        // One that comes late does not, and is answered all the same.
+        let late = req();
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            requests.send(late).unwrap();
+        });
+        assert!(next_request(&waiting, &mut cache, Duration::from_millis(1)).is_some());
+        assert_eq!((cache.keys.len(), cache.keys.bytes.capacity()), (0, 0));
+        let again = sort_order(&chunks, SortKey::default(), 1, &mut cache);
+        assert_eq!(again, before);
+
+        // The worker is gone: no waiting for the time to pass.
+        sender.join().unwrap();
+        assert!(next_request(&waiting, &mut cache, Duration::from_secs(60)).is_none());
     }
 
     #[test]

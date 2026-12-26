@@ -1,12 +1,16 @@
 //! Which mounted filesystems are disks of this computer (Linux): folder
 //! sizes stay on those. Network shares and FUSE mounts can hang or be slow,
 //! automount points would be mounted by looking, and `/proc` and the like
-//! hold no real files. Also which of them are drives to show a user
+//! hold no real files. Also which paths are on a network share
+//! ([`network_share`]), and which mounts are drives to show a user
 //! ([`disks`]).
 
+use crate::index_mounts::{parse_lines, Line};
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 
 /// Filesystems whose files are on a local disk (or in memory).
 const LOCAL: &[&str] = &[
@@ -15,8 +19,112 @@ const LOCAL: &[&str] = &[
     "tmpfs", "ramfs",
 ];
 
+/// Network filesystems whose mounts are listed as network folders.
+const SHARES: &[&str] = &[
+    "nfs",
+    "nfs4",
+    "cifs",
+    "smb3",
+    "fuse.sshfs",
+    "fuse.rclone",
+    "fuse.davfs",
+    "davfs",
+    "9p",
+    "ceph",
+];
+
+/// More whose files are on another computer. What an `autofs` place holds
+/// is mounted when somebody looks: a share, more often than not.
+const REMOTE: &[&str] = &[
+    "smbfs",
+    "ncpfs",
+    "afs",
+    "coda",
+    "glusterfs",
+    "lustre",
+    "beegfs",
+    "gpfs",
+    "orangefs",
+    "autofs",
+];
+
+/// FUSE programs that show files of this computer in another way. Any other
+/// may ask a server, or a phone, that does not answer.
+const LOCAL_FUSE: &[&str] = &[
+    "fuse.apfs",
+    "fuse.archivemount",
+    "fuse.bindfs",
+    "fuse.cryfs",
+    "fuse.dislocker",
+    "fuse.encfs",
+    "fuse.exfat",
+    "fuse.fuse-overlayfs",
+    "fuse.gocryptfs",
+    "fuse.mergerfs",
+    "fuse.ntfs",
+    "fuse.ntfs-3g",
+    "fuse.snapfuse",
+    "fuse.squashfuse",
+    "fuse.squashfuse_ll",
+    "fuse.unionfs",
+];
+
+/// Filesystems the kernel makes up: they hold no files that take up space
+/// (`/proc/kcore` says it is 128 TB).
+const SYSTEM: &[&str] = &[
+    "binfmt_misc",
+    "bpf",
+    "cgroup",
+    "cgroup2",
+    "configfs",
+    "debugfs",
+    "devpts",
+    "devtmpfs",
+    "efivarfs",
+    "fusectl",
+    "hugetlbfs",
+    "mqueue",
+    "nfsd",
+    "nsfs",
+    "proc",
+    "pstore",
+    "rpc_pipefs",
+    "securityfs",
+    "selinuxfs",
+    "sysfs",
+    "tracefs",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// [`LOCAL`].
+    Disk,
+    /// On another computer, or a program that may ask one.
+    Share,
+    /// [`SYSTEM`].
+    System,
+    /// Files of this computer shown another way (overlays, disc images).
+    Other,
+}
+
+impl Kind {
+    fn of(name: &[u8]) -> Kind {
+        let is = |names: &[&str]| names.iter().any(|n| n.as_bytes() == name);
+        let fuse = name == b"fuse" || name.starts_with(b"fuse.");
+        if is(LOCAL) {
+            Kind::Disk
+        } else if is(SHARES) || is(REMOTE) || (fuse && !is(LOCAL_FUSE)) {
+            Kind::Share
+        } else if is(SYSTEM) {
+            Kind::System
+        } else {
+            Kind::Other
+        }
+    }
+}
+
 /// The mounted filesystems.
-pub struct Mounts(Vec<(PathBuf, bool)>);
+pub struct Mounts(Vec<(PathBuf, Kind)>);
 
 impl Mounts {
     /// Reads `/proc/self/mounts`. It asks no filesystem anything.
@@ -25,13 +133,12 @@ impl Mounts {
     }
 
     /// `device mountpoint type options 0 0` a line.
-    fn parse(text: &[u8]) -> Mounts {
-        let mut all: Vec<(PathBuf, bool)> = Vec::new();
+    pub(crate) fn parse(text: &[u8]) -> Mounts {
+        let mut all: Vec<(PathBuf, Kind)> = Vec::new();
         for (_, at, kind) in lines(text) {
-            let local = LOCAL.iter().any(|l| l.as_bytes() == kind);
             // A later mount hides an earlier one at the same place.
             all.retain(|(p, _)| *p != at);
-            all.push((at, local));
+            all.push((at, Kind::of(kind)));
         }
         Mounts(all)
     }
@@ -43,12 +150,51 @@ impl Mounts {
             .iter()
             .filter(|(at, _)| path.starts_with(at))
             .max_by_key(|(at, _)| at.components().count())
-            .is_none_or(|&(_, local)| local)
+            .is_none_or(|&(_, kind)| kind == Kind::Disk)
     }
 
     /// Whether something that is not a local filesystem is mounted at `path`.
     pub fn is_foreign_mount(&self, path: &Path) -> bool {
-        self.0.iter().any(|(at, local)| !local && at == path)
+        self.0
+            .iter()
+            .any(|(at, kind)| *kind != Kind::Disk && at == path)
+    }
+
+    /// The mount point of the network share `path` is on, by its name alone.
+    /// None when all of this computer is on one (`/` is a share): then there
+    /// is nothing to tell apart.
+    pub fn share_of(&self, path: &Path) -> Option<&Path> {
+        // Looked for first: most computers have none, or one or two.
+        let on_share = |(at, kind): &(PathBuf, Kind)| *kind == Kind::Share && path.starts_with(at);
+        self.0.iter().find(|m| on_share(m))?;
+        // The innermost mount counts: a disk may be mounted in a share.
+        let inner = self.point_of(path)?;
+        let share = self.0.iter().any(|m| m.0 == inner && on_share(m));
+        (share && inner != Path::new("/")).then_some(inner)
+    }
+
+    /// The names in `dir` that network shares are mounted at.
+    fn shares_in(&self, dir: &Path) -> Vec<OsString> {
+        self.0
+            .iter()
+            .filter(|(at, kind)| *kind == Kind::Share && at.parent() == Some(dir))
+            .filter_map(|(at, _)| Some(at.file_name()?.to_owned()))
+            .collect()
+    }
+
+    /// The mount points below `root` that a walk of it does not enter:
+    /// `/proc` and the like, and network shares unless `root` is on one.
+    pub fn outside(&self, root: &Path) -> Vec<&Path> {
+        let on_share = self.share_of(root).is_some();
+        self.0
+            .iter()
+            .filter(|(at, kind)| match kind {
+                Kind::System => at.starts_with(root) && at != root,
+                Kind::Share => !on_share && at.starts_with(root) && at != root,
+                Kind::Disk | Kind::Other => false,
+            })
+            .map(|(at, _)| at.as_path())
+            .collect()
     }
 
     /// The mount point `path` is under, by its name alone.
@@ -64,8 +210,122 @@ impl Mounts {
     pub fn local(&self) -> impl Iterator<Item = &Path> {
         self.0
             .iter()
-            .filter(|(_, local)| *local)
+            .filter(|(_, kind)| *kind == Kind::Disk)
             .map(|(at, _)| at.as_path())
+    }
+}
+
+/// The mount point of the network share `path` is on, if it is on one. By
+/// the path's name alone: a share that hangs is never asked, and a link
+/// that leads to one is not known for it.
+///
+/// For the UI thread, and as often as wanted (see [`now`]).
+pub fn network_share(path: &Path) -> Option<PathBuf> {
+    now().share_of(path).map(Path::to_path_buf)
+}
+
+/// The places below `root` (its links resolved) where something else than the
+/// disk `root` is on is mounted, or a part of that disk that is there
+/// already: for what takes room on that disk. Its btrfs subvolumes and ZFS
+/// datasets belong to it. Reads `/proc`, and asks no filesystem anything.
+pub fn other_disks(root: &Path) -> HashSet<PathBuf> {
+    let text = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
+    other_disks_in(&text, root)
+}
+
+fn other_disks_in(text: &[u8], root: &Path) -> HashSet<PathBuf> {
+    let lines = parse_lines(text);
+    let own = lines.iter().filter(|l| root.starts_with(&l.at));
+    let Some(own) = own.max_by_key(|l| l.at.components().count()) else {
+        return HashSet::new();
+    };
+    // ZFS has no filesystem for all of a disk, only a pool ("tank/home").
+    let pool = |l: &Line| {
+        let source = l.source.components().next();
+        (l.kind == b"zfs").then(|| source.map(|c| c.as_os_str().to_owned()))
+    };
+    let same = |l: &Line| l.device == own.device || (pool(l).is_some() && pool(l) == pool(own));
+    // The system of an image-based one shows files that are kept elsewhere:
+    // there is no one disk to stay on, and every local one counts.
+    let no_disk = Kind::of(&own.kind) == Kind::Other;
+    // The folders of the disk that are in the walk, each by its filesystem.
+    let below = root.strip_prefix(&own.at).unwrap_or(Path::new(""));
+    let mut taken = vec![(&own.device, own.root.join(below))];
+    let mut out = HashSet::new();
+    for l in &lines {
+        if l.at == root || !l.at.starts_with(root) {
+            continue;
+        }
+        let twice = taken
+            .iter()
+            .any(|(d, r)| **d == l.device && (l.root.starts_with(r) || r.starts_with(&l.root)));
+        let counts = if no_disk {
+            Kind::of(&l.kind) == Kind::Disk
+        } else {
+            same(l) && !twice
+        };
+        if counts {
+            taken.push((&l.device, l.root.clone()));
+        } else {
+            out.insert(l.at.clone());
+        }
+    }
+    out
+}
+
+/// Where network shares are mounted (not `/`, as for [`Mounts::share_of`]).
+pub(crate) fn share_points() -> Vec<PathBuf> {
+    let now = now();
+    let shares = now.0.iter().filter(|(_, kind)| *kind == Kind::Share);
+    shares
+        .map(|(at, _)| at.clone())
+        .filter(|at| at != Path::new("/"))
+        .collect()
+}
+
+/// The names in the folder `dir` that network shares are mounted at.
+/// Looking at one asks its server, which may not answer.
+pub(crate) fn shares_in(dir: &Path) -> Vec<OsString> {
+    now().shares_in(dir)
+}
+
+/// [`Mounts::is_local`], of the mounts now.
+pub(crate) fn is_local(path: &Path) -> bool {
+    now().is_local(path)
+}
+
+/// The mounts now: read once, and again by a thread of its own whenever
+/// they change.
+fn now() -> RwLockReadGuard<'static, Mounts> {
+    static MOUNTED: OnceLock<Arc<RwLock<Mounts>>> = OnceLock::new();
+    let mounted = MOUNTED.get_or_init(|| {
+        // Opened before the first read: it tells of every change from here on.
+        let table = std::fs::File::open("/proc/self/mounts");
+        let mounted = Arc::new(RwLock::new(Mounts::read()));
+        if let Ok(table) = table {
+            let kept = Arc::clone(&mounted);
+            // Without the thread, later mounts count as local disks.
+            let _ = std::thread::Builder::new()
+                .name("crowbar-mounts".into())
+                .spawn(move || follow(&table, &kept));
+        }
+        mounted
+    });
+    mounted.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Reads the mounts again each time `table` says that they changed.
+fn follow(table: &std::fs::File, mounted: &RwLock<Mounts>) {
+    use rustix::event::{poll, PollFd, PollFlags};
+    loop {
+        match poll(&mut [PollFd::new(table, PollFlags::PRI)], None) {
+            Ok(_) => {
+                let now = Mounts::read();
+                *mounted.write().unwrap_or_else(PoisonError::into_inner) = now;
+            }
+            Err(rustix::io::Errno::INTR) => {}
+            Err(_) => return,
+        }
     }
 }
 
@@ -139,20 +399,9 @@ pub fn shares() -> Vec<Share> {
 }
 
 fn mounted_shares(text: &[u8]) -> Vec<Share> {
-    const NETWORK: &[&[u8]] = &[
-        b"nfs",
-        b"nfs4",
-        b"cifs",
-        b"smb3",
-        b"fuse.sshfs",
-        b"fuse.rclone",
-        b"fuse.davfs",
-        b"davfs",
-        b"9p",
-        b"ceph",
-    ];
+    let is_share = |kind: &[u8]| SHARES.iter().any(|s| s.as_bytes() == kind);
     lines(text)
-        .filter(|(_, at, kind)| NETWORK.contains(kind) && !is_system(at))
+        .filter(|(_, at, kind)| is_share(kind) && !is_system(at))
         .map(|(source, mount, _)| Share {
             name: share_name(&source.to_string_lossy(), &mount),
             mount,
@@ -485,6 +734,58 @@ mod tests {
         assert_eq!((got[0].size, got[0].removable), (1000, true));
     }
 
+    fn others(text: &str, root: &str) -> Vec<String> {
+        let found = other_disks_in(text.as_bytes(), Path::new(root));
+        let mut found: Vec<_> = found.iter().map(|p| p.display().to_string()).collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn a_disk_ends_where_another_is_mounted() {
+        let text = "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n\
+                    2 1 8:2 / /boot rw - ext4 /dev/sda2 rw\n\
+                    3 1 8:17 / /data/films rw - xfs /dev/sdb1 rw\n\
+                    4 1 0:27 / /proc rw - proc proc rw\n\
+                    5 1 0:30 / /tmp rw - tmpfs tmpfs rw\n\
+                    6 1 0:52 / /home/me/nas rw - nfs4 nas:/x rw\n\
+                    7 1 8:1 /home/me/www /srv/www rw - ext4 /dev/sda1 rw\n";
+        let all = [
+            "/boot",
+            "/data/films",
+            "/home/me/nas",
+            "/proc",
+            "/srv/www",
+            "/tmp",
+        ];
+        assert_eq!(others(text, "/"), all);
+        assert_eq!(others(text, "/data"), ["/data/films"]);
+        assert_eq!(others(text, "/data/films/old"), [""; 0]);
+        // Of the disk, and nowhere else in what is walked.
+        assert_eq!(others(text, "/srv"), [""; 0]);
+    }
+
+    #[test]
+    fn subvolumes_and_datasets_are_of_the_same_disk() {
+        let btrfs = "1 0 0:35 /root / rw - btrfs /dev/sda3 rw,subvol=/root\n\
+                     2 1 0:35 / /top rw - btrfs /dev/sda3 rw,subvol=/\n\
+                     3 1 0:35 /home /home rw - btrfs /dev/sda3 rw,subvol=/home\n\
+                     4 1 0:36 /home /old rw - btrfs /dev/sdb1 rw,subvol=/home\n";
+        assert_eq!(others(btrfs, "/"), ["/old", "/top"]);
+        let zfs = "1 0 0:35 / / rw - zfs rpool/ROOT/ubuntu rw\n\
+                   2 1 0:36 / /boot rw - zfs bpool/BOOT/ubuntu rw\n\
+                   3 1 0:37 / /home rw - zfs rpool/USERDATA/home rw\n";
+        assert_eq!(others(zfs, "/"), ["/boot"]);
+    }
+
+    #[test]
+    fn an_image_based_system_counts_its_local_disks() {
+        let text = "1 0 0:35 / / ro - overlay composefs ro\n\
+                    2 1 8:3 /ostree/deploy/x/var /var rw - xfs /dev/sda3 rw\n\
+                    3 1 0:27 / /proc rw - proc proc rw\n";
+        assert_eq!(others(text, "/"), ["/proc"]);
+    }
+
     #[test]
     fn labels_lose_their_escapes() {
         assert_eq!(unhex(br"My\x20Stick".to_vec()), b"My Stick");
@@ -523,8 +824,90 @@ mod tests {
         assert!(!m.is_foreign_mount(Path::new("/home/me/My NAS/a")));
         assert!(!m.is_foreign_mount(Path::new("/home")));
         assert_eq!(m.local().count(), 3);
+        let share = |p: &str| m.share_of(Path::new(p)).map(Path::to_path_buf);
+        assert_eq!(share("/home/me/My NAS/a/b"), Some("/home/me/My NAS".into()));
+        assert_eq!(
+            share("/run/user/1000/gvfs/x"),
+            Some("/run/user/1000/gvfs".into())
+        );
+        for not in ["/", "/home/me", "/home/me/My NAS 2", "/proc/1", "/boot/efi"] {
+            assert_eq!(share(not), None, "{not}");
+        }
         let point = |p: &str| m.point_of(Path::new(p)).map(Path::to_path_buf);
         assert_eq!(point("/home/me/a"), Some(PathBuf::from("/home")));
         assert_eq!(point("/homes/a"), Some(PathBuf::from("/")));
+    }
+
+    #[test]
+    fn what_may_hang_is_a_share_and_what_shows_local_files_is_not() {
+        for share in [
+            "nfs4",
+            "cifs",
+            "9p",
+            "autofs",
+            "fuse",
+            "fuse.sshfs",
+            "fuse.gvfsd-fuse",
+            "fuse.s3fs",
+        ] {
+            assert_eq!(Kind::of(share.as_bytes()), Kind::Share, "{share}");
+        }
+        for (name, kind) in [
+            ("fuseblk", Kind::Disk),
+            ("tmpfs", Kind::Disk),
+            ("fuse.mergerfs", Kind::Other),
+            ("overlay", Kind::Other),
+            ("squashfs", Kind::Other),
+            ("proc", Kind::System),
+        ] {
+            assert_eq!(Kind::of(name.as_bytes()), kind, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_disk_in_a_share_is_none_and_nor_is_everything() {
+        let m = Mounts::parse(
+            b"nas:/root / nfs4 rw 0 0\n\
+              nas:/x /mnt/nas nfs4 rw 0 0\n\
+              /dev/sdb1 /mnt/nas/stick ext4 rw 0 0\n",
+        );
+        let share = |p: &str| m.share_of(Path::new(p)).map(Path::to_path_buf);
+        assert_eq!(share("/mnt/nas/a"), Some("/mnt/nas".into()));
+        assert_eq!(share("/mnt/nas/stick/a"), None);
+        assert_eq!(share("/etc"), None);
+    }
+
+    #[test]
+    fn a_walk_stays_out_of_shares_and_made_up_files() {
+        let m = Mounts::parse(
+            b"/dev/sda1 / ext4 rw 0 0\n\
+              proc /proc proc rw 0 0\n\
+              /dev/sda2 /home btrfs rw 0 0\n\
+              overlay /home/me/box overlay rw 0 0\n\
+              nas:/x /home/me/nas nfs4 rw 0 0\n\
+              nas:/x/films /home/me/nas/films nfs4 rw 0 0\n\
+              me@box:/ /home/me/box2 fuse.sshfs rw 0 0\n",
+        );
+        let out = |root: &str| -> Vec<String> {
+            let out = m.outside(Path::new(root));
+            out.iter().map(|p| p.display().to_string()).collect()
+        };
+        let shares = ["/home/me/nas", "/home/me/nas/films", "/home/me/box2"];
+        assert_eq!(out("/home/me"), shares);
+        assert_eq!(out("/")[0], "/proc");
+        assert_eq!(out("/")[1..], shares);
+        // Asked for by name: all of it, with the server's other disks.
+        assert!(out("/home/me/nas").is_empty());
+        assert!(out("/proc").is_empty());
+        assert_eq!(m.shares_in(Path::new("/home/me")), ["nas", "box2"]);
+        assert!(m.shares_in(Path::new("/home")).is_empty());
+    }
+
+    /// Nothing here is mounted for it: the paths are only looked up.
+    #[test]
+    fn this_computers_shares_can_be_asked_for() {
+        assert_eq!(network_share(Path::new("/")), None);
+        assert_eq!(network_share(Path::new("/proc/self")), None);
+        assert_eq!(network_share(Path::new("relative")), None);
     }
 }

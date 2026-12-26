@@ -51,6 +51,13 @@ pub struct Shown<'a> {
     pub search: Option<&'a (String, Scope)>,
 }
 
+impl Shown<'_> {
+    /// `path` is the folder shown: none is while results are.
+    fn is(&self, path: &Path) -> bool {
+        self.search.is_none() && same_path(path, self.folder)
+    }
+}
+
 /// Draws the pane; what was clicked, if anything.
 pub fn show(
     ui: &mut Ui,
@@ -60,12 +67,6 @@ pub fn show(
     shown: Shown<'_>,
     icons: &mut Icons,
 ) -> Option<Pick> {
-    // A folder is highlighted only while no search is shown.
-    let current = if shown.search.is_some() {
-        Path::new("")
-    } else {
-        shown.folder
-    };
     let mut pick = None;
     let px = ui.text_style_height(&TextStyle::Body) * ui.ctx().pixels_per_point();
     let size = Size::for_px(px);
@@ -78,7 +79,7 @@ pub fn show(
                 let row = Row {
                     name: &place.name,
                     tip: place.path.display().to_string(),
-                    here: same_path(&place.path, current),
+                    here: shown.is(&place.path),
                     space: None,
                     icon: None,
                     glyph: Some(place_glyph(&place.path)),
@@ -101,7 +102,7 @@ pub fn show(
                 let row = Row {
                     name: &bin.name,
                     tip: format!("{}\nRight-click to empty it", bin.path.display()),
-                    here: same_path(&bin.path, current),
+                    here: shown.is(&bin.path),
                     space: None,
                     icon: None,
                     glyph: Some(glyph::DELETE),
@@ -132,7 +133,7 @@ pub fn show(
                 let row = Row {
                     name: &drive.title(),
                     tip,
-                    here: same_path(&drive.root, current),
+                    here: shown.is(&drive.root),
                     space: drive.space,
                     icon: None,
                     glyph: Some(drive_glyph(drive.kind)),
@@ -209,16 +210,16 @@ pub fn show(
             }
             heading(ui, "Activity", false);
             // Recent changes: one row, its files under it once opened.
-            let open_id = ui.make_persistent_id("recent changes open");
-            let open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+            let open = recent_open(ui.ctx());
             let row = Row {
                 name: "Recent changes",
-                tip: if recent.is_empty() {
+                // Folded, the list is not asked for: nothing is known of it.
+                tip: if !open {
+                    "Show the files changed lately on the indexed drives".to_owned()
+                } else if recent.is_empty() {
                     "Files changed lately on the indexed drives (none yet)".to_owned()
-                } else if open {
-                    "Hide the files changed lately".to_owned()
                 } else {
-                    "Show the files changed lately".to_owned()
+                    "Hide the files changed lately".to_owned()
                 },
                 here: false,
                 space: None,
@@ -227,7 +228,8 @@ pub fn show(
                 side: Some(if open { "\u{25B4}" } else { "\u{25BE}" }),
             };
             if item(ui, row) {
-                ui.data_mut(|d| d.insert_temp(open_id, !open));
+                ui.data_mut(|d| d.insert_temp(recent_id(), !open));
+                ui.ctx().request_repaint();
             }
             if open {
                 let now = SystemTime::now();
@@ -255,6 +257,15 @@ pub fn show(
     pick
 }
 
+fn recent_id() -> egui::Id {
+    egui::Id::unique("recent changes open")
+}
+
+/// Whether the files under "Recent changes" are unfolded.
+pub fn recent_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp(recent_id()).unwrap_or(false))
+}
+
 /// A section's name: small and muted, nearer its own rows (8) than the
 /// section above (24; 12 for the first).
 fn heading(ui: &mut Ui, text: &str, first: bool) {
@@ -274,7 +285,7 @@ fn heading(ui: &mut Ui, text: &str, first: bool) {
 
 /// The Quick access folder's glyph, from the known folder its path ends in.
 fn place_glyph(path: &Path) -> char {
-    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    let home = crate::nav::home();
     if home.as_deref().is_some_and(|h| same_path(h, path)) {
         return glyph::HOME;
     }
@@ -486,5 +497,27 @@ mod tests {
         assert!(same_path(&p(r"C:\"), &p(r"\\?\C:\")));
         assert!(!same_path(&p(r"C:\"), &p(r"C:\Users")));
         assert!(!same_path(&p(r"C:\Users\Me"), &p(r"C:\Users\Me\Downloads")));
+    }
+
+    #[test]
+    fn no_folder_is_marked_while_results_show() {
+        let search = ("tax".to_owned(), Scope::AllDrives);
+        let mut shown = Shown {
+            folder: Path::new("/"),
+            search: None,
+        };
+        assert!(shown.is(Path::new("/")));
+        assert!(!shown.is(Path::new("/home")));
+        shown.search = Some(&search);
+        assert!(!shown.is(Path::new("/")));
+        assert!(!shown.is(Path::new("/home")));
+    }
+
+    #[test]
+    fn the_home_folder_has_its_own_icon() {
+        let home = crate::nav::home().expect("tests run for a user");
+        assert_eq!(place_glyph(&home), glyph::HOME);
+        assert_eq!(place_glyph(&home.join("Music")), glyph::MUSIC);
+        assert_eq!(place_glyph(&home.join("x")), glyph::FOLDER);
     }
 }

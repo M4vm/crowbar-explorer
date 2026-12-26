@@ -11,16 +11,19 @@ const WIDTH: f32 = 480.0;
 pub fn show(ctx: &egui::Context, locks: &Locks) -> Option<LocksAsk> {
     let mut ask = None;
     let frame = crate::ui::dialog_frame(&ctx.global_style());
+    let edges = frame.total_margin().sum().y;
     let modal = egui::Modal::new(egui::Id::unique("who is using it"))
         .frame(frame)
         .show(ctx, |ui| {
             crate::ui::dialog_style(ui);
             ui.set_width(WIDTH.min(ctx.content_rect().width() - 64.0));
             crate::ui::dialog_title(ui, format!("Who's using {}", locks.what()));
+            let list = crate::ui::dialog_list(ui, edges, 320.0);
+            let mut list_end = ui.min_rect().height();
             match &locks.found {
                 None => {
                     ui.horizontal(|ui| {
-                        ui.spinner();
+                        crate::ui::spinner(ui);
                         ui.label(looking_text(locks.progress));
                     });
                 }
@@ -33,8 +36,10 @@ pub fn show(ctx: &egui::Context, locks: &Locks) -> Option<LocksAsk> {
                     limits(ui, found);
                 }
                 Some(Ok(found)) => {
-                    egui::ScrollArea::vertical()
-                        .max_height(320.0)
+                    // In a short window what was not checked is said at the
+                    // list's end, not in the little room it has.
+                    let short = ctx.content_rect().height() < 480.0;
+                    crate::ui::list_area(list.height)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             for l in &found.lockers {
@@ -50,8 +55,14 @@ pub fn show(ctx: &egui::Context, locks: &Locks) -> Option<LocksAsk> {
                                 );
                                 ui.add_space(8.0);
                             }
+                            if short {
+                                limits(ui, found);
+                            }
                         });
-                    limits(ui, found);
+                    list_end = ui.min_rect().height();
+                    if !short {
+                        limits(ui, found);
+                    }
                 }
             }
             match &locks.note {
@@ -70,7 +81,7 @@ pub fn show(ctx: &egui::Context, locks: &Locks) -> Option<LocksAsk> {
                     ask = Some(LocksAsk::Refresh);
                 }
                 if locks.looking && locks.found.is_some() {
-                    ui.spinner();
+                    crate::ui::spinner(ui);
                     ui.weak(looking_text(locks.progress));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -79,6 +90,7 @@ pub fn show(ctx: &egui::Context, locks: &Locks) -> Option<LocksAsk> {
                     }
                 });
             });
+            list.end(ui, list_end);
         });
     if modal.should_close() && ask.is_none() {
         ask = Some(LocksAsk::Dismiss);

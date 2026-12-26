@@ -20,13 +20,14 @@
 
 #[cfg(target_os = "linux")]
 use crate::programs::{Fail, Programs, Tool};
-use crate::{thumb_size, Decoder, Error, Image, MAX_PIXELS};
+use crate::{thumb_size, Decoder, Error, Image};
+use crowbar_fs_engine::open_regular;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The shared cache's folders and their longest side, smallest first.
 const FOLDERS: [(&str, u32); 4] = [
@@ -45,6 +46,12 @@ const PICTURES: [&str; 14] = [
 /// Shared cache PNGs larger than this are not read (a 1024 px RGBA PNG is
 /// at most about 4 MB).
 const MAX_SHARED: u64 = 8 << 20;
+/// Nor are longer sides than this decoded.
+const MAX_SHARED_SIDE: u32 = 4096;
+
+/// Pictures that take more memory than this decoded are refused: a file of a
+/// few megabytes can hold gigabytes. A 200 megapixel photo (600 MB) fits.
+const MAX_DECODED: u64 = 600 << 20;
 
 /// The decoder used off Windows.
 pub struct Freedesktop {
@@ -94,7 +101,7 @@ impl Freedesktop {
             .programs()
             .and_then(|p| p.tool_for(path))
             .ok_or(Error::Unsupported)?;
-        let fail = |e: io::Error| Error::Decode(e.to_string());
+        let fail = |e: io::Error| Error::Unreadable(e.to_string());
         // Links resolved: what counts is where the file really is.
         let real = fs::canonicalize(path).map_err(fail)?;
         if !fs::metadata(&real).map_err(fail)?.is_file() {
@@ -154,10 +161,10 @@ impl Freedesktop {
     fn make(&self, path: &Path, edge: u32, cancelled: &dyn Fn() -> bool) -> Result<Image, Error> {
         let tool = self.tool_for(path)?;
         let programs = self.programs().ok_or(Error::Unsupported)?;
-        let gone = || Error::Decode("the file is gone".into());
+        let gone = || Error::Unreadable("the file is gone".into());
         let stat = Stat::of(path).ok_or_else(gone)?;
         // A file that cannot be opened is not a failure to remember.
-        File::open(path).map_err(|e| Error::Decode(e.to_string()))?;
+        open_regular(path).map_err(|e| Error::Unreadable(e.to_string()))?;
         wait_until_settled(path, cancelled);
         if Stat::of(path) != Some(stat) {
             // Still being written: its next size is a new request.
@@ -192,9 +199,7 @@ impl Freedesktop {
             straight = image::imageops::thumbnail(&straight, w, h);
             unpremultiply(&mut straight);
         }
-        if !changed {
-            self.share(path, folder, &straight);
-        }
+        self.share(path, folder, &straight, &stat);
         let (w, h) = thumb_size(w, h, edge);
         Ok(premultiply_scale(straight, w, h))
     }
@@ -225,8 +230,10 @@ impl Freedesktop {
     }
 
     /// Writes `straight` (RGBA, not premultiplied) to the shared cache's
-    /// `folder`. Failures are ignored: it is a courtesy.
-    fn share(&self, path: &Path, folder: &str, straight: &image::RgbaImage) {
+    /// `folder`, as the thumbnail of `path` as it was at `stat`, read before
+    /// the file was; not if it has changed since. Failures are ignored: it is
+    /// a courtesy.
+    fn share(&self, path: &Path, folder: &str, straight: &image::RgbaImage, stat: &Stat) {
         let Some(shared) = self.shared.as_ref().filter(|_| self.write) else {
             return;
         };
@@ -234,12 +241,15 @@ impl Freedesktop {
         if path.starts_with(shared) {
             return;
         }
-        let (Some(stat), Some(uri)) = (Stat::of(path), file_uri(path)) else {
+        if Stat::of(path) != Some(*stat) {
+            return;
+        }
+        let Some(uri) = file_uri(path) else {
             return;
         };
         let folder = shared.join(folder);
         let name = format!("{:x}.png", md5::compute(uri.as_bytes()));
-        let _ = write_shared(&folder, &name, &uri, &stat, straight, None);
+        let _ = write_shared(&folder, &name, &uri, stat, straight, None);
     }
 }
 
@@ -305,9 +315,10 @@ impl Decoder for Freedesktop {
             .iter()
             .find(|(_, side)| *side >= edge && *side <= 256);
         let (decode_at, folder) = share.map_or((edge, None), |(f, side)| (*side, Some(*f)));
+        let stat = Stat::of(path).filter(Stat::is_settled);
         let (image, straight) = decode_picture(path, decode_at)?;
-        if let (Some(folder), Some(straight)) = (folder, straight) {
-            self.share(path, folder, &straight);
+        if let (Some(folder), Some(straight), Some(stat)) = (folder, straight, stat) {
+            self.share(path, folder, &straight, &stat);
         }
         Ok(shrink(image, edge))
     }
@@ -361,24 +372,30 @@ fn shared_dir() -> Option<PathBuf> {
 /// What the standard checks a thumbnail against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Stat {
-    /// Modified time, whole seconds since 1970.
+    /// Modified time, whole seconds since 1970, which is all the standard
+    /// looks at...
     mtime: u64,
+    /// ...and the rest of it.
+    nanos: u32,
     size: u64,
 }
 
 impl Stat {
     fn of(path: &Path) -> Option<Self> {
         let meta = fs::metadata(path).ok()?;
-        let mtime = meta
-            .modified()
-            .ok()?
-            .duration_since(UNIX_EPOCH)
-            .ok()?
-            .as_secs();
+        let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
         Some(Self {
-            mtime,
+            mtime: modified.as_secs(),
+            nanos: modified.subsec_nanos(),
             size: meta.len(),
         })
+    }
+
+    /// Whether a change from now on gets another [`Stat::mtime`]. Asked right
+    /// after reading it.
+    fn is_settled(&self) -> bool {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        now.is_ok_and(|now| now.as_secs() > self.mtime + 1)
     }
 }
 
@@ -419,8 +436,13 @@ fn read_shared(file: &Path, uri: &str, stat: &Stat) -> Option<image::RgbaImage> 
     if !is_current(&texts(&bytes), uri, stat) {
         return None;
     }
-    let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok()?;
-    Some(image.into_rgba8())
+    let mut reader =
+        image::ImageReader::with_format(io::Cursor::new(bytes), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SHARED_SIDE);
+    limits.max_image_height = Some(MAX_SHARED_SIDE);
+    reader.limits(limits);
+    Some(reader.decode().ok()?.into_rgba8())
 }
 
 /// Whether a thumbnail's text chunks say it is of `uri` as it is now.
@@ -570,8 +592,10 @@ fn create_private(path: &Path) -> io::Result<File> {
 /// A picture decoded and scaled for `edge`: the thumbnail (premultiplied)
 /// and, when it was scaled from something larger, the same picture with
 /// straight alpha for the shared cache.
-/// Pictures over this many pixels (about 80 MB decoded) take a turn.
+/// Pictures over this many pixels take a turn...
 const LARGE_PIXELS: u64 = 20_000_000;
+/// ...and those that take this much memory decoded.
+const LARGE_BYTES: u64 = 4 * LARGE_PIXELS;
 /// How many large pictures are decoded at once.
 const LARGE_AT_ONCE: usize = 2;
 
@@ -606,17 +630,38 @@ impl Drop for LargeTurn {
 
 fn decode_picture(path: &Path, edge: u32) -> Result<(Image, Option<image::RgbaImage>), Error> {
     use image::ImageDecoder;
-    let fail = |e: image::ImageError| Error::Decode(e.to_string());
-    let file = File::open(path).map_err(|e| Error::Decode(e.to_string()))?;
-    let reader = image::ImageReader::new(BufReader::new(file))
+    let io = |e: io::Error| Error::Unreadable(e.to_string());
+    let fail = |e: image::ImageError| match e {
+        // Its end came too soon: damaged, however well it can be read.
+        image::ImageError::IoError(e) if e.kind() != io::ErrorKind::UnexpectedEof => io(e),
+        e => Error::Decode(e.to_string()),
+    };
+    let file = open_regular(path).map_err(io)?;
+    let len = file.metadata().map_err(io)?.len();
+    let mut reader = image::ImageReader::new(BufReader::new(file))
         .with_guessed_format()
-        .map_err(|e| Error::Decode(e.to_string()))?;
+        .map_err(io)?;
+    // This decoder reads the whole file into memory first.
+    if reader.format() == Some(image::ImageFormat::Jpeg) && len > MAX_DECODED {
+        return Err(Error::Decode("the file is too large".into()));
+    }
+    // What a decoder needs besides the picture, where it can be limited.
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_DECODED);
+    reader.limits(limits);
     let mut decoder = reader.into_decoder().map_err(fail)?;
     let (w, h) = decoder.dimensions();
     if w == 0 || h == 0 {
         return Err(Error::Decode(format!("empty picture ({w} x {h})")));
     }
-    if w as u64 * h as u64 > MAX_PIXELS {
+    // Not by its pixels: one takes between 1 and 16 bytes.
+    let pixels = w as u64 * h as u64;
+    let mut bytes = decoder.total_bytes();
+    if decoder.color_type().has_alpha() {
+        // It is made RGBA below.
+        bytes = bytes.max(pixels * 4);
+    }
+    if bytes > MAX_DECODED {
         return Err(Error::TooLarge(w, h));
     }
     let orientation = decoder
@@ -624,7 +669,7 @@ fn decode_picture(path: &Path, edge: u32) -> Result<(Image, Option<image::RgbaIm
         .unwrap_or(image::metadata::Orientation::NoTransforms);
     // The whole picture is decoded before it is shrunk: a few large ones at
     // a time, so a folder of 45 MP photos never holds a picture per worker.
-    let _turn = (w as u64 * h as u64 > LARGE_PIXELS).then(LargeTurn::take);
+    let _turn = (pixels > LARGE_PIXELS || bytes > LARGE_BYTES).then(LargeTurn::take);
     let picture = image::DynamicImage::from_decoder(decoder).map_err(fail)?;
     let (tw, th) = thumb_size(w, h, edge);
     let scaled = (tw, th) != (w, h);
@@ -738,8 +783,12 @@ mod tests {
         dir
     }
 
+    /// Held by the tests that take a [`LargeTurn`]: one counts them all.
+    static TURNS: Mutex<()> = Mutex::new(());
+
     #[test]
     fn no_more_than_two_large_pictures_decode_at_once() {
+        let _alone = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
         use std::sync::atomic::AtomicUsize;
         static NOW: AtomicUsize = AtomicUsize::new(0);
         static MOST: AtomicUsize = AtomicUsize::new(0);
@@ -789,6 +838,7 @@ mod tests {
     fn only_a_current_thumbnail_counts() {
         let stat = Stat {
             mtime: 1700000000,
+            nanos: 0,
             size: 42,
         };
         let t = |pairs: &[(&str, &str)]| {
@@ -850,6 +900,7 @@ mod tests {
         let shared = dir.join("thumbnails");
         let picture = dir.join("wide.png");
         save_png(&picture, 1000, 500, 128);
+        age(&picture, 60);
         let fdo = Freedesktop::at(Some(shared.clone()), true);
 
         let image = fdo.decode(&picture, 256).unwrap();
@@ -880,11 +931,41 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_that_changes_meanwhile_is_not_shared() {
+        let dir = scratch("changes");
+        let shared = dir.join("thumbnails");
+        let picture = dir.join("photo.png");
+        save_png(&picture, 1000, 500, 255);
+        age(&picture, 60);
+        let fdo = Freedesktop::at(Some(shared.clone()), true);
+        let before = Stat::of(&picture).unwrap();
+        let old = image::RgbaImage::new(256, 128);
+        // Saved again while it is decoded, as large and in the same second.
+        let open = File::options().append(true).open(&picture).unwrap();
+        let time = |nanos| UNIX_EPOCH + std::time::Duration::new(before.mtime, nanos);
+        open.set_modified(time((before.nanos + 100) % 1_000_000_000))
+            .unwrap();
+        fdo.share(&picture, "large", &old, &before);
+        assert!(!shared.exists());
+        fdo.share(&picture, "large", &old, &Stat::of(&picture).unwrap());
+        assert!(shared.join("large").exists());
+
+        // Changed just now, it may be again before the second is over.
+        fs::remove_dir_all(&shared).unwrap();
+        let soon = SystemTime::now() + std::time::Duration::from_secs(60);
+        open.set_modified(soon).unwrap();
+        assert!(fdo.decode(&picture, 96).is_ok());
+        assert!(!shared.exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn small_icons_share_the_desktops_128_px_size() {
         let dir = scratch("normal");
         let shared = dir.join("thumbnails");
         let picture = dir.join("photo.png");
         save_png(&picture, 1000, 500, 255);
+        age(&picture, 60);
         let fdo = Freedesktop::at(Some(shared.clone()), true);
         let image = fdo.decode(&picture, 96).unwrap();
         assert_eq!((image.width, image.height), (96, 48));
@@ -936,6 +1017,84 @@ mod tests {
         assert_eq!(&image.rgba[..4], &[255, 0, 255, 255]);
         assert!(!shared.exists(), "nothing worth sharing");
         assert_eq!(fdo.decode(&picture, 32).map(|i| i.width), Ok(32));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Named pipes with the names of pictures and videos: no worker waits
+    /// for somebody to write to them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pipes_are_not_waited_for() {
+        let dir = scratch("pipes");
+        let (photo, video) = (dir.join("photo.jpg"), dir.join("clip.ts"));
+        let made = std::process::Command::new("mkfifo")
+            .args([&photo, &video])
+            .status();
+        assert!(made.unwrap().success());
+        let mut fdo = Freedesktop::at(None, false);
+        // Knows `.ts` as a video type: its first bytes are looked at.
+        fs::create_dir_all(dir.join("mime")).unwrap();
+        fs::write(dir.join("mime/globs2"), "50:video/mp2t:*.ts\n").unwrap();
+        let programs = Programs::bare(std::slice::from_ref(&dir), crate::programs::TIMEOUT);
+        fdo.programs = std::sync::OnceLock::from(Some(programs));
+
+        let (done, got) = crossbeam_channel::bounded(1);
+        std::thread::spawn(move || {
+            let made = [&photo, &video].map(|p| fdo.decode(p, 96).is_err());
+            let _ = done.send((made, crate::picture_size(&photo)));
+        });
+        assert_eq!(
+            got.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(([true, true], None))
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The start of a PNG that says it is `w` x `h`: no pixels in it.
+    fn png_header(w: u32, h: u32, color: png::ColorType, depth: png::BitDepth) -> Vec<u8> {
+        let mut file = Vec::new();
+        let mut png = png::Encoder::new(&mut file, w, h);
+        png.set_color(color);
+        png.set_depth(depth);
+        let mut writer = png.write_header().unwrap();
+        writer.write_chunk(png::chunk::IDAT, &[]).unwrap();
+        drop(writer);
+        file
+    }
+
+    /// What a picture takes in memory counts, not how many pixels it has.
+    #[test]
+    fn pictures_too_large_for_memory_are_refused() {
+        let _alone = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+        use png::{BitDepth, ColorType};
+        let dir = scratch("huge");
+        let file = dir.join("a.png");
+        let decode = |w, h, color, depth| {
+            fs::write(&file, png_header(w, h, color, depth)).unwrap();
+            decode_picture(&file, 128).map(|_| ())
+        };
+        // 144 MP: 1.1 GB with 8 bytes each, 576 MB as RGBA.
+        let deep = decode(12_000, 12_000, ColorType::Rgba, BitDepth::Sixteen);
+        assert_eq!(deep, Err(Error::TooLarge(12_000, 12_000)));
+        // 2 bytes each, but made RGBA to be shrunk.
+        let grey = decode(20_000, 10_000, ColorType::GrayscaleAlpha, BitDepth::Eight);
+        assert_eq!(grey, Err(Error::TooLarge(20_000, 10_000)));
+        // Refused only for want of its pixels.
+        let small = decode(300, 200, ColorType::Rgba, BitDepth::Sixteen);
+        assert!(matches!(small, Err(Error::Decode(_))), "{small:?}");
+        // So is a 200 MP photo: it would fit.
+        let photo = decode(16_320, 12_240, ColorType::Rgb, BitDepth::Eight);
+        assert!(matches!(photo, Err(Error::Decode(_))), "{photo:?}");
+
+        // A JPEG would be read whole. This one takes no room on the disk.
+        let long = dir.join("long.jpg");
+        fs::write(&long, b"\xff\xd8\xff\xe0").unwrap();
+        let sparse = fs::OpenOptions::new().write(true).open(&long).unwrap();
+        sparse.set_len(MAX_DECODED + 1).unwrap();
+        assert_eq!(
+            decode_picture(&long, 128).map(|_| ()),
+            Err(Error::Decode("the file is too large".into()))
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1015,6 +1174,26 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[test]
+    #[cfg(unix)]
+    fn a_file_that_cannot_be_read_says_so() {
+        let dir = scratch("unreadable");
+        let fdo = Freedesktop::at(None, false);
+        let answer = |path: &Path| fdo.decode(path, 96);
+        let unreadable = |path: &Path| matches!(answer(path), Err(Error::Unreadable(_)));
+        assert!(unreadable(&dir.join("gone.jpg")));
+        // A folder in place of a picture: opened, but not read.
+        fs::create_dir(dir.join("folder.png")).unwrap();
+        assert!(unreadable(&dir.join("folder.png")));
+        // Cut short: that is about the picture.
+        save_png(&dir.join("p.png"), 300, 300, 255);
+        let whole = fs::read(dir.join("p.png")).unwrap();
+        fs::write(dir.join("p.png"), &whole[..whole.len() / 2]).unwrap();
+        let cut = answer(&dir.join("p.png"));
+        assert!(matches!(cut, Err(Error::Decode(_))), "{cut:?}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
     /// A decoder whose only program is a script that notes each run in
     /// `runs`, then does `script` (`$1` input, `$2` output), and a file for it.
     #[cfg(target_os = "linux")]
@@ -1044,7 +1223,6 @@ mod tests {
         (fdo, file)
     }
 
-    #[cfg(target_os = "linux")]
     fn age(file: &Path, seconds: u64) {
         let then = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds);
         let open = File::options().append(true).open(file).unwrap();
@@ -1205,5 +1383,115 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// What BC7 costs and gives for the pictures in each folder of
+    /// `$CROWBAR_FILES`: time, quality; then filling `$CROWBAR_FILL` with the
+    /// pool, and showing it again from the cache, with BC7 and without.
+    /// `cargo test -p crowbar-thumbs --release -- --ignored bc7_worth --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn bc7_worth() {
+        use crate::{bc7, cache, Cache, Request, Thumbnailer};
+        use std::time::Instant;
+        let list = |dir: &Path| {
+            let mut files: Vec<PathBuf> = fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            files.sort();
+            files
+        };
+        let median = |v: &mut Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let time = |f: &mut dyn FnMut()| {
+            let mut runs: Vec<f64> = (0..9)
+                .map(|_| {
+                    let start = Instant::now();
+                    f();
+                    start.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            median(&mut runs)
+        };
+        let sets = std::env::var_os("CROWBAR_FILES").map_or(vec![], |d| list(Path::new(&d)));
+        for set in sets {
+            for edge in [256, 96, 32] {
+                let [mut make, mut encode, mut decode, mut quality] = [const { Vec::new() }; 4];
+                for file in list(&set) {
+                    let start = Instant::now();
+                    let Ok((image, _)) = decode_picture(&file, edge) else {
+                        continue;
+                    };
+                    make.push(start.elapsed().as_secs_f64() * 1e3);
+                    let (w, h) = (image.width, image.height);
+                    let blocks = bc7::encode(&image).unwrap();
+                    encode.push(time(&mut || drop(bc7::encode(&image))));
+                    decode.push(time(&mut || drop(bc7::decode(w, h, &blocks))));
+                    let alpha = image.rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 255);
+                    quality.push(bc7::psnr(&image.rgba, &bc7::decode(w, h, &blocks), alpha));
+                }
+                let most = encode.iter().copied().fold(0.0, f64::max);
+                println!(
+                    "{} {edge}: {} pictures, made in {:.2} ms, encode {:.3} ms (most {most:.3}), \
+                     decode {:.3} ms, PSNR median {:.1} lowest {:.1}",
+                    set.file_name().unwrap().display(),
+                    make.len(),
+                    median(&mut make),
+                    median(&mut encode),
+                    median(&mut decode),
+                    median(&mut quality),
+                    quality[0],
+                );
+            }
+        }
+        let Some(dir) = std::env::var_os("CROWBAR_FILL") else {
+            return;
+        };
+        let requests: Vec<Request> = list(Path::new(&dir))
+            .into_iter()
+            .map(|path| Request {
+                path,
+                edge: 256,
+                size: 1,
+                modified: Some(std::time::SystemTime::UNIX_EPOCH),
+                cloud: false,
+            })
+            .collect();
+        let folder = scratch("worth");
+        for run in 0..6 {
+            let bc7 = run % 2 == 0;
+            let _ = fs::remove_dir_all(&folder);
+            for again in [false, true] {
+                let cache = Cache::open(&folder, cache::DEFAULT_BYTES).unwrap();
+                let cache = std::sync::Arc::new(cache.rgba_only(!bc7));
+                let (pool, answers) = Thumbnailer::new(
+                    crate::default_threads(),
+                    std::sync::Arc::new(Freedesktop::at(None, false)),
+                    Some(std::sync::Arc::clone(&cache)),
+                    || {},
+                );
+                let start = Instant::now();
+                pool.submit(requests.clone());
+                for _ in &requests {
+                    answers.recv().unwrap().result.unwrap();
+                }
+                let shown = start.elapsed().as_secs_f64() * 1e3;
+                while !pool.idle() {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                println!(
+                    "{} {}: {} shown in {shown:.0} ms, all stored after {:.0} ms, cache {:.1} MB",
+                    if bc7 { "BC7 " } else { "RGBA" },
+                    if again { "from the cache" } else { "made" },
+                    requests.len(),
+                    start.elapsed().as_secs_f64() * 1e3,
+                    cache.bytes() as f64 / 1e6,
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(folder);
     }
 }

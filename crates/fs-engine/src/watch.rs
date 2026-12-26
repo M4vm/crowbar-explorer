@@ -2,7 +2,9 @@
 //!
 //! The watcher only says *that* the folder changed, not what changed: a UI
 //! re-lists the folder instead of patching its entries (cheap with the fast
-//! listers, and always correct, even after a buffer overflow).
+//! listers, and always correct, even after a buffer overflow). It says so once,
+//! then stays silent until [`Watcher::rearm`]: a folder that never stops
+//! changing wakes the UI once per listing, and one nobody lists not at all.
 //!
 //! On Windows it uses overlapped `ReadDirectoryChangesW` (names, sizes, write
 //! times, attributes; not subfolders), on Linux inotify (the same, through
@@ -13,6 +15,7 @@
 use crossbeam_channel::{Receiver, Sender};
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -21,8 +24,9 @@ pub enum WatchEvent {
     /// The watcher is armed: changes from now on are reported.
     Started,
     /// Something in the folder changed (or so much changed that the details
-    /// were lost). Several changes may arrive as one event.
-    Changed,
+    /// were lost), at this time or a little later. Further changes are not
+    /// told until [`Watcher::rearm`].
+    Changed(Instant),
     /// Watching ended for good: the folder could not be watched (missing,
     /// access denied, a network share that does not support it) or went away.
     /// Always the last event.
@@ -36,6 +40,8 @@ type Notify = Arc<dyn Fn() + Send + Sync>;
 pub struct Watcher {
     events: Receiver<WatchEvent>,
     armed: Arc<OnceLock<Instant>>,
+    /// A change was told, and the folder not listed since.
+    told: Arc<AtomicBool>,
     #[cfg(any(windows, target_os = "linux"))]
     stop: Arc<imp::Event>,
 }
@@ -50,6 +56,12 @@ impl Watcher {
     /// is sent). A listing that finished before this may have missed a change.
     pub fn armed_at(&self) -> Option<Instant> {
         self.armed.get().copied()
+    }
+
+    /// Tells the next change again. Call it before listing the folder, not
+    /// after: a change not told until then is in that listing.
+    pub fn rearm(&self) {
+        self.told.swap(false, Ordering::AcqRel);
     }
 }
 
@@ -72,14 +84,22 @@ pub fn watch_folder(
     let (tx, rx) = crossbeam_channel::unbounded();
     let notify: Notify = Arc::new(notify);
     let armed = Arc::new(OnceLock::new());
+    let told = Arc::new(AtomicBool::new(false));
     #[cfg(any(windows, target_os = "linux"))]
     {
         let stop = Arc::new(imp::Event::new()?);
         let (thread_stop, thread_armed) = (Arc::clone(&stop), Arc::clone(&armed));
+        let thread_told = Arc::clone(&told);
         std::thread::Builder::new()
             .name("crowbar-watch".into())
             .spawn(move || {
-                let send = |event| send(&tx, &notify, event);
+                let send = |event| {
+                    let change = matches!(event, WatchEvent::Changed(_));
+                    if change && thread_told.swap(true, Ordering::AcqRel) {
+                        return true;
+                    }
+                    send(&tx, &notify, event)
+                };
                 if let Err(e) = imp::run(&dir, &thread_stop, &thread_armed, &send) {
                     send(WatchEvent::Stopped(e));
                 }
@@ -87,6 +107,7 @@ pub fn watch_folder(
         Ok(Watcher {
             events: rx,
             armed,
+            told,
             stop,
         })
     }
@@ -101,7 +122,11 @@ pub fn watch_folder(
                 "folder watching needs Windows",
             )),
         );
-        Ok(Watcher { events: rx, armed })
+        Ok(Watcher {
+            events: rx,
+            armed,
+            told,
+        })
     }
 }
 
@@ -223,7 +248,7 @@ mod imp {
             match wait_once(&dir, &done, stop, &mut buf, &mut on_armed)? {
                 Wake::Stop => return Ok(()),
                 Wake::Changed => {
-                    if !send(WatchEvent::Changed) {
+                    if !send(WatchEvent::Changed(Instant::now())) {
                         return Ok(());
                     }
                 }
@@ -308,13 +333,17 @@ mod imp {
 #[cfg(target_os = "linux")]
 mod imp {
     use super::WatchEvent;
-    use std::ffi::CString;
+    use std::ffi::{CStr, CString};
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
     use std::sync::OnceLock;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
+
+    /// After a change, events gather for this long before they are read: a
+    /// file being written makes hundreds a second.
+    const GATHER: Duration = Duration::from_millis(100);
 
     /// What counts as a change: everything the details view shows.
     const MASK: u32 = libc::IN_CREATE
@@ -367,81 +396,129 @@ mod imp {
         let inotify = owned(unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) })?;
         let path = CString::new(dir.as_os_str().as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in the path"))?;
-        // SAFETY: the descriptor is live and the path NUL-terminated.
-        let wd = unsafe { libc::inotify_add_watch(inotify.as_raw_fd(), path.as_ptr(), MASK) };
-        if wd < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let wd = add_watch(&inotify, &path)?;
         let _ = armed.set(Instant::now());
         if !send(WatchEvent::Started) {
             return Ok(());
         }
         // Event records are read in bulk and only scanned for the folder going away.
         let mut buffer = vec![0u8; 64 * 1024];
+        // Events read next happened at this time or later.
+        let mut since = Instant::now();
         loop {
-            let mut fds = [
-                libc::pollfd {
-                    fd: inotify.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: stop.0.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
-            // SAFETY: two live descriptors in a local array of the given length.
-            let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
-            if ready < 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() == io::ErrorKind::Interrupted {
-                    continue;
+            if drain(&inotify, &mut buffer, || is_watched(&inotify, &path, wd))? {
+                if !send(WatchEvent::Changed(since)) {
+                    return Ok(());
                 }
-                return Err(e);
-            }
-            if fds[1].revents != 0 {
-                return Ok(());
-            }
-            let mut changed = false;
-            loop {
-                // SAFETY: the descriptor is live; reads at most the buffer's length into it.
-                let read = unsafe {
-                    libc::read(
-                        inotify.as_raw_fd(),
-                        buffer.as_mut_ptr().cast(),
-                        buffer.len(),
-                    )
-                };
-                if read < 0 {
-                    let e = io::Error::last_os_error();
-                    match e.kind() {
-                        io::ErrorKind::WouldBlock => break,
-                        io::ErrorKind::Interrupted => continue,
-                        _ => return Err(e),
-                    }
+                since = Instant::now();
+                if wait([&stop.0], Some(GATHER))?[0] {
+                    return Ok(());
                 }
-                let read = read as usize;
-                if read == 0 {
-                    break;
+            } else {
+                if wait([&stop.0, &inotify], None)?[0] {
+                    return Ok(());
                 }
-                if gone(&buffer[..read]) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "the folder went away",
-                    ));
-                }
-                changed = true;
-            }
-            if changed && !send(WatchEvent::Changed) {
-                return Ok(());
+                since = Instant::now();
             }
         }
     }
 
-    /// Whether any record says the watched folder itself went away.
-    fn gone(mut records: &[u8]) -> bool {
+    /// Watches the folder at `path`; the same number again if it already is.
+    fn add_watch(inotify: &OwnedFd, path: &CStr) -> io::Result<libc::c_int> {
+        // SAFETY: the descriptor is live and the path NUL-terminated.
+        let wd = unsafe { libc::inotify_add_watch(inotify.as_raw_fd(), path.as_ptr(), MASK) };
+        if wd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(wd)
+    }
+
+    /// Whether the folder at `path` is still the one watched as `wd`.
+    fn is_watched(inotify: &OwnedFd, path: &CStr, wd: libc::c_int) -> bool {
+        match add_watch(inotify, path) {
+            Ok(now) => now == wd,
+            // Anything else (no more access, say) does not end the watch.
+            Err(e) => !matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ),
+        }
+    }
+
+    /// Waits until one of `fds` can be read, or for `at_most`; which can be.
+    fn wait<const N: usize>(
+        fds: [&OwnedFd; N],
+        at_most: Option<Duration>,
+    ) -> io::Result<[bool; N]> {
+        let mut polled = fds.map(|fd| libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let timeout = at_most.map_or(-1, |t| t.as_millis() as libc::c_int);
+        // SAFETY: live descriptors in a local array of the given length.
+        let ready = unsafe { libc::poll(polled.as_mut_ptr(), N as libc::nfds_t, timeout) };
+        if ready < 0 {
+            let e = io::Error::last_os_error();
+            // Interrupted: as if the time were up, the caller waits again.
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+            return Ok([false; N]);
+        }
+        Ok(polled.map(|p| p.revents != 0))
+    }
+
+    /// Reads every event there is; whether there were any. An error once the
+    /// folder went away. Events lost to a full queue may have said that, so
+    /// then `still_watched` is asked.
+    fn drain(
+        inotify: &OwnedFd,
+        buffer: &mut [u8],
+        still_watched: impl Fn() -> bool,
+    ) -> io::Result<bool> {
+        let (mut changed, mut lost) = (false, false);
+        loop {
+            // SAFETY: the descriptor is live; reads at most the buffer's length into it.
+            let read = unsafe {
+                libc::read(
+                    inotify.as_raw_fd(),
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                )
+            };
+            if read < 0 {
+                let e = io::Error::last_os_error();
+                match e.kind() {
+                    io::ErrorKind::WouldBlock => break,
+                    io::ErrorKind::Interrupted => continue,
+                    _ => return Err(e),
+                }
+            }
+            if read == 0 {
+                break;
+            }
+            let said = masks(&buffer[..read as usize]);
+            if said & GONE != 0 {
+                return Err(went_away());
+            }
+            changed = true;
+            lost |= said & libc::IN_Q_OVERFLOW != 0;
+        }
+        if lost && !still_watched() {
+            return Err(went_away());
+        }
+        Ok(changed)
+    }
+
+    fn went_away() -> io::Error {
+        io::Error::new(io::ErrorKind::NotFound, "the folder went away")
+    }
+
+    /// What the records say, together.
+    fn masks(mut records: &[u8]) -> u32 {
         const HEAD: usize = std::mem::size_of::<libc::inotify_event>();
+        let mut said = 0;
         while records.len() >= HEAD {
             // The mask is the second u32 field; len (of the name) the fourth.
             let field = |at: usize| {
@@ -452,13 +529,59 @@ mod imp {
                     records[at + 3],
                 ])
             };
-            if field(4) & GONE != 0 {
-                return true;
-            }
+            said |= field(4);
             let next = HEAD + field(12) as usize;
             records = records.get(next..).unwrap_or(&[]);
         }
-        false
+        said
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::fs;
+
+        /// What is read from a queue with more events than the system keeps,
+        /// for a folder that `then` something happened to.
+        fn overflowed(tag: &str, then: impl Fn(&Path)) -> io::Result<bool> {
+            let dir =
+                std::env::temp_dir().join(format!("crowbar-overflow-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            // SAFETY: no pointers; a new descriptor or -1.
+            let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+            let inotify = owned(fd).unwrap();
+            let path = CString::new(dir.as_os_str().as_bytes()).unwrap();
+            let wd = add_watch(&inotify, &path).unwrap();
+            let most = fs::read_to_string("/proc/sys/fs/inotify/max_queued_events").unwrap();
+            let (a, b) = (dir.join("a"), dir.join("b"));
+            fs::write(&a, b"").unwrap();
+            // Two events a rename.
+            for _ in 0..most.trim().parse::<usize>().unwrap() / 4 + 1 {
+                fs::rename(&a, &b).unwrap();
+                fs::rename(&b, &a).unwrap();
+            }
+            then(&dir);
+            let mut buffer = vec![0u8; 64 * 1024];
+            let result = drain(&inotify, &mut buffer, || is_watched(&inotify, &path, wd));
+            let _ = fs::remove_dir_all(&dir);
+            result
+        }
+
+        #[test]
+        fn a_folder_deleted_when_events_were_lost_is_noticed() {
+            assert!(
+                overflowed("kept", |_| {}).unwrap(),
+                "a change, still watched"
+            );
+            let deleted = overflowed("deleted", |dir| fs::remove_dir_all(dir).unwrap());
+            assert_eq!(deleted.unwrap_err().kind(), io::ErrorKind::NotFound);
+            let replaced = overflowed("replaced", |dir| {
+                fs::remove_dir_all(dir).unwrap();
+                fs::create_dir(dir).unwrap();
+            });
+            assert_eq!(replaced.unwrap_err().kind(), io::ErrorKind::NotFound);
+        }
     }
 }
 
@@ -479,39 +602,52 @@ mod tests {
         dir
     }
 
+    /// Long enough for any event on a busy machine.
+    const LONG: Duration = Duration::from_secs(20);
+
     /// The next event within `timeout`, or `None`.
-    fn next(rx: &Receiver<WatchEvent>, timeout: Duration) -> Option<WatchEvent> {
-        rx.recv_timeout(timeout).ok()
+    fn next(watcher: &Watcher, timeout: Duration) -> Option<WatchEvent> {
+        watcher.events().recv_timeout(timeout).ok()
+    }
+
+    /// A watcher on `dir`, armed.
+    #[cfg(any(windows, target_os = "linux"))]
+    fn watching(dir: &std::path::Path, notify: impl Fn() + Send + Sync + 'static) -> Watcher {
+        let watcher = watch_folder(dir.to_path_buf(), notify).unwrap();
+        assert!(matches!(next(&watcher, LONG), Some(WatchEvent::Started)));
+        assert!(watcher.armed_at().is_some());
+        watcher
+    }
+
+    /// Waits until the folder has been quiet for a while; the next change is
+    /// told.
+    #[cfg(any(windows, target_os = "linux"))]
+    fn settle(watcher: &Watcher) {
+        loop {
+            watcher.rearm();
+            if next(watcher, Duration::from_millis(500)).is_none() {
+                return;
+            }
+        }
     }
 
     #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn reports_changes_then_stops_on_drop() {
         let dir = scratch("changes");
-        let watcher = watch_folder(dir.clone(), || {}).unwrap();
-        let rx = watcher.events().clone();
-        assert!(matches!(
-            next(&rx, Duration::from_secs(5)),
-            Some(WatchEvent::Started)
-        ));
-        assert!(watcher.armed_at().is_some());
+        let watcher = watching(&dir, || {});
 
         fs::write(dir.join("new.txt"), b"x").unwrap();
-        assert!(matches!(
-            next(&rx, Duration::from_secs(1)),
-            Some(WatchEvent::Changed)
-        ));
-        // Drain the rest of that burst, then a rename is seen too.
-        while next(&rx, Duration::from_millis(100)).is_some() {}
+        assert!(matches!(next(&watcher, LONG), Some(WatchEvent::Changed(_))));
+        // Take the rest of that burst, then a rename is seen too.
+        settle(&watcher);
         fs::rename(dir.join("new.txt"), dir.join("renamed.txt")).unwrap();
-        assert!(matches!(
-            next(&rx, Duration::from_secs(1)),
-            Some(WatchEvent::Changed)
-        ));
+        assert!(matches!(next(&watcher, LONG), Some(WatchEvent::Changed(_))));
 
         // Dropping the watcher ends its thread: the channel disconnects.
+        let rx = watcher.events().clone();
         drop(watcher);
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + LONG;
         loop {
             match rx.recv_deadline(deadline) {
                 Ok(WatchEvent::Stopped(e)) => panic!("stop is not an error: {e}"),
@@ -523,24 +659,55 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn a_change_is_told_once_and_the_last_one_is_never_lost() {
+        let dir = scratch("once");
+        let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&woken);
+        let watcher = watching(&dir, move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        // Changes one after the other: the UI hears of one.
+        for i in 0..50 {
+            fs::write(dir.join(i.to_string()), b"x").unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(next(&watcher, LONG), Some(WatchEvent::Changed(_))));
+        assert!(next(&watcher, Duration::from_millis(300)).is_none());
+        assert_eq!(woken.load(Ordering::SeqCst), 2, "Started and one change");
+
+        // Rearmed, then listed, as the app does: what a listing misses is told.
+        let listed = || {
+            watcher.rearm();
+            fs::read_dir(&dir).unwrap().count()
+        };
+        let mut seen = listed();
+        for i in 50..80 {
+            fs::write(dir.join(i.to_string()), b"x").unwrap();
+        }
+        while seen < 80 {
+            match next(&watcher, LONG) {
+                Some(WatchEvent::Changed(_)) => seen = listed(),
+                other => panic!("a change was lost at {seen} files: {other:?}"),
+            }
+        }
+        drop(watcher);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_folder_deleted_while_watched_stops_it() {
         let dir = scratch("gone");
-        let watcher = watch_folder(dir.clone(), || {}).unwrap();
-        let rx = watcher.events().clone();
-        assert!(matches!(
-            next(&rx, Duration::from_secs(5)),
-            Some(WatchEvent::Started)
-        ));
+        let watcher = watching(&dir, || {});
+        // Told of a change and not rearmed, it still says that it stopped.
+        fs::write(dir.join("a"), b"x").unwrap();
+        assert!(matches!(next(&watcher, LONG), Some(WatchEvent::Changed(_))));
         fs::remove_dir_all(&dir).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            match rx.recv_deadline(deadline) {
-                Ok(WatchEvent::Stopped(_)) => break,
-                Ok(_) => {}
-                Err(e) => panic!("no Stopped: {e:?}"),
-            }
+        match next(&watcher, LONG) {
+            Some(WatchEvent::Stopped(_)) => {}
+            other => panic!("expected Stopped, got {other:?}"),
         }
     }
 
@@ -548,7 +715,7 @@ mod tests {
     fn a_missing_folder_stops_with_an_error() {
         let dir = std::env::temp_dir().join("crowbar-watch-does-not-exist-3b");
         let watcher = watch_folder(dir, || {}).unwrap();
-        match next(watcher.events(), Duration::from_secs(5)) {
+        match next(&watcher, LONG) {
             Some(WatchEvent::Stopped(_)) => {}
             other => panic!("expected Stopped, got {other:?}"),
         }

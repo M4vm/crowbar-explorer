@@ -15,7 +15,7 @@
 //!
 //! A knock is `crowbar-window 1`, a line end, then two fields, each a length
 //! (u32, little endian) and its bytes: the folder (empty: none was given)
-//! and the desktop's leave to come to the front (Wayland; may be empty). The
+//! and the desktop's leave to come to the front (Linux; may be empty). The
 //! answer is one byte, `y` or `n`.
 //!
 //! Everything here runs off the UI thread, but for the knock itself: that is
@@ -42,7 +42,7 @@ const LOOK_AGAIN: Duration = Duration::from_secs(5);
 pub struct Knock {
     /// None: started without a folder.
     pub folder: Option<PathBuf>,
-    /// The desktop's leave to come to the front (`XDG_ACTIVATION_TOKEN`).
+    /// The desktop's leave to come to the front ([`take_leave`]).
     pub token: Option<OsString>,
 }
 
@@ -52,16 +52,16 @@ pub enum Ask {
     /// Open this folder in a tab.
     Open(PathBuf),
     /// Started without a folder: the tabs kept from the last run, for a
-    /// window that has not opened them.
-    Tabs(Session),
+    /// window that has not opened them (none: they could not be read).
+    Tabs(Option<Session>),
 }
 
 /// What the owner looks up for a knock.
 pub struct Rules {
     /// Whether folders open as tabs here (settings.txt).
     pub wanted: Box<dyn Fn() -> bool + Send>,
-    /// The tabs kept from the last run.
-    pub tabs: Box<dyn Fn() -> Session + Send>,
+    /// The tabs kept from the last run; none if they could not be read.
+    pub tabs: Box<dyn Fn() -> Option<Session> + Send>,
 }
 
 impl Rules {
@@ -71,14 +71,16 @@ impl Rules {
         Rules {
             wanted: Box::new(|| {
                 crate::settings::default_file()
-                    .and_then(|f| crate::settings::SettingsLoad::spawn(f).take(READ))
+                    .and_then(|f| crate::settings::SettingsLoad::spawn(f).take(READ).ok()?)
                     .unwrap_or_default()
                     .one_window
             }),
             tabs: Box::new(|| {
-                crate::session::default_file()
-                    .and_then(|f| crate::session::SessionLoad::spawn(f).take(READ))
-                    .unwrap_or_default()
+                let kept = match crate::session::default_file() {
+                    Some(f) => crate::session::SessionLoad::spawn(f).take(READ).ok()?,
+                    None => None,
+                };
+                Some(kept.unwrap_or_default())
             }),
         }
     }
@@ -247,6 +249,21 @@ fn read_knock(conn: &mut impl Read) -> io::Result<Knock> {
 /// is no place for it.
 pub fn place() -> Option<imp::Place> {
     imp::place()
+}
+
+/// The desktop's leave to come to the front, given to a program the user
+/// starts: Wayland's activation token, or X11's id of the start. Taken out of
+/// the environment, as it is not for the programs opened from here. Call it
+/// before any thread starts: the environment is not safe to change later.
+#[cfg(target_os = "linux")]
+pub fn take_leave() -> Option<OsString> {
+    let names = ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"];
+    let given = names.map(|name| {
+        let value = std::env::var_os(name).filter(|v| !v.is_empty());
+        std::env::remove_var(name);
+        value
+    });
+    given.into_iter().flatten().next()
 }
 
 /// Lets the running window come to the front. Windows grants that only to
@@ -531,7 +548,7 @@ mod tests {
     fn rules(wanted: bool) -> Rules {
         Rules {
             wanted: Box::new(move || wanted),
-            tabs: Box::new(Session::default),
+            tabs: Box::new(|| Some(Session::default())),
         }
     }
 
@@ -571,7 +588,7 @@ mod tests {
         }));
         let nothing = Knock::default();
         assert!(handed(start(Some(&nothing), place.clone(), rules(true))));
-        assert_eq!(wait(&first), Ask::Tabs(Session::default()));
+        assert_eq!(wait(&first), Ask::Tabs(Some(Session::default())));
         assert_eq!(raised.try_recv(), Ok(None));
         assert!(handed(start(Some(&at("ž")), place.clone(), rules(true))));
         assert_eq!(wait(&first), Ask::Open(at("ž").folder.unwrap()));

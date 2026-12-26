@@ -5,6 +5,7 @@
 //! [`REFRESH`]. Where there is none (a USB stick, a network drive) the folder
 //! is walked once, and what the walk found is kept: zooming in needs no disk.
 
+use crate::folder::{is_network, no_answer, NETWORK_PATIENCE};
 use crate::search::Searcher;
 use crossbeam_channel::{Receiver, TryRecvError};
 use crowbar_fs_engine::SizeTree;
@@ -295,6 +296,23 @@ struct Waiting {
     seen: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     since: Instant,
+    /// For a network folder: how many files and folders its walk had met
+    /// when last looked, and when that last grew.
+    heard: Option<(u64, Instant)>,
+}
+
+impl Waiting {
+    /// Whether a network folder has told nothing for [`NETWORK_PATIENCE`].
+    fn is_silent(&mut self, now: Instant) -> bool {
+        let Some((met, at)) = &mut self.heard else {
+            return false;
+        };
+        let seen = self.seen.load(Ordering::Relaxed);
+        if seen != *met {
+            (*met, *at) = (seen, now);
+        }
+        now.saturating_duration_since(*at) >= NETWORK_PATIENCE
+    }
 }
 
 /// Nobody waits for the answer any more: a walk stops.
@@ -323,6 +341,11 @@ impl MapWatch {
 
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+
+    /// Whether it is asked for again by itself after an error.
+    pub fn tries_again(&self) -> bool {
+        self.due.is_some()
     }
 
     /// How long the answer on its way has taken, and what a walk has met.
@@ -362,7 +385,7 @@ impl MapWatch {
             self.error = None;
             self.due = Some(now);
         }
-        if let Some(waiting) = &self.waiting {
+        if let Some(waiting) = &mut self.waiting {
             match waiting.answer.try_recv() {
                 Ok(Ok((map, walked))) => {
                     self.waiting = None;
@@ -381,6 +404,13 @@ impl MapWatch {
                 Err(TryRecvError::Disconnected) => {
                     self.waiting = None;
                     self.due = Some(now + RETRY);
+                }
+                // The walk stops once its call returns. Not asked again
+                // before F5: each time would leave a thread waiting there.
+                Err(TryRecvError::Empty) if waiting.is_silent(now) => {
+                    self.waiting = None;
+                    self.error = Some(no_answer(folder, NETWORK_PATIENCE));
+                    return;
                 }
                 Err(TryRecvError::Empty) => {
                     // The count of a walk goes on.
@@ -411,6 +441,7 @@ impl MapWatch {
             seen,
             stop,
             since: now,
+            heard: is_network(folder).then_some((0, now)),
         });
         self.due = None;
     }
@@ -475,6 +506,28 @@ mod tests {
             got.without(Path::new("/disk")).is_none(),
             "the folder shown"
         );
+    }
+
+    /// A network folder is given up on when nothing comes, not when much does.
+    #[test]
+    fn a_silent_share_is_given_up_on() {
+        let start = Instant::now();
+        let after = |s| start + Duration::from_secs(s);
+        let mut waiting = Waiting {
+            answer: crossbeam_channel::never(),
+            seen: Arc::default(),
+            stop: Arc::default(),
+            since: start,
+            heard: Some((0, start)),
+        };
+        assert!(!waiting.is_silent(after(14)));
+        waiting.seen.store(500, Ordering::Relaxed);
+        assert!(!waiting.is_silent(after(20)));
+        assert!(!waiting.is_silent(after(34)));
+        assert!(waiting.is_silent(after(35)));
+        // A local folder may take its time.
+        waiting.heard = None;
+        assert!(!waiting.is_silent(after(3600)));
     }
 
     #[test]

@@ -123,9 +123,31 @@ fn prefix_label_of(kind: Prefix<'_>, raw: &OsStr) -> String {
     }
 }
 
+/// The user's home folder, where the system says it is.
+pub fn home() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+/// `~` and `~/...` in `home`, as shells and file managers on Linux read
+/// them; anything else as it is. A folder called `~` is `./~`.
+fn expand_home(path: PathBuf, home: impl FnOnce() -> Option<PathBuf>) -> PathBuf {
+    match path.strip_prefix("~") {
+        Ok(below) => match home() {
+            // Joined with nothing, a path gets a separator at its end.
+            Some(home) if below.as_os_str().is_empty() => home,
+            Some(home) => home.join(below),
+            None => path,
+        },
+        Err(_) => path,
+    }
+}
+
 /// Turns what the user typed into the address bar into an absolute path:
-/// trims whitespace and surrounding quotes, expands `%VARS%`, resolves a
-/// relative path against `current`, and normalizes `.` and `..`.
+/// trims whitespace and surrounding quotes, expands `%VARS%` and `~`,
+/// resolves a relative path against `current`, and normalizes `.` and `..`.
 /// Returns `None` for empty input. Does not check that the folder exists:
 /// the listing reports that.
 pub fn parse_typed_path(input: &str, current: &Path) -> Option<PathBuf> {
@@ -139,7 +161,7 @@ pub fn parse_typed_path(input: &str, current: &Path) -> Option<PathBuf> {
         return None;
     }
     let expanded = expand_env(unquoted, |name| std::env::var_os(name));
-    let path = PathBuf::from(expanded);
+    let path = expand_home(PathBuf::from(expanded), home);
     let joined = if path.is_relative() && !has_prefix(&path) {
         current.join(path)
     } else {
@@ -267,6 +289,23 @@ mod tests {
             cur.join("other")
         );
         assert_eq!(parse_typed_path("..", &cur).unwrap(), parent(&cur).unwrap());
+    }
+
+    #[test]
+    fn a_tilde_is_the_home_folder() {
+        let (cur, home) = (std::path::absolute("base").unwrap(), home().unwrap());
+        let typed = |s: &str| parse_typed_path(s, &cur).unwrap();
+        assert_eq!(typed("~"), home);
+        assert_eq!(typed("~/"), home);
+        assert_eq!(typed("\"~/My Docs\""), home.join("My Docs"));
+        assert_eq!(typed("~/a/../b"), home.join("b"));
+        // Names with one in them, and a folder called so.
+        assert_eq!(typed("./~"), cur.join("~"));
+        assert_eq!(typed("./~/x"), cur.join("~").join("x"));
+        assert_eq!(typed("~x"), cur.join("~x"));
+        assert_eq!(typed("x/~"), cur.join("x").join("~"));
+        // No home known: as it is.
+        assert_eq!(expand_home(p("~/x"), || None), p("~/x"));
     }
 
     #[cfg(windows)]

@@ -9,9 +9,13 @@
 //!
 //! A search streams [`SearchEvent`]s, like a folder listing. Each entry's
 //! name is the item's full path, so `folder.join(&entry.name)` is that path
-//! for every command. Index results carry no size or date: those are filled
-//! in chunk by chunk afterwards, top results first, from the file system's
-//! metadata (which never downloads a cloud-only file).
+//! for every command. Index results carry the size and date the index has, so
+//! they show and sort at once. The disk has the last word: what the index did
+//! not know is asked of it first, then all the rest is checked, chunk by
+//! chunk, top results first (metadata only, which never downloads a cloud-only
+//! file). The index can be behind (on Linux up to a day), knows dates only to
+//! the second, and also holds files deleted since or that the user may not
+//! see.
 //!
 //! Filters in the text (`size:>1gb`; [`crowbar_index::filter`]) are taken out
 //! here, where the user's time zone is known.
@@ -19,11 +23,13 @@
 use crate::disk_map::{self, Group, Node, SizeMap, Walked};
 use crate::sizes::FolderSizes;
 use crossbeam_channel::{Receiver, Sender};
-use crowbar_fs_engine::{ControlFlow, Entry, Lister};
+use crowbar_fs_engine::{on_walk_threads, ControlFlow, Entry, Lister};
 use crowbar_index::filter::Parsed;
 #[cfg(target_os = "linux")]
 use crowbar_index::local::{LocalEngine, Miss};
-use crowbar_index::proto::VolumeStatus;
+use crowbar_index::proto::{Item, VolumeStatus};
+#[cfg(any(windows, test))]
+use crowbar_index::remote::{Client, ConnectError};
 #[cfg(not(target_os = "linux"))]
 use crowbar_index::Engine;
 use crowbar_index::Query;
@@ -34,7 +40,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(not(target_os = "linux"))]
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
+
+/// Elsewhere than on Windows only its tests use it.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod hub;
 
 /// Results asked for per search; the total says how many match in all.
 pub const LIMIT: u32 = 10_000;
@@ -57,7 +68,9 @@ pub enum SearchEvent {
     /// More results (in rank order for the index), and how many match in all
     /// so far.
     Batch { entries: Vec<Entry>, total: u64 },
-    /// Size and date for the `chunk`-th batch, same entries in the same order.
+    /// Size and date from the disk for the `chunk`-th batch, same entries in
+    /// the same order; can come twice, the first time not for all of them.
+    /// The channel closes when no more of these come.
     Filled { chunk: usize, entries: Vec<Entry> },
     /// No more results. `Err` says why the search stopped.
     Done(Result<(), String>),
@@ -134,8 +147,12 @@ struct Inner {
     /// Running as administrator: without the helper, index in this process.
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     elevated: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     hub: Mutex<Option<Arc<hub::Hub>>>,
+    /// Ends the thread that connects to the helper when it is replaced or
+    /// dropped. Held while what that thread found out is put in place.
+    #[cfg(any(windows, test))]
+    connecting: Mutex<Option<Sender<()>>>,
 }
 
 /// The Linux index in this process, turned on and off by the user.
@@ -168,6 +185,11 @@ impl Local {
     }
 }
 
+#[cfg(any(windows, test))]
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl Inner {
     fn new(source: Source, lister: Arc<dyn Lister>, notify: Notify) -> Self {
         Self {
@@ -180,8 +202,10 @@ impl Inner {
             #[cfg(target_os = "linux")]
             local: Local::default(),
             elevated: false,
-            #[cfg(windows)]
+            #[cfg(any(windows, test))]
             hub: Mutex::new(None),
+            #[cfg(any(windows, test))]
+            connecting: Mutex::new(None),
         }
     }
 
@@ -190,10 +214,16 @@ impl Inner {
         (self.notify)();
     }
 
+    /// The drives' status, asked for every few seconds: only one that says
+    /// something new draws a frame.
     #[cfg_attr(not(windows), allow(dead_code))]
     fn set_volumes(&self, volumes: Vec<VolumeStatus>) {
-        *self.volumes.lock().unwrap_or_else(PoisonError::into_inner) = volumes;
-        (self.notify)();
+        let mut known = self.volumes.lock().unwrap_or_else(PoisonError::into_inner);
+        if *known != volumes {
+            *known = volumes;
+            drop(known);
+            (self.notify)();
+        }
     }
 
     /// Starts or stops the index in this process, as last asked for. It is
@@ -268,24 +298,110 @@ impl Inner {
             };
             let roots = crowbar_index::fixed_ntfs_volumes();
             let engine = Engine::start(dir.as_deref(), roots, notify);
+            engine.watch_drives(crowbar_index::new_fixed_ntfs_volumes);
             let _ = self.engine.set(Arc::new(engine));
         }
         self.set_source(Source::InProcess);
     }
 
     /// The helper is not there (`why`): index in this process when elevated,
-    /// else walk folders.
-    #[cfg(windows)]
-    fn no_helper(self: &Arc<Self>, why: NoIndex) {
+    /// else walk folders. Returns whether to go on looking for it.
+    #[cfg(any(windows, test))]
+    fn no_helper(self: &Arc<Self>, why: NoIndex) -> bool {
+        #[cfg(windows)]
         if self.elevated {
             self.start_engine();
-        } else {
-            self.set_source(Source::Walk(why));
+            return false;
         }
+        // Another version stays one until it is updated.
+        let go_on = !matches!(why, NoIndex::Version { .. });
+        self.set_source(Source::Walk(why));
+        go_on
+    }
+
+    /// Connects to the helper with `dial`, on a thread of its own, and again
+    /// whenever the connection is lost. Replaces the connection before.
+    #[cfg(any(windows, test))]
+    fn connect_helper(
+        self: &Arc<Self>,
+        dial: impl FnMut() -> Result<Client, ConnectError> + Send + 'static,
+    ) {
+        use crossbeam_channel::RecvTimeoutError::Timeout;
+        let (go_on, stop) = crossbeam_channel::bounded(0);
+        {
+            let mut connecting = lock(&self.connecting);
+            *connecting = Some(go_on);
+            if let Some(old) = lock(&self.hub).take() {
+                old.close();
+            }
+            self.set_source(Source::Starting);
+        }
+        let inner = Arc::downgrade(self);
+        let mut first = true;
+        let spawned = std::thread::Builder::new()
+            .name("crowbar-helper-read".into())
+            .spawn(move || {
+                hub::keep(
+                    dial,
+                    |news| {
+                        let first = std::mem::take(&mut first);
+                        let inner = inner.upgrade();
+                        inner.is_some_and(|i| i.helper_news(news, &stop, first))
+                    },
+                    |pause| stop.recv_timeout(pause) == Err(Timeout),
+                )
+            });
+        if let Err(e) = spawned {
+            self.set_source(Source::Walk(NoIndex::Failed(e.to_string())));
+        }
+    }
+
+    /// Puts in place what the thread that holds `stop` found out; `first`:
+    /// its first word. False once it is not wanted any more.
+    #[cfg(any(windows, test))]
+    fn helper_news(self: &Arc<Self>, news: hub::News, stop: &Receiver<()>, first: bool) -> bool {
+        let connecting = lock(&self.connecting);
+        if stop.try_recv() == Err(crossbeam_channel::TryRecvError::Disconnected) {
+            return false;
+        }
+        match news {
+            hub::News::Connected(hub) => {
+                *lock(&self.hub) = Some(hub);
+                self.set_source(Source::Helper);
+            }
+            hub::News::Volumes(volumes) => self.set_volumes(volumes),
+            hub::News::Lost(why) => {
+                *lock(&self.hub) = None;
+                self.set_volumes(Vec::new());
+                self.set_source(Source::Walk(NoIndex::Failed(why)));
+            }
+            hub::News::Failed(e) => {
+                let why = match e {
+                    ConnectError::Version { helper } => NoIndex::Version { helper },
+                    // What the first try or the loss said still holds.
+                    _ if !first => return true,
+                    ConnectError::NotRunning(_) => NoIndex::NotRunning,
+                    e => NoIndex::Failed(e.to_string()),
+                };
+                // Starting the index here must not hold up the UI's thread.
+                drop(connecting);
+                return self.no_helper(why);
+            }
+        }
+        true
     }
 }
 
 impl Searcher {
+    /// One whose source is `source` and does not change.
+    #[cfg(test)]
+    pub fn played(source: Source) -> Searcher {
+        let lister = Arc::from(crowbar_fs_engine::default_lister());
+        Searcher {
+            inner: Arc::new(Inner::new(source, lister, Arc::new(|| {}))),
+        }
+    }
+
     /// Starts looking for a source: the helper, or when it is not there and
     /// `elevated`, the index in this process. `notify` wakes the UI when the
     /// source or the index status changes.
@@ -357,20 +473,12 @@ impl Searcher {
         }
     }
 
-    /// Looks for the helper (again, after installing it).
+    /// Looks for the helper (again, after installing it), and keeps looking
+    /// whenever it is not there.
     pub fn connect(&self) {
         #[cfg(windows)]
-        {
-            self.inner.set_source(Source::Starting);
-            let inner = Arc::clone(&self.inner);
-            let spawned = std::thread::Builder::new()
-                .name("crowbar-search-connect".into())
-                .spawn(move || hub::connect(&inner));
-            if let Err(e) = spawned {
-                self.inner
-                    .set_source(Source::Walk(NoIndex::Failed(e.to_string())));
-            }
-        }
+        self.inner
+            .connect_helper(|| Client::connect(std::time::Duration::from_secs(2)));
         #[cfg(not(windows))]
         self.inner.set_source(Source::Walk(NoIndex::Unsupported));
     }
@@ -488,7 +596,12 @@ impl Searcher {
         let source = self.source();
         let spawned = std::thread::Builder::new()
             .name("crowbar-search".into())
-            .spawn(move || run_job(&inner, source, job));
+            .spawn(move || {
+                let notify = Arc::clone(&job.notify);
+                run_job(&inner, source, job);
+                // Its channel is closed now: no more details come.
+                notify();
+            });
         if let Err(e) = spawned {
             let _ = reply.send(SearchEvent::Done(Err(format!(
                 "cannot start the search: {e}"
@@ -505,15 +618,12 @@ impl Drop for Searcher {
         if let Some(engine) = self.inner.local.set(None) {
             engine.shutdown();
         }
-        #[cfg(windows)]
-        if let Some(hub) = self
-            .inner
-            .hub
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
+        #[cfg(any(windows, test))]
         {
-            hub.close();
+            *lock(&self.inner.connecting) = None;
+            if let Some(hub) = lock(&self.inner.hub).take() {
+                hub.close();
+            }
         }
     }
 }
@@ -550,7 +660,7 @@ struct Job {
     scope: Scope,
     /// Results asked for.
     limit: u32,
-    /// Read sizes and dates for index results.
+    /// Ask the disk for the sizes and dates of index results.
     fill: bool,
     cancel: Arc<AtomicBool>,
     reply: Sender<SearchEvent>,
@@ -581,7 +691,7 @@ enum Found {
 }
 
 /// Runs one search on its own thread: asks the source, streams batches, then
-/// fills in sizes and dates when the source did not have them.
+/// has the disk say the sizes and dates of what an index found.
 fn run_job(inner: &Arc<Inner>, source: Source, job: Job) {
     if let Some(problem) = job.parsed.problems.first() {
         let message = format!("{}: {}", problem.word, problem.message);
@@ -598,7 +708,7 @@ fn run_job(inner: &Arc<Inner>, source: Source, job: Job) {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
             match hub {
-                Some(hub) => hub::search(&hub, &job, found),
+                Some(hub) => helper_search(&hub, &job, found),
                 None => walk_or_refuse(inner, &job, found),
             }
         }
@@ -667,19 +777,49 @@ fn run_job(inner: &Arc<Inner>, source: Source, job: Job) {
     if !needs_fill || !job.fill {
         return;
     }
-    for (i, mut entries) in chunks.into_iter().enumerate() {
-        if job.cancelled() {
-            return;
+    // Disk reads: not on rayon's shared threads, which the UI thread waits for.
+    let _ = on_walk_threads(|| {
+        // What the index did not know, and the first chunk: it is on screen.
+        for (i, entries) in chunks.iter_mut().enumerate() {
+            let asks = |e: &Entry| match e.modified {
+                None => true,
+                Some(date) => is_rough(date) && (i == 0 || e.link),
+            };
+            if !fill_those(&job, i, entries, asks, 1) {
+                return;
+            }
         }
-        // Walked for, they came with it.
-        if entries.iter().all(|e| e.modified.is_some()) {
-            continue;
+        // The rest is there to be seen, so nobody waits: two reads at a time,
+        // not one for each processor, leave the disk to others.
+        let rough = |e: &Entry| e.modified.is_some_and(is_rough);
+        for (i, entries) in chunks.iter_mut().enumerate() {
+            if !fill_those(&job, i, entries, rough, CHUNK / 2) {
+                return;
+            }
         }
-        entries.par_iter_mut().for_each(fill);
-        if !job.send(SearchEvent::Filled { chunk: i, entries }) {
-            return;
-        }
+    });
+}
+
+/// Asks the disk for those of the `chunk`-th batch that `asks` picks, at least
+/// `least` entries to a thread, and sends the batch if there were any. False
+/// once nobody waits for it.
+fn fill_those(
+    job: &Job,
+    chunk: usize,
+    entries: &mut [Entry],
+    asks: impl Fn(&Entry) -> bool + Sync,
+    least: usize,
+) -> bool {
+    if !entries.iter().any(&asks) {
+        return !job.cancelled();
     }
+    entries
+        .par_iter_mut()
+        .with_min_len(least)
+        .filter(|e| asks(e) && !job.cancelled())
+        .for_each(fill);
+    let entries = entries.to_vec();
+    !job.cancelled() && job.send(SearchEvent::Filled { chunk, entries })
 }
 
 /// No index: walk the folder (results come with metadata). All drives
@@ -731,10 +871,7 @@ fn local_search(
     };
     match (engine.search(query, folder, limit as usize, cancel), folder) {
         (Ok(Some((total, items))), _) => {
-            let entries = items
-                .into_iter()
-                .map(|i| entry_of(&i.path, i.attributes))
-                .collect();
+            let entries = items.into_iter().map(entry_of_item).collect();
             let _ = found.send(Found::Items(entries, total));
             let _ = found.send(Found::Done(Ok(())));
         }
@@ -748,6 +885,24 @@ fn local_search(
             )));
         }
     }
+}
+
+/// Has the helper search. Returns true: index results are looked up on the
+/// disk as well.
+#[cfg(windows)]
+fn helper_search(hub: &Arc<hub::Hub>, job: &Job, found: Sender<Found>) -> bool {
+    let scope = match &job.scope {
+        Scope::AllDrives => None,
+        Scope::Folder(path) => match index_scope(path) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                let _ = found.send(Found::Done(Err(e)));
+                return true;
+            }
+        },
+    };
+    hub.search(job, scope, found);
+    true
 }
 
 /// Searches the in-process index.
@@ -772,10 +927,7 @@ fn engine_search(
     };
     match engine.search(query, scope, limit as usize, cancel) {
         Ok(Some((total, items))) => {
-            let entries = items
-                .into_iter()
-                .map(|i| entry_of(&i.path, i.attributes))
-                .collect();
+            let entries = items.into_iter().map(entry_of_item).collect();
             let _ = found.send(Found::Items(entries, total));
             let _ = found.send(Found::Done(Ok(())));
         }
@@ -843,7 +995,7 @@ fn index_sizes(inner: &Arc<Inner>, source: Source, path: &Path) -> Result<Folder
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone()
                 .ok_or("the index helper is not connected")?;
-            hub::sizes(&hub, scope)?
+            hub.sizes(scope)?
         }
         Source::InProcess => inner
             .engine
@@ -1006,7 +1158,7 @@ fn indexed_map(
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone()
                 .ok_or("the index helper is not connected")?;
-            hub::map(&hub, scope, disk_map::LIMIT as u32)
+            hub.map(scope, disk_map::LIMIT as u32)
         }
         Source::InProcess => inner
             .engine
@@ -1032,7 +1184,7 @@ fn recent_of(
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone()
                 .ok_or("the index helper is not connected")?;
-            hub::recent(&hub, limit)?
+            hub.recent(limit)?
         }
         #[cfg(target_os = "linux")]
         Source::InProcess => inner
@@ -1072,6 +1224,28 @@ fn index_scope(path: &Path) -> Result<crowbar_index::proto::Scope, String> {
     let frn = crowbar_index::file_reference(path)
         .map_err(|e| format!("Cannot search {}: {e}", path.display()))?;
     Ok(crowbar_index::proto::Scope { drive, frn })
+}
+
+/// An entry for an index hit, with the size and date the index has.
+fn entry_of_item(item: Item) -> Entry {
+    let mut entry = entry_of(&item.path, item.attributes);
+    if let Some(details) = item.details {
+        let date = Duration::from_secs(details.modified.get().into()) + ROUGH;
+        entry.size = details.size;
+        entry.modified = Some(SystemTime::UNIX_EPOCH + date);
+    }
+    entry
+}
+
+/// Marks a date that is the index's, to the second: what it has past the
+/// second. Files have that by chance only, and are then asked for once more
+/// than needed. Windows keeps no less than this.
+const ROUGH: Duration = Duration::from_nanos(100);
+
+/// Whether a result's date is the index's: the disk was not asked yet.
+pub fn is_rough(date: SystemTime) -> bool {
+    date.duration_since(SystemTime::UNIX_EPOCH)
+        .is_ok_and(|d| d.subsec_nanos() == ROUGH.subsec_nanos())
 }
 
 /// An entry for an index hit: its WTF-8 full path and attributes; no size or
@@ -1145,15 +1319,18 @@ pub fn parent(name: &OsStr) -> &OsStr {
 }
 
 /// Size, date, hidden and folder flags from the file system. Metadata only:
-/// a cloud-only file stays in the cloud.
+/// a cloud-only file stays in the cloud. One that is gone, or that the user
+/// may not see, has no size or date, whatever the index said.
 fn fill(entry: &mut Entry) {
-    if let Some(m) = metadata(&entry.name) {
-        entry.size = if m.is_dir { 0 } else { m.size };
-        entry.modified = m.modified;
-        entry.is_dir = m.is_dir;
-        entry.hidden = m.hidden;
-        entry.cloud = m.cloud;
-    }
+    let Some(m) = metadata(&entry.name) else {
+        (entry.size, entry.modified) = (0, None);
+        return;
+    };
+    entry.size = if m.is_dir { 0 } else { m.size };
+    entry.modified = m.modified;
+    entry.is_dir = m.is_dir;
+    entry.hidden = m.hidden;
+    entry.cloud = m.cloud;
 }
 
 struct Meta {
@@ -1208,10 +1385,11 @@ fn metadata(path: &OsStr) -> Option<Meta> {
 #[allow(clippy::disallowed_methods)]
 fn metadata(path: &OsStr) -> Option<Meta> {
     let m = std::fs::symlink_metadata(path).ok()?;
+    let leads = || crowbar_fs_engine::leads_to_folder(Path::new(path));
     Some(Meta {
         size: m.len(),
         modified: m.modified().ok(),
-        is_dir: m.is_dir(),
+        is_dir: m.is_dir() || (m.is_symlink() && leads()),
         hidden: leaf(path).as_encoded_bytes().starts_with(b"."),
         cloud: false,
     })
@@ -1261,7 +1439,8 @@ fn walk(
         total: AtomicU64::new(0),
         sent: AtomicU32::new(0),
     };
-    let result = rayon::scope(|s| visit(s, &w, root.to_path_buf()));
+    let result =
+        on_walk_threads(|| rayon::scope(|s| visit(s, &w, root.to_path_buf()))).and_then(|r| r);
     if cancel.load(Ordering::Relaxed) {
         return;
     }
@@ -1271,10 +1450,10 @@ fn walk(
     let _ = found.send(Found::Done(done));
 }
 
-// The listing runs on a search thread (rayon's pool), never the UI thread.
+// The listing runs on the walk's own threads, never the UI thread.
 #[allow(clippy::disallowed_methods)]
 fn visit<'s>(scope: &rayon::Scope<'s>, w: &'s Walk<'s>, dir: PathBuf) -> std::io::Result<()> {
-    w.lister.list(&dir, &mut |batch| {
+    w.lister.list_in_walk(&dir, &mut |batch| {
         let mut hits = Vec::new();
         for entry in batch {
             if entry.is_dir && !entry.link {
@@ -1291,8 +1470,19 @@ fn visit<'s>(scope: &rayon::Scope<'s>, w: &'s Walk<'s>, dir: PathBuf) -> std::io
             if passes && w.query.rank_name(name, 0).is_some() {
                 w.total.fetch_add(1, Ordering::Relaxed);
                 if w.sent.fetch_add(1, Ordering::Relaxed) < LIMIT {
-                    let name = dir.join(&entry.name).into_os_string();
-                    hits.push(Entry { name, ..entry });
+                    let path = dir.join(&entry.name);
+                    // The walk leaves this out, and the filter goes without
+                    // it, as in the index.
+                    #[cfg(not(windows))]
+                    let leads = entry.link && crowbar_fs_engine::leads_to_folder(&path);
+                    #[cfg(windows)]
+                    let leads = false;
+                    hits.push(Entry {
+                        name: path.into_os_string(),
+                        is_dir: entry.is_dir || leads,
+                        size: if leads { 0 } else { entry.size },
+                        ..entry
+                    });
                 }
             }
         }
@@ -1345,266 +1535,12 @@ pub fn is_elevated() -> bool {
     false
 }
 
-/// The connection to the helper service: one writer and one reader thread,
-/// answers sent to each search by id.
-#[cfg(windows)]
-mod hub {
-    use super::{entry_of, index_scope, Found, Inner, Job, NoIndex, Scope, Source};
-    use crossbeam_channel::{RecvTimeoutError, Sender};
-    use crowbar_index::map::MapItem;
-    use crowbar_index::proto::{FolderSize, Request, Response};
-    use crowbar_index::remote::{Client, ConnectError};
-    use std::collections::HashMap;
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::{Arc, Mutex, PoisonError, Weak};
-    use std::time::Duration;
-
-    /// How often the helper is asked for its drives' status.
-    const STATUS_EVERY: Duration = Duration::from_secs(3);
-    /// How long a folder-sizes answer may take before it is given up.
-    const SIZES_TIMEOUT: Duration = Duration::from_secs(5);
-
-    type SizesAnswer = Result<(u64, Vec<FolderSize>), String>;
-    type MapAnswer = Result<Vec<MapItem>, String>;
-    type RecentAnswer = Result<Vec<crowbar_index::proto::RecentChange>, String>;
-
-    pub struct Hub {
-        client: Arc<Client>,
-        requests: Sender<Request>,
-        sinks: Mutex<HashMap<u32, Sender<Found>>>,
-        sizes: Mutex<HashMap<u32, Sender<SizesAnswer>>>,
-        maps: Mutex<HashMap<u32, Sender<MapAnswer>>>,
-        recent: Mutex<HashMap<u32, Sender<RecentAnswer>>>,
-        next_id: AtomicU32,
-    }
-
-    impl Hub {
-        pub fn close(&self) {
-            self.client.close();
-        }
-
-        fn sinks(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Sender<Found>>> {
-            self.sinks.lock().unwrap_or_else(PoisonError::into_inner)
-        }
-
-        fn sizes(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Sender<SizesAnswer>>> {
-            self.sizes.lock().unwrap_or_else(PoisonError::into_inner)
-        }
-
-        fn maps(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Sender<MapAnswer>>> {
-            self.maps.lock().unwrap_or_else(PoisonError::into_inner)
-        }
-
-        fn recent(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Sender<RecentAnswer>>> {
-            self.recent.lock().unwrap_or_else(PoisonError::into_inner)
-        }
-    }
-
-    /// Asks the helper for recent changes and waits for the answer.
-    pub fn recent(hub: &Hub, limit: u32) -> RecentAnswer {
-        let id = hub.next_id.fetch_add(1, Ordering::Relaxed);
-        let (reply, answer) = crossbeam_channel::bounded(1);
-        hub.recent().insert(id, reply);
-        let _ = hub.requests.send(Request::Recent { id, limit });
-        let result = answer.recv_timeout(SIZES_TIMEOUT);
-        hub.recent().remove(&id);
-        result.unwrap_or_else(|_| Err("the index helper did not answer".into()))
-    }
-
-    /// Asks the helper for a folder's sizes and waits for the answer.
-    pub fn sizes(hub: &Hub, folder: crowbar_index::proto::Scope) -> SizesAnswer {
-        let id = hub.next_id.fetch_add(1, Ordering::Relaxed);
-        let (reply, answer) = crossbeam_channel::bounded(1);
-        hub.sizes().insert(id, reply);
-        let _ = hub.requests.send(Request::Sizes { id, folder });
-        let result = answer.recv_timeout(SIZES_TIMEOUT);
-        hub.sizes().remove(&id);
-        result.unwrap_or_else(|_| Err("the index helper did not answer".into()))
-    }
-
-    /// Asks the helper for a folder's map and waits for the answer.
-    pub fn map(hub: &Hub, folder: crowbar_index::proto::Scope, limit: u32) -> MapAnswer {
-        let id = hub.next_id.fetch_add(1, Ordering::Relaxed);
-        let (reply, answer) = crossbeam_channel::bounded(1);
-        hub.maps().insert(id, reply);
-        let _ = hub.requests.send(Request::Map { id, folder, limit });
-        let result = answer.recv_timeout(SIZES_TIMEOUT);
-        hub.maps().remove(&id);
-        result.unwrap_or_else(|_| Err("the index helper did not answer".into()))
-    }
-
-    /// Connects (on a background thread) and starts the hub, or records why not.
-    pub fn connect(inner: &Arc<Inner>) {
-        let client = match Client::connect(Duration::from_secs(2)) {
-            Ok(c) => Arc::new(c),
-            Err(ConnectError::NotRunning(_)) => return inner.no_helper(NoIndex::NotRunning),
-            Err(ConnectError::Version { helper }) => {
-                return inner.no_helper(NoIndex::Version { helper })
-            }
-            Err(e) => return inner.no_helper(NoIndex::Failed(e.to_string())),
-        };
-        let (requests, queue) = crossbeam_channel::unbounded::<Request>();
-        let hub = Arc::new(Hub {
-            client: Arc::clone(&client),
-            requests,
-            sinks: Mutex::new(HashMap::new()),
-            sizes: Mutex::new(HashMap::new()),
-            maps: Mutex::new(HashMap::new()),
-            recent: Mutex::new(HashMap::new()),
-            next_id: AtomicU32::new(1),
-        });
-        // Writer: requests in order, and a status request every few seconds.
-        let writer = Arc::clone(&client);
-        let _ = std::thread::Builder::new()
-            .name("crowbar-helper-write".into())
-            .spawn(move || {
-                let _ = writer.send(&Request::Status);
-                loop {
-                    let request = match queue.recv_timeout(STATUS_EVERY) {
-                        Ok(r) => r,
-                        Err(RecvTimeoutError::Timeout) => Request::Status,
-                        Err(RecvTimeoutError::Disconnected) => return,
-                    };
-                    if writer.send(&request).is_err() {
-                        return;
-                    }
-                }
-            });
-        let (weak_inner, weak_hub) = (Arc::downgrade(inner), Arc::downgrade(&hub));
-        let _ = std::thread::Builder::new()
-            .name("crowbar-helper-read".into())
-            .spawn(move || read_loop(&client, &weak_inner, &weak_hub));
-        *inner.hub.lock().unwrap_or_else(PoisonError::into_inner) = Some(hub);
-        inner.set_source(Source::Helper);
-    }
-
-    fn read_loop(client: &Client, inner: &Weak<Inner>, hub: &Weak<Hub>) {
-        loop {
-            let response = client.recv();
-            let (Some(inner), Some(hub)) = (inner.upgrade(), hub.upgrade()) else {
-                return;
-            };
-            match response {
-                Ok(Response::Status(volumes)) => inner.set_volumes(volumes),
-                Ok(Response::Hits {
-                    id,
-                    total,
-                    done,
-                    items,
-                }) => {
-                    let sink = hub.sinks().get(&id).cloned();
-                    if let Some(sink) = sink {
-                        let entries = items
-                            .iter()
-                            .map(|i| entry_of(&i.path, i.attributes))
-                            .collect();
-                        let _ = sink.send(Found::Items(entries, total));
-                        if done {
-                            let _ = sink.send(Found::Done(Ok(())));
-                            hub.sinks().remove(&id);
-                        }
-                    }
-                }
-                Ok(Response::Error { id, message }) => {
-                    let sink = hub.sinks().remove(&id);
-                    if let Some(sink) = sink {
-                        let _ = sink.send(Found::Done(Err(message)));
-                    } else if let Some(sink) = hub.sizes().remove(&id) {
-                        let _ = sink.send(Err(message));
-                    } else if let Some(sink) = hub.maps().remove(&id) {
-                        let _ = sink.send(Err(message));
-                    } else if let Some(sink) = hub.recent().remove(&id) {
-                        let _ = sink.send(Err(message));
-                    }
-                }
-                Ok(Response::Map { id, items }) => {
-                    if let Some(sink) = hub.maps().remove(&id) {
-                        let _ = sink.send(Ok(items));
-                    }
-                }
-                Ok(Response::Recent { id, items }) => {
-                    if let Some(sink) = hub.recent().remove(&id) {
-                        let _ = sink.send(Ok(items));
-                    }
-                }
-                Ok(Response::Sizes { id, total, folders }) => {
-                    if let Some(sink) = hub.sizes().remove(&id) {
-                        let _ = sink.send(Ok((total, folders)));
-                    }
-                }
-                Ok(Response::Hello { .. }) => {}
-                Err(e) => {
-                    let lost = format!("the index helper stopped answering ({e})");
-                    for (_, sink) in hub.sinks().drain() {
-                        let _ = sink.send(Found::Done(Err(lost.clone())));
-                    }
-                    for (_, sink) in hub.sizes().drain() {
-                        let _ = sink.send(Err(lost.clone()));
-                    }
-                    for (_, sink) in hub.maps().drain() {
-                        let _ = sink.send(Err(lost.clone()));
-                    }
-                    for (_, sink) in hub.recent().drain() {
-                        let _ = sink.send(Err(lost.clone()));
-                    }
-                    *inner.hub.lock().unwrap_or_else(PoisonError::into_inner) = None;
-                    inner.set_volumes(Vec::new());
-                    inner.set_source(Source::Walk(NoIndex::Failed(lost)));
-                    return;
-                }
-            }
-        }
-    }
-
-    /// Sends one search; answers arrive through `found`. Returns true: index
-    /// results need their metadata filled in.
-    pub fn search(hub: &Arc<Hub>, job: &Job, found: Sender<Found>) -> bool {
-        let scope = match &job.scope {
-            Scope::AllDrives => None,
-            Scope::Folder(path) => match index_scope(path) {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    let _ = found.send(Found::Done(Err(e)));
-                    return true;
-                }
-            },
-        };
-        let id = hub.next_id.fetch_add(1, Ordering::Relaxed);
-        hub.sinks().insert(id, found);
-        let request = Request::Search {
-            id,
-            text: job.parsed.words.clone(),
-            filter: job.parsed.filter.clone(),
-            scope,
-            limit: job.limit,
-        };
-        let _ = hub.requests.send(request);
-        // Tell the helper to stop once the run is dropped before it is done.
-        let (hub, cancel) = (Arc::downgrade(hub), Arc::clone(&job.cancel));
-        std::thread::spawn(move || loop {
-            let Some(h) = hub.upgrade() else { return };
-            if !h.sinks().contains_key(&id) {
-                return; // finished
-            }
-            if cancel.load(Ordering::Relaxed) {
-                if h.sinks().remove(&id).is_some() {
-                    let _ = h.requests.send(Request::Cancel { id });
-                }
-                return;
-            }
-            drop(h);
-            std::thread::sleep(Duration::from_millis(20));
-        });
-        true
-    }
-}
-
 // Tests make their own files to search.
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     #[test]
     #[cfg(unix)]
@@ -1636,6 +1572,41 @@ mod tests {
         assert_eq!((e.size, e.modified), (0, None));
     }
 
+    /// Not on rayon's shared threads: the UI thread waits for those when it
+    /// filters, and would wait for the whole walk.
+    #[test]
+    fn a_walk_runs_on_threads_of_its_own() {
+        struct Noting(std::sync::Mutex<Vec<String>>);
+        impl Lister for Noting {
+            fn name(&self) -> &str {
+                "noting"
+            }
+            fn list(
+                &self,
+                dir: &Path,
+                sink: &mut crowbar_fs_engine::Sink<'_>,
+            ) -> std::io::Result<()> {
+                let thread = std::thread::current();
+                let name = thread.name().unwrap_or("unnamed").to_owned();
+                self.0.lock().unwrap().push(name);
+                let mut sub = entry_of(b"sub", 0x10);
+                sub.is_dir = dir.as_os_str() == "top";
+                let _ = sink(vec![sub]);
+                Ok(())
+            }
+        }
+        let lister = Noting(std::sync::Mutex::default());
+        let (query, never) = (Query::parse("sub"), AtomicBool::new(false));
+        let (send, found) = crossbeam_channel::unbounded();
+        walk(&lister, Path::new("top"), &query, &never, &send);
+        drop(send);
+        assert!(matches!(found.iter().last(), Some(Found::Done(Ok(())))));
+        let threads = lister.0.into_inner().unwrap();
+        assert_eq!(threads.len(), 2, "each folder once");
+        let own = |t: &String| t.starts_with("crowbar-walk-");
+        assert!(threads.iter().all(own), "{threads:?}");
+    }
+
     fn collect(run: &SearchRun) -> (Vec<Entry>, u64, Result<(), String>) {
         let deadline = Instant::now() + Duration::from_secs(10);
         let (mut entries, mut total) = (Vec::new(), 0);
@@ -1656,6 +1627,34 @@ mod tests {
                 SearchEvent::Done(r) => return (entries, total, r),
             }
         }
+    }
+
+    #[test]
+    fn the_end_of_a_search_wakes_the_window() {
+        let lister: Arc<dyn Lister> = Arc::from(crowbar_fs_engine::default_lister());
+        let inner = Inner::new(Source::Walk(NoIndex::NotRunning), lister, Arc::new(|| {}));
+        let searcher = Searcher {
+            inner: Arc::new(inner),
+        };
+        let (wake, woken) = crossbeam_channel::unbounded();
+        let scope = Scope::Folder(PathBuf::from("/no/such/folder"));
+        let run = searcher.search("report", &scope, move || {
+            let _ = wake.send(());
+        });
+        // After the last wake-up the channel is closed.
+        let mut last = None;
+        while woken
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .is_ok()
+        {
+            last = loop {
+                match run.events().try_recv() {
+                    Ok(_) => {}
+                    Err(e) => break Some(e),
+                }
+            };
+        }
+        assert_eq!(last, Some(crossbeam_channel::TryRecvError::Disconnected));
     }
 
     #[test]
@@ -1830,6 +1829,163 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
 
+    /// The index's sizes and dates show at once, and in the end the results
+    /// are what the disk says, as if the index had said nothing.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_disk_has_the_last_word_on_sizes_and_dates() {
+        use crowbar_index::proto::VolumeState;
+        let dir = std::env::temp_dir().join(format!("crowbar-app-details-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("thing folder")).unwrap();
+        // More than the index looks at before it answers, and than a chunk.
+        let file = |i: usize| dir.join(format!("thing {i:04}"));
+        for i in 0..1200 {
+            std::fs::write(file(i), vec![b'x'; i % 7]).unwrap();
+        }
+        let start = SystemTime::UNIX_EPOCH;
+        let date = |i, time| {
+            let opened = std::fs::File::open(file(i)).unwrap();
+            opened.set_modified(time).unwrap();
+        };
+        date(700, start - Duration::from_secs(9));
+        date(701, start + Duration::new(1_700_000_000, 123_456_700));
+        date(702, start + Duration::from_secs(9_000_000_000));
+        date(703, start);
+        for (name, target) in [("thing link", "thing folder"), ("thing lost", "nowhere")] {
+            std::os::unix::fs::symlink(target, dir.join(name)).unwrap();
+        }
+        let mut options = crowbar_index::local::Options::everything(None);
+        (options.root, options.home, options.watches) = (dir.clone(), None, 0);
+        options.mounts = Some(Default::default());
+        let engine = Arc::new(LocalEngine::start(options, || {}).unwrap());
+        while engine.status()[0].state != VolumeState::Ready {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // The index does not see these.
+        std::fs::write(file(800), vec![b'x'; 5000]).unwrap();
+        date(801, start + Duration::from_secs(1_000_000_000));
+        std::fs::remove_file(file(1100)).unwrap();
+        std::fs::remove_file(file(1101)).unwrap();
+        std::fs::create_dir(file(1101)).unwrap();
+        let lister: Arc<dyn Lister> = Arc::from(crowbar_fs_engine::default_lister());
+        let inner = Inner::new(Source::InProcess, lister, Arc::new(|| {}));
+        inner.local.set(Some(engine));
+        inner.local_changed();
+        let searcher = Searcher {
+            inner: Arc::new(inner),
+        };
+        let run = searcher.search("thing", &Scope::AllDrives, || {});
+        let mut chunks: Vec<Vec<Entry>> = Vec::new();
+        let (mut done, mut filled) = (false, Vec::new());
+        for event in run.events() {
+            match event {
+                SearchEvent::Batch { entries, .. } => {
+                    for e in &entries {
+                        assert_eq!(e.modified.is_some_and(is_rough), !e.is_dir, "{e:?}");
+                    }
+                    chunks.push(entries);
+                }
+                SearchEvent::Done(result) => {
+                    result.unwrap();
+                    done = true;
+                }
+                SearchEvent::Filled { chunk, entries } => {
+                    assert!(done && chunks[chunk].len() == entries.len());
+                    filled.push(chunk);
+                    chunks[chunk] = entries;
+                }
+            }
+        }
+        assert_eq!(filled[0], 0, "the best first");
+        assert_eq!(chunks.len(), 3);
+        let all: Vec<Entry> = chunks.into_iter().flatten().collect();
+        assert_eq!(all.len(), 1203);
+        for e in &all {
+            let attributes = if e.link { 0x400 } else { 0 };
+            let mut asked = entry_of(e.name.as_encoded_bytes(), attributes);
+            fill(&mut asked);
+            assert_eq!(*e, asked);
+        }
+        let of = |i| all.iter().find(|e| Path::new(&e.name) == file(i)).unwrap();
+        assert_eq!(of(800).size, 5000);
+        assert_eq!((of(1100).size, of(1100).modified), (0, None));
+        assert!(of(1101).is_dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The helper says how the drives are every few seconds.
+    #[test]
+    fn the_same_status_again_draws_nothing() {
+        use crowbar_index::proto::VolumeState;
+        let lister: Arc<dyn Lister> = Arc::from(crowbar_fs_engine::default_lister());
+        let frames = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&frames);
+        let notify = Arc::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        let inner = Inner::new(Source::Helper, lister, notify);
+        let status = |state| {
+            vec![VolumeStatus {
+                root: "C:\\".into(),
+                state,
+                records: 1,
+                memory: 0,
+                detail: String::new(),
+            }]
+        };
+        inner.set_volumes(status(VolumeState::Loading));
+        inner.set_volumes(status(VolumeState::Loading));
+        assert_eq!(frames.load(Ordering::Relaxed), 1);
+        inner.set_volumes(status(VolumeState::Ready));
+        assert_eq!(frames.load(Ordering::Relaxed), 2);
+    }
+
+    /// The helper's service restarts while the app runs.
+    #[test]
+    #[cfg(unix)]
+    fn a_helper_that_comes_back_is_used_again() {
+        use crowbar_index::proto::Response;
+        let lister: Arc<dyn Lister> = Arc::from(crowbar_fs_engine::default_lister());
+        let searcher = Searcher {
+            inner: Arc::new(Inner::new(Source::Starting, lister, Arc::new(|| {}))),
+        };
+        let wait = |wanted: &dyn Fn(Source) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !wanted(searcher.source()) {
+                assert!(Instant::now() < deadline, "{:?}", searcher.source());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let (helpers, connected) = crossbeam_channel::unbounded();
+        let dial = move || {
+            let (client, helper) = hub::tests::Helper::dial();
+            helper.say(&Response::Status(Vec::new()));
+            let _ = helpers.send(helper);
+            Ok(client)
+        };
+        searcher.inner.connect_helper(dial.clone());
+        wait(&|s| s == Source::Helper);
+        let helper = connected.recv().unwrap();
+        helper.leave();
+        wait(&|s| matches!(s, Source::Walk(NoIndex::Failed(_))));
+        wait(&|s| s == Source::Helper);
+        connected.recv().unwrap();
+        // Asked for again (it was installed anew): the thread before ends.
+        searcher.inner.connect_helper(dial);
+        wait(&|s| s == Source::Helper);
+        let last = connected.recv().unwrap();
+        // Another version is not asked again and again.
+        last.leave();
+        let (asked, answers) = crossbeam_channel::unbounded();
+        searcher.inner.connect_helper(move || {
+            let _ = asked.send(());
+            Err(ConnectError::Version { helper: 99 })
+        });
+        wait(&|s| s == Source::Walk(NoIndex::Version { helper: 99 }));
+        assert_eq!(answers.iter().count(), 1);
+    }
+
     /// Against a running helper (`crowbar-helper run`): the app's own
     /// search path end to end, with timings.
     #[test]
@@ -1946,6 +2102,116 @@ mod tests {
                 ms(done(&suggest)),
             );
         }
+    }
+
+    /// How long results take on this computer's own disks, medians of 15: until
+    /// the search is done, until the last size and date is there, and until
+    /// nothing more comes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "reads every folder of this computer's disks"]
+    fn details_timings() {
+        use crowbar_index::proto::VolumeState;
+        let mut options = crowbar_index::local::Options::everything(None);
+        options.watches = 0;
+        let engine = Arc::new(LocalEngine::start(options, || {}).unwrap());
+        while engine.status()[0].state != VolumeState::Ready {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let lister: Arc<dyn Lister> = Arc::from(crowbar_fs_engine::default_lister());
+        let inner = Inner::new(Source::InProcess, lister, Arc::new(|| {}));
+        inner.local.set(Some(engine));
+        inner.local_changed();
+        let searcher = Searcher {
+            inner: Arc::new(inner),
+        };
+        for text in ["e", "type:file e", "type:folder e"] {
+            for limit in [1_000, 10_000, 100_000] {
+                let mut times = [const { Vec::new() }; 3];
+                let (mut shown, mut blank, mut asked) = (0, 0, 0);
+                for run in 0..16 {
+                    let started = Instant::now();
+                    let run_of = searcher.start_job(text, &Scope::AllDrives, limit, true, || {});
+                    let (mut done, mut last) = (started, started);
+                    let mut dated: Vec<Vec<bool>> = Vec::new();
+                    let is_dated = |e: &Entry| e.modified.is_some();
+                    for event in run_of.events() {
+                        match event {
+                            SearchEvent::Batch { entries, .. } => {
+                                dated.push(entries.iter().map(is_dated).collect());
+                            }
+                            SearchEvent::Done(r) => {
+                                r.unwrap();
+                                done = Instant::now();
+                                last = done;
+                                blank = dated.iter().flatten().filter(|d| !**d).count();
+                            }
+                            SearchEvent::Filled { chunk, entries } => {
+                                let now: Vec<bool> = entries.iter().map(is_dated).collect();
+                                if now != std::mem::replace(&mut dated[chunk], now.clone()) {
+                                    last = Instant::now();
+                                }
+                                asked += usize::from(run == 0);
+                            }
+                        }
+                    }
+                    shown = dated.iter().map(Vec::len).sum();
+                    // The first one warms up.
+                    if run > 0 {
+                        for (all, at) in times.iter_mut().zip([done, last, Instant::now()]) {
+                            all.push((at - started).as_secs_f64() * 1e3);
+                        }
+                    }
+                }
+                let [done, last, over] = times.map(|mut all| {
+                    all.sort_by(f64::total_cmp);
+                    all[all.len() / 2]
+                });
+                println!(
+                    "{text:<14} {shown:>7} results, {blank} blank: done {done:6.1} ms, last detail {last:6.1} ms, \
+                     over {over:6.1} ms ({asked} updates)"
+                );
+            }
+        }
+    }
+
+    /// Walked for or from the index, a link to a folder opens as one. The
+    /// filters go by what it is itself.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn links_to_folders_are_found_as_folders() {
+        let dir = std::env::temp_dir().join(format!("crowbar-search-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        for (name, target) in [("link a", "real"), ("link b", "nowhere")] {
+            std::os::unix::fs::symlink(target, dir.join(name)).unwrap();
+        }
+        let lister: Arc<dyn Lister> = Arc::from(crowbar_fs_engine::default_lister());
+        let walker = Searcher {
+            inner: Arc::new(Inner::new(
+                Source::Walk(NoIndex::Off),
+                lister,
+                Arc::new(|| {}),
+            )),
+        };
+        let find = |text| {
+            let run = walker.search(text, &Scope::Folder(dir.clone()), || {});
+            let (mut found, _, result) = collect(&run);
+            assert_eq!(result, Ok(()));
+            found.sort_by(|a, b| a.name.cmp(&b.name));
+            found
+        };
+        let walked = find("link");
+        let of = |e: &Entry| (e.is_dir, e.link);
+        let seen: Vec<_> = walked.iter().map(of).collect();
+        assert_eq!(seen, [(true, true), (false, true)]);
+        assert_eq!(find("link type:folder"), []);
+        for walked in &walked {
+            let mut hit = entry_of(walked.name.as_encoded_bytes(), 0x400);
+            fill(&mut hit);
+            assert_eq!(hit, *walked);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

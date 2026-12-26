@@ -28,7 +28,7 @@ From [Releases](https://github.com/M4vm/crowbar-explorer/releases):
   `sudo dnf remove crowbar-explorer` to uninstall.
 - **Other Linux**: unpack `crowbar-explorer-<version>-linux-x86_64.tar.gz`, run
   `./install.sh` (into `~/.local`) or `sudo ./install.sh --system` (into `/usr/local`);
-  `crowbar-explorer-uninstall` removes it (`--purge` also your settings, kept in
+  `crowbar-explorer-uninstall` removes it (`--purge` also the thumbnail cache and your settings, kept in
   `~/.local/share/crowbar-explorer`). Linux lacks the Windows-only parts: the shell's
   right-click menu (the app has its own) and Windows' fonts.
 
@@ -82,7 +82,7 @@ Double-click or Enter (folders open in place, files in their program). To open f
 
 ### Navigate
 
-Alt+Left / Backspace, Alt+Right, Alt+Up, mouse back/forward buttons; Ctrl+L or Alt+D to type a path
+Alt+Left / Backspace, Alt+Right, Alt+Up, mouse back/forward buttons; Ctrl+L or Alt+D to type a path (`~` and `~/...` are your home folder; a folder called `~` is `./~`)
 
 ### Select
 
@@ -98,7 +98,7 @@ F3 puts a second pane beside the one you are in (`crowbar --split` starts so), e
 
 ### Command palette
 
-Ctrl+P (or Ctrl+Shift+P): type a few letters of any command, place or recent file ("nf" finds New folder, "dow" Downloads) or a path (`C:\Windows`); arrows, Enter, Esc. Commands used lately come first
+Ctrl+P (or Ctrl+Shift+P): type a few letters of any command, place or recent file ("nf" finds New folder, "dow" Downloads) or a path (`C:\Windows`, on Linux `/usr/share` or `~/Docs`); arrows, Enter, Esc. Commands used lately come first
 
 ### Nav pane
 
@@ -116,11 +116,11 @@ Alt+Enter properties (of the selection, or the folder); Ctrl+Shift+C copies the 
 
 ### Files
 
-F2 rename, Del to Recycle Bin, Shift+Del permanently, Ctrl+Shift+N new folder
+F2 rename, Del to Recycle Bin, Shift+Del permanently (after a question), Ctrl+Shift+N new folder
 
 ### Undo
 
-Ctrl+Z takes the last file operation back, Ctrl+Y (or Ctrl+Shift+Z) does it again; also at the top of Home ▾ ("Undo rename") and in the palette. Renames (also by rules) go back, moves return to their old folder and name, copies and new folders go to the Recycle Bin, deletes come back from it. One history for every tab, the last 100 steps. Not undoable: Shift+Del, and what you run from Windows' right-click menu (Windows does those)
+Ctrl+Z takes the last file operation back, Ctrl+Y (or Ctrl+Shift+Z) does it again; also at the top of Home ▾ ("Undo rename") and in the palette. Renames (also by rules) go back, moves return to their old folder and name (on Linux through the copy queue, also from another disk), copies and new folders go to the Recycle Bin, deletes come back from it. One history for every tab, the last 100 steps. A step that cannot be undone, tried twice, is skipped. Not undoable: Shift+Del, and what you run from Windows' right-click menu (Windows does those)
 
 ### Clipboard
 
@@ -136,7 +136,7 @@ Windows' own menu (Open with, Send to, Properties, your extensions); Shift for m
 
 ### Copy queue
 
-Pasting or dropping files to copy or move them puts the job in a queue docked at the bottom: progress, speed and time left; pause, resume or cancel each job; "Verify copies" reads each copy back and compares it. Jobs run one after another. Nothing is overwritten: a name taken gets " (2)", a copy into its own folder " - Copy". Problems (a missing or locked file) are listed and the rest is copied; Retry hands the files that failed to Windows' copy. Folded, the queue is one line (the job running, its bar, speed and time left, Pause, Show queue); Show queue opens the list. Closing the app cancels a running job (files already copied stay)
+Pasting or dropping files to copy or move them puts the job in a queue docked at the bottom: progress, speed and time left; pause, resume or cancel each job; "Verify copies" reads each copy back from the disk and compares it. On Linux a move to another disk writes the copies out to it before it deletes the originals, so a slow USB stick is busy a little longer. On btrfs and XFS a copy on the same disk is there at once: it shares its room with the original until one of them changes, so it does not protect against a failing disk. Jobs run one after another. Nothing is overwritten: a name taken gets " (2)", a copy into its own folder " - Copy". When a paste ends, what it made is selected, unless you have selected something else since it began. Copies keep their dates, permissions, tags and links (on Linux a link is copied as a link; pipes, sockets and devices are listed as problems). Problems (a missing or locked file) are listed and the rest is copied; Retry hands the files that failed to Windows' copy; on Linux the queue copies just those again. Folded, the queue is one line (the job running, its bar, speed and time left, Pause, Show queue); Show queue opens the list. Closing the app cancels a running job (files already copied stay; the one half copied is deleted)
 
 ### Batch rename
 
@@ -148,7 +148,7 @@ Right-click → Who's using it? (or Home → Who's using it, or the palette) lis
 
 ### Archives
 
-ZIP, 7z, RAR, TAR and .tar.gz/.tgz files open like folders (double-click, Enter, or a path typed into the address bar, such as `C:\photos.zip\2024`). Read-only: opening a file in one extracts it to a temporary folder first; Copy (Ctrl+C) extracts the selection and then puts it on the clipboard, to paste anywhere; Extract all (Home bar, or the palette, inside an archive or with archives selected) unpacks into a new folder beside it and goes there. Nothing is overwritten, nothing is written outside that folder, and online-only (cloud) archives are not read. Password-protected archives say so and are not opened. Reading a file late in a large "solid" 7z or RAR unpacks what comes before it
+ZIP, 7z, RAR, TAR and .tar.gz/.tgz files open like folders (double-click, Enter, or a path typed into the address bar, such as `C:\photos.zip\2024`). Read-only: opening a file in one extracts it to a temporary folder first; Copy (Ctrl+C) extracts the selection and then puts it on the clipboard, to paste anywhere; Extract all (Home bar, or the palette, inside an archive or with archives selected) unpacks into a new folder beside it, and the tab you started it in goes there (if you went elsewhere in it meanwhile, or closed it, the status bar says where the folder is). Nothing is overwritten, nothing is written outside that folder, and online-only (cloud) archives are not read. On Linux files keep their permissions (a program stays one that runs), and links that stay in the folder are made; links that lead out of it, and other things that are not files, are left out and the status bar says so. Password-protected archives say so and are not opened. Reading a file late in a large "solid" 7z or RAR unpacks what comes before it
 
 ### Refresh
 
@@ -191,7 +191,7 @@ View ▾ on the command bar; Ctrl+Shift+1 / 2 / 3 for extra large, large and med
 
 ### Preview
 
-On at the start; Alt+P or View ▾ → Preview pane: a large picture, the name, its type and size, when it was modified and its folder. A text file (code, Markdown, logs, settings, or any file whose first bytes are text) shows its first 64 KB instead of the picture, in mono, scrolling both ways: UTF-8, UTF-16 and Windows-1252 are read; a longer file says "First 64 KB". Online-only files are never read (that would download them), and a network share that does not answer shows "Reading…" without holding up anything else
+On at the start; Alt+P or View ▾ → Preview pane: a large picture, the name, its type and size, when it was modified and its folder. A text file (code, Markdown, logs, settings, or any file whose first bytes are text) shows its first 64 KB instead of the picture, in mono, scrolling both ways: UTF-8, UTF-16 and Windows-1252 are read; a longer file says "First 64 KB". Online-only files are never read (that would download them), and a network share that does not answer shows "Reading…" without holding up anything else. In a narrow window it makes way for the list (then the navigation pane does), and is back when there is room
 
 ### Folder sizes
 
@@ -206,7 +206,7 @@ Right-click a drive in the navigation pane → What's eating my disk?: a map of 
 - **Click a tile** for its path, then Show in the list, or Delete (Del; right-click has the same and Copy path). Delete always goes to the Recycle Bin or Trash, so Ctrl+Z works; the room is free once that is emptied
 - **Esc** takes you back to the list
 
-With the index the map is there at once and follows changes every few seconds. A drive without one (a USB stick, a network drive) is read once, and F5 reads it again. Files too small to see are drawn together as "smaller files"; going into the folder shows more of them. Sizes are the files' lengths: an online-only OneDrive file counts in full, though it takes no room here
+With the index the map is there at once and follows changes every few seconds. A drive without one (a USB stick, a network drive) is read once, and F5 reads it again. Files too small to see are drawn together as "smaller files"; going into the folder shows more of them. On Linux other disks mounted inside a drive are left out (subvolumes of the same disk are not): each drive has a map of its own. Sizes are the files' lengths: an online-only OneDrive file counts in full, though it takes no room here
 
 ### Icons
 
@@ -232,7 +232,7 @@ Once a day the app asks GitHub for the newest release: one HTTPS request to `api
 
 ### Network folders
 
-Listed on a thread like any other; after 2 s with nothing to show the list says what it waits for ("Waiting for \\\\server\\share · 5 s"), and a share that sends nothing for 15 s is given up on with a message and a Try again button (F5). The window never waits on the network
+Listed on a thread like any other; after 2 s with nothing to show the list says what it waits for ("Waiting for \\\\server\\share · 5 s"), and a share that sends nothing for 15 s is given up on with a message and a Try again button (F5). The size map of a network folder does the same. The window never waits on the network. On Linux these are the mounted shares (NFS, SMB, sshfs and the like) and what GNOME Files opened; a link to one elsewhere is not recognized for it. The folder a share is mounted in shows no date for it
 
 ### F12
 
@@ -250,11 +250,16 @@ Windows account can ask it anything, and only for names, sizes and dates.
   bar and approve the prompt.
 - **By hand**, from an administrator terminal:
   `target\release\crowbar-helper.exe install`
+  The index answers the account signed in to this desktop, also when the
+  prompt took another account's password (`--user SID` picks one).
   It copies itself to `C:\Program Files\Crowbar Explorer`, keeps its index and
   `helper.log` in `C:\ProgramData\Crowbar Explorer`, and starts with Windows.
   The first start reads each drive: 5 s for 2.4M files on an SSD when Windows
   has the MFT cached, 30 s right after a reboot, longer on a hard disk (74 s for
   1M files here). Later starts load the saved index in under a second.
+  A drive that is plugged in or unlocked later is noticed within a minute,
+  USB disks too. When Windows is asked to remove one safely, the index lets go
+  of it; its files are found again once it is back. USB sticks are not indexed.
 - **Check it:** `crowbar-helper status` and `crowbar-helper search <text>`.
 - **Remove it**, from an administrator terminal:
   `"C:\Program Files\Crowbar Explorer\crowbar-helper.exe" uninstall`
@@ -263,7 +268,8 @@ Windows account can ask it anything, and only for names, sizes and dates.
   terminal does the same work until Ctrl+C.
 
 Search results can show names inside folders your account cannot open, as
-Everything's service does. Without the helper, "Restart as administrator" in
+Everything's service does, and for a moment the sizes and dates of the files
+there, until Windows is asked and refuses. Without the helper, "Restart as administrator" in
 the status bar indexes inside the app instead; dropping files from other
 programs into an administrator window does not work.
 
@@ -272,9 +278,10 @@ programs into an administrator window does not work.
 The Linux build lists, sorts, tabs, splits, copies, moves, renames and opens archives like the Windows one, and:
 
 - **Live updates** through inotify: a folder changed by another program updates by itself.
-- **The trash** (Del): the desktop's own, by the freedesktop.org spec, so GNOME Files, Dolphin and the rest list and restore what Crowbar trashed, and Ctrl+Z brings it back. Files on another drive go to that drive's `.Trash-<uid>`.
+- **Links to folders** show, sort and open as folders, under the link's own path; Type says "Link to folder". Deleting, renaming or copying one is about the link, never what is in the folder, and folder sizes and searches do not go into it. A link into a network share that does not answer within a second shows as a file.
+- **The trash** (Del): the desktop's own, by the freedesktop.org spec, so GNOME Files, Dolphin and the rest list and restore what Crowbar trashed, and Ctrl+Z brings it back. Shift+Del (or Shift and right-click → Delete permanently) deletes for good, after asking. Files on another drive go to that drive's `.Trash-<uid>`.
 - **Trash in the navigation pane**: click it to see what is in it. Right-click an item (or use the command bar) for Restore, which puts it back where it was; Del there deletes for good, after asking. Empty Trash is on the row's right-click menu, in the command bar while the trash is shown, and in the command palette; it asks first. Another drive's trash has a row of its own while there is something in it, and is emptied on its own.
-- **Instant search**: Crowbar keeps an index of the names, sizes and dates of the files on this computer's built-in disks, made at the first start (seconds to minutes) and kept in `~/.local/share/crowbar-explorer/index`, readable only by you. It needs no admin rights, so folders you may not open are not in it. Not in it either: USB sticks, network and FUSE mounts, NTFS through ntfs-3g; those are searched by walking them when open. Changes in your home folder show within about a second; in system folders, caches, `.git`, `node_modules` and `target`, within about 20 minutes. A file rewritten in place there can show its old size and date for up to a day. Ctrl+P → "Search index: Turn off and delete it" turns it off.
+- **Instant search**: Crowbar keeps an index of the names, sizes and dates of the files on this computer's built-in disks, made at the first start (seconds to minutes) and kept in `~/.local/share/crowbar-explorer/index`, readable only by you. It needs no admin rights, so folders you may not open are not in it. Not in it either: USB sticks, network and FUSE mounts, NTFS through ntfs-3g; those are searched by walking them when open. Changes in your home folder show within about a second; in system folders, caches, `.git`, `node_modules` and `target`, within about 20 minutes. A file rewritten in place there can count with its old size and date for up to a day, in folder sizes and search filters; search results show them only until the disk has been asked, a moment later. Ctrl+P → "Search index: Turn off and delete it" turns it off.
 - **Folder sizes** come from the index; folders outside it on a local disk are walked in the background. Network shares, FUSE mounts and `/proc` show no size, nor do folders you may not open.
 - **Who's using it** (right-click, Home, or the palette): the programs with the selection open, found without admin rights, so other users' and system programs cannot be checked; the window says so. Close asks a program to quit, and most quit without asking to save; End task stops it at once. The desktop's own parts cannot be closed.
 - **Opening files** in their default program, through `xdg-open`. Compiled programs and AppImages are started, after asking, once Properties → Permissions → Execute is ticked. A script that may be executed (it starts with `#!`) asks first: Run, Run in terminal, or Open in its default program.
@@ -283,12 +290,12 @@ The Linux build lists, sorts, tabs, splits, copies, moves, renames and opens arc
 - **Drag and drop**: onto a folder or into the other pane, and to and from other programs, on Wayland and X11. A drop on the same drive moves, on another drive copies; Ctrl copies, Shift moves, Esc cancels; the label at the pointer says which. In a root window, only inside Crowbar.
 - **Quick access** shows the GTK bookmarks, the ones GNOME Files shows; pinning and unpinning changes them there too.
 - **Properties** (Alt+Enter), laid out as in KDE's Dolphin. Nothing is written until OK; Cancel or Esc drops the edits.
-  - *General*: the name, to rename it (Ctrl+Z undoes that); type; the default program, Change… picks another for every file of that type; location, size (a folder's is totalled in the background), size on disk, dates.
+  - *General*: the name, to rename it (Ctrl+Z undoes that); type; the default program, Change… picks another for every file of that type; location, size (a folder's is totalled in the background; network shares and `/proc` and the like inside it are left out), size on disk, dates.
   - *Permissions*: what the owner, the group and others may do, whether a file runs as a program, every single permission under Advanced Permissions, and the group. For a folder, also for everything in it: files there keep whether they run. Only the owner (or a root window, which can change the owner too) may change them. Access rules beyond these (ACLs) are mentioned, not edited.
   - *Checksums* of a file: MD5, SHA1, SHA256, SHA512. Paste the one a website gives, and the right kind is made and compared.
   - *Details*: tags, rating and comment, kept on the file itself where Dolphin keeps them; a picture's dimensions.
 - **Drives**: the navigation pane lists the mounted disks, USB sticks and discs by their label, with a usage bar and free space; one plugged in or taken out shows within a few seconds. A disk not mounted yet says "mount": click to mount and open it (needs `udisks2`, which desktops install; yours may ask for a password). Network folders you have mounted, or opened in GNOME Files, are listed too. System partitions (`/boot` and the like) are not.
-- **Open as root**: a folder you may not read offers it. Your desktop asks for the password (`pkexec`, part of polkit), and the folder opens in a second window marked with a red Root. That window can change or delete any file, the system's too. It has settings and a trash of its own (root's), and opens no files, programs or terminals, as they would run as root. Some desktops do not allow root windows.
+- **Open as root**: a folder you may not read offers it. Your desktop asks for the password (`pkexec`, part of polkit), and the folder opens in a second window marked with a red Root. That window can change or delete any file, the system's too. It has settings and a trash of its own (root's), and opens no files, programs or terminals, as they would run as root. It is not opened when Crowbar is installed where other users can change it. Some desktops do not allow root windows.
 - **Icons**: with View → Material icons off, folders and file types show your desktop's icon theme (Breeze, Adwaita and others); after changing the theme, restart Crowbar. They go by the file's extension, or its whole name for `README`, `Makefile` and the like. The buttons' icons are the app's own (Fluent UI System Icons), as Windows' icon font is not there.
 - **Thumbnails**: pictures (JPEG, PNG, GIF, WebP, BMP, TIFF, ICO) are made by the app, turned upright. Videos, PDFs and documents are done by your desktop's own thumbnailers, or by `ffmpeg` (videos) and `pdftoppm` (PDFs, in `poppler-utils`) if installed; in a sandbox when `bubblewrap` is there, for at most 10 seconds each, and never from a network folder or in a root window. An office file has a picture only if one was saved in it. All are kept in the shared `~/.cache/thumbnails`, which other file managers use too. Its own cache is `~/.cache/crowbar-explorer`.
 

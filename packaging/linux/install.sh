@@ -17,6 +17,10 @@ case "${1:-}" in
     *) echo "usage: $0 [--system | --prefix DIR]" >&2; exit 2 ;;
 esac
 
+# The menu entry and the uninstaller's link need the whole path.
+mkdir -p -- "$prefix"
+prefix=$(CDPATH= cd -- "$prefix" && pwd)
+
 bin="$prefix/bin"
 lib="$prefix/lib/crowbar-explorer"
 apps="$prefix/share/applications"
@@ -26,9 +30,22 @@ mkdir -p "$bin" "$lib" "$apps" "$icons/256x256/apps" "$icons/scalable/apps"
 install -m 755 "$here/crowbar-explorer" "$bin/crowbar-explorer"
 install -m 644 "$here/crowbar-explorer.png" "$icons/256x256/apps/crowbar-explorer.png"
 install -m 644 "$here/crowbar-explorer.svg" "$icons/scalable/apps/crowbar-explorer.svg"
-# The full path: ~/.local/bin is not on every PATH.
-sed "s|^Exec=crowbar-explorer|Exec=$bin/crowbar-explorer|" \
-    "$here/crowbar-explorer.desktop" > "$apps/crowbar-explorer.desktop"
+# The full path: ~/.local/bin is not on every PATH. Quoted as desktop entries
+# want it if it is not plain (a space): \ before " ` $ \, each \ then doubled,
+# and % doubled.
+program="$bin/crowbar-explorer"
+case "$program" in
+    *[!A-Za-z0-9/._+@:-]*)
+        program=$(printf '%s' "$program" |
+            sed -e 's/["`$\\]/\\&/g' -e 's/\\/\\\\/g' -e 's/%/%%/g')
+        program="\"$program\"" ;;
+esac
+while IFS= read -r line; do
+    case "$line" in
+        Exec=crowbar-explorer*) line="Exec=$program${line#Exec=crowbar-explorer}" ;;
+    esac
+    printf '%s\n' "$line"
+done < "$here/crowbar-explorer.desktop" > "$apps/crowbar-explorer.desktop"
 chmod 644 "$apps/crowbar-explorer.desktop"
 install -m 755 "$here/uninstall.sh" "$lib/uninstall.sh"
 install -m 644 "$here/LICENSE" "$here/LICENSE-material-icons" "$here/LICENSE-fluent-system-icons" "$here/LICENSE-unrar" "$lib/"

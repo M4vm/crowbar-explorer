@@ -19,6 +19,8 @@ mod disk_map;
 mod drag;
 mod palette;
 mod pane;
+#[cfg(all(test, not(windows)))]
+mod pane_tests;
 mod quick_filter;
 
 use pane::Pane;
@@ -102,8 +104,8 @@ pub struct CrowbarApp {
     /// The window (an `HWND`), for the clipboard and shell dialogs; 0 if unknown.
     hwnd: isize,
     ops: FileOps,
-    /// Operations not finished yet, and what they are called in messages.
-    running: Vec<(OpId, &'static str)>,
+    /// Operations not finished yet.
+    running: Vec<commands::Running>,
     /// What Ctrl+Z and Ctrl+Y take back and do again, across every tab.
     history: crate::undo::History,
     /// A paste that moves cut files, and the clipboard it read them from.
@@ -131,6 +133,11 @@ pub struct CrowbarApp {
     updates: crate::updates::Updates,
     /// "Open folders in Crowbar": read from and written to the registry.
     pub(crate) explorer_switch: crate::explorer_switch::ExplorerSwitch,
+    /// Why another window could not be opened, from the threads that tried.
+    window_trouble: (
+        crossbeam_channel::Sender<String>,
+        crossbeam_channel::Receiver<String>,
+    ),
     /// Root windows opened from this one, or waiting for the password.
     #[cfg(target_os = "linux")]
     root_windows: Vec<crate::shell::elevate::root::Window>,
@@ -145,11 +152,12 @@ pub struct CrowbarApp {
     /// The template files that menu offers, and the look for them.
     menu_templates: Vec<PathBuf>,
     templates_found: Option<crossbeam_channel::Receiver<Vec<PathBuf>>>,
-    /// A paste waiting for the clipboard to be read (Linux), and the
-    /// folder it goes into.
+    /// A paste waiting for the clipboard to be read (Linux), the folder it
+    /// goes into, and the pane it was asked for in.
     paste_wait: Option<(
         crossbeam_channel::Receiver<Option<crate::shell::clipboard::Files>>,
         PathBuf,
+        u64,
     )>,
     /// The Properties window (Linux: the system has none).
     #[cfg(target_os = "linux")]
@@ -170,6 +178,9 @@ pub struct CrowbarApp {
     /// Drags to and from other programs (Linux).
     #[cfg(target_os = "linux")]
     desktop: crate::shell::dragdrop::linux::Desktop,
+    /// The desktop's leave this was started with, until the window is there.
+    #[cfg(target_os = "linux")]
+    leave: Option<std::ffi::OsString>,
     /// A drag just ended: egui must hear the left button's release it took.
     release_left: bool,
     /// The logo in the title row.
@@ -407,8 +418,9 @@ impl CrowbarApp {
             Some(state) => {
                 let notify = cc.egui_ctx.clone();
                 let gpu = crate::thumbs::Gpu::new(state);
+                let bc7 = gpu.takes_bc7();
                 Thumbs::new(Some(Box::new(gpu)), move || {
-                    crate::thumbs::start_pool(move || notify.request_repaint())
+                    crate::thumbs::start_pool(bc7, move || notify.request_repaint())
                 })
             }
             None => Thumbs::off(),
@@ -448,6 +460,7 @@ impl CrowbarApp {
             notice: None,
             updates: crate::updates::Updates::new(),
             explorer_switch: crate::explorer_switch::ExplorerSwitch::new(),
+            window_trouble: crossbeam_channel::unbounded(),
             #[cfg(target_os = "linux")]
             root_windows: Vec::new(),
             menu: None,
@@ -468,6 +481,8 @@ impl CrowbarApp {
             carry: None,
             #[cfg(target_os = "linux")]
             desktop,
+            #[cfg(target_os = "linux")]
+            leave: None,
             release_left: false,
             logo: ui::title_bar::Logo::default(),
             zone,
@@ -492,10 +507,14 @@ impl CrowbarApp {
             recent: crate::recent::RecentWatch::default(),
             palette: crate::palette::Palette::default(),
             nav_pane: true,
-            saved_searches: crate::saved::SavedSearches::start({
+            saved_searches: {
                 let notify = cc.egui_ctx.clone();
-                move || notify.request_repaint()
-            }),
+                let notify = move || notify.request_repaint();
+                match cfg!(test) {
+                    true => crate::saved::SavedSearches::with_file(None, notify),
+                    false => crate::saved::SavedSearches::start(notify),
+                }
+            },
             session: crate::session::SessionSaver::start(None),
             listener: None,
             one_window: true,
@@ -504,10 +523,13 @@ impl CrowbarApp {
             preview_width: crate::settings::PREVIEW_WIDTH,
             menus_dark: None,
             was_focused: true,
-            places: crate::places::PlacesWatch::start({
-                let notify = cc.egui_ctx.clone();
-                move || notify.request_repaint()
-            }),
+            places: match cfg!(test) {
+                true => crate::places::PlacesWatch::none(),
+                false => crate::places::PlacesWatch::start({
+                    let notify = cc.egui_ctx.clone();
+                    move || notify.request_repaint()
+                }),
+            },
         })
     }
 
@@ -588,7 +610,7 @@ impl CrowbarApp {
         if self.searcher.is_instant() {
             self.pane.refresh.now(now);
         } else {
-            self.pane.refresh.changed(now);
+            self.pane.refresh.changed_by_user(now);
         }
         ctx.request_repaint();
     }
@@ -643,7 +665,7 @@ impl CrowbarApp {
     /// Ends the search: the folder comes back as it was, then refreshes.
     /// Returns whether results were shown (and the folder came back).
     fn end_search(&mut self, ctx: &egui::Context) -> bool {
-        self.pane.query = None;
+        let searched = self.pane.query.take().is_some();
         self.pane.search_box.clear();
         if self
             .pane
@@ -654,6 +676,10 @@ impl CrowbarApp {
             self.pane.pending = None;
         }
         let Some((folder, selection)) = self.pane.saved.take() else {
+            if searched {
+                // Changes were let go by while the search was on its way.
+                self.pane.refresh.changed(Instant::now());
+            }
             return false;
         };
         self.pane.folder = folder;
@@ -767,6 +793,7 @@ impl CrowbarApp {
     /// F5: re-list the folder now, keeping the selection; restarts a watcher
     /// that had stopped.
     fn refresh_now(&mut self, ctx: &egui::Context) {
+        self.thumbs.retry();
         if self.pane.watcher.is_none() {
             (self.pane.watcher, self.pane.watch) = start_watch(ctx, self.pane.folder.path());
         }
@@ -778,6 +805,9 @@ impl CrowbarApp {
         // place, so the wait shows (a refresh would list it out of sight).
         let failed = matches!(self.pane.folder.state(), LoadState::Failed(_));
         if failed && self.pane.folder.count() == 0 && self.pane.query.is_none() {
+            if let Some(watcher) = &self.pane.watcher {
+                watcher.rearm();
+            }
             let path = self.pane.folder.path().to_path_buf();
             self.pane.folder = open_folder(ctx, &self.lister, path, self.pane.folder.sort_key());
             self.pane.pending = None;
@@ -799,13 +829,15 @@ impl CrowbarApp {
                 WatchEvent::Started => self.pane.watch = WatchStatus::Watching,
                 // While searching, the folder put aside refreshes when it
                 // comes back; a change there must not re-run the search.
-                WatchEvent::Changed if self.pane.query.is_none() => self.pane.refresh.changed(now),
-                WatchEvent::Changed => {}
+                WatchEvent::Changed(at) if self.pane.query.is_none() => {
+                    self.pane.refresh.changed(at)
+                }
+                WatchEvent::Changed(_) => {}
                 WatchEvent::Stopped(e) => {
                     self.pane.watch = WatchStatus::Off(e.to_string());
                     self.pane.watcher = None;
                     // The folder may be gone: a re-list shows what is there.
-                    self.pane.refresh.changed(now);
+                    self.pane.refresh.changed_by_user(now);
                 }
             }
         }
@@ -826,19 +858,42 @@ impl CrowbarApp {
     /// `new` replaces the shown list, so items added or removed above the
     /// view do not shift it. `None` keeps the offset: at the very top (new
     /// items there should show), or when that item is gone.
-    fn anchored_offset(&self, new: &FolderModel) -> Option<f32> {
+    fn anchored_offset(&self, new: &FolderModel) -> Option<f64> {
         let view = self
             .pane
             .viewport
             .filter(|v| v.offset > 0.0 && v.stride > 0.0)?;
         let columns = view.columns.max(1);
-        let line = (view.offset / view.stride) as usize;
-        let within = view.offset - line as f32 * view.stride;
+        let stride = f64::from(view.stride);
+        let line = (view.offset / stride) as usize;
+        let within = view.offset - line as f64 * stride;
         let row = line * columns;
         let flat = (row < self.pane.folder.len()).then(|| self.pane.folder.flat(row))?;
         let name = self.pane.folder.flat_name(flat)?;
         let new_line = new.row_of(find_flat(new, name, flat)?) / columns;
-        (new_line != line).then_some(new_line as f32 * view.stride + within)
+        (new_line != line).then_some(new_line as f64 * stride + within)
+    }
+
+    /// Notes whether the pane swapped in is on screen. A hidden one that
+    /// changed is refreshed when it is shown again (a search in it goes on).
+    fn show_pane(&mut self, shown: bool, now: Instant) {
+        let shown = shown || self.pane.query.is_some();
+        if self.pane.refresh.set_shown(shown, now) {
+            self.wait_again(now);
+        }
+    }
+
+    /// After another tab was shown: its panes that changed while hidden
+    /// refresh from this frame on.
+    pub(super) fn catch_up(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let (tab, focus) = (self.active, self.tab().focus);
+        for slot in 0..self.tab().panes.len() {
+            self.focus_on(tab, slot);
+            self.show_pane(true, now);
+            self.step_refresh(ctx, now);
+        }
+        self.focus_on(tab, focus);
     }
 
     /// Starts a due refresh, and swaps a settled one in.
@@ -849,6 +904,9 @@ impl CrowbarApp {
             self.pane.pending = Some(match &self.pane.query {
                 Some((text, scope)) => self.start_search(ctx, text, scope),
                 None => {
+                    if let Some(watcher) = &self.pane.watcher {
+                        watcher.rearm();
+                    }
                     let path = self.pane.folder.path().to_path_buf();
                     open_folder(ctx, &self.lister, path, self.pane.folder.sort_key())
                 }
@@ -881,6 +939,9 @@ impl CrowbarApp {
                     self.pane.selection.keep_shown(&self.pane.folder);
                     self.pane.type_ahead.reset();
                     self.try_select(now);
+                    if !self.pane.folder.is_results() {
+                        self.pane.refresh.done(Instant::now());
+                    }
                 }
             }
         }
@@ -935,6 +996,7 @@ impl CrowbarApp {
             }
         }
         self.poll_watcher(now);
+        self.show_pane(shown, now);
         self.step_refresh(ctx, now);
         self.step_map(ctx, now, shown);
         // Not on the map: a walk would go over the same folders twice.
@@ -943,7 +1005,10 @@ impl CrowbarApp {
             .sizes
             .step(&mut self.pane.folder, &self.searcher, listed, ctx, now);
         self.renew_rows();
-        self.select_waiting(now);
+        // Not from a list known to be old: its refresh comes when it is shown.
+        if !self.pane.refresh.is_held() {
+            self.select_waiting(now);
+        }
     }
 
     /// Keyboard and mouse shortcuts that work anywhere outside the address field.
@@ -952,8 +1017,8 @@ impl CrowbarApp {
             ui.input_mut(|i| i.consume_key(mods, key))
         };
         // The command palette: Ctrl+P (or Ctrl+Shift+P), from anywhere but
-        // a rename; again to close it.
-        if self.pane.rename.is_none() {
+        // a rename or a dialog; again to close it.
+        if self.pane.rename.is_none() && !self.dialog_open() {
             let palette = pressed(ui, Modifiers::COMMAND | Modifiers::SHIFT, Key::P)
                 || pressed(ui, Modifiers::COMMAND, Key::P);
             if palette {
@@ -965,13 +1030,7 @@ impl CrowbarApp {
                 return None;
             }
         }
-        if self.palette.is_open()
-            || self.locks.is_some()
-            || self.batch_rename.is_some()
-            || self.explorer_switch.asking
-            || self.trash_question.is_some()
-            || !self.launches.is_empty()
-        {
+        if self.palette.is_open() || self.dialog_open() {
             return None;
         }
         // Search: Ctrl+F or Ctrl+E, also from inside the search box.
@@ -1031,7 +1090,7 @@ impl CrowbarApp {
         let first_shown = self
             .pane
             .viewport
-            .map(|v| (v.offset / v.stride.max(1.0)).ceil() as usize * v.columns.max(1));
+            .map(|v| (v.offset / f64::from(v.stride.max(1.0))).ceil() as usize * v.columns.max(1));
         let keep = self
             .pane
             .selection
@@ -1046,6 +1105,9 @@ impl CrowbarApp {
         self.pane.view = view;
         // The new layout puts it on another row: measured afresh.
         self.pane.viewport = None;
+        if let Some(rename) = &mut self.pane.rename {
+            rename.row = None;
+        }
         self.pane.scroll = if keep == 0 {
             Scroll::Top
         } else {
@@ -1154,6 +1216,32 @@ impl CrowbarApp {
     }
 }
 
+/// The panes beside the list that there is room for, each with the most it
+/// may be wide.
+#[derive(Debug, PartialEq)]
+struct SidePanes {
+    nav: Option<f32>,
+    preview: Option<f32>,
+}
+
+impl SidePanes {
+    /// What the list keeps, in points.
+    const LIST: f32 = 200.0;
+
+    /// `nav` and `preview`: how wide they are, if they are on. In a narrow
+    /// window the preview gives way first; both come back with the room.
+    fn fit(window: f32, nav: Option<f32>, preview: Option<f32>) -> SidePanes {
+        let fits = |width: &f32, room: f32| *width <= room + 1.0; // rounded when kept
+        let room = window - Self::LIST;
+        let nav = nav.filter(|w| fits(w, room));
+        let preview = preview.filter(|w| fits(w, room - nav.unwrap_or(0.0)));
+        SidePanes {
+            nav: nav.map(|_| room - preview.unwrap_or(0.0)),
+            preview: preview.map(|_| room - nav.unwrap_or(0.0)),
+        }
+    }
+}
+
 impl eframe::App for CrowbarApp {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let previous_frame = frame.info().cpu_usage;
@@ -1172,6 +1260,8 @@ impl eframe::App for CrowbarApp {
         let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
         if focused && !self.was_focused {
             self.places.refresh();
+            // Looked at again: what is shown is right at once.
+            self.skip_rests();
         }
         self.was_focused = focused;
         // Windows' menus and dialogs follow the app's light or dark look.
@@ -1194,6 +1284,9 @@ impl eframe::App for CrowbarApp {
         self.poll_ops(now);
         self.poll_queue(ctx, now);
         self.poll_install();
+        if let Ok(trouble) = self.window_trouble.1.try_recv() {
+            self.message = Some(trouble);
+        }
         #[cfg(target_os = "linux")]
         self.poll_root_windows();
         // Every pane's, shown or not: listings, watchers, sorting, refreshes.
@@ -1204,7 +1297,9 @@ impl eframe::App for CrowbarApp {
             let shown = app.active == active;
             app.pane_logic(ctx, now, &mut results, shown);
         });
-        self.recent.step(&self.searcher, ctx, now);
+        // In the nav pane, and among what the palette finds.
+        let recent = (self.nav_pane && ui::nav_pane::recent_open(ctx)) || self.palette.is_open();
+        self.recent.step(&self.searcher, recent, ctx, now);
         self.saved_searches.poll();
         self.bench_step(ctx, previous_frame);
     }
@@ -1235,13 +1330,8 @@ impl eframe::App for CrowbarApp {
         // Tabs and panes: not while a window over the list or a rename
         // has the keys.
         let busy = self.palette.is_open()
-            || self.locks.is_some()
-            || self.batch_rename.is_some()
-            || self.explorer_switch.asking
             || self.app_menu.is_some()
-            || self.properties_open()
-            || self.trash_question.is_some()
-            || !self.launches.is_empty()
+            || self.dialog_open()
             || self.pane.rename.is_some();
         if !busy {
             if let Some(key) = pane::tab_key(ui) {
@@ -1411,7 +1501,13 @@ impl eframe::App for CrowbarApp {
         let places = self.places.get();
         let (mut open_saved, mut unsave, mut new_tab, mut unpin) = (None, None, None, None);
         let (mut empty_trash, mut open_map) = (None, None);
-        if self.nav_pane {
+        let sides = SidePanes::fit(
+            ui.available_width(),
+            self.nav_pane.then_some(self.nav_width),
+            // The map needs the room, and has nothing selected to show.
+            (self.preview && !self.on_map()).then_some(self.preview_width),
+        );
+        if let Some(most) = sides.nav {
             let pane = egui::Frame::side_top_panel(ui.style())
                 .fill(ui.visuals().panel_fill)
                 .inner_margin(0.0);
@@ -1421,7 +1517,7 @@ impl eframe::App for CrowbarApp {
                 .resizable(true)
                 .default_size(self.nav_width)
                 .min_size(140.0)
-                .max_size(420.0)
+                .max_size(most.clamp(140.0, 420.0))
                 .show(ui, |ui| {
                     let shown = ui::nav_pane::Shown {
                         folder: self.pane.history.current(),
@@ -1469,8 +1565,7 @@ impl eframe::App for CrowbarApp {
             self.ask_empty_trash(Some(path));
         }
         self.preview_want = None;
-        // The map needs the room, and has nothing selected to show.
-        if self.preview && !self.on_map() {
+        if let Some(most) = sides.preview {
             let side = egui::Frame::side_top_panel(ui.style())
                 .fill(crate::theme::side_fill(ui.visuals()))
                 .inner_margin(egui::Margin::symmetric(16, 12));
@@ -1479,7 +1574,7 @@ impl eframe::App for CrowbarApp {
                 .resizable(true)
                 .default_size(self.preview_width)
                 .min_size(200.0)
-                .max_size(800.0)
+                .max_size(most.clamp(200.0, 800.0))
                 .show(ui, |ui| {
                     let art = ui::Art {
                         thumbs: &mut self.thumbs,
@@ -1497,7 +1592,7 @@ impl eframe::App for CrowbarApp {
         }
         // The sheet the work sits on, set into the frame: its corners round
         // where it meets the nav pane.
-        let corner = if self.nav_pane { 12 } else { 0 };
+        let corner = if sides.nav.is_some() { 12 } else { 0 };
         // The frame's colour behind the sheet, so its corners show it.
         let behind = ui.available_rect_before_wrap();
         ui.painter()
@@ -1570,10 +1665,10 @@ impl eframe::App for CrowbarApp {
                 None => {}
             }
         }
-        for finished in self.extractions.poll() {
-            if let Some(c) = self.extracted(finished) {
-                command = Some(c);
-            }
+        let mut note = None;
+        for mut finished in self.extractions.poll() {
+            note = finished.note.take().or(note);
+            self.extracted(&ctx, finished);
         }
         let mut renamed = Vec::new();
         if let Some(batch) = &mut self.batch_rename {
@@ -1595,10 +1690,17 @@ impl eframe::App for CrowbarApp {
             }
         }
         if !renamed.is_empty() {
-            self.select_landed(&renamed);
+            // The window keeps the keys in the pane it was opened in.
+            let folders = commands::Folders::with(&renamed);
+            self.changed_by_user(&folders, self.pane.id, Instant::now());
+            self.select_landed(&renamed, None);
         }
         if let Some(command) = command {
             self.run(&ctx, command);
+        }
+        // Going to a new folder clears what was said before.
+        if note.is_some() {
+            self.message = note;
         }
         if let Some(path) = new_tab {
             self.open_behind(&ctx, path);
@@ -1787,12 +1889,20 @@ impl CrowbarApp {
     /// A match picked with the keys: one of the folder's is selected in the
     /// list too, while the list shows the folder.
     fn show_picked(&mut self, picked: Option<ui::suggest::Item>) {
-        if let Some(ui::suggest::Item::Here(flat)) = picked {
-            if !self.pane.folder.is_results() && self.pane.folder.get(flat).is_some() {
-                self.uncover(&[flat]);
-                self.pane.selection.select_only([flat], flat);
-                self.pane.scroll = Scroll::Row(self.pane.folder.row_of(flat));
+        if let Some(ui::suggest::Item::Here(name)) = picked {
+            if !self.pane.folder.is_results() {
+                self.choose_named(&name);
             }
+        }
+    }
+
+    /// Selects the item called `name` in the folder shown, if it is still
+    /// there.
+    fn choose_named(&mut self, name: &std::ffi::OsStr) {
+        if let Some(flat) = find_flat(&self.pane.folder, name, 0) {
+            self.uncover(&[flat]);
+            self.pane.selection.choose([flat], flat);
+            self.pane.scroll = Scroll::Row(self.pane.folder.row_of(flat));
         }
     }
 
@@ -1821,16 +1931,12 @@ impl CrowbarApp {
                 self.open_filter();
                 None
             }
-            ui::suggest::Item::Here(flat) => {
+            ui::suggest::Item::Here(name) => {
                 self.leave_map();
                 // Back to the folder (if results were shown), the item selected.
                 self.end_search(ctx);
                 self.pane.search_box.clear();
-                if self.pane.folder.get(flat).is_some() {
-                    self.uncover(&[flat]);
-                    self.pane.selection.select_only([flat], flat);
-                    self.pane.scroll = Scroll::Row(self.pane.folder.row_of(flat));
-                }
+                self.choose_named(&name);
                 None
             }
             ui::suggest::Item::Everywhere(path) => {
@@ -1838,10 +1944,8 @@ impl CrowbarApp {
                 self.pane.search_box.clear();
                 self.reveal(&path)
             }
-            ui::suggest::Item::Saved(i) => {
-                if let Some(search) = self.saved_searches.list().get(i).cloned() {
-                    self.open_saved(ctx, search);
-                }
+            ui::suggest::Item::Saved(search) => {
+                self.open_saved(ctx, search);
                 None
             }
         }
@@ -1902,6 +2006,8 @@ impl CrowbarApp {
             return again.then_some(NavCommand::Refresh);
         }
         if self.on_map() {
+            // No list, so no field to go on typing in.
+            self.pane.rename = None;
             // Files dropped here go into the folder, as on the list.
             self.update_zone(area, &[]);
             return self.map(ui);
@@ -1911,7 +2017,7 @@ impl CrowbarApp {
             let root = self.pane.folder.root_name();
             ui.vertical_centered(|ui| {
                 ui.add_space((area.height() * 0.4 - 30.0).max(0.0));
-                ui.spinner();
+                ui::spinner(ui);
                 ui.add_space(8.0);
                 ui.weak(format!("Waiting for {root} \u{B7} {} s", waited.as_secs()));
             });
@@ -1929,7 +2035,16 @@ impl CrowbarApp {
             ui.scope_id().with("table-background"),
             egui::Sense::CLICK | egui::Sense::DRAG,
         );
-        let scroll = std::mem::replace(&mut self.pane.scroll, Scroll::Keep);
+        let mut scroll = std::mem::replace(&mut self.pane.scroll, Scroll::Keep);
+        // The renamed row is on its way into view, or a refresh or a sort
+        // moved it: the list goes along. (Scrolled away by the user, the
+        // rename is over.)
+        if let Some(rename) = &self.pane.rename {
+            let row = self.pane.folder.row_of(rename.flat);
+            if rename.row != Some(row) {
+                scroll = scroll.with_row(row, self.pane.viewport);
+            }
+        }
         let drop_on = self.drop_on();
         let marks = Marks {
             cut: self.pane.cut.as_ref().map(|cut| &cut.items),
@@ -2062,11 +2177,10 @@ impl CrowbarApp {
             self.pane.marquee = None;
             return;
         };
-        let area = egui::Rect::from_two_pos(marquee.start, space.to_content(pointer));
         self.pane.selection = crate::selection::Selection::boxed(
             &marquee.base,
             &self.pane.folder,
-            space.items_in(area),
+            space.items_in(marquee.start, space.to_content(pointer)),
             marquee.mods,
         );
         let visuals = ui.visuals();
@@ -2088,7 +2202,7 @@ impl CrowbarApp {
         let step = space.edge_scroll(pointer.y) * dt * 60.0;
         if step != 0.0 {
             if let Some(v) = self.pane.viewport {
-                self.pane.scroll = Scroll::Offset((v.offset + step).max(0.0));
+                self.pane.scroll = Scroll::Offset((v.offset + f64::from(step)).max(0.0));
             }
         }
         // Keep drawing while the button is held: the box follows the pointer
@@ -2097,8 +2211,9 @@ impl CrowbarApp {
     }
 
     /// A split tab: the two panes side by side, each with its own address
-    /// row. A press in one gives it the keys; what each asks for (going
-    /// somewhere) is done at once, in that pane.
+    /// row. A press in one gives it the keys (not one on a menu, the palette
+    /// or a dialog over it: those are for the pane that has them); what each
+    /// asks for (going somewhere) is done at once, in that pane.
     fn split_panes(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let rect = ui.max_rect();
         let gap = 7.0;
@@ -2115,10 +2230,10 @@ impl CrowbarApp {
                 egui::pos2(left + half, rect.bottom()),
             );
             let pressed = ctx.input(|i| {
-                i.pointer.any_pressed()
-                    && i.pointer.interact_pos().is_some_and(|p| column.contains(p))
+                let at = i.pointer.interact_pos();
+                at.filter(|&p| i.pointer.any_pressed() && column.contains(p))
             });
-            if pressed {
+            if pressed.is_some_and(|at| ui::uncovered(ui, at)) {
                 new_focus = slot;
             }
             let id = self.pane.id;
@@ -2490,5 +2605,26 @@ mod tests {
         assert_eq!(View::Grid(256.0).zoomed(true), View::Grid(256.0));
         // A size between steps goes to the next one.
         assert_eq!(View::Grid(100.0).zoomed(true), View::Grid(128.0));
+    }
+
+    #[test]
+    fn a_narrow_window_keeps_room_for_the_list() {
+        let (nav, preview) = (Some(240.0), Some(270.0));
+        let shown = |window, nav, preview| {
+            let fit = SidePanes::fit(window, nav, preview);
+            (fit.nav.is_some(), fit.preview.is_some())
+        };
+        assert_eq!(shown(1100.0, nav, preview), (true, true));
+        assert_eq!(shown(710.0, nav, preview), (true, true));
+        assert_eq!(shown(700.0, nav, preview), (true, false));
+        assert_eq!(shown(480.0, nav, preview), (true, false), "the smallest");
+        assert_eq!(shown(480.0, None, preview), (false, true));
+        assert_eq!(shown(480.0, Some(400.0), preview), (false, true));
+        assert_eq!(shown(1100.0, None, None), (false, false));
+        // Pulled as wide as it goes, neither pane drives the other away.
+        let most = SidePanes::fit(900.0, nav, preview);
+        assert_eq!(most.nav, Some(430.0));
+        assert_eq!(shown(900.0, most.nav, preview), (true, true));
+        assert_eq!(shown(900.0, nav, most.preview), (true, true));
     }
 }

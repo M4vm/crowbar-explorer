@@ -51,14 +51,37 @@ pub struct IndexMounts {
 }
 
 /// One line of `/proc/self/mountinfo`.
-struct Line {
+pub(crate) struct Line {
     /// The filesystem, the same wherever it is mounted.
-    device: Vec<u8>,
+    pub device: Vec<u8>,
     /// The folder of the filesystem that is mounted.
-    root: PathBuf,
-    at: PathBuf,
-    kind: Vec<u8>,
-    source: PathBuf,
+    pub root: PathBuf,
+    pub at: PathBuf,
+    pub kind: Vec<u8>,
+    pub source: PathBuf,
+}
+
+/// The mounts in `text`, those that hold others of the same disk first.
+pub(crate) fn parse_lines(text: &[u8]) -> Vec<Line> {
+    let mut lines: Vec<Line> = Vec::new();
+    for line in text.split(|&b| b == b'\n').filter_map(parse_line) {
+        // A later mount hides an earlier one at the same place.
+        lines.retain(|l| l.at != line.at);
+        lines.push(line);
+    }
+    // The whole of a filesystem before its parts; but a btrfs disk's
+    // subvolumes (`/@`, `/@home`) before its top, which holds them all
+    // with every snapshot. `/` before anything.
+    lines.sort_by_key(|l| {
+        let top_last = l.kind == b"btrfs" && l.root == Path::new("/");
+        (
+            l.at != Path::new("/"),
+            top_last,
+            l.root.components().count(),
+            l.at.components().count(),
+        )
+    });
+    lines
 }
 
 impl IndexMounts {
@@ -74,27 +97,9 @@ impl IndexMounts {
     }
 
     fn parse(text: &[u8], removable: &dyn Fn(&Path) -> bool) -> IndexMounts {
-        let mut lines: Vec<Line> = Vec::new();
-        for line in text.split(|&b| b == b'\n').filter_map(parse_line) {
-            // A later mount hides an earlier one at the same place.
-            lines.retain(|l| l.at != line.at);
-            lines.push(line);
-        }
-        // The whole of a filesystem before its parts; but a btrfs disk's
-        // subvolumes (`/@`, `/@home`) before its top, which holds them all
-        // with every snapshot. `/` before anything.
-        lines.sort_by_key(|l| {
-            let top_last = l.kind == b"btrfs" && l.root == Path::new("/");
-            (
-                l.at != Path::new("/"),
-                top_last,
-                l.root.components().count(),
-                l.at.components().count(),
-            )
-        });
         let mut out = IndexMounts::default();
         let mut taken: Vec<(Vec<u8>, PathBuf)> = Vec::new();
-        for l in lines {
+        for l in parse_lines(text) {
             let main = l.at == Path::new("/");
             let twice = taken.iter().any(|(device, root)| {
                 *device == l.device && (l.root.starts_with(root) || root.starts_with(&l.root))

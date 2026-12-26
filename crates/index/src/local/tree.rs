@@ -71,6 +71,27 @@ impl Listing {
         self.items.len()
     }
 
+    /// The same, but for `names`, which were looked at later.
+    pub fn renewed(&self, names: &[Renewed]) -> Listing {
+        let later: std::collections::HashSet<&[u8]> =
+            names.iter().map(|n| n.name.as_slice()).collect();
+        let mut new = Listing::default();
+        for found in self.iter().filter(|f| !later.contains(f.name)) {
+            new.push(found);
+        }
+        for renewed in names {
+            if let Some((attributes, size, modified)) = renewed.found {
+                new.push(Found {
+                    name: &renewed.name,
+                    attributes,
+                    size,
+                    modified,
+                });
+            }
+        }
+        new
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = Found<'_>> {
         let mut start = 0;
         self.items.iter().map(move |i| {

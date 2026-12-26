@@ -55,7 +55,19 @@ check '[ -x /usr/local/bin/crowbar-explorer ]' "tar --system: /usr/local/bin/cro
 sudo /usr/local/bin/crowbar-explorer-uninstall
 check '[ ! -e /usr/local/bin/crowbar-explorer ] && [ ! -e /usr/local/lib/crowbar-explorer ]' "tar --system: removed"
 "$work/crowbar-explorer-$version-linux-x86_64/install.sh"
+mkdir -p "$HOME/.cache/crowbar-explorer/thumbs"
 "$HOME/.local/bin/crowbar-explorer-uninstall" --purge
 check '[ ! -e "$HOME/.local/share/crowbar-explorer" ]' "tar --purge: settings removed"
+check '[ ! -e "$HOME/.cache/crowbar-explorer" ]' "tar --purge: cache removed"
+
+# 4. Into a folder given from here, with a space in its name.
+cd "$work"
+"crowbar-explorer-$version-linux-x86_64/install.sh" --prefix "my apps"
+entry="$work/my apps/share/applications/crowbar-explorer.desktop"
+check 'grep -qF "Exec=\"$work/my apps/bin/crowbar-explorer\" %f" "$entry"' "tar --prefix: desktop entry with the whole path"
+check 'desktop-file-validate "$entry"' "tar --prefix: desktop entry valid"
+"my apps/bin/crowbar-explorer-uninstall"
+check '[ ! -e "my apps/bin/crowbar-explorer" ] && [ ! -e "$entry" ]' "tar --prefix: removed"
+cd "$root"
 rm -rf "$work"
 echo "All install checks passed"

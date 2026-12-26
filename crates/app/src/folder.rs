@@ -25,10 +25,11 @@
 //! The quick filter ([`FolderModel::set_narrow`]) hides rows, not entries: flat
 //! indices stay, `len()` counts the rows shown and `count()` every entry.
 
-use crate::search::{leaf, SearchEvent, SearchRun};
+use crate::search::{is_rough, leaf, SearchEvent, SearchRun};
 use crate::selection::Rows;
 use crate::sizes::FolderSizes;
 use crate::sort::{Column, SortKey, SortRequest, SortResult};
+use crossbeam_channel::TryRecvError;
 use crowbar_fs_engine::{list_in_background, Entry, ListEvent, Lister, Listing};
 use crowbar_index::filter::Filter;
 use crowbar_index::Query;
@@ -130,6 +131,8 @@ struct Search {
     run: Option<SearchRun>,
     /// How many match in all (more than are shown past the limit).
     total: u64,
+    /// Nothing more comes, sizes and dates neither.
+    over: bool,
 }
 
 struct SortState {
@@ -316,6 +319,7 @@ impl FolderModel {
         model.search = Some(Search {
             run: Some(run),
             total: 0,
+            over: false,
         });
         model
     }
@@ -323,6 +327,12 @@ impl FolderModel {
     /// True for search results.
     pub fn is_results(&self) -> bool {
         self.search.is_some()
+    }
+
+    /// Whether the size and date of `entry`, a search result, may still come
+    /// from the disk; until then it has none, or the index's.
+    pub fn awaits_details(&self, entry: &Entry) -> bool {
+        entry.modified.is_none_or(is_rough) && self.search.as_ref().is_some_and(|s| !s.over)
     }
 
     /// Results worth showing before the search ends (a walk can take long):
@@ -339,9 +349,18 @@ impl FolderModel {
     /// Takes everything the listing thread has sent so far. Never blocks.
     pub fn poll(&mut self) {
         if let Some(run) = self.search.as_ref().and_then(|s| s.run.as_ref()) {
-            let events: Vec<SearchEvent> = run.events().try_iter().collect();
+            let mut events = Vec::new();
+            let over = loop {
+                match run.events().try_recv() {
+                    Ok(event) => events.push(event),
+                    Err(e) => break e == TryRecvError::Disconnected,
+                }
+            };
             for event in events {
                 self.apply_search(event);
+            }
+            if let Some(search) = &mut self.search {
+                search.over = over;
             }
             return;
         }
@@ -370,11 +389,7 @@ impl FolderModel {
         }
         if now.duration_since(self.last_heard) >= patience {
             self.listing = None;
-            self.state = LoadState::Failed(format!(
-                "{} did not answer in {} s",
-                root_name(&self.path),
-                patience.as_secs()
-            ));
+            self.state = LoadState::Failed(no_answer(&self.path, patience));
         }
     }
 
@@ -638,11 +653,14 @@ impl FolderModel {
         self.badges.get(name).copied()
     }
 
-    /// Whether `entry`'s size is known: a file's is, a folder's once its
+    /// Whether `entry`'s size is known: a file's is (but where only the names
+    /// may be read, which leaves out the date as well), a folder's once its
     /// total has come, a link's to a folder never.
     pub fn size_known(&self, entry: &Entry) -> bool {
-        !entry.is_dir
-            || (self.sizes.is_some() && !entry.link && !self.unsized_folders.contains(&entry.name))
+        if !entry.is_dir {
+            return entry.size > 0 || entry.modified.is_some();
+        }
+        self.sizes.is_some() && !entry.link && !self.unsized_folders.contains(&entry.name)
     }
 
     /// The folder sizes applied, if any.
@@ -752,9 +770,16 @@ impl Rows for FolderModel {
 
 /// Whether `path` is on a network share or a drive letter mapped to one.
 /// A share path is known from its text; a letter asks Windows about the
-/// mapping (`GetDriveTypeW`), which does not reach the server.
-fn is_network(path: &Path) -> bool {
+/// mapping (`GetDriveTypeW`), which does not reach the server. On Linux the
+/// list of mounts says it.
+pub fn is_network(path: &Path) -> bool {
     crowbar_thumbs::is_remote_root(&crowbar_thumbs::root_of(path))
+}
+
+/// What is said of the network folder `path` when it is given up on.
+pub fn no_answer(path: &Path, patience: Duration) -> String {
+    let root = root_name(path);
+    format!("{root} did not answer in {} s", patience.as_secs())
 }
 
 /// The drive or share `path` is on, for display.
@@ -893,6 +918,23 @@ mod tests {
         );
         assert_eq!(root_name(Path::new(r"C:\Windows")), "C:");
         assert_eq!(root_name(Path::new(r"\\?\D:\x")), "D:");
+    }
+
+    #[test]
+    fn a_files_size_is_known_unless_only_its_name_is() {
+        let m = model();
+        let name_only = entry("a");
+        let empty = Entry {
+            modified: Some(std::time::SystemTime::UNIX_EPOCH),
+            ..entry("b")
+        };
+        // In an archive, say, which keeps no dates.
+        let undated = Entry {
+            size: 5,
+            ..entry("c")
+        };
+        let known = [&name_only, &empty, &undated].map(|e| m.size_known(e));
+        assert_eq!(known, [false, true, true]);
     }
 
     #[test]
@@ -1092,6 +1134,52 @@ mod tests {
         tx.send(SearchEvent::Done(Err("gone".into()))).unwrap();
         m.poll();
         assert_eq!(m.state(), &LoadState::Failed("gone".into()));
+    }
+
+    #[test]
+    fn results_ask_for_pictures_once_their_details_are_in() {
+        use crate::ui::grid::request;
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut m = FolderModel::search(SearchRun::for_test(rx));
+        let there = Entry {
+            size: 5,
+            modified: Some(std::time::UNIX_EPOCH),
+            ..entry("/a/there.jpg")
+        };
+        let batch = |entries| SearchEvent::Batch { entries, total: 2 };
+        tx.send(batch(vec![entry("/a/there.jpg"), entry("/a/gone.jpg")]))
+            .unwrap();
+        // One that came with its date, as from a walk, and one with the
+        // index's, which the disk has not confirmed yet.
+        let rough = Entry {
+            modified: Some(std::time::UNIX_EPOCH + Duration::from_nanos(100)),
+            ..there.clone()
+        };
+        tx.send(batch(vec![there.clone(), rough])).unwrap();
+        tx.send(SearchEvent::Done(Ok(()))).unwrap();
+        m.poll();
+        let asks = |m: &FolderModel, i| request(m, m.get(i).unwrap(), 96);
+        assert_eq!((asks(&m, 0), asks(&m, 1)), (None, None));
+        assert!(asks(&m, 2).is_some());
+        assert_eq!(asks(&m, 3), None);
+        // Its details: asked for as the file is, once.
+        tx.send(SearchEvent::Filled {
+            chunk: 0,
+            entries: vec![there, entry("/a/gone.jpg")],
+        })
+        .unwrap();
+        m.poll();
+        let asked = asks(&m, 0).unwrap();
+        assert_eq!(
+            (asked.size, asked.modified),
+            (5, Some(std::time::UNIX_EPOCH))
+        );
+        assert_eq!(asks(&m, 1), None);
+        // No more details come: asked for without.
+        drop(tx);
+        m.poll();
+        assert!(asks(&m, 1).is_some());
+        assert_eq!((m.len(), m.state()), (4, &LoadState::Done));
     }
 
     #[test]

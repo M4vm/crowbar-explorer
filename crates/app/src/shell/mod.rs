@@ -12,5 +12,6 @@ pub mod dark;
 pub mod dragdrop;
 pub mod elevate;
 pub mod placement;
+pub mod program;
 #[cfg(windows)]
 mod win;

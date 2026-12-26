@@ -119,11 +119,6 @@ impl VolumeIndex {
         Ok(ix)
     }
 
-    /// Slots of removed files.
-    pub(crate) fn dead(&self) -> usize {
-        self.nodes.len() - self.live
-    }
-
     /// Drops dead nodes and old names. Returns each old slot's new one
     /// (`Slot::MAX` for the dead).
     pub(crate) fn compact_local(&mut self) -> io::Result<Vec<Slot>> {

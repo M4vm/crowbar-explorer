@@ -20,8 +20,9 @@
 //!
 //! With a [`Cache`], a request goes: cache (answered as BC7, never reading
 //! the file) → decoder → answered at once as RGBA → BC7 encoded and stored
-//! for next time. Cache hits jump the queue: pictures seen before appear
-//! first.
+//! for next time (kept as RGBA where BC7 cannot be made, or the GPU does not
+//! take it: [`Cache::rgba_only`]). Cache hits jump the queue: pictures seen
+//! before appear first.
 //!
 //! On Windows the decoder tries WIC (pictures), then Media Foundation
 //! (video), then the shell's thumbnail providers (everything else).
@@ -56,7 +57,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use timed::{Apartment, Timed};
 
 /// One thumbnail wanted: a file as the listing saw it, at a size.
@@ -114,6 +115,14 @@ pub enum Error {
     Decode(String),
     #[error("making the thumbnail took too long")]
     TimedOut,
+    /// Not tried: another one from the same share, or of the same type, took
+    /// too long a short while ago ([`Timed`]).
+    #[error("the share or the program did not answer before")]
+    Refused,
+    /// It could not be read (no permission, a share that went away): says
+    /// nothing about its type.
+    #[error("{0}")]
+    Unreadable(String),
     /// Not tried, for a reason that says nothing about its type.
     #[error("no thumbnail made: {0}")]
     Skipped(&'static str),
@@ -121,6 +130,42 @@ pub enum Error {
     /// it ([`Decoder::run_program`]).
     #[error("a program makes this thumbnail")]
     NeedsProgram,
+}
+
+/// Whether a Windows error (an `HRESULT`) is about reading a file, and not
+/// about what is in it: no permission, in use, or a disk or a share that is
+/// not there. The other errors may as well mean that nothing here can make a
+/// thumbnail of it.
+#[cfg(any(windows, test))]
+fn is_unreadable(hresult: i32) -> bool {
+    /// Win32 error codes (`winerror.h`), low to high.
+    const CODES: [u32; 17] = [
+        5,    // ERROR_ACCESS_DENIED
+        21,   // ERROR_NOT_READY
+        32,   // ERROR_SHARING_VIOLATION
+        33,   // ERROR_LOCK_VIOLATION
+        51,   // ERROR_REM_NOT_LIST
+        53,   // ERROR_BAD_NETPATH
+        54,   // ERROR_NETWORK_BUSY
+        55,   // ERROR_DEV_NOT_EXIST
+        59,   // ERROR_UNEXP_NET_ERR
+        64,   // ERROR_NETNAME_DELETED
+        65,   // ERROR_NETWORK_ACCESS_DENIED
+        67,   // ERROR_BAD_NET_NAME
+        121,  // ERROR_SEM_TIMEOUT
+        1231, // ERROR_NETWORK_UNREACHABLE
+        1232, // ERROR_HOST_UNREACHABLE
+        1326, // ERROR_LOGON_FAILURE
+        1460, // ERROR_TIMEOUT
+    ];
+    let code = hresult as u32;
+    match code >> 16 {
+        // An error of Windows, or of its storage (STG_E_*: 5, 32 and 33 are
+        // the same ones there).
+        0x8007 => CODES.contains(&(code & 0xffff)),
+        0x8003 => matches!(code & 0xffff, 5 | 32 | 33),
+        _ => false,
+    }
 }
 
 /// A thumbnail's pixels, as the GPU will take them.
@@ -219,7 +264,8 @@ pub trait Decoder: Send + Sync + 'static {
 }
 
 /// Pictures larger than this many pixels are refused (a damaged or hostile
-/// header can claim 100,000 x 100,000).
+/// header can claim 100,000 x 100,000). Off Windows by the memory they take
+/// ([`freedesktop`]).
 pub const MAX_PIXELS: u64 = 1 << 30;
 
 /// The size of a thumbnail with longest side `edge`, aspect kept, at least 1x1.
@@ -250,8 +296,17 @@ pub fn default_decoder() -> Arc<dyn Decoder> {
 }
 
 /// At most this many decoded pictures wait for their cache write (256 KB
-/// each at 256 px); past it, a worker stores its own picture straight away.
+/// each at 256 px); past it, a worker stores its own picture straight away, as
+/// RGBA (an encode costs up to 20 ms), and it is made BC7 later.
 pub const MAX_STORES: usize = 256;
+
+/// At most this many workers store and encode at once: an encode on every
+/// core takes the UI thread's too, and a grid still scrolling stutters.
+const STORERS: usize = 2;
+
+/// What is in the cache as RGBA is made BC7 once nothing was asked for this
+/// long: not while the user scrolls.
+const QUIET: Duration = Duration::from_millis(500);
 
 /// Which source makes a file's thumbnail (by its name only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -312,10 +367,11 @@ pub enum Drive {
 /// How drives are told apart, and network files read.
 pub struct Drives {
     /// The kind of drive a root (the path's first component: `C:\`,
-    /// `\\server\share`) is on. Asked once per root, on a worker.
+    /// `\\server\share`, see [`root_of`]) is on. Asked once per root, on a
+    /// worker.
     pub classify: Box<dyn Fn(&Path) -> Drive + Send + Sync>,
     /// Runs network decodes with a timeout; a share that times out is
-    /// skipped for the rest of the session.
+    /// skipped for a while.
     pub network: Arc<Timed>,
 }
 
@@ -333,8 +389,15 @@ impl Default for Drives {
     }
 }
 
-/// The first component of `path`: its drive or share, as a key.
+/// The first component of `path`: its drive or share, as a key. On Linux
+/// where the network share it is on is mounted, or `/`.
+///
+/// Asks no disk and no server.
 pub fn root_of(path: &Path) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    if let Some(share) = crowbar_fs_engine::network_share(path) {
+        return share;
+    }
     match path.components().next() {
         Some(Component::Prefix(p)) => {
             let mut root = PathBuf::from(p.as_os_str());
@@ -359,7 +422,7 @@ pub fn classify_root(root: &Path) -> Drive {
 }
 
 /// Whether `root` (from [`root_of`]) is a network drive: a share path, or a
-/// drive letter mapped to one.
+/// drive letter mapped to one; on Linux a mounted share.
 pub fn is_remote_root(root: &Path) -> bool {
     #[cfg(windows)]
     {
@@ -373,7 +436,11 @@ pub fn is_remote_root(root: &Path) -> bool {
             _ => false,
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        crowbar_fs_engine::network_share(root).is_some()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = root;
         false
@@ -458,7 +525,13 @@ struct State {
     /// only when nothing waits to be decoded, so storing never slows down
     /// what is on screen. Kept across generations: it is finished work.
     stores: VecDeque<(Key, Image)>,
-    /// Cache writes in progress.
+    /// Kept as RGBA in the cache, to be stored again as BC7 after `stores`.
+    encodes: VecDeque<Key>,
+    /// When requests last came in.
+    asked: Instant,
+    /// Workers storing or encoding now, at most [`STORERS`].
+    storers: usize,
+    /// Pictures being stored by the worker that made them, past [`MAX_STORES`].
     storing: usize,
     stop: bool,
 }
@@ -526,7 +599,10 @@ impl Shared {
     /// waiting on the answer.
     fn classify(&self, root: PathBuf) {
         let drive = (self.drives.classify)(&root);
-        self.roots().insert(root.clone(), drive);
+        // Not kept for a share unmounted just now: it may come back there.
+        if root_of(&root) == root {
+            self.roots().insert(root.clone(), drive);
+        }
         self.lock().classifying.remove(&root);
         self.wake.notify_all();
     }
@@ -572,6 +648,9 @@ impl Thumbnailer {
                 in_flight: HashSet::new(),
                 classifying: HashSet::new(),
                 stores: VecDeque::new(),
+                encodes: VecDeque::new(),
+                asked: Instant::now(),
+                storers: 0,
                 storing: 0,
                 stop: false,
             }),
@@ -636,6 +715,7 @@ impl Thumbnailer {
             .collect();
         let mut state = self.shared.lock();
         state.generation += 1;
+        state.asked = Instant::now();
         state.clear_waiting();
         let mut seen = HashSet::new();
         for (r, place) in requests.into_iter().zip(places) {
@@ -657,6 +737,12 @@ impl Thumbnailer {
         generation
     }
 
+    /// Shares that were too slow are asked again at the next request, not
+    /// only when their pause is over (but not while one still hangs).
+    pub fn retry(&self) {
+        self.shared.drives.network.retry();
+    }
+
     /// Drops every request still waiting.
     pub fn cancel(&self) -> u64 {
         self.submit(Vec::new())
@@ -676,7 +762,9 @@ impl Thumbnailer {
         let state = self.shared.lock();
         state.waiting() == 0
             && state.stores.is_empty()
+            && state.encodes.is_empty()
             && state.in_flight.is_empty()
+            && state.storers == 0
             && state.storing == 0
     }
 }
@@ -689,6 +777,7 @@ impl Drop for Thumbnailer {
             state.clear_waiting();
             // Unstored pictures are only lost cache entries.
             state.stores.clear();
+            state.encodes.clear();
         }
         self.shared.wake.notify_all();
         self.shared.wake_programs.notify_all();
@@ -713,6 +802,8 @@ enum Job {
     /// Find out what kind of drive this root is.
     Classify(PathBuf),
     Store(Key, Image),
+    /// Stored as RGBA: make it BC7.
+    Encode(Key),
 }
 
 fn work(shared: &Shared) {
@@ -760,9 +851,24 @@ fn work(shared: &Shared) {
                     state.in_flight.insert(r.clone());
                     break Job::Answer(r, state.generation, drive);
                 }
-                if let Some((key, image)) = state.stores.pop_front() {
-                    state.storing += 1;
-                    break Job::Store(key, image);
+                // One that is held back here is taken by the next to finish.
+                if state.storers < STORERS {
+                    if let Some((key, image)) = state.stores.pop_front() {
+                        state.storers += 1;
+                        break Job::Store(key, image);
+                    }
+                    if !state.encodes.is_empty() {
+                        let rest = QUIET.saturating_sub(state.asked.elapsed());
+                        if !rest.is_zero() {
+                            let waited = shared.wake.wait_timeout(state, rest);
+                            state = waited.unwrap_or_else(|e| e.into_inner()).0;
+                            continue;
+                        }
+                        if let Some(key) = state.encodes.pop_front() {
+                            state.storers += 1;
+                            break Job::Encode(key);
+                        }
+                    }
                 }
                 state = shared.wake.wait(state).unwrap_or_else(|e| e.into_inner());
             }
@@ -782,8 +888,14 @@ fn work(shared: &Shared) {
                 }
             }
             Job::Store(key, image) => {
-                store(shared, &key, &image);
-                shared.lock().storing -= 1;
+                store(shared, &key, |cache| cache.encoded(image));
+                shared.lock().storers -= 1;
+            }
+            Job::Encode(key) => {
+                if let Some(cache) = shared.cache.as_ref().filter(|c| c.writes()) {
+                    let _ = cache.encode_again(&key);
+                }
+                shared.lock().storers -= 1;
             }
         }
     }
@@ -874,17 +986,20 @@ fn warm(path: &Path, max: u64) -> bool {
     if wic::check(path).is_err() {
         return false;
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
     #[cfg(windows)]
-    {
+    let opened = {
         use std::os::windows::fs::OpenOptionsExt;
         // Larger read-ahead. std shares the file for reading, writing and
         // deleting, so the user's own programs are never locked out.
         const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
-        options.custom_flags(FILE_FLAG_SEQUENTIAL_SCAN);
-    }
-    let Ok(mut file) = options.open(path) else {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+            .open(path)
+    };
+    #[cfg(not(windows))]
+    let opened = crowbar_fs_engine::open_regular(path);
+    let Ok(mut file) = opened else {
         return false;
     };
     if file
@@ -932,7 +1047,7 @@ fn read(
         }
     };
     let image = if drive == Drive::Network {
-        // The share is the kind: one that hangs is skipped from then on.
+        // The share is the kind: one that hangs is skipped for a while.
         let kind = root_of(&request.path).to_string_lossy().into_owned();
         shared.drives.network.run(&kind, run)?
     } else {
@@ -942,21 +1057,13 @@ fn read(
     image
 }
 
-/// Encodes `image` to BC7 (where there is an encoder) and writes it to the cache.
-fn store(shared: &Shared, key: &Key, image: &Image) {
-    let Some(cache) = &shared.cache else {
+/// Writes what `thumb` makes to the cache, if this process does so.
+fn store(shared: &Shared, key: &Key, thumb: impl FnOnce(&Cache) -> Thumb) {
+    let Some(cache) = shared.cache.as_ref().filter(|c| c.writes()) else {
         return;
     };
-    let stored = match bc7::encode(image) {
-        Some(blocks) => Thumb {
-            width: image.width,
-            height: image.height,
-            pixels: Pixels::Bc7(blocks),
-        },
-        None => image.clone().into(),
-    };
     // A full or read-only disk only means no cache: nothing to report.
-    let _ = cache.put(key, &stored);
+    let _ = cache.put(key, &thumb(cache));
 }
 
 /// Answers one request (exactly once), and queues a decoded picture the
@@ -967,6 +1074,11 @@ fn serve(shared: &Shared, request: &Request, generation: u64, slot: &mut Slot<'_
     // Cached thumbnails never read the file, so they are fine for cloud files.
     if let Some((cache, key)) = &cached {
         if let Some(thumb) = cache.get(key) {
+            // Shown as it is; stored smaller when nothing else waits.
+            if cache.keeps_bc7() && matches!(thumb.pixels, Pixels::Rgba(_)) {
+                shared.lock().encodes.push_back(*key);
+                shared.wake.notify_one();
+            }
             return send(shared, request, generation, Ok(thumb), true);
         }
     }
@@ -1047,8 +1159,14 @@ fn finish(
     }
     let alive = send(Ok(answer));
     if !queued {
-        store(shared, &key, &image);
-        shared.lock().storing -= 1;
+        store(shared, &key, |_| image.into());
+        let mut state = shared.lock();
+        state.storing -= 1;
+        if shared.cache.as_ref().is_some_and(|c| c.keeps_bc7()) {
+            state.encodes.push_back(key);
+            drop(state);
+            shared.wake.notify_one();
+        }
     }
     alive
 }
@@ -1057,7 +1175,8 @@ fn finish(
 /// Reads the disk: call it from a background thread.
 #[cfg(not(windows))]
 pub fn picture_size(path: &Path) -> Option<(u32, u32)> {
-    let reader = image::ImageReader::open(path).ok()?;
+    let file = crowbar_fs_engine::open_regular(path).ok()?;
+    let reader = image::ImageReader::new(std::io::BufReader::new(file));
     reader.with_guessed_format().ok()?.into_dimensions().ok()
 }
 
@@ -1074,7 +1193,7 @@ mod tests {
             path: PathBuf::from(name),
             edge: 96,
             size: 1,
-            modified: None,
+            modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
             cloud: false,
         }
     }
@@ -1181,6 +1300,24 @@ mod tests {
     impl Decoder for Panics {
         fn decode(&self, path: &Path, _edge: u32) -> Result<Image, Error> {
             panic!("a decoder was called for {}", path.display());
+        }
+    }
+
+    #[test]
+    fn windows_errors_about_reading_are_told_apart() {
+        for e in [0x8007_0005u32, 0x8007_0020, 0x8007_0035, 0x8003_0005] {
+            assert!(is_unreadable(e as i32), "{e:x}");
+        }
+        // Not implemented, no provider made one, an unknown picture format,
+        // and what "not found" and "out of memory" are as Windows errors.
+        for e in [
+            0x8000_4001u32,
+            0x8004_b200,
+            0x8898_2f07,
+            0x8007_0002,
+            0x8007_000e,
+        ] {
+            assert!(!is_unreadable(e as i32), "{e:x}");
         }
     }
 
@@ -1513,14 +1650,17 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(1));
         // That share is now skipped at once; local files still work.
         t.submit(vec![req("net/2"), req("a")]);
-        let mut got: Vec<(PathBuf, bool)> = (0..2)
+        let mut got: Vec<(PathBuf, Option<Error>)> = (0..2)
             .map(|_| {
                 let d = answers.recv_timeout(WAIT).unwrap();
-                (d.request.path, d.result.is_ok())
+                (d.request.path, d.result.err())
             })
             .collect();
-        got.sort();
-        assert_eq!(got, [("a".into(), true), ("net/2".into(), false)]);
+        got.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            got,
+            [("a".into(), None), ("net/2".into(), Some(Error::Refused))]
+        );
         assert!(start.elapsed() < Duration::from_secs(1));
     }
 
@@ -1668,9 +1808,7 @@ mod tests {
         assert!(second.from_cache);
         let thumb = second.result.unwrap();
         assert_eq!((thumb.width, thumb.height), (8, 8));
-        if cfg!(windows) {
-            assert!(matches!(thumb.pixels, Pixels::Bc7(_)));
-        }
+        assert_eq!(matches!(thumb.pixels, Pixels::Bc7(_)), bc7::ENCODES);
         let rgba = thumb.to_rgba();
         assert_eq!(rgba.len(), 8 * 8 * 4);
         assert!(rgba
@@ -1679,6 +1817,57 @@ mod tests {
             .iter()
             .all(|p| p[0].abs_diff(90) <= 2));
         assert_eq!(d.calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Stored by a version without BC7: shown as it is, BC7 the next time.
+    #[test]
+    fn a_cached_rgba_thumbnail_is_stored_again_as_bc7() {
+        let tc = TempCache::new("again");
+        let key = Key::of(&at("a", 256)).unwrap();
+        let old: Thumb = Solid::default().decode(Path::new("a"), 256).unwrap().into();
+        tc.cache.put(&key, &old).unwrap();
+        let (t, answers) =
+            Thumbnailer::new(1, Arc::new(Panics), Some(Arc::clone(&tc.cache)), || {});
+        t.submit(vec![at("a", 256)]);
+        let first = answers.recv_timeout(WAIT).unwrap();
+        assert_eq!(first.result.as_ref().unwrap(), &old);
+        let deadline = std::time::Instant::now() + WAIT;
+        while !t.idle() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        t.submit(vec![at("a", 256)]);
+        let second = answers.recv_timeout(WAIT).unwrap().result.unwrap();
+        assert_eq!(matches!(second.pixels, Pixels::Bc7(_)), bc7::ENCODES);
+        assert_eq!((second.width, second.height), (old.width, old.height));
+        assert_eq!(tc.cache.len(), 1);
+    }
+
+    /// More made at once than may wait to be encoded: those are stored as
+    /// RGBA first, and all are BC7 in the end.
+    #[test]
+    fn a_large_folder_ends_as_bc7_too() {
+        let tc = TempCache::new("many");
+        let (t, answers) = Thumbnailer::new(
+            1,
+            Arc::new(Solid::default()),
+            Some(Arc::clone(&tc.cache)),
+            || {},
+        );
+        let many: Vec<Request> = (0..MAX_STORES + 40)
+            .map(|i| at(&i.to_string(), 256))
+            .collect();
+        t.submit(many.clone());
+        for _ in &many {
+            answers.recv_timeout(WAIT).unwrap().result.unwrap();
+        }
+        let deadline = std::time::Instant::now() + WAIT;
+        while !t.idle() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for r in &many {
+            let thumb = tc.cache.get(&Key::of(r).unwrap()).unwrap();
+            assert_eq!(matches!(thumb.pixels, Pixels::Bc7(_)), bc7::ENCODES);
+        }
     }
 
     #[test]

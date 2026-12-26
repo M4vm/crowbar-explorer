@@ -111,7 +111,7 @@ fn job_row(ui: &mut Ui, job: &JobView) -> Option<QueueAsk> {
                 {
                     ask = Some(QueueAsk::Dismiss(id));
                 }
-                if !job.failed_sources.is_empty()
+                if job.problem_count > 0
                     && ui
                         .button(if cfg!(windows) {
                             "Retry with Windows"
@@ -431,12 +431,13 @@ pub fn duration(d: Duration) -> String {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     fn job(kind: CopyKind, phase: CopyPhase, sources: &[&str]) -> JobView {
         JobView {
             id: 1,
             kind,
-            sources: sources.iter().map(PathBuf::from).collect(),
+            sources: Arc::new(sources.iter().map(PathBuf::from).collect()),
             dest: PathBuf::from(r"D:\Backup"),
             phase,
             paused: false,
@@ -448,11 +449,8 @@ mod tests {
             checking: false,
             checked_bytes: 0,
             current: None,
-            problems: Vec::new(),
+            problems: Arc::default(),
             problem_count: 0,
-            failed_sources: Vec::new(),
-            created: Vec::new(),
-            created_from: Vec::new(),
             active: Duration::from_secs(4),
         }
     }

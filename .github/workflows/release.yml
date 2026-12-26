@@ -40,6 +40,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Install and uninstall
         shell: pwsh
+        timeout-minutes: 15
         run: packaging\windows\test-install.ps1 "target\installer\CrowbarExplorer-$env:APP_VERSION-setup-x64.exe"
       - uses: actions/upload-artifact@v7
         with:
@@ -53,6 +54,20 @@ jobs:
           path: |
             ${{ runner.temp }}/*.log
             ${{ runner.temp }}/*.png
+
+  # Beside the installer's job, so that this one is there to try even if a
+  # test fails; a release needs both.
+  windows-tests:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --workspace --no-fail-fast
+      # Not for a tag: a newer clippy with new opinions must not stop a release.
+      - name: Clippy
+        if: ${{ !cancelled() && !startsWith(github.ref, 'refs/tags/') }}
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
   linux:
     runs-on: ubuntu-22.04
@@ -70,6 +85,11 @@ jobs:
         run: |
           v=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="crowbar-app") | .version')
           echo "APP_VERSION=$v" >> "$GITHUB_ENV"
+          # A tag names the version it was made for.
+          case "$GITHUB_REF" in
+            refs/tags/v*) [ "$GITHUB_REF_NAME" = "v$v" ] ||
+              { echo "tag $GITHUB_REF_NAME, but the version is $v"; exit 1; } ;;
+          esac
       - name: Test
         run: cargo test --workspace --no-fail-fast
       - name: Build
@@ -109,7 +129,7 @@ jobs:
   # Collects the packages on every run, so the download is tested too;
   # only a v* tag makes the release.
   publish:
-    needs: [windows, linux]
+    needs: [windows, windows-tests, linux]
     runs-on: ubuntu-22.04
     permissions:
       contents: write

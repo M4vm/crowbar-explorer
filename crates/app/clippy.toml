@@ -28,6 +28,7 @@ disallowed-methods = [
     { path = "std::path::Path::symlink_metadata", reason = "disk I/O on the UI thread: use an engine thread" },
     { path = "std::path::Path::read_dir", reason = "disk I/O on the UI thread: use list_in_background" },
     { path = "std::path::Path::canonicalize", reason = "disk I/O on the UI thread: use std::path::absolute" },
+    { path = "crowbar_fs_engine::open_regular", reason = "disk I/O on the UI thread: use an engine thread" },
     { path = "crowbar_fs_engine::Lister::list", reason = "blocking listing: use list_in_background" },
     { path = "crowbar_fs_engine::Lister::list_all", reason = "blocking listing: use list_in_background" },
     { path = "crowbar_fs_engine::folder_size", reason = "blocking walk: run it on a background thread" },

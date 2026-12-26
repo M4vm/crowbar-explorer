@@ -38,8 +38,8 @@ mod persist;
 pub mod pipe;
 pub mod proto;
 mod record;
-#[cfg(windows)]
 pub mod remote;
+mod removal;
 mod search;
 mod sizes;
 mod store;
@@ -57,7 +57,7 @@ pub use record::{enum_buffer, Records, UsnRecord};
 pub use search::{search, Hit, Hits, Query};
 pub use sizes::fill as fill_sizes;
 pub use store::{Builder, Change, JournalPos, Slot, VolumeIndex, ROOT_RECORD};
-pub use volumes::fixed_ntfs_volumes;
+pub use volumes::{fixed_ntfs_volumes, new_fixed_ntfs_volumes};
 pub use wtf8::{fold_str, fold_wtf8, push_folded_utf16, push_utf16, to_utf16};
 
 /// The file reference number of `path` (MFT record and sequence number), the

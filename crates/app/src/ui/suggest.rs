@@ -14,7 +14,7 @@
 //! of its own, read until it has a few results and then dropped (which
 //! cancels it); it is asked only when the index answers, never by walking.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -33,15 +33,16 @@ const EACH: usize = 3;
 const WIDTH: f32 = 400.0;
 const ROW: f32 = 32.0;
 
-/// Something the drop-down offers.
+/// Something the drop-down offers: the thing itself, not its place in a
+/// list, which may change while the drop-down is open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item {
-    /// An item of the folder shown (its flat index there).
-    Here(usize),
+    /// An item of the folder shown, by its name there.
+    Here(OsString),
     /// A file or folder elsewhere: its full path.
     Everywhere(PathBuf),
-    /// A saved search, by its place in the list.
-    Saved(usize),
+    /// A saved search.
+    Saved(SavedSearch),
     /// A filter: the search text with it completed.
     Filter(String),
     /// Every result, in the list (as Enter).
@@ -64,8 +65,8 @@ pub struct Suggest {
     filters: Vec<Hint>,
     /// A filter is being typed: its hints come before the matches.
     filters_first: bool,
-    /// Flat index and display name of the folder's matches.
-    here: Vec<(usize, String)>,
+    /// Name and display name of the folder's matches.
+    here: Vec<(OsString, String)>,
     everywhere: Vec<PathBuf>,
     /// How long all drives took to answer.
     took: Option<Duration>,
@@ -73,7 +74,7 @@ pub struct Suggest {
     run: Option<(SearchRun, Instant)>,
     /// Where the folder shown is, to leave its own items out of all drives.
     here_path: PathBuf,
-    saved: Vec<(usize, String)>,
+    saved: Vec<SavedSearch>,
     pick: Option<usize>,
 }
 
@@ -160,23 +161,25 @@ impl Suggest {
                         let name: &OsStr = &e.name;
                         (flat, name)
                     });
-                if words.is_empty() {
+                let best: Vec<(usize, String)> = if words.is_empty() {
                     // Display only.
                     let shown = |(flat, n): (usize, &OsStr)| (flat, n.to_string_lossy().into());
                     names.take(EACH).map(shown).collect()
                 } else {
                     best_names(names, words, EACH)
-                }
+                };
+                best.into_iter()
+                    .filter_map(|(flat, shown)| Some((f.get(flat)?.name.clone(), shown)))
+                    .collect()
             }
             _ => Vec::new(),
         };
         let needle = text.to_lowercase();
         self.saved = saved
             .iter()
-            .enumerate()
-            .filter(|(_, s)| s.text.to_lowercase().contains(&needle))
+            .filter(|s| s.text.to_lowercase().contains(&needle))
             .take(EACH)
-            .map(|(i, s)| (i, s.text.clone()))
+            .cloned()
             .collect();
         // One letter matches millions of names on every drive: the folder's
         // own matches are enough until the second.
@@ -192,6 +195,7 @@ impl Suggest {
         let Some((run, started)) = &self.run else {
             return;
         };
+        let picked = self.picked();
         let mut done = false;
         for event in run.events().try_iter() {
             match event {
@@ -215,6 +219,10 @@ impl Suggest {
         if done || self.everywhere.len() >= EACH {
             self.run = None;
         }
+        // What was found went in above some of the items.
+        if let Some(picked) = picked {
+            self.pick = self.items().iter().position(|item| *item == picked);
+        }
     }
 
     /// Everything offered, in the order shown.
@@ -224,9 +232,9 @@ impl Suggest {
             list.iter().map(|h| Item::Filter(h.text.clone()))
         };
         filters(self.filters_first)
-            .chain(self.here.iter().map(|(flat, _)| Item::Here(*flat)))
+            .chain(self.here.iter().map(|(name, _)| Item::Here(name.clone())))
             .chain(self.everywhere.iter().cloned().map(Item::Everywhere))
-            .chain(self.saved.iter().map(|(i, _)| Item::Saved(*i)))
+            .chain(self.saved.iter().cloned().map(Item::Saved))
             .chain(filters(!self.filters_first))
             .collect()
     }
@@ -406,8 +414,9 @@ pub fn show(
                     }
                     if !suggest.here.is_empty() {
                         heading(ui, "This folder".into(), None);
-                        for (flat, name) in &suggest.here {
-                            row(ui, Item::Here(*flat), matched(ui, name, &text, None));
+                        for (name, shown) in &suggest.here {
+                            let job = matched(ui, shown, &text, None);
+                            row(ui, Item::Here(name.clone()), job);
                         }
                     }
                     if !suggest.everywhere.is_empty() || suggest.run.is_some() {
@@ -437,7 +446,7 @@ pub fn show(
                     }
                     if !suggest.saved.is_empty() {
                         heading(ui, "Saved searches".into(), None);
-                        for (i, name) in &suggest.saved {
+                        for search in &suggest.saved {
                             let mut job = LayoutJob::default();
                             let font = TextStyle::Body.resolve(ui.style());
                             if crate::ui::command_bar::have_icons() {
@@ -458,7 +467,7 @@ pub fn show(
                                 );
                             }
                             job.append(
-                                name,
+                                &search.text,
                                 8.0,
                                 TextFormat {
                                     font_id: font,
@@ -467,7 +476,7 @@ pub fn show(
                                     ..Default::default()
                                 },
                             );
-                            row(ui, Item::Saved(*i), job);
+                            row(ui, Item::Saved(search.clone()), job);
                         }
                     }
                     if !suggest.filters_first {
@@ -612,22 +621,64 @@ mod tests {
         assert_eq!(found_at("notes", "main"), None);
     }
 
+    fn saved_search(text: &str) -> SavedSearch {
+        SavedSearch {
+            text: text.into(),
+            scope: crate::search::Scope::AllDrives,
+        }
+    }
+
     #[test]
     fn up_and_down_walk_the_items() {
+        let saved = saved_search("c");
         let mut s = Suggest {
             open: true,
-            here: vec![(4, "a".into()), (7, "b".into())],
-            saved: vec![(0, "c".into())],
+            here: vec![("a".into(), "a".into()), ("b".into(), "b".into())],
+            saved: vec![saved.clone()],
             ..Suggest::default()
         };
         assert_eq!(s.picked(), None);
-        assert_eq!(s.step(1), Some(Item::Here(4)));
-        assert_eq!(s.step(1), Some(Item::Here(7)));
-        assert_eq!(s.step(1), Some(Item::Saved(0)));
-        assert_eq!(s.step(1), Some(Item::Saved(0)), "stays on the last");
+        assert_eq!(s.step(1), Some(Item::Here("a".into())));
+        assert_eq!(s.step(1), Some(Item::Here("b".into())));
+        assert_eq!(s.step(1), Some(Item::Saved(saved.clone())));
+        assert_eq!(s.step(1), Some(Item::Saved(saved)), "stays on the last");
         assert_eq!(s.step(-5), None, "off the top: none picked");
         s.close();
         assert!(!s.is_open());
+    }
+
+    /// What all drives find goes in above the saved searches: the one picked
+    /// stays picked.
+    #[test]
+    fn a_picked_item_stays_picked_as_others_come_in() {
+        let (send, events) = crossbeam_channel::unbounded();
+        let saved = saved_search("c");
+        let mut s = Suggest {
+            open: true,
+            here: vec![("a".into(), "a".into())],
+            saved: vec![saved.clone()],
+            run: Some((SearchRun::for_test(events), Instant::now())),
+            ..Suggest::default()
+        };
+        s.step(1);
+        assert_eq!(s.step(1), Some(Item::Saved(saved.clone())));
+        let found = crowbar_fs_engine::Entry {
+            name: "/elsewhere/c".into(),
+            is_dir: false,
+            size: 0,
+            modified: None,
+            hidden: false,
+            link: false,
+            cloud: false,
+        };
+        let batch = SearchEvent::Batch {
+            entries: vec![found],
+            total: 1,
+        };
+        send.send(batch).unwrap();
+        s.poll();
+        assert_eq!(s.items().len(), 3);
+        assert_eq!(s.picked(), Some(Item::Saved(saved)));
     }
 
     /// Types into the drop-down over a folder that is walked, and draws it.
@@ -680,14 +731,15 @@ mod tests {
     fn filters_come_first_only_while_one_is_typed() {
         let mut s = Suggest {
             open: true,
-            here: vec![(4, "size.txt".into())],
+            here: vec![("size.txt".into(), "size.txt".into())],
             filters: filter_hints::hints("si"),
             ..Suggest::default()
         };
         let filter = Item::Filter("size:".into());
-        assert_eq!(s.items(), [Item::Here(4), filter.clone()]);
+        let here = Item::Here("size.txt".into());
+        assert_eq!(s.items(), [here.clone(), filter.clone()]);
         s.filters_first = true;
-        assert_eq!(s.items(), [filter, Item::Here(4)]);
+        assert_eq!(s.items(), [filter, here]);
         // A filter that cannot be read is shown without any match.
         let s = Suggest {
             open: true,

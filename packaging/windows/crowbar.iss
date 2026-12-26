@@ -80,12 +80,15 @@ Filename: "{app}\crowbar.exe"; Description: "Open {#AppName}"; Flags: nowait pos
 ; keys stay; their Crowbar offers to fix them, if any is left.
 Filename: "{app}\crowbar.exe"; Parameters: "--unset-explorer"; Flags: runhidden waituntilterminated; RunOnceId: "UnsetExplorer"
 ; Stops and removes the service and its index in ProgramData (nothing if
-; there is none). Only an administrator install can have one.
-Filename: "{app}\crowbar-helper.exe"; Parameters: "uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveIndexService"; Check: IsAdminInstallMode
+; there is none). Only an administrator install can have one. The helper
+; itself is a file of this install: deleted with the others, not by it.
+Filename: "{app}\crowbar-helper.exe"; Parameters: "uninstall --keep-exe"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveIndexService"; Check: IsAdminInstallMode
 
 [Code]
 const
   ServiceName = 'CrowbarIndex';
+  { crowbar.exe holds it while a window is open (crates/app/src/main.rs). }
+  OpenMutex = 'CrowbarExplorerIsOpen';
 
 var
   ServiceWasInstalled: Boolean;
@@ -132,6 +135,17 @@ begin
       IntToStr(Code) + '). Crowbar Explorer works without it; search then ' +
       'walks folders. To try again, run as administrator:' + #13#10 + ExpandConstant('"{app}\crowbar-helper.exe" install'),
       mbError, MB_OK, IDOK);
+end;
+
+{ An open Crowbar keeps its files from being removed: ask for it to be
+  closed. A silent uninstall stops there, with nothing removed. Installing
+  over an open one needs no question: Windows closes it (CloseApplications). }
+function InitializeUninstall(): Boolean;
+begin
+  Result := True;
+  while Result and CheckForMutexes(OpenMutex) do
+    Result := SuppressibleMsgBox('{#AppName} is open. Close all its windows, then click OK to go on.',
+      mbError, MB_OKCANCEL, IDCANCEL) = IDOK;
 end;
 
 { Settings, tabs, saved searches and the thumbnail cache are the user's:

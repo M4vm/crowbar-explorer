@@ -247,12 +247,13 @@ fn quoted(exe: &OsStr) -> OsString {
 }
 
 /// Explorer's command line to show `folder`, or `item` selected in its
-/// folder. A path is quoted only with spaces in it: Explorer reads a quoted
-/// drive root (`"C:\"`) wrongly, and roots hold no spaces.
+/// folder. A path is quoted only with spaces or commas in it, where Explorer
+/// ends a word: it reads a quoted drive root (`"C:\"`) wrongly, and roots hold
+/// neither.
 pub fn explorer_args(folder: &Path, item: Option<&Path>) -> OsString {
     let path = |p: &Path| {
         let p = plain(p);
-        if p.to_str().is_some_and(|t| t.contains(' ')) {
+        if p.to_string_lossy().contains([' ', ',']) {
             quoted(&p)
         } else {
             p
@@ -845,7 +846,7 @@ mod tests {
     }
 
     #[test]
-    fn explorer_gets_paths_quoted_only_with_spaces() {
+    fn explorer_gets_paths_quoted_only_with_spaces_or_commas() {
         let args = |f: &str, i: Option<&str>| {
             explorer_args(Path::new(f), i.map(Path::new))
                 .to_string_lossy()
@@ -861,6 +862,11 @@ mod tests {
         assert_eq!(
             args(r"C:\Windows", Some(r"C:\Windows\win.ini")),
             r"/select,C:\Windows\win.ini"
+        );
+        assert_eq!(args(r"C:\a,b", None), r#""C:\a,b""#);
+        assert_eq!(
+            args(r"C:\a", Some(r"C:\a\b,c.txt")),
+            r#"/select,"C:\a\b,c.txt""#
         );
     }
 

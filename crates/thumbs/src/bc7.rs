@@ -19,53 +19,66 @@ pub fn blocks_len(width: u32, height: u32) -> usize {
 }
 
 /// BC7 blocks for `image` (premultiplied RGBA), or `None` where no encoder
-/// is built in (outside Windows); the cache then keeps RGBA.
+/// is built in ([`compress`]); the cache then keeps RGBA.
 pub fn encode(image: &Image) -> Option<Vec<u8>> {
-    #[cfg(windows)]
-    {
-        Some(adaptive(image))
+    if !ENCODES {
+        return None;
     }
-    #[cfg(not(windows))]
-    {
-        let _ = image;
-        None
-    }
-}
-
-#[cfg(windows)]
-fn adaptive(image: &Image) -> Vec<u8> {
-    use intel_tex_2::bc7;
     let (pw, ph) = (image.width.div_ceil(4) * 4, image.height.div_ceil(4) * 4);
     let padded = pad(&image.rgba, image.width, image.height, pw, ph);
     let alpha = image.rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 255);
-    let (fast, careful) = if alpha {
-        (
-            bc7::alpha_ultra_fast_settings(),
-            bc7::alpha_very_fast_settings(),
-        )
+    let blocks = compress(&padded, pw, ph, alpha, false)?;
+    if psnr(&padded, &decode_padded(pw, ph, &blocks), alpha) >= MIN_DB {
+        Some(blocks)
     } else {
-        (
-            bc7::opaque_ultra_fast_settings(),
-            bc7::opaque_very_fast_settings(),
-        )
+        compress(&padded, pw, ph, alpha, true)
+    }
+}
+
+/// Whether [`encode`] makes BC7 here: Intel's prebuilt kernels come for
+/// Windows and Linux on x86_64, and pick the instruction set when they run
+/// (SSE2 to AVX-512).
+pub const ENCODES: bool = cfg!(any(
+    windows,
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu"
+    )
+));
+
+/// One encode of whole blocks: "very fast" if `careful`, else "ultra fast".
+#[cfg(any(
+    windows,
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
+fn compress(rgba: &[u8], width: u32, height: u32, alpha: bool, careful: bool) -> Option<Vec<u8>> {
+    use intel_tex_2::bc7;
+    let settings = match (alpha, careful) {
+        (true, false) => bc7::alpha_ultra_fast_settings(),
+        (true, true) => bc7::alpha_very_fast_settings(),
+        (false, false) => bc7::opaque_ultra_fast_settings(),
+        (false, true) => bc7::opaque_very_fast_settings(),
     };
     let surface = intel_tex_2::RgbaSurface {
-        data: &padded,
-        width: pw,
-        height: ph,
-        stride: pw * 4,
+        data: rgba,
+        width,
+        height,
+        stride: width * 4,
     };
-    let blocks = bc7::compress_blocks(&fast, &surface);
-    if psnr(&padded, &decode_padded(pw, ph, &blocks), alpha) >= MIN_DB {
-        blocks
-    } else {
-        bc7::compress_blocks(&careful, &surface)
-    }
+    Some(bc7::compress_blocks(&settings, &surface))
+}
+
+#[cfg(not(any(
+    windows,
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+)))]
+fn compress(_: &[u8], _: u32, _: u32, _: bool, _: bool) -> Option<Vec<u8>> {
+    None
 }
 
 /// Copies `w`x`h` RGBA into `pw`x`ph`, repeating the last row and column, so
 /// edge blocks do not mix in black.
-#[cfg_attr(not(windows), allow(dead_code))] // used by the Windows encoder
 fn pad(rgba: &[u8], w: u32, h: u32, pw: u32, ph: u32) -> Vec<u8> {
     if (w, h) == (pw, ph) {
         return rgba.to_vec();
@@ -118,7 +131,6 @@ pub fn decode(width: u32, height: u32, blocks: &[u8]) -> Vec<u8> {
 }
 
 /// PSNR of `b` against `a` (RGBA), over RGB, plus alpha when `alpha`.
-#[cfg_attr(not(windows), allow(dead_code))] // used by the Windows encoder
 pub(crate) fn psnr(a: &[u8], b: &[u8], alpha: bool) -> f64 {
     let channels = if alpha { 4 } else { 3 };
     let mut sum = 0f64;
@@ -142,7 +154,6 @@ pub(crate) fn psnr(a: &[u8], b: &[u8], alpha: bool) -> f64 {
 mod tests {
     use super::*;
 
-    #[cfg_attr(not(windows), allow(dead_code))] // the encoder tests are Windows-only
     fn image(w: u32, h: u32, f: impl Fn(u32, u32) -> [u8; 4]) -> Image {
         Image {
             width: w,
@@ -181,17 +192,18 @@ mod tests {
         assert!(psnr(&a, &b, true) < 10.0);
     }
 
-    #[cfg(windows)]
     #[test]
     fn smooth_pictures_stay_close() {
         let img = image(256, 192, |x, y| [x as u8, y as u8, 128, 255]);
-        let blocks = encode(&img).unwrap();
+        assert_eq!(encode(&img).is_some(), ENCODES);
+        let Some(blocks) = encode(&img) else {
+            return;
+        };
         assert_eq!(blocks.len(), blocks_len(256, 192));
         let back = decode(256, 192, &blocks);
         assert!(psnr(&img.rgba, &back, false) >= MIN_DB);
     }
 
-    #[cfg(windows)]
     #[test]
     fn sharp_text_gets_the_careful_encoder() {
         // One-pixel stripes in three colours: the kind of detail ultra fast smears.
@@ -201,15 +213,9 @@ mod tests {
             _ => [200, 30, 30, 255],
         });
         let (pw, ph) = (64, 64);
-        let fast = intel_tex_2::bc7::compress_blocks(
-            &intel_tex_2::bc7::opaque_ultra_fast_settings(),
-            &intel_tex_2::RgbaSurface {
-                data: &img.rgba,
-                width: pw,
-                height: ph,
-                stride: pw * 4,
-            },
-        );
+        let Some(fast) = compress(&img.rgba, pw, ph, false, false) else {
+            return;
+        };
         let fast_db = psnr(&img.rgba, &decode(pw, ph, &fast), false);
         let chosen_db = psnr(&img.rgba, &decode(pw, ph, &encode(&img).unwrap()), false);
         assert!(chosen_db >= fast_db, "{chosen_db} < {fast_db}");
@@ -218,7 +224,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
     fn odd_sizes_and_transparency() {
         for (w, h) in [(1, 1), (5, 3), (3, 256), (255, 254)] {
@@ -227,7 +232,9 @@ mod tests {
                 let a = 255 - (x * 255 / w.max(1)) as u8;
                 [a, 0, 0, a]
             });
-            let blocks = encode(&img).unwrap();
+            let Some(blocks) = encode(&img) else {
+                return;
+            };
             assert_eq!(blocks.len(), blocks_len(w, h), "{w}x{h}");
             let back = decode(w, h, &blocks);
             assert_eq!(back.len(), (w * h * 4) as usize);

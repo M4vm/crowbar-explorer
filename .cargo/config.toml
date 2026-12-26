@@ -1,0 +1,5 @@
+# The C runtime goes into the Windows programs: otherwise they need the Visual
+# C++ Redistributable, which a new Windows does not have and the installer
+# does not bring.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

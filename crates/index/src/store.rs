@@ -1,7 +1,8 @@
 //! The in-memory index of one volume.
 //!
 //! Slots are never reused: a deleted file's node is marked dead and its name
-//! bytes stay in the buffers until the index is compacted (when it is saved).
+//! bytes stay in the buffers until the index is compacted (when it is saved,
+//! and once they are a good part of it: [`VolumeIndex::is_wasteful`]).
 //! So a child whose parent was deleted without its own delete record (a missed
 //! change) points at a dead node and has no path, rather than a wrong one.
 //!
@@ -11,9 +12,11 @@
 //! the root, so a folder's total is always one lookup away.
 
 use crate::persist::{corrupt, Saved, SavedNode};
+use crate::proto::Details;
 use crate::record::UsnRecord;
 use crate::wtf8;
 use std::io;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 /// What the Linux index needs on top.
@@ -51,7 +54,7 @@ const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
 const RECENT_CAP: usize = 256;
 /// No path has more levels: NTFS paths stop at 32,767 UTF-16 units, at least
 /// 2 per level. Stops path building on a parent loop in damaged data.
-const MAX_DEPTH: usize = 16_384;
+pub(crate) const MAX_DEPTH: usize = 16_384;
 const NONE: Slot = Slot::MAX;
 
 /// A file's or folder's position in a [`VolumeIndex`].
@@ -135,6 +138,9 @@ pub struct VolumeIndex {
     /// Files new or changed since [`Self::take_resized`]: their size and date
     /// have to be asked of the file system (journal records carry none).
     resized: Vec<u64>,
+    /// Files that got or lost a name (a hard link) since
+    /// [`Self::take_relinked`]: the one name kept here may be gone.
+    relinked: Vec<u64>,
     /// Files written, made or renamed lately, as (reference number, time),
     /// newest last; at most [`RECENT_CAP`]. Not saved.
     recent: std::collections::VecDeque<(u64, i64)>,
@@ -155,6 +161,7 @@ impl VolumeIndex {
             settled: false,
             sized: false,
             resized: Vec::new(),
+            relinked: Vec::new(),
             recent: std::collections::VecDeque::new(),
         }
     }
@@ -231,7 +238,10 @@ impl VolumeIndex {
     /// Applies one change-journal record: a delete removes the file, anything
     /// else adds it or brings its name, parent and attributes up to date.
     /// Applying a record twice, or one the index already reflects, changes
-    /// nothing, so records from while the volume was being read are safe.
+    /// nothing, so records from while the volume was being read are safe: at
+    /// the last of them every name and parent is right. On the way there an
+    /// older record can put a folder below one that is inside it by now, so
+    /// [`Self::add_up_folders`] has to follow.
     pub fn apply(&mut self, r: &UsnRecord<'_>) -> io::Result<Change> {
         let change = self.apply_record(r)?;
         if noteworthy(r) {
@@ -307,6 +317,9 @@ impl VolumeIndex {
         {
             self.resized.push(r.frn);
         }
+        if r.reason & USN_REASON_HARD_LINK_CHANGE != 0 {
+            self.relinked.push(r.frn);
+        }
         let parent = self.slot_of(r.parent).unwrap_or(NONE);
         let Some(slot) = self.slot_of(r.frn) else {
             // A node left for this record number belongs to a deleted file
@@ -319,7 +332,8 @@ impl VolumeIndex {
             self.insert(r.frn, parent, r.attributes, r.name_units())?;
             return Ok(Change::Added);
         };
-        // A hard link added or removed names a link, not the file's own name.
+        // It does not say whether a link was added or removed, and can name any
+        // of the file's links.
         if r.reason & USN_REASON_HARD_LINK_CHANGE != 0 {
             return Ok(Change::None);
         }
@@ -364,6 +378,23 @@ impl VolumeIndex {
     pub fn modified(&self, slot: Slot) -> Option<i64> {
         let date = *self.dates.get(slot as usize)?;
         (date != 0 && self.node(slot).is_some()).then(|| date.into())
+    }
+
+    /// A file's size and date for a search result. None where the disk has to
+    /// be asked: for a folder (it has no date here, and its size is a total),
+    /// before sizes are filled in, and for a date that is not known or past
+    /// what [`date`] holds. (One before 1970 comes as 1970: files with no date
+    /// of their own have the first second of it, all of a Flatpak's do.)
+    pub fn details(&self, slot: Slot) -> Option<Details> {
+        let node = self.node(slot).filter(|_| self.sized)?;
+        if node.attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            return None;
+        }
+        let modified = *self.dates.get(slot as usize)?;
+        Some(Details {
+            size: node.size,
+            modified: NonZeroU32::new(modified).filter(|&m| m != NonZeroU32::MAX)?,
+        })
     }
 
     /// The reference numbers of every live file (not folder), in record order.
@@ -444,10 +475,14 @@ impl VolumeIndex {
 
     /// Files new or changed since the last call, each once.
     pub fn take_resized(&mut self) -> Vec<u64> {
-        let mut frns = std::mem::take(&mut self.resized);
-        frns.sort_unstable();
-        frns.dedup();
-        frns
+        each_once(std::mem::take(&mut self.resized))
+    }
+
+    /// Files that got or lost a hard link since the last call, each once. The
+    /// file system has to be asked for a name they have now: a record of it
+    /// (its reason 0) goes to [`Self::apply`].
+    pub(crate) fn take_relinked(&mut self) -> Vec<u64> {
+        each_once(std::mem::take(&mut self.relinked))
     }
 
     /// Every live file and folder of `least` bytes or more: its slot, its
@@ -511,8 +546,11 @@ impl VolumeIndex {
         best
     }
 
-    /// Recomputes every folder's total from its files' sizes.
-    fn add_up_folders(&mut self) {
+    /// Recomputes every folder's total from its files' sizes, if they are known.
+    pub(crate) fn add_up_folders(&mut self) {
+        if !self.sized {
+            return;
+        }
         for node in self.nodes.iter_mut().filter(|n| n.frn != 0) {
             if node.attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
                 node.size = 0;
@@ -551,14 +589,28 @@ impl VolumeIndex {
         }
     }
 
-    /// Drops dead nodes and old names. Slots change, so nothing may hold a slot
-    /// across this call. Briefly needs twice the memory.
-    pub fn compact(&mut self) -> io::Result<()> {
-        if self.garbage == 0 && self.live == self.nodes.len() {
-            return Ok(());
-        }
-        *self = Self::from_saved(self.to_saved()?)?;
-        Ok(())
+    /// Slots of deleted files.
+    pub(crate) fn dead(&self) -> usize {
+        self.nodes.len() - self.live
+    }
+
+    /// Whether deleted files, or names files no longer have, take enough room
+    /// to be worth [`Self::compacted`]: over 10,000 slots and a quarter of
+    /// them, or over 1 MB of names and a quarter of them.
+    pub fn is_wasteful(&self) -> bool {
+        let most = |waste: usize, least: usize, all: usize| waste > least && waste > all / 4;
+        most(self.dead(), 10_000, self.nodes.len()) || most(self.garbage, 1 << 20, self.names.len())
+    }
+
+    /// A copy without dead nodes and old names. Its slots are others than
+    /// this index's. Briefly, both and the copy between them are in memory.
+    pub fn compacted(&self) -> io::Result<Self> {
+        let mut ix = Self::from_saved(self.to_saved()?)?;
+        // Not in the saved form. By reference number, so still right.
+        ix.resized.clone_from(&self.resized);
+        ix.relinked.clone_from(&self.relinked);
+        ix.recent.clone_from(&self.recent);
+        Ok(ix)
     }
 
     /// The live nodes in slot order, names back to back (see `persist`).
@@ -923,6 +975,12 @@ fn noteworthy(r: &UsnRecord<'_>) -> bool {
         && r.attributes & skipped == 0
 }
 
+fn each_once(mut frns: Vec<u64>) -> Vec<u64> {
+    frns.sort_unstable();
+    frns.dedup();
+    frns
+}
+
 fn make_room<T>(v: &mut Vec<T>, more: usize, settled: bool) {
     if v.capacity() - v.len() >= more {
         return;
@@ -1121,6 +1179,34 @@ mod tests {
 
     fn total(ix: &VolumeIndex, name: &str) -> u64 {
         ix.size(slot_named(ix, name)).unwrap()
+    }
+
+    #[test]
+    fn details_are_only_those_the_index_is_sure_of() {
+        const UNIX_EPOCH: i64 = 116_444_736_000_000_000;
+        let mut ix = sized();
+        let slot = |ix: &VolumeIndex, name| slot_named(ix, name);
+        // Sizes without a date, and folders.
+        assert_eq!(ix.details(slot(&ix, "a.txt")), None);
+        ix.set_file_facts(|f| match f & RECORD_MASK {
+            40 => Some((0, UNIX_EPOCH + 1_700_000_000 * 10_000_000 + 9_999_999)),
+            41 => Some((50, UNIX_EPOCH)),
+            42 => Some((7, i64::MAX)),
+            _ => None,
+        });
+        let known = ix.details(slot(&ix, "a.txt")).unwrap();
+        assert_eq!((known.size, known.modified.get()), (0, 1_700_000_000));
+        let first = ix.details(slot(&ix, "b.bin")).unwrap();
+        assert_eq!((first.size, first.modified.get()), (50, 1));
+        for name in ["top.log", "Docs"] {
+            assert_eq!(ix.details(slot(&ix, name)), None, "{name}");
+        }
+        // One made since, until its size and date were asked for.
+        apply(&mut ix, frn(43, 1), frn(20, 1), CREATE, 0, "new.txt");
+        assert_eq!(ix.details(slot(&ix, "new.txt")), None);
+        // Not read yet at all.
+        let ix = tree();
+        assert_eq!(ix.details(slot(&ix, "a.txt")), None);
     }
 
     #[test]
@@ -1341,7 +1427,7 @@ mod tests {
         assert_eq!(total(&back, "Users"), 108);
         // Compacting (after a delete) keeps them too.
         apply(&mut ix, frn(40, 1), frn(30, 1), 0x200, 0, "a.txt");
-        ix.compact().unwrap();
+        let ix = ix.compacted().unwrap();
         assert_eq!(total(&ix, "Users"), 8);
     }
 

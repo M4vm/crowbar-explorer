@@ -302,10 +302,10 @@ mod tests {
         saver.save(sample());
         drop(saver); // waits for the last write
         let loaded = SessionLoad::spawn(file.clone()).take(Duration::from_secs(5));
-        assert_eq!(loaded, Some(sample()));
+        assert_eq!(loaded, Ok(Some(sample())));
         // A missing file: nothing.
         let missing = SessionLoad::spawn(dir.join("none.txt")).take(Duration::from_secs(5));
-        assert_eq!(missing, None);
+        assert_eq!(missing, Ok(None));
         #[allow(clippy::disallowed_methods)] // test clean-up
         let _ = std::fs::remove_dir_all(&dir);
     }

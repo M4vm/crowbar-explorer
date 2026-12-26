@@ -9,4 +9,5 @@ Terminal=false
 Categories=System;FileTools;FileManager;Utility;
 MimeType=inode/directory;
 Keywords=files;folders;explorer;browser;
+StartupNotify=true
 StartupWMClass=crowbar-explorer

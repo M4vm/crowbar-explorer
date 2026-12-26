@@ -2,6 +2,55 @@
 
 Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
+## Not released yet: file safety, freezes, the index service, less work, display bugs and more speed
+
+- **Closing Crowbar during a copy, an extraction or a compression** no longer leaves a cut-off file under its final name
+- **Split view**: a click on a menu, the palette or a dialog lying over the other pane runs its command on the pane it belongs to; it could hit the other one's files
+- **Selecting**: after a delete, Shift+Down and Shift+click start where you were, not at the top of the list. What a finished paste, extraction or undo made is selected only if you have not selected something else meanwhile. A Ctrl or Shift selection box survives the folder changing under it
+- **"Open folders in Crowbar?"** (Windows): Del, Enter and the other keys no longer reach the list behind it
+- **Shift+Del on Linux asks first**
+- **"Verify copies" on Linux** reads the copy from the disk, not from memory, and a move to another disk deletes the originals only once the copies are written to it
+- **Copies on Linux keep their dates, permissions and tags**, and a link stays a link; pipes, sockets and devices are listed as problems (a pipe stopped the queue)
+- **Archives**: a `.tar.gz` made of several gzip streams is read to its end; a file packed more than once comes out in its last version; files whose names clash are all kept
+- **Copying items of the same name together** (from search results) keeps them apart; folders were merged
+- **Undo** only touches what Crowbar itself made, takes moves between disks back on Linux too, and a step that fails twice no longer blocks the older ones. Retry on Linux copies just the files that failed
+- **Two windows** keep each other's settings and saved searches
+- **No waiting for long walks**: folder Properties, a search without an index, the size map and "Who's using it?" no longer hold up the quick filter, the sorting or the folder sizes; nor does the thumbnail cache's work on the disk
+- **Dead network shares on Linux** are given up on after 15 s, and F5 tries again; they no longer hold up the thumbnails, the folder they are mounted in or closing Crowbar. A folder's size leaves out the shares and `/proc` inside it
+- **Named pipes on Linux** no longer block thumbnails and the preview
+- **Huge pictures on Linux**: one that takes over 600 MB decoded shows an icon (a 10 MB PNG could take 4 GB)
+- **Renaming**: scrolling the field out of view cancels it; the keys were dead, and scrolling back renamed the file to what was typed so far
+- **Unpinning from Quick access** (Windows) no longer holds up the window
+- **Searches in two panes** and the search box's list each get their results; one could wait for ever
+- **The index service** (Windows) is found again after it restarts, restarts after an error, no longer ends when 16 windows connect, stops quickly while it reads a drive, tries a failed drive again, frees the memory of deleted files, and indexes drives that come or are unlocked later, USB disks too, and lets go of a disk when Windows is asked to remove it safely. It has the files that changed while a drive was first read, sizes that could not be read at first, and the other name of a hard-linked file. **After the update it reads each drive once more**
+- **The installer** (Windows) installs the service for the account signed in, not the administrator whose password was typed; the programs need no Visual C++ runtime; installing again right after an uninstall no longer loses the service at the next restart
+- **The index on Linux** watches disks mounted while it runs, and an older listing no longer undoes a newer change
+- **Less work in the background**: about half the wake-ups while idle; a folder that never stops changing takes a quarter of the processor time (20,000 files: 70% to 17% of a core), next to none in a hidden tab, which catches up the moment it is shown. Folder sizes and recent changes are asked for only where you see them, in the window you use; spinners no longer redraw the window at the display's full rate
+- **Large copy jobs** no longer slow the window (20,000 files: 10 ms a frame), and copies on Linux are faster: small files 1.8 times, large ones 1.4 times; on btrfs and XFS a copy on the same disk is there at once and takes no room at first
+- **`*.ext` searches** are about 7 times faster
+- **Large folders on Linux** (10,000 files and more, local disks) are listed about twice as fast
+- **Sorting huge folders** is 3 to 5 times faster on Linux and takes a fifth of the memory, which is given back ten seconds after the last sort
+- **Search results show the sizes and dates of files at once**, from the index, and sort by them without waiting for the disk, which is still asked afterwards and has the last word. The Windows service now also tells the size and date of files in folders you cannot open; the list shows them only until Windows is asked
+- **Thumbnails on Linux** take about a quarter of the video memory and disk space, and folders seen before show theirs about four times as fast (x86_64, graphics cards with BC7)
+- **The index is written to the disk less**: every 4 hours, on Windows it was every 10 minutes
+- **A file deleted while its folder is listed** (Linux) no longer cuts the list short
+- **Undo** knows of a copy that ended and was dismissed at once
+- **Links to folders on Linux** are folders: they sort, look and open as such, in search results too. A folder that only lets its names be read shows them
+- **Finished operations** show in every tab and pane they changed, and what they made is selected in the one they were started in. "Extract all" takes only that one to the new folder
+- **The search box's list** opens what you point at, also when the folder changed meanwhile
+- **Very long lists** (over some 5,500 files) scroll smoothly to the end; past 262,000 slow scrolling stuck
+- **Small windows**: the preview and navigation panes make way for the list, the buttons of batch rename, Properties and "Who's using it?" stay in sight, and the Linux right-click menu scrolls
+- **Thumbnails** come back by themselves, or with F5, when a share answers again; files that cannot be read no longer turn them off for their type. Those of search results are made once, and two windows no longer spoil each other's cache
+- **Archives on Linux**: extracted programs can be run and links are made, unless they lead out of the folder; what is left out is told. Files opened from an archive go to a folder only you can read
+- **"Open with" on Linux** has the default program and those without a menu entry
+- **Renames and moves on Linux** never replace anything, a broken link neither; an item that cannot be read no longer keeps its whole folder out of a copy
+- **`~` and `~/Docs`** work in the address bar and the palette, which takes `/home/...` too
+- **"What's eating my disk?" on Linux** leaves out other disks mounted inside the drive
+- **"Who's using it?"** no longer keeps a program that has ended
+- **Recycle Bin** (Windows): asks before it deletes for good what does not fit in the bin
+- **Show in File Explorer** (Windows) finds paths with a comma, and the uninstaller asks to close Crowbar first
+- **Linux desktops**: no busy pointer left over after the start, dropped files stay where you let go on X11, New window and Open as root work after an upgrade, and `install.sh` takes any folder
+
 ## 1.14.0: one window for many folders
 
 - **One window for many folders**: a folder opened from another program, or from the desktop with "Open folders in Crowbar" on, comes to the Crowbar already open as a tab, and that window comes to the front; one already open in a tab is shown. The command palette switches back to a window for each

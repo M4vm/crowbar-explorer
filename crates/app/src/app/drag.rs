@@ -49,6 +49,12 @@ impl CrowbarApp {
             )
         });
         self.desktop.files(over, dropped);
+        // Only a window that was drawn can come to the front.
+        if ctx.cumulative_frame_nr() >= 2 {
+            if let Some(leave) = self.leave.take() {
+                self.desktop.started(&leave);
+            }
+        }
         let Some(mut carry) = self.carry.take() else {
             return;
         };

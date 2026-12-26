@@ -33,7 +33,7 @@ use crate::store::Slot;
 use crate::{Badge, Query};
 use crowbar_fs_engine::IndexMounts;
 use scan::{Job, Pool, Read};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -50,7 +50,7 @@ pub const RESCAN: Duration = Duration::from_secs(20 * 60);
 pub const FULL: Duration = Duration::from_secs(24 * 60 * 60);
 /// A changed index is saved this often at most: it is some 100 MB, and what
 /// is not saved is only looked up again at the next start.
-const SAVE_EVERY: Duration = Duration::from_secs(60 * 60);
+const SAVE_EVERY: Duration = Duration::from_secs(4 * 60 * 60);
 /// Changes are gathered this long, then looked at together.
 const SETTLE: Duration = Duration::from_millis(300);
 /// The least time between two looks at the same folder; more where a look
@@ -167,6 +167,10 @@ impl Shared {
         (self.notify)();
     }
 
+    fn is_up_to_date(&self) -> bool {
+        self.status.lock().unwrap_or_else(PoisonError::into_inner).0 == VolumeState::Ready
+    }
+
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
@@ -179,25 +183,9 @@ impl LocalEngine {
         options: Options,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
-        let mut root = options.root.clone().into_os_string();
-        if !root.as_bytes().ends_with(b"/") {
-            root.push("/");
-        }
-        let root = root
-            .into_string()
-            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-        let shared = Arc::new(Shared {
-            tree: RwLock::new(Tree::new(root)?),
-            ready: AtomicBool::new(false),
-            seen: AtomicU64::new(0),
-            status: Mutex::new((VolumeState::Loading, String::new())),
-            stop: Arc::new(AtomicBool::new(false)),
-            wake: Wake::new()?,
-            look: Mutex::new(None),
-            notify: Box::new(notify),
-        });
+        let keeper = Keeper::new(options, Box::new(notify))?;
+        let shared = Arc::clone(&keeper.shared);
         let (open, done) = crossbeam_channel::bounded::<()>(0);
-        let keeper = Keeper::new(Arc::clone(&shared), options)?;
         std::thread::Builder::new()
             .name("crowbar-index".into())
             .spawn(move || {
@@ -277,6 +265,9 @@ impl LocalEngine {
         let Some(hits) = crate::search(&tree.ix, query, slot, limit, cancel) else {
             return Ok(None);
         };
+        // Just loaded, it can be days old: until every folder was looked at,
+        // the caller asks the disk for every size and date.
+        let looked = self.shared.is_up_to_date();
         let mut items: Vec<Item> = hits
             .hits
             .into_iter()
@@ -285,6 +276,7 @@ impl LocalEngine {
                     rank: hit.rank,
                     // UNREAD is ours alone.
                     attributes: tree.ix.attributes(hit.slot)? & !tree::UNREAD,
+                    details: tree.ix.details(hit.slot).filter(|_| looked),
                     path: tree.ix.path_wtf8(hit.slot)?,
                 })
             })
@@ -340,10 +332,13 @@ impl LocalEngine {
         Ok(sizes)
     }
 
-    /// The largest files and folders below `folder` ([`crate::map`]).
+    /// The largest files and folders below `folder` ([`crate::map`]), on the
+    /// disk it is on.
     pub fn size_map(&self, folder: &Path, limit: usize) -> Result<Vec<MapItem>, Miss> {
-        let (tree, slot, _) = self.resolve(folder)?;
-        Ok(tree.ix.size_map(slot, limit))
+        let (tree, slot, real) = self.resolve(folder)?;
+        let others = crowbar_fs_engine::other_disks(real.as_deref().unwrap_or(folder));
+        let others = others.iter().filter_map(|path| tree.slot_of(path));
+        Ok(tree.ix.size_map_without(slot, limit, &others.collect()))
     }
 
     /// The user's files changed lately, newest first, at most `limit`.
@@ -416,6 +411,15 @@ struct Sweep {
     started_at: i64,
 }
 
+/// A folder handed out to be read, and the names in it that changed in the
+/// tree since: what the readers bring can be older than that.
+#[derive(Default)]
+struct Asked {
+    /// How many answers are still to come.
+    out: usize,
+    names: HashSet<Vec<u8>>,
+}
+
 /// The thread that changes the tree: hands folders to the readers, takes
 /// their answers, follows inotify, saves.
 struct Keeper {
@@ -429,6 +433,11 @@ struct Keeper {
     sweep: Option<Sweep>,
     /// Chunks handed out and not answered.
     out: usize,
+    /// The folders in those chunks.
+    asked: HashMap<Slot, Asked>,
+    /// Mount points that are another disk since the last look: watched once
+    /// they are read.
+    mounted: Vec<PathBuf>,
     /// Names that changed in watched folders, and whether they arrived.
     pending: HashMap<Slot, HashMap<Vec<u8>, bool>>,
     pending_since: Option<Instant>,
@@ -442,7 +451,24 @@ struct Keeper {
 }
 
 impl Keeper {
-    fn new(shared: Arc<Shared>, options: Options) -> std::io::Result<Self> {
+    fn new(options: Options, notify: Notify) -> std::io::Result<Self> {
+        let mut root = options.root.clone().into_os_string();
+        if !root.as_bytes().ends_with(b"/") {
+            root.push("/");
+        }
+        let root = root
+            .into_string()
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        let shared = Arc::new(Shared {
+            tree: RwLock::new(Tree::new(root)?),
+            ready: AtomicBool::new(false),
+            seen: AtomicU64::new(0),
+            status: Mutex::new((VolumeState::Loading, String::new())),
+            stop: Arc::new(AtomicBool::new(false)),
+            wake: Wake::new()?,
+            look: Mutex::new(None),
+            notify,
+        });
         Ok(Self {
             pool: Pool::start(options.threads.max(1), &shared.stop)?,
             mounts: Arc::new(options.mounts.clone().unwrap_or_default()),
@@ -452,6 +478,8 @@ impl Keeper {
             queue: Vec::new(),
             sweep: None,
             out: 0,
+            asked: HashMap::new(),
+            mounted: Vec::new(),
             pending: HashMap::new(),
             pending_since: None,
             next_sweep: Instant::now(),
@@ -482,30 +510,39 @@ impl Keeper {
         }
         let mut told = Instant::now();
         while !self.shared.stopped() {
-            self.hand_out();
-            if self.out > 0 {
-                if let Ok(answers) = self.pool.answers.recv_timeout(Duration::from_millis(50)) {
-                    self.out -= 1;
-                    self.take(answers);
-                }
-                self.follow();
-                if !self.is_ready() && told.elapsed() > Duration::from_millis(500) {
-                    told = Instant::now();
-                    (self.shared.notify)();
-                }
-                continue;
-            }
-            if self.queue.is_empty() {
-                if let Some(sweep) = self.sweep.take() {
-                    self.finish(sweep);
-                    continue;
-                }
-            }
-            self.follow();
-            if self.queue.is_empty() && self.sweep.is_none() {
+            if !self.work() {
                 self.idle();
             }
+            if !self.is_ready() && told.elapsed() > Duration::from_millis(500) {
+                told = Instant::now();
+                (self.shared.notify)();
+            }
         }
+    }
+
+    /// One step of what there is to do. False: nothing is left.
+    fn work(&mut self) -> bool {
+        self.hand_out();
+        if self.out > 0 {
+            if let Ok(answers) = self.pool.answers.recv_timeout(Duration::from_millis(50)) {
+                self.out -= 1;
+                self.take(answers);
+            }
+            self.follow();
+            return true;
+        }
+        if self.queue.is_empty() {
+            if let Some(sweep) = self.sweep.take() {
+                self.finish(sweep);
+                return true;
+            }
+            if !self.mounted.is_empty() {
+                self.watch_mounted();
+                return true;
+            }
+        }
+        self.follow();
+        !self.queue.is_empty() || self.sweep.is_some()
     }
 
     fn is_ready(&self) -> bool {
@@ -582,6 +619,9 @@ impl Keeper {
             if jobs.is_empty() {
                 continue;
             }
+            for job in &jobs {
+                self.asked.entry(job.slot).or_default().out += 1;
+            }
             if self
                 .pool
                 .jobs
@@ -596,7 +636,11 @@ impl Keeper {
 
     /// Puts what the readers found into the tree.
     fn take(&mut self, answers: Vec<(Slot, Read)>) {
-        for (slot, read) in answers {
+        for (slot, mut read) in answers {
+            let newer = self.newer_names(slot);
+            if let (Read::Listed { listing, .. }, false) = (&mut read, newer.is_empty()) {
+                *listing = listing.renewed(&self.look_at(slot, newer));
+            }
             let mut tree = self.shared.write();
             let applied = match read {
                 Read::Same | Read::Failed => continue,
@@ -607,18 +651,49 @@ impl Keeper {
                     else {
                         continue;
                     };
-                    let gone = Renewed {
-                        name: name.to_vec(),
-                        found: None,
-                        arrived: None,
-                    };
+                    let name = name.to_vec();
+                    drop(tree);
+                    // It can have been made again since.
+                    let now = self.look_at(parent, [name]);
+                    tree = self.shared.write();
                     // What else its folder holds is seen by its own time.
-                    tree.apply_names(parent, &[gone])
+                    tree.apply_names(parent, &now)
                 }
             };
             drop(tree);
             self.settle(slot, applied);
         }
+    }
+
+    /// The names in `folder` that changed in the tree since it was handed out
+    /// for the answer that came now.
+    fn newer_names(&mut self, folder: Slot) -> HashSet<Vec<u8>> {
+        let Some(asked) = self.asked.get_mut(&folder) else {
+            return HashSet::new();
+        };
+        asked.out -= 1;
+        if asked.out > 0 {
+            return asked.names.clone();
+        }
+        self.asked.remove(&folder).unwrap_or_default().names
+    }
+
+    /// What is on the disk under these names in `folder` now.
+    fn look_at(&self, folder: Slot, names: impl IntoIterator<Item = Vec<u8>>) -> Vec<Renewed> {
+        let Some(path) = self.shared.read().path(folder) else {
+            return Vec::new();
+        };
+        names
+            .into_iter()
+            .map(|name| {
+                let at = path.join(std::ffi::OsStr::from_bytes(&name));
+                Renewed {
+                    found: scan::look_at(&at, &name, &self.mounts),
+                    arrived: None,
+                    name,
+                }
+            })
+            .collect()
     }
 
     /// After a change in `folder`: its new folders are read, and watched if
@@ -686,11 +761,32 @@ impl Keeper {
             tree.slot_of(h)
                 .or_else(|| tree.slot_of(&std::fs::canonicalize(h).ok()?))
         });
+        let starts = [home, Some(tree.ix.root_slot())];
+        let starts = starts.into_iter().flatten().collect();
+        drop(tree);
+        self.watch_below(starts);
+    }
+
+    /// Watches the folders of disks that were mounted while running, as far
+    /// as there are watches left.
+    fn watch_mounted(&mut self) {
+        let tree = self.shared.read();
+        let starts = std::mem::take(&mut self.mounted)
+            .iter()
+            .filter_map(|place| tree.slot_of(place))
+            .collect();
+        drop(tree);
+        self.watch_below(starts);
+    }
+
+    /// Watches the folders `starts` and those below them, one start after
+    /// the other, nearest first, hidden ones last.
+    fn watch_below(&mut self, starts: Vec<Slot>) {
+        let tree = self.shared.read();
         let mut wanted: Vec<(Slot, PathBuf)> = Vec::new();
         let mut hidden = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        let starts = [home, Some(tree.ix.root_slot())];
-        for start in starts.into_iter().flatten() {
+        let mut seen = HashSet::new();
+        for start in starts {
             self.pick(
                 &tree,
                 vec![start],
@@ -721,7 +817,7 @@ impl Keeper {
         tree: &Tree,
         mut at: Vec<Slot>,
         wanted: &mut Vec<(Slot, PathBuf)>,
-        seen: &mut std::collections::HashSet<Slot>,
+        seen: &mut HashSet<Slot>,
         mut hidden: Option<&mut Vec<Slot>>,
     ) {
         while !at.is_empty() {
@@ -786,22 +882,16 @@ impl Keeper {
             if self.shared.stopped() {
                 return;
             }
+            if let Some(asked) = self.asked.get_mut(&folder) {
+                asked.names.extend(names.keys().cloned());
+            }
             // None: it is gone, which its own folder tells.
-            let Some(path) = self.shared.read().path(folder) else {
-                continue;
-            };
-            let names: Vec<Renewed> = names
-                .into_iter()
-                .map(|(name, arrived)| {
-                    let at = path.join(std::ffi::OsStr::from_bytes(&name));
-                    Renewed {
-                        found: scan::look_at(&at, &name, &self.mounts),
-                        arrived: arrived.then_some(now),
-                        name,
-                    }
-                })
-                .collect();
-            let applied = self.shared.write().apply_names(folder, &names);
+            let mut found = self.look_at(folder, names.keys().cloned());
+            for renewed in &mut found {
+                let arrived = names.get(&renewed.name).copied().unwrap_or_default();
+                renewed.arrived = arrived.then_some(now);
+            }
+            let applied = self.shared.write().apply_names(folder, &found);
             self.settle(folder, applied);
         }
     }
@@ -934,7 +1024,10 @@ impl Keeper {
     /// A disk or a share came or went: what is there now is read, or left
     /// out.
     fn mounts_changed(&mut self) {
-        let new = IndexMounts::read_now();
+        self.set_mounts(IndexMounts::read_now());
+    }
+
+    fn set_mounts(&mut self, new: IndexMounts) {
         let places = new.changed_from(&self.mounts);
         self.mounts = Arc::new(new);
         let tree = self.shared.read();
@@ -943,6 +1036,13 @@ impl Keeper {
             if let Some(slot) = place.ancestors().find_map(|p| tree.slot_of(p)) {
                 self.queue.push((slot, true));
             }
+            // The watches there are on the folders of the disk before.
+            if let Some(slot) = tree.slot_of(&place) {
+                for folder in tree.folders_below(slot) {
+                    self.watches.remove(folder);
+                }
+            }
+            self.mounted.push(place);
         }
     }
 }

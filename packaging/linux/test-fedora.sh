@@ -51,6 +51,8 @@ $im -size 450x900 gradient:navy-gold "$pics/tall.jpg"
 $im -size 640x480 pattern:checkerboard "$pics/checks.gif"
 $im -size 640x480 gradient:teal-white "$pics/fade.webp" || echo "no WebP writer: skipped"
 $im logo: "$pics/logo.bmp"
+# One changed in the last second or two is not shared: it may change again.
+touch -d "1 minute ago" "$pics"/*
 DISPLAY=:99 crowbar-explorer "$pics" --grid --theme dark >"$out/fedora-grid.log" 2>&1 &
 app=$!
 sleep 10

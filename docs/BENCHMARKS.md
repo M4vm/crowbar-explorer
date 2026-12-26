@@ -384,7 +384,8 @@ New results replace the shown ones once the search ends, or after 250 ms if it
 is still running (the walker). Dates come from `GetFileAttributesExW`, 512
 results at a time in rank order, so the rows on top are dated first. The cold
 `e` run shows its cost on a hard disk: 10,000 metadata reads, most of them on
-E:, took 32 s. Sorting by date or size waits for them.
+E:, took 32 s. Sorting by date or size waited for them; since protocol 6 only for folders,
+links and what the index does not know ("More speed" below).
 
 Without the helper or admin rights the app walks the open folder with the
 parallel walker instead, at the folder-size speed above (1.2 s for the 285k
@@ -1303,7 +1304,8 @@ What it costs:
   change records would avoid it, if it ever matters.
 - **Dates for search results on a hard disk.** Cold, 10,000 results took 32 s
   to date. Dating the rows on screen first (now: the top results first) would
-  help when scrolling down; sorting by date still needs them all.
+  help when scrolling down. (Files have the index's dates at once since protocol 6;
+  folders and links still wait.)
 - **Index memory.** 200 MB for 3.4M names in the helper (sizes added 27 MB). Names could share
   their folder's prefix bytes, or the record table could become a sorted
   array; neither is needed yet.
@@ -1427,3 +1429,118 @@ Not measured on Windows yet, nor with a cold disk cache.
 `crowbar <folder>` with a Crowbar already open, from its start to its end, release build, Linux
 (KWin on a virtual screen): 3 ms, five runs; 10 ms the one time the window had only just taken
 the door over from one that closed. Not measured on Windows yet.
+
+## Copies that keep dates, permissions and tags (Linux)
+
+5,000 files of 1-64 KB in 50 folders, copied by the queue on one ext4 NVMe disk, sources in the
+cache, release build, the versions before and after in turn, 7 runs each, median: 76 ms before,
+81 ms with dates, permissions, extended attributes and links kept. Not in these numbers: a
+move to another disk now waits until the copies are written out to it.
+
+## Freezes and the index service
+
+Linux, release build, 8 threads, warm cache, other builds running: take ratios.
+
+| | Before | After |
+|---|---|---|
+| A 2-3 ms job on the shared threads (as a quick filter) started during a walk of 279,000 files | 137-142 ms | 24-34 ms |
+| The same, 508,000 files | 255-275 ms | 19-26 ms |
+| Folder sizes of `/usr/include` during a size map of `/usr` | 483 ms | 14 ms |
+| That size map | 0.55 s | 0.25 s |
+| Longest wait for 200 lookups in the thumbnail cache while it is written and compacted (`ui_waits`) | 245-313 ms | 0.14-0.16 ms |
+| Peak memory for the thumbnail of an 11 MB PNG (19,000 x 19,000, 16 bits) | 4,235 MB | 4 MB (refused) |
+| Index of 100,000 files after 1M more were made and deleted | 67.0 MB | 7.8 MB |
+| A search in it | 4.0-4.7 ms | 1.9-2.7 ms |
+
+Compacting an index of 1M files takes 110-210 ms beside the searches, which are held up for
+about 1 microsecond.
+
+## Less work
+
+Linux, release build, 8 threads, before and after in turn. The whole app on a virtual display
+(KWin), two runs each of 12-15 s, saved index, nothing else running:
+
+| | Before | After |
+|---|---|---|
+| Idle in `/usr/lib64`: wake-ups | 89-94/s | 41-42/s |
+| Idle: processor time | 12-14 ms/s | 10 ms/s |
+| A folder of 20,000 files with some 600 changes a second: processor time | 70-71% of a core | 16-18% |
+| The same: wake-ups | 2,170-2,210/s | 340-400/s |
+
+Idle, most of what is left is the index following files that change. Memory is as before
+(127 MB). The parts, with other builds running (take ratios):
+
+| | Before | After |
+|---|---|---|
+| The same busy folder in a hidden tab (refresh loop without a window) | 63-78% of a core | 0.1% |
+| Questions for folder sizes in 60 s, 10 tabs (played, as on Windows) | 300 | 30; 0 in a window behind |
+| Frames a second while a file is compressed (played, 60 Hz) | 59 | 12.5 |
+| A look at the copy queue, 20,000 files (each frame, twice at times) | 10 ms | 0.003 ms |
+| Copying 100,000 loose files with a look every 16 ms | 25.8 s | 12.6 s |
+| Copying 5,000 files of 1-64 KB (ext4, NVMe, median of 7) | 176 ms | 100 ms |
+| Copying one file of 1 GB | 399 ms | 290 ms |
+| Copying one file of 256 MB on btrfs / XFS (in a virtual machine) | 255 / 78 ms | 5 / 0.6 ms |
+| Searching 2.4M names for `*.rs` (median of 15) | 94-121 ms | 14-15 ms |
+| The same for `comp*.rs` | 118-141 ms | 19-22 ms |
+| The same for `*_12*` | 111-113 ms | 92-97 ms |
+| Written for the index of a C: of 2.4M files in 8 hours (calculated) | 6 GB | 250 MB |
+
+Not measured on Windows yet.
+
+## More speed
+
+Linux, release build, 4 cores and 8 threads, warm cache, before and after in turn, other builds
+running: take ratios.
+
+**Listing a folder** (`crowbar-bench <folder>`, ext4 on NVMe, median of 9). Details are read on up
+to four threads once more than 2,560 items are there; the first rows come as before (1.2-1.3 ms).
+
+| Files | Before | After |
+|---|---|---|
+| 1,000 | 2.1 ms | 2.2 ms |
+| 3,000 | 6.6 ms | 5.0 ms |
+| 10,000 | 21 ms | 13 ms |
+| 100,000 | 208 ms | 108 ms |
+| 200,000 | 404 ms | 176 ms |
+
+With 100,000 files 1 / 2 / 3 / 4 / 6 / 8 threads took 126 / 88 / 72 / 59 / 63 / 63 ms. Network and FUSE folders
+stay on one thread. Not measured on a hard disk.
+
+**Sorting 500,000 names** (`sort.rs` on its own, medians of 4 rounds). The keys take 12 MB, 63 MB
+before (without what the allocator adds), and are freed ten seconds after the last sort.
+
+| | One thread | Eight threads |
+|---|---|---|
+| First sort by name | 1,494 to 443 ms | 624 to 134 ms |
+| Again by name | 1,107 to 220 ms | 423 to 83 ms |
+| By size | 493 to 178 ms | 190 to 62 ms |
+| By date | 451 to 177 ms | 166 to 64 ms |
+| By type | 1,746 to 339 ms | 638 to 176 ms |
+
+**Sizes and dates of search results** (index of 1.28M files, median of 15, three runs each), until
+the last one is there. The disk is asked all the same, afterwards: that ends 10 ms later than
+before with 10,000 results, 100 ms with 100,000.
+
+| Results | Files only | Files and folders |
+|---|---|---|
+| 1,000 | 50 to 45 ms | 47 to 46 ms |
+| 10,000 | 84 to 62 ms | 76 to 72 ms |
+| 100,000 | 340 to 216 ms | 342 to 286 ms |
+
+What it is for is a cold hard disk, where the disk took 32 s for 10,000 results: files no longer
+wait for it, folders still do. That was not measured, on Windows neither.
+
+**BC7 thumbnails on Linux** (x86_64, Intel Xe with Vulkan; as on Windows since 5a):
+
+| | RGBA | BC7 |
+|---|---|---|
+| Cache on disk, 1,000 pictures at 256 px | 196.6 MB | 52.1 MB |
+| Shown from the cache | 146 ms | 37 ms |
+| 1,000 photos of 5 MP made for the first time | 15.0 s | 15.6 s |
+| Video memory of 1,000 at 96 px | 38.1 MB | 9.5 MB |
+| Video memory of the whole app then | 112 MB | 75 MB |
+
+An encode takes 1.5-2 ms for a photo, 7 ms with transparency, at most 19 ms; two workers do them,
+after what is on screen. Quality at 256 px: 42 dB median, 38 dB lowest; at 32 px 37 and 28 dB.
+The program grows by 1.4 MB (4%). On llvmpipe, which draws from BC7 six times slower, and on GPUs
+without BC7 thumbnails stay RGBA. AMD and NVIDIA were not tried.

@@ -119,7 +119,12 @@ impl Drop for Com {
 }
 
 pub(crate) fn fail(what: &str, e: windows::core::Error) -> Error {
-    Error::Decode(format!("{what}: {}", e.message()))
+    let why = format!("{what}: {}", e.message());
+    if crate::is_unreadable(e.code().0) {
+        Error::Unreadable(why)
+    } else {
+        Error::Decode(why)
+    }
 }
 
 fn has_extension(path: &Path, known: &HashSet<String>) -> bool {
@@ -226,7 +231,9 @@ pub(crate) fn check(path: &Path) -> Result<(), Error> {
     // SAFETY: a NUL-terminated path alive across the call.
     let attrs = unsafe { GetFileAttributesW(PCWSTR(name.as_ptr())) };
     if attrs == INVALID_FILE_ATTRIBUTES {
-        return Err(Error::Decode(std::io::Error::last_os_error().to_string()));
+        return Err(Error::Unreadable(
+            std::io::Error::last_os_error().to_string(),
+        ));
     }
     if crowbar_fs_engine::is_cloud(attrs) {
         return Err(Error::Cloud);
@@ -723,7 +730,7 @@ pub(crate) mod tests {
 
         assert!(matches!(
             Wic.decode(&dir.path("missing.png"), 96),
-            Err(Error::Decode(_))
+            Err(Error::Unreadable(_))
         ));
     }
 

@@ -35,7 +35,8 @@
 //! Run each folder twice: the first pass is "cold-ish", later ones hit the OS cache.
 
 use crowbar_fs_engine::{
-    default_lister, folder_size, listers, watch_folder, ControlFlow, Lister, WatchEvent,
+    default_lister, folder_size, folder_size_here, listers, watch_folder, ControlFlow, Lister,
+    WatchEvent,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -402,7 +403,7 @@ fn extract(file: &Path, dest: &Path) -> Result<(), String> {
     use crowbar_fs_engine::archive;
     let t = Instant::now();
     let mut bytes = 0;
-    let folder = archive::extract_all(file, dest, &mut |done, _| {
+    let all = archive::extract_all(file, dest, &mut |done, _| {
         bytes = done;
         std::ops::ControlFlow::Continue(())
     })
@@ -411,7 +412,7 @@ fn extract(file: &Path, dest: &Path) -> Result<(), String> {
     println!(
         "{} -> {}: {:.1} MB in {:.0} ms ({:.0} MB/s)",
         file.display(),
-        folder.display(),
+        all.made.first().map_or(dest, |f| f).display(),
         bytes as f64 / 1e6,
         ms(took),
         bytes as f64 / 1e6 / took.as_secs_f64().max(1e-9)
@@ -517,7 +518,7 @@ fn run(dir: &Path, runs: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Times `folder_size` on thread pools of growing size. One untimed warm-up walk
+/// Times `folder_size_here` on thread pools of growing size. One untimed warm-up walk
 /// first, so every pool sees the same (warm) cache.
 fn walk(dir: &Path, runs: usize) -> Result<(), String> {
     if !dir.is_dir() {
@@ -560,7 +561,7 @@ fn walk(dir: &Path, runs: usize) -> Result<(), String> {
         for _ in 0..runs {
             let start = Instant::now();
             let size = pool
-                .install(|| folder_size(lister.as_ref(), dir, &never))
+                .install(|| folder_size_here(lister.as_ref(), dir, &never))
                 .map_err(|e| e.to_string())?;
             times.push(start.elapsed());
             files = size.files;
@@ -651,7 +652,7 @@ fn wait_and_relist(
     start: Instant,
 ) -> Result<(Duration, Duration), String> {
     match watcher.events().recv_timeout(WATCH_TIMEOUT) {
-        Ok(WatchEvent::Changed) => {}
+        Ok(WatchEvent::Changed(_)) => {}
         Ok(WatchEvent::Stopped(e)) => return Err(format!("watching stopped: {e}")),
         Ok(other) => return Err(format!("unexpected event {other:?}")),
         Err(_) => return Err(format!("no event within {WATCH_TIMEOUT:?}")),
@@ -667,7 +668,12 @@ fn wait_and_relist(
 
 /// Drains events until none has come for `WATCH_SETTLE`.
 fn settle(watcher: &crowbar_fs_engine::Watcher) {
-    while watcher.events().recv_timeout(WATCH_SETTLE).is_ok() {}
+    loop {
+        watcher.rearm();
+        if watcher.events().recv_timeout(WATCH_SETTLE).is_err() {
+            return;
+        }
+    }
 }
 
 /// Lists `dir`: how many entries, and whether one is called `name`.

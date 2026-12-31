@@ -50,6 +50,60 @@ impl Notice {
     }
 }
 
+/// The whole bar: `right` (drawn right to left) takes the room it needs, and
+/// `left` has what remains, so that no text pushes the buttons off the window.
+pub fn bar(ui: &mut Ui, right: impl FnOnce(&mut Ui), left: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            right(ui);
+            ui.add_space(12.0);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), left);
+        });
+    });
+}
+
+/// Draws `add` in a bar `width` wide, and returns each text drawn with where
+/// it starts and ends.
+#[cfg(test)]
+pub(crate) fn drawn(width: f32, mut add: impl FnMut(&mut Ui)) -> Vec<(String, egui::Rangef)> {
+    let ctx = egui::Context::default();
+    let mut fonts = egui::FontDefinitions::default();
+    let ours = fonts.families[&egui::FontFamily::Proportional].clone();
+    for name in [crate::ui::command_bar::ICON_FAMILY, crate::ui::SEMIBOLD] {
+        let family = egui::FontFamily::Name(name.into());
+        fonts.families.insert(family, ours.clone());
+    }
+    ctx.set_fonts(fonts);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 60.0));
+    let mut texts = Vec::new();
+    // The first frame only learns the sizes.
+    for _ in 0..2 {
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, &mut add);
+        out.textures_delta.clear(); // no GPU here
+        texts = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if !t.galley.text().is_empty() => {
+                    let rows: String = t.galley.rows.iter().map(|r| r.text()).collect();
+                    Some((rows, t.visual_bounding_rect().x_range()))
+                }
+                _ => None,
+            })
+            .collect();
+    }
+    texts
+}
+
+/// Text cut with an ellipsis where the room ends; all of it is on its tip.
+fn cut(ui: &mut Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
+    ui.add(egui::Label::new(text).truncate())
+}
+
 /// The left of the bar: how many items, what is selected, then anything
 /// going on. How long listing and sorting took shows on the count's tip.
 pub fn show(
@@ -77,7 +131,8 @@ pub fn show(
             if n == 1 { "item" } else { "items" }
         ),
     };
-    let count = ui.label(egui::RichText::new(count).color(ui.visuals().weak_text_color()));
+    let weak = ui.visuals().weak_text_color();
+    let count = cut(ui, egui::RichText::new(count).color(weak));
     if let Some(times) = timings(folder) {
         count.on_hover_text(times);
     }
@@ -87,7 +142,7 @@ pub fn show(
         if let Some(bytes) = selected_bytes {
             text.push_str(&format!(" \u{B7} {}", crate::format::total(bytes)));
         }
-        ui.label(egui::RichText::new(text).color(ui.visuals().weak_text_color()));
+        cut(ui, egui::RichText::new(text).color(weak));
     }
     match folder.state() {
         LoadState::Loading => {
@@ -102,18 +157,22 @@ pub fn show(
         LoadState::Done => {}
         LoadState::Failed(err) => {
             ui.add_space(gap);
-            ui.colored_label(ui.visuals().error_fg_color, err);
+            let red = ui.visuals().error_fg_color;
+            cut(ui, egui::RichText::new(err).color(red));
         }
     }
     match watch {
         WatchStatus::Off(why) => {
             ui.add_space(gap);
-            ui.weak("Not watching (F5 to refresh)")
-                .on_hover_text(format!("Changes do not show up by themselves: {why}"));
+            cut(
+                ui,
+                egui::RichText::new("Not watching (F5 to refresh)").weak(),
+            )
+            .on_hover_text(format!("Changes do not show up by themselves: {why}"));
         }
         WatchStatus::Archive => {
             ui.add_space(gap);
-            ui.weak("Archive: read-only")
+            cut(ui, egui::RichText::new("Archive: read-only").weak())
                 .on_hover_text("Open or copy items to work with them, or use Extract all");
         }
         WatchStatus::Starting | WatchStatus::Watching => {}
@@ -121,12 +180,19 @@ pub fn show(
     if let Some(busy) = busy {
         ui.add_space(gap);
         crate::ui::spinner(ui);
-        ui.label(busy);
+        ui.scope(|ui| {
+            // What was said last is read too.
+            if said.is_some() {
+                ui.set_max_width(ui.available_width() / 2.0);
+            }
+            cut(ui, busy);
+        });
     }
     match said {
         Some(Said::Error(message)) => {
             ui.add_space(gap);
-            ui.colored_label(ui.visuals().error_fg_color, message);
+            let red = ui.visuals().error_fg_color;
+            cut(ui, egui::RichText::new(message).color(red));
         }
         Some(Said::Notice(notice)) => notice_label(ui, notice, gap),
         None => {}
@@ -142,7 +208,7 @@ fn notice_label(ui: &mut Ui, notice: &Notice, gap: f32) {
     }
     ui.add_space(gap);
     let color = ui.visuals().weak_text_color().gamma_multiply(opacity);
-    ui.label(egui::RichText::new(&notice.text).color(color));
+    cut(ui, egui::RichText::new(&notice.text).color(color));
     // Wake for the fade, then smoothly through it.
     let age = now.saturating_duration_since(notice.at);
     ui.ctx().request_repaint_after(if age < NOTICE_SHOWN {
@@ -237,7 +303,11 @@ pub fn stale_offer(ui: &mut Ui, stale: &crate::explorer_switch::Stale) -> Option
     }
     if ui
         .link("Turn off")
-        .on_hover_text("Folders, drives and Win+E open in File Explorer again")
+        .on_hover_text(if cfg!(windows) {
+            "Folders, drives and Win+E open in File Explorer again"
+        } else {
+            "Folders open in the desktop's file manager again"
+        })
         .clicked()
     {
         ask = Some(StaleAsk::TurnOff);
@@ -245,7 +315,11 @@ pub fn stale_offer(ui: &mut Ui, stale: &crate::explorer_switch::Stale) -> Option
     let accent = crate::theme::accent(ui.visuals());
     if ui
         .link(egui::RichText::new("Fix").color(accent))
-        .on_hover_text("Open folders, drives and Win+E in this Crowbar")
+        .on_hover_text(if cfg!(windows) {
+            "Open folders, drives and Win+E in this Crowbar"
+        } else {
+            "Open folders from other programs in this Crowbar"
+        })
         .clicked()
     {
         ask = Some(StaleAsk::Fix);
@@ -254,14 +328,24 @@ pub fn stale_offer(ui: &mut Ui, stale: &crate::explorer_switch::Stale) -> Option
         Stale::Gone(exe) => (
             "Folders are set to open in a Crowbar that is gone".to_owned(),
             format!(
-                "{} is not there any more: opening a folder or drive shows \
-                 \"Application not found\".",
-                exe.display()
+                "{} is not there any more: {}.",
+                exe.display(),
+                if cfg!(windows) {
+                    "opening a folder or drive shows \"Application not found\""
+                } else {
+                    "\"Show in folder\" in other programs may do nothing"
+                }
             ),
         ),
         Stale::Partial => (
             "Open folders in Crowbar is half set up".to_owned(),
-            "Some of its registry keys are missing or were changed since.".to_owned(),
+            if cfg!(windows) {
+                "Some of its registry keys are missing or were changed since."
+            } else {
+                "\"Show in folder\" in other programs comes to Crowbar, but another \
+                 program opens folders."
+            }
+            .to_owned(),
         ),
     };
     let warn = ui.visuals().warn_fg_color;
@@ -451,6 +535,36 @@ mod tests {
         assert_eq!(n.opacity(at + Duration::from_secs(10)), 0.0);
     }
     use super::*;
+
+    /// A long file name in a message left no room for the index line and its
+    /// buttons: they were drawn past the window's edge.
+    #[test]
+    fn a_long_message_leaves_the_buttons_on_the_window() {
+        let long = format!("Cannot rename {}: no space left", "a long name ".repeat(40));
+        for width in [480.0, 800.0, 1100.0] {
+            for text in ["Copied", &long] {
+                let texts = drawn(width, |ui| {
+                    let right = |ui: &mut Ui| {
+                        ui.weak("Index up to date");
+                        let _ = ui.button("Fix");
+                    };
+                    bar(ui, right, |ui| {
+                        cut(ui, "12 items");
+                        cut(ui, text);
+                    });
+                });
+                assert_eq!(texts.len(), 4, "{texts:?}");
+                let said = texts.iter().find(|(t, _)| t.starts_with("C")).unwrap();
+                let fix = texts.iter().find(|(t, _)| t == "Fix").unwrap();
+                assert!(said.1.max <= fix.1.min, "{width}: {texts:?}");
+                assert_eq!(said.0.ends_with('\u{2026}'), text == long, "{texts:?}");
+                assert!(texts.iter().any(|(t, _)| t == "Index up to date"));
+                assert!(texts
+                    .iter()
+                    .all(|(_, x)| x.min >= -1.0 && x.max <= width + 1.0));
+            }
+        }
+    }
 
     #[test]
     fn result_counts_say_when_more_match() {

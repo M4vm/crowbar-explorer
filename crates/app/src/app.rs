@@ -354,8 +354,8 @@ impl CrowbarApp {
         ));
     }
 
-    /// Whether folders open in Crowbar: read on a thread, for the View
-    /// menu's switch.
+    /// Whether folders from other programs open in Crowbar: read on a
+    /// thread, for the View menu's switch.
     pub fn read_explorer_switch(&mut self, ctx: &egui::Context) {
         self.explorer_switch.read(ctx);
     }
@@ -1418,22 +1418,53 @@ impl eframe::App for CrowbarApp {
             .frame(status)
             .show_separator_line(false)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let now = Instant::now();
-                    match self.updates.poll() {
-                        Some(Ok(note)) => self.notice = Some(ui::status::Notice::new(note, now)),
-                        Some(Err(error)) => self.message = Some(error),
-                        None => {}
+                let now = Instant::now();
+                match self.updates.poll() {
+                    Some(Ok(note)) => self.notice = Some(ui::status::Notice::new(note, now)),
+                    Some(Err(error)) => self.message = Some(error),
+                    None => {}
+                }
+                if self.notice.as_ref().is_some_and(|n| !n.alive(now)) {
+                    self.notice = None;
+                }
+                let said = match (&self.message, &self.notice) {
+                    (Some(error), _) => Some(ui::status::Said::Error(error)),
+                    (None, Some(notice)) => Some(ui::status::Said::Notice(notice)),
+                    (None, None) => None,
+                };
+                let busy = self.extractions.busy();
+                let right = |ui: &mut egui::Ui| {
+                    let (source, volumes) = (self.searcher.source(), self.searcher.volumes());
+                    let busy = self.installing.is_some();
+                    index_ask = ui::status::index(ui, &source, &volumes, busy);
+                    if let Some(stale) = self.explorer_switch.offer() {
+                        match ui::status::stale_offer(ui, stale) {
+                            Some(ui::status::StaleAsk::Fix) => {
+                                self.explorer_switch.turn(&ctx, true)
+                            }
+                            Some(ui::status::StaleAsk::TurnOff) => {
+                                self.explorer_switch.turn(&ctx, false)
+                            }
+                            Some(ui::status::StaleAsk::Dismiss) => self.explorer_switch.dismiss(),
+                            None => {}
+                        }
                     }
-                    if self.notice.as_ref().is_some_and(|n| !n.alive(now)) {
-                        self.notice = None;
+                    let offer = self.updates.offer();
+                    // Its page would open in a browser run as root.
+                    if let Some(version) = offer.filter(|_| !crowbar_fs_engine::is_root()) {
+                        match ui::status::update_offer(ui, version) {
+                            Some(ui::status::UpdateAsk::Open) => {
+                                crate::updates::open_in_browser(crate::updates::page(version));
+                                self.updates.dismissed = Some(version);
+                            }
+                            Some(ui::status::UpdateAsk::Dismiss) => {
+                                self.updates.dismissed = Some(version);
+                            }
+                            None => {}
+                        }
                     }
-                    let said = match (&self.message, &self.notice) {
-                        (Some(error), _) => Some(ui::status::Said::Error(error)),
-                        (None, Some(notice)) => Some(ui::status::Said::Notice(notice)),
-                        (None, None) => None,
-                    };
-                    let busy = self.extractions.busy();
+                };
+                ui::status::bar(ui, right, |ui| {
                     ui::status::show(
                         ui,
                         &self.pane.folder,
@@ -1443,39 +1474,6 @@ impl eframe::App for CrowbarApp {
                         said,
                         busy.as_deref(),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (source, volumes) = (self.searcher.source(), self.searcher.volumes());
-                        let busy = self.installing.is_some();
-                        index_ask = ui::status::index(ui, &source, &volumes, busy);
-                        if let Some(stale) = self.explorer_switch.offer() {
-                            match ui::status::stale_offer(ui, stale) {
-                                Some(ui::status::StaleAsk::Fix) => {
-                                    self.explorer_switch.turn(&ctx, true)
-                                }
-                                Some(ui::status::StaleAsk::TurnOff) => {
-                                    self.explorer_switch.turn(&ctx, false)
-                                }
-                                Some(ui::status::StaleAsk::Dismiss) => {
-                                    self.explorer_switch.dismiss()
-                                }
-                                None => {}
-                            }
-                        }
-                        let offer = self.updates.offer();
-                        // Its page would open in a browser run as root.
-                        if let Some(version) = offer.filter(|_| !crowbar_fs_engine::is_root()) {
-                            match ui::status::update_offer(ui, version) {
-                                Some(ui::status::UpdateAsk::Open) => {
-                                    crate::updates::open_in_browser(crate::updates::page(version));
-                                    self.updates.dismissed = Some(version);
-                                }
-                                Some(ui::status::UpdateAsk::Dismiss) => {
-                                    self.updates.dismissed = Some(version);
-                                }
-                                None => {}
-                            }
-                        }
-                    });
                 });
             });
         if !jobs.is_empty() {
@@ -2091,6 +2089,11 @@ impl CrowbarApp {
             let text = format!("Nothing here fits \"{}\"", self.pane.filter.text().trim());
             let label = egui::RichText::new(text).weak();
             ui.put(line, egui::Label::new(label).truncate());
+        }
+        let again = scroll.again(self.pane.viewport, out.viewport);
+        if again != Scroll::Keep {
+            self.pane.scroll = again;
+            ctx.request_repaint();
         }
         self.want_thumbnails(&out);
         self.pane.columns = out.columns;

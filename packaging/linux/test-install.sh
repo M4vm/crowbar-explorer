@@ -43,11 +43,15 @@ check '[ -x "$HOME/.local/bin/crowbar-explorer" ]' "tar: ~/.local/bin/crowbar-ex
 check '[ "$("$HOME/.local/bin/crowbar-explorer" --version)" = "Crowbar Explorer $version" ]' "tar: version $version"
 check 'grep -q "^Exec=$HOME/.local/bin/crowbar-explorer %f" "$HOME/.local/share/applications/crowbar-explorer.desktop"' "tar: desktop entry with the full path"
 check 'desktop-file-validate "$HOME/.local/share/applications/crowbar-explorer.desktop"' "tar: desktop entry valid"
+service="$HOME/.local/share/dbus-1/services/org.freedesktop.FileManager1.service"
+"$HOME/.local/bin/crowbar-explorer" --set-explorer
+check 'grep -q "^Exec=$HOME/.local/bin/crowbar-explorer --file-manager" "$service"' "tar: --set-explorer writes the service file"
 mkdir -p "$HOME/.local/share/crowbar-explorer" && touch "$HOME/.local/share/crowbar-explorer/settings.txt"
 "$HOME/.local/bin/crowbar-explorer-uninstall"
 check '[ ! -e "$HOME/.local/bin/crowbar-explorer" ] && [ ! -e "$HOME/.local/bin/crowbar-explorer-uninstall" ]' "tar: program removed"
 check '[ ! -e "$HOME/.local/lib/crowbar-explorer" ] && [ ! -e "$HOME/.local/share/applications/crowbar-explorer.desktop" ]' "tar: the rest removed"
 check '[ -e "$HOME/.local/share/crowbar-explorer/settings.txt" ]' "tar: settings kept"
+check '[ ! -e "$service" ]' "tar: the service file removed"
 
 # 3. The tarball for everyone, then uninstalled with --purge.
 sudo "$work/crowbar-explorer-$version-linux-x86_64/install.sh" --system

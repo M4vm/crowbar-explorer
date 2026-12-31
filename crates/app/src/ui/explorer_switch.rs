@@ -25,12 +25,19 @@ pub fn show(ctx: &egui::Context, taken_by: Option<&OsStr>) -> Option<Answer> {
             crate::ui::dialog_style(ui);
             ui.set_width(WIDTH.min(ctx.content_rect().width() - 64.0));
             crate::ui::dialog_title(ui, "Open folders in Crowbar?");
-            ui.label(
-                "Win+E, and folders and drives opened from the desktop, File Explorer or \
-                 other programs, will open in Crowbar Explorer.",
-            );
-            ui.add_space(8.0);
-            ui.label("This PC, the Recycle Bin and Control Panel still open in File Explorer.");
+            if cfg!(windows) {
+                ui.label(
+                    "Win+E, and folders and drives opened from the desktop, File Explorer or \
+                     other programs, will open in Crowbar Explorer.",
+                );
+                ui.add_space(8.0);
+                ui.label("This PC, the Recycle Bin and Control Panel still open in File Explorer.");
+            } else {
+                ui.label(
+                    "Folders opened from the desktop or other programs, and \"Show in folder\" \
+                     in browsers, will open in Crowbar Explorer.",
+                );
+            }
             if let Some(other) = taken_by {
                 ui.add_space(8.0);
                 ui.colored_label(
@@ -44,10 +51,14 @@ pub fn show(ctx: &egui::Context, taken_by: Option<&OsStr>) -> Option<Answer> {
             ui.add_space(8.0);
             let muted = crate::theme::muted(ui.visuals());
             ui.label(
-                RichText::new(
+                RichText::new(if cfg!(windows) {
                     "Only for your Windows account. To undo: View \u{25B8} Open folders in \
-                     Crowbar, or run crowbar --unset-explorer.",
-                )
+                     Crowbar, or run crowbar --unset-explorer."
+                } else {
+                    "Only for you, not other users. Turn it off before you uninstall \
+                     Crowbar: View \u{25B8} Open folders in Crowbar, or run \
+                     crowbar-explorer --unset-explorer."
+                })
                 .color(muted),
             );
             ui.add_space(16.0);

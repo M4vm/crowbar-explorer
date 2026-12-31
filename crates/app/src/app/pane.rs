@@ -487,10 +487,18 @@ impl CrowbarApp {
             let before = self.active;
             self.leave_pane();
             match ask {
-                Ask::Open(folder) => match self.tab_on(&folder) {
-                    Some(tab) => self.show_tab(tab),
-                    None => self.new_tab(ctx, folder),
-                },
+                Ask::Open(folder, names) => {
+                    match self.tab_on(&folder) {
+                        Some(tab) => self.show_tab(tab),
+                        None => self.new_tab(ctx, folder.clone()),
+                    }
+                    // With too many tabs open it is another folder's pane.
+                    let there =
+                        crate::shell::dragdrop::same_path(self.pane.history.current(), &folder);
+                    if there && !names.is_empty() {
+                        self.select_here(names);
+                    }
+                }
                 // The window that has the user's tabs only comes to the front;
                 // so does this one when they could not be read.
                 Ask::Tabs(Some(kept)) if !self.session.is_on() => {
@@ -503,6 +511,12 @@ impl CrowbarApp {
                 self.catch_up(ctx);
             }
         }
+    }
+
+    /// Selects `names` in the folder shown, once it lists them.
+    pub fn select_here(&mut self, names: Vec<std::ffi::OsString>) {
+        let folder = self.pane.history.current().to_path_buf();
+        self.pane.select_after = Some(super::commands::SelectAfter::shown(folder, names));
     }
 
     /// A tab whose pane with the keys lists `folder`: the shown one, else

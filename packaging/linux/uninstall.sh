@@ -22,6 +22,13 @@ if [ "$(basename -- "$lib")" != crowbar-explorer ] || [ ! -e "$prefix/bin/crowba
     exit 1
 fi
 
+# Folders and "Show in folder" go back to the desktop's file manager, if they
+# come to this copy.
+service="${XDG_DATA_HOME:-${HOME:?}/.local/share}/dbus-1/services/org.freedesktop.FileManager1.service"
+if grep -qF "$prefix/bin/crowbar-explorer" "$service" 2>/dev/null; then
+    "$prefix/bin/crowbar-explorer" --unset-explorer || rm -f "$service"
+fi
+
 rm -f "$prefix/bin/crowbar-explorer" \
       "$prefix/bin/crowbar-explorer-uninstall" \
       "$prefix/share/applications/crowbar-explorer.desktop" \

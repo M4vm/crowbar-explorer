@@ -184,9 +184,10 @@ impl Extractions {
             1 => String::new(),
             n => format!(" (+{} more)", n - 1),
         };
+        let what = crate::format::short_name(&job.what);
         Some(match done.saturating_mul(100).checked_div(total) {
-            Some(pct) if total > 0 => format!("{verb} {}\u{2026} {pct}%{more}", job.what),
-            _ => format!("{verb} {}\u{2026}{more}", job.what),
+            Some(pct) if total > 0 => format!("{verb} {what}\u{2026} {pct}%{more}"),
+            _ => format!("{verb} {what}\u{2026}{more}"),
         })
     }
 

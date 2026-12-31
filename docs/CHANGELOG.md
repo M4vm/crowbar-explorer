@@ -2,7 +2,7 @@
 
 Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
-## Not released yet
+## 1.17.0: "Show in folder" on Linux
 
 - **"Show in folder" on Linux**: browsers and other programs show a file in Crowbar, selected, when "Open folders in Crowbar" (View menu) is on; it opened in Dolphin or GNOME Files even with Crowbar as the default file manager. The switch is new on Linux, and makes Crowbar the default for folders too
 - **`crowbar --select <item>...`** opens the folder the items are in, with them selected

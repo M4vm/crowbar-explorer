@@ -297,7 +297,7 @@ After v1, in order:
 - **v1.16**: the Recycle Bin opens in the app on Windows (`fs-engine/src/recycle_bin.rs`),
   restoring and emptying tried by hand; the window is drawn only for news
   ([BENCHMARKS.md](BENCHMARKS.md), "Frames only for news")
-- **"Show in folder" on Linux** (not released): `crowbar --file-manager` answers
+- **v1.17**: **"Show in folder" on Linux**: `crowbar --file-manager` answers
   `org.freedesktop.FileManager1` on the session bus and starts `crowbar --select <file>`
   (`app/src/file_manager.rs`). The packages bring no service file, as which of several in
   `/usr/share` wins is not defined: "Open folders in Crowbar" writes one for the user

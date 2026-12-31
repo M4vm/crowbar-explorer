@@ -27,6 +27,22 @@ pub fn total(bytes: u64) -> String {
     format!("{value:.digits$} {}", UNITS[unit])
 }
 
+/// The longest name in a line that says something else too.
+const LONG_NAME: usize = 40;
+
+/// `name`, its middle cut out if it is long: how it starts and its extension
+/// are what tells it from others. For a line with more to say after it.
+pub fn short_name(name: &str) -> String {
+    const END: usize = 12;
+    let count = name.chars().count();
+    if count <= LONG_NAME {
+        return name.to_owned();
+    }
+    let start: String = name.chars().take(LONG_NAME - END - 1).collect();
+    let end: String = name.chars().skip(count - END).collect();
+    format!("{}\u{2026}{}", start.trim_end(), end.trim_start())
+}
+
 /// `1234567` -> `"1,234,567"`.
 pub fn thousands(n: u64) -> String {
     let digits = n.to_string();
@@ -227,6 +243,17 @@ mod win {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn long_names_keep_their_start_and_extension() {
+        assert_eq!(short_name("photos.zip"), "photos.zip");
+        let forty = "\u{17e}".repeat(40);
+        assert_eq!(short_name(&forty), forty);
+        let long = format!("{}-final.tar.gz", "\u{17e}".repeat(100));
+        let short = short_name(&long);
+        assert_eq!(short.chars().count(), 40);
+        assert!(short.starts_with("\u{17e}\u{17e}") && short.ends_with("\u{2026}final.tar.gz"));
+    }
 
     #[test]
     fn local_offsets_are_whole_quarters_of_an_hour() {

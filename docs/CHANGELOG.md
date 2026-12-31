@@ -2,6 +2,10 @@
 
 Each version's detail, with the numbers behind it, is in [PLAN.md](PLAN.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
+## Not released yet
+
+- **Long file names in the status bar and the copy queue** are cut with "…"; they pushed the index line and the buttons off the window. The whole text shows when you point at it
+
 ## 1.16.0: the Recycle Bin in the app, and no work while idle
 
 - **Recycle Bin** (Windows): it is in the navigation pane and the command palette ("Go to Recycle Bin"), and opens in Crowbar like any folder: deleted items with the names they had, and where each was in the preview pane. Restore puts them back; Del deletes for good and Empty Recycle Bin empties it, both after a question. Another drive's bin has a row of its own while there is something in it

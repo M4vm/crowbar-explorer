@@ -100,7 +100,6 @@ fn job_row(ui: &mut Ui, job: &JobView) -> Option<QueueAsk> {
             CopyKind::Move => glyph::CUT,
         };
         ui.label(command_bar::icon(ui, g, ""));
-        ui.label(RichText::new(title(job)));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let id = job.id;
             if ended {
@@ -160,6 +159,10 @@ fn job_row(ui: &mut Ui, job: &JobView) -> Option<QueueAsk> {
                     ask = Some(a);
                 }
             }
+            // Last, in the room the buttons leave.
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(title(job)).truncate())
+            });
         });
     });
     match job.phase {
@@ -190,11 +193,8 @@ fn job_row(ui: &mut Ui, job: &JobView) -> Option<QueueAsk> {
             );
             if let Some(current) = job.current.as_ref().and_then(|c| c.file_name()) {
                 // Display only.
-                ui.label(
-                    RichText::new(current.to_string_lossy())
-                        .small()
-                        .color(muted),
-                );
+                let current = RichText::new(current.to_string_lossy());
+                ui.add(egui::Label::new(current.small().color(muted)).truncate());
             }
         }
         CopyPhase::Counting => {
@@ -233,11 +233,16 @@ fn title(job: &JobView) -> String {
         [one] => one.file_name().map_or_else(
             || one.display().to_string(),
             // Display only.
-            |n| format!("\u{201C}{}\u{201D}", n.to_string_lossy()),
+            |n| {
+                format!(
+                    "\u{201C}{}\u{201D}",
+                    format::short_name(&n.to_string_lossy())
+                )
+            },
         ),
         many => format!("{} items", format::thousands(many.len() as u64)),
     };
-    let to = crate::app::folder_name(&job.dest);
+    let to = format::short_name(&crate::app::folder_name(&job.dest));
     let verb = match (job.kind, job.phase) {
         (CopyKind::Copy, CopyPhase::Done) => "Copied",
         (CopyKind::Move, CopyPhase::Done) => "Moved",
@@ -291,48 +296,9 @@ pub fn line(ui: &mut Ui, jobs: &[JobView]) -> Option<QueueAsk> {
     let running: Vec<&JobView> = jobs.iter().filter(|j| !j.phase.ended()).collect();
     let shown = running.first().copied().or(jobs.last());
     let job = shown?;
-    ui.horizontal_centered(|ui| {
+    let ended = job.phase.ended();
+    let buttons = |ui: &mut Ui| {
         ui.spacing_mut().item_spacing.x = 16.0;
-        ui.label(crate::ui::strong(ui, title(job)));
-        let ended = job.phase.ended();
-        if !ended {
-            let (bar, _) = ui.allocate_exact_size(egui::vec2(220.0, 4.0), egui::Sense::hover());
-            let visuals = ui.visuals();
-            // The gauge, in the accent: the one live thing on the screen.
-            let ink = if job.paused {
-                visuals.weak_text_color()
-            } else {
-                crate::theme::accent(visuals)
-            };
-            crate::ui::gauge(
-                ui.painter(),
-                bar,
-                job.fraction() as f32,
-                ink,
-                crate::theme::control_line(visuals),
-                visuals.panel_fill,
-            );
-            ui.label(short_progress(job));
-            let (word, a) = if job.paused {
-                ("Resume", QueueAsk::Resume(job.id))
-            } else {
-                ("Pause", QueueAsk::Pause(job.id))
-            };
-            if ui.add(egui::Button::new(word).frame(false)).clicked() {
-                ask = Some(a);
-            }
-        } else {
-            ui.weak(summary(job));
-        }
-        if running.len() > 1 {
-            ui.weak(format!("+{} waiting", running.len() - 1));
-        }
-        if ui
-            .add(egui::Button::new("Show queue  \u{25B4}").frame(false))
-            .clicked()
-        {
-            ask = Some(QueueAsk::Show);
-        }
         if running.is_empty()
             && ui
                 .add(egui::Button::new("Clear").frame(false))
@@ -341,6 +307,56 @@ pub fn line(ui: &mut Ui, jobs: &[JobView]) -> Option<QueueAsk> {
         {
             ask = Some(QueueAsk::ClearEnded);
         }
+        if ui
+            .add(egui::Button::new("Show queue  \u{25B4}").frame(false))
+            .clicked()
+        {
+            ask = Some(QueueAsk::Show);
+        }
+        if running.len() > 1 {
+            ui.weak(format!("+{} waiting", running.len() - 1));
+        }
+        if !ended {
+            let (word, a) = if job.paused {
+                ("Resume", QueueAsk::Resume(job.id))
+            } else {
+                ("Pause", QueueAsk::Pause(job.id))
+            };
+            if ui.add(egui::Button::new(word).frame(false)).clicked() {
+                ask = Some(a);
+            }
+        }
+    };
+    crate::ui::status::bar(ui, buttons, |ui| {
+        ui.spacing_mut().item_spacing.x = 16.0;
+        let room = ui.available_width();
+        ui.scope(|ui| {
+            // How far it is stays in view beside a long name.
+            ui.set_max_width((room - 420.0).max(room * 0.4));
+            ui.add(egui::Label::new(crate::ui::strong(ui, title(job))).truncate());
+        });
+        if ended {
+            ui.add(egui::Label::new(RichText::new(summary(job)).weak()).truncate());
+            return;
+        }
+        let long = (room * 0.25).min(220.0);
+        let (bar, _) = ui.allocate_exact_size(egui::vec2(long, 4.0), egui::Sense::hover());
+        let visuals = ui.visuals();
+        // The gauge, in the accent: the one live thing on the screen.
+        let ink = if job.paused {
+            visuals.weak_text_color()
+        } else {
+            crate::theme::accent(visuals)
+        };
+        crate::ui::gauge(
+            ui.painter(),
+            bar,
+            job.fraction() as f32,
+            ink,
+            crate::theme::control_line(visuals),
+            visuals.panel_fill,
+        );
+        ui.add(egui::Label::new(short_progress(job)).truncate());
     });
     ask
 }
@@ -452,6 +468,40 @@ mod tests {
             problems: Arc::default(),
             problem_count: 0,
             active: Duration::from_secs(4),
+        }
+    }
+
+    #[test]
+    fn a_long_name_leaves_the_buttons_on_the_window() {
+        let long = format!("/x/{}.tar.gz", "a long name ".repeat(20));
+        for phase in [CopyPhase::Copying, CopyPhase::Done] {
+            let mut job = job(CopyKind::Copy, phase, &[&long]);
+            job.dest = PathBuf::from(format!("/{}", "another long one ".repeat(20)));
+            job.current = Some(PathBuf::from(&long));
+            assert!(
+                title(&job).contains(".tar.gz\u{201D} to another"),
+                "{}",
+                title(&job)
+            );
+            let jobs = [job];
+            for width in [480.0, 800.0, 1100.0] {
+                let folded = crate::ui::status::drawn(width, |ui| {
+                    line(ui, &jobs);
+                });
+                let show_queue = folded.iter().find(|(t, _)| t.starts_with("Show queue"));
+                let left = show_queue.unwrap().1.min;
+                assert!(folded[..]
+                    .iter()
+                    .any(|(t, x)| t.starts_with("Cop") && x.max < left));
+                let row = crate::ui::status::drawn(width, |ui| {
+                    job_row(ui, &jobs[0]);
+                });
+                for (text, x) in folded.iter().chain(&row) {
+                    // A glyph's soft edge may reach a little further.
+                    let inside = x.min >= -1.0 && x.max <= width + 1.0;
+                    assert!(inside, "{width}: {text:?} at {x:?}");
+                }
+            }
         }
     }
 

@@ -354,8 +354,8 @@ impl CrowbarApp {
         ));
     }
 
-    /// Whether folders open in Crowbar: read on a thread, for the View
-    /// menu's switch.
+    /// Whether folders from other programs open in Crowbar: read on a
+    /// thread, for the View menu's switch.
     pub fn read_explorer_switch(&mut self, ctx: &egui::Context) {
         self.explorer_switch.read(ctx);
     }
@@ -2089,6 +2089,11 @@ impl CrowbarApp {
             let text = format!("Nothing here fits \"{}\"", self.pane.filter.text().trim());
             let label = egui::RichText::new(text).weak();
             ui.put(line, egui::Label::new(label).truncate());
+        }
+        let again = scroll.again(self.pane.viewport, out.viewport);
+        if again != Scroll::Keep {
+            self.pane.scroll = again;
+            ctx.request_repaint();
         }
         self.want_thumbnails(&out);
         self.pane.columns = out.columns;

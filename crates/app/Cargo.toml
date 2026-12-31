@@ -104,6 +104,9 @@ rustix = { version = "1.1.6", features = ["event", "fs", "pipe"] }
 wayland-client = { version = "0.31.15", features = ["system"] }
 wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
 x11rb = "0.13.2"
+# "Show in folder" from browsers (file_manager.rs), over the session bus.
+# Comes with eframe too, for screen readers.
+zbus = { version = "5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
 
 [target."cfg(windows)".dependencies]
 raw-window-handle = "0.6.2"

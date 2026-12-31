@@ -15,8 +15,10 @@
 //!
 //! A knock is `crowbar-window 1`, a line end, then two fields, each a length
 //! (u32, little endian) and its bytes: the folder (empty: none was given)
-//! and the desktop's leave to come to the front (Linux; may be empty). The
-//! answer is one byte, `y` or `n`.
+//! and the desktop's leave to come to the front (Linux; may be empty). With
+//! items to select it is `crowbar-window 2`, and a third field has their
+//! names, a separator between them; a Crowbar from before that refuses it,
+//! and the new one opens a window. The answer is one byte, `y` or `n`.
 //!
 //! Everything here runs off the UI thread, but for the knock itself: that is
 //! before there is a window.
@@ -25,11 +27,13 @@ use crate::session::Session;
 use crossbeam_channel::{Receiver, Sender};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-const HEADER: &[u8] = b"crowbar-window 1\n";
+const HEADER: &[u8; 17] = b"crowbar-window 1\n";
+/// With items to select.
+const HEADER_SELECT: &[u8; 17] = b"crowbar-window 2\n";
 /// The longest field: a Windows path is at most 32,767 UTF-16 units.
 const MAX_FIELD: u32 = 128 * 1024;
 /// How long one side waits for the other.
@@ -42,6 +46,8 @@ const LOOK_AGAIN: Duration = Duration::from_secs(5);
 pub struct Knock {
     /// None: started without a folder.
     pub folder: Option<PathBuf>,
+    /// Names in it to select.
+    pub select: Vec<OsString>,
     /// The desktop's leave to come to the front ([`take_leave`]).
     pub token: Option<OsString>,
 }
@@ -49,8 +55,8 @@ pub struct Knock {
 /// Something for the window to do.
 #[derive(Debug, PartialEq)]
 pub enum Ask {
-    /// Open this folder in a tab.
-    Open(PathBuf),
+    /// Open this folder in a tab, and select these names in it.
+    Open(PathBuf, Vec<OsString>),
     /// Started without a folder: the tabs kept from the last run, for a
     /// window that has not opened them (none: they could not be read).
     Tabs(Option<Session>),
@@ -181,7 +187,7 @@ fn answer(
     let taken = (rules.wanted)()
         && asks
             .send(match knock.folder {
-                Some(folder) => Ask::Open(folder),
+                Some(folder) => Ask::Open(folder, knock.select),
                 None => Ask::Tabs((rules.tabs)()),
             })
             // Failed: the window is closing.
@@ -201,9 +207,16 @@ fn answer(
 
 /// Sends a knock; whether it was let in.
 fn send(conn: &mut (impl Read + Write), knock: &Knock) -> io::Result<bool> {
-    let mut out = HEADER.to_vec();
     let folder = knock.folder.as_deref().map(|f| f.as_os_str());
-    for field in [folder, knock.token.as_deref()] {
+    let mut fields = vec![folder, knock.token.as_deref()];
+    // No name has a separator in it.
+    let select: PathBuf = knock.select.iter().collect();
+    let mut out = HEADER.to_vec();
+    if !knock.select.is_empty() {
+        out = HEADER_SELECT.to_vec();
+        fields.push(Some(select.as_os_str()));
+    }
+    for field in fields {
         let bytes = imp::to_bytes(field.unwrap_or_default());
         let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
         if len > MAX_FIELD {
@@ -222,7 +235,8 @@ fn read_knock(conn: &mut impl Read) -> io::Result<Knock> {
     let bad = || io::Error::from(io::ErrorKind::InvalidData);
     let mut header = [0; HEADER.len()];
     conn.read_exact(&mut header)?;
-    if header != *HEADER {
+    let selects = header == *HEADER_SELECT;
+    if !selects && header != *HEADER {
         return Err(bad());
     }
     let mut field = || -> io::Result<Option<OsString>> {
@@ -238,11 +252,26 @@ fn read_knock(conn: &mut impl Read) -> io::Result<Knock> {
     };
     let folder = field()?.map(PathBuf::from);
     let token = field()?;
+    let select = match selects {
+        true => field()?.unwrap_or_default(),
+        false => OsString::new(),
+    };
+    let select = Path::new(&select)
+        .components()
+        .map(|c| match c {
+            Component::Normal(name) => Ok(name.to_owned()),
+            _ => Err(bad()),
+        })
+        .collect::<io::Result<_>>()?;
     // The sender made it absolute; ours is another working directory.
     if folder.as_ref().is_some_and(|f| !f.is_absolute()) {
         return Err(bad());
     }
-    Ok(Knock { folder, token })
+    Ok(Knock {
+        folder,
+        select,
+        token,
+    })
 }
 
 /// Where the door is, for this user, session and display; none where there
@@ -556,6 +585,7 @@ mod tests {
         let root = if cfg!(windows) { r"C:\" } else { "/" };
         Knock {
             folder: Some(PathBuf::from(root).join(folder)),
+            select: Vec::new(),
             token: Some("leave-1".into()),
         }
     }
@@ -581,7 +611,7 @@ mod tests {
         let first = open(start(Some(&at("a")), place.clone(), rules(true)));
         // Before the window is there: kept until it is.
         assert!(handed(start(Some(&at("b c")), place.clone(), rules(true))));
-        assert_eq!(wait(&first), Ask::Open(at("b c").folder.unwrap()));
+        assert_eq!(wait(&first), Ask::Open(at("b c").folder.unwrap(), vec![]));
         let (told, raised) = crossbeam_channel::unbounded();
         first.attach(Box::new(move |token| {
             let _ = told.send(token.map(OsStr::to_owned));
@@ -591,8 +621,17 @@ mod tests {
         assert_eq!(wait(&first), Ask::Tabs(Some(Session::default())));
         assert_eq!(raised.try_recv(), Ok(None));
         assert!(handed(start(Some(&at("ž")), place.clone(), rules(true))));
-        assert_eq!(wait(&first), Ask::Open(at("ž").folder.unwrap()));
+        assert_eq!(wait(&first), Ask::Open(at("ž").folder.unwrap(), vec![]));
         assert_eq!(raised.try_recv(), Ok(Some("leave-1".into())));
+        let show = Knock {
+            select: vec!["a b.zip".into(), "ž".into()],
+            ..at("x")
+        };
+        assert!(handed(start(Some(&show), place.clone(), rules(true))));
+        assert_eq!(
+            wait(&first),
+            Ask::Open(at("x").folder.unwrap(), show.select.clone())
+        );
         tidy(&place);
     }
 
@@ -693,8 +732,19 @@ mod tests {
             assert!(read_knock(&mut &sent[..cut]).is_err(), "{cut} bytes");
         }
         let mut other = sent.clone();
-        other[15] = b'2';
+        other[15] = b'3';
         assert!(read_knock(&mut &other[..]).is_err());
+        // Names to select are names, not ways out of the folder.
+        for (names, good) in [("a", true), ("..", false), ("/etc", false)] {
+            let mut talk = Talk(io::Cursor::new(b"y".to_vec()), Vec::new());
+            let knock = Knock {
+                select: vec![names.into()],
+                ..at("x")
+            };
+            send(&mut talk, &knock).unwrap();
+            let read = read_knock(&mut &talk.1[..]);
+            assert_eq!(read.ok(), good.then_some(knock), "{names}");
+        }
         let mut long = HEADER.to_vec();
         long.extend(u32::MAX.to_le_bytes());
         assert!(read_knock(&mut &long[..]).is_err());
@@ -702,7 +752,7 @@ mod tests {
         let mut talk = Talk(io::Cursor::new(b"y".to_vec()), Vec::new());
         let relative = Knock {
             folder: Some("x".into()),
-            token: None,
+            ..Knock::default()
         };
         send(&mut talk, &relative).unwrap();
         assert!(read_knock(&mut &talk.1[..]).is_err());

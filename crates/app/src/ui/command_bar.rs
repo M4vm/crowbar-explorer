@@ -129,8 +129,8 @@ pub struct State {
     /// What Ctrl+Z and Ctrl+Y would take back or do again: "rename"...
     pub undo: Option<&'static str>,
     pub redo: Option<&'static str>,
-    /// Whether folders open in Crowbar: `None` until known, and where
-    /// there is no File Explorer (then neither entry shows).
+    /// Whether folders open in Crowbar: `None` until known (then the
+    /// entries do not show).
     pub explorer_default: Option<bool>,
     /// The registry is being changed.
     pub explorer_busy: bool,
@@ -170,7 +170,7 @@ pub fn enabled(ask: &Ask, state: &State) -> bool {
         Ask::SaveSearch => state.searching && !state.search_saved,
         Ask::ExplorerDefault => state.explorer_default.is_some() && !state.explorer_busy,
         // An archive's insides are Crowbar's own: Explorer shows its file.
-        Ask::OpenInExplorer => state.explorer_default.is_some() && state.in_folder,
+        Ask::OpenInExplorer => cfg!(windows) && state.explorer_default.is_some() && state.in_folder,
         // There is one of folders on a disk only.
         Ask::View(View::Map) => state.in_folder && writable,
         Ask::SelectAll
@@ -696,15 +696,18 @@ fn view_menu(ui: &mut Ui, state: &State) -> Option<Ask> {
         let b = egui::Button::new("Open folders in Crowbar").selected(on);
         let r = ui
             .add_enabled(enabled(&Ask::ExplorerDefault, state), b)
-            .on_hover_text(
+            .on_hover_text(if cfg!(windows) {
                 "Win+E, and folders and drives opened from the desktop or other programs, \
-                 open in Crowbar instead of File Explorer",
-            );
+                 open in Crowbar instead of File Explorer"
+            } else {
+                "Folders opened from the desktop or other programs, and \"Show in folder\" \
+                 in browsers, open in Crowbar"
+            });
         if r.clicked() {
             ask = Some(Ask::ExplorerDefault);
             ui.close();
         }
-        if menu_item(ui, state, Ask::OpenInExplorer, "Open in File Explorer", "") {
+        if cfg!(windows) && menu_item(ui, state, Ask::OpenInExplorer, "Open in File Explorer", "") {
             ask = Some(Ask::OpenInExplorer);
         }
     }

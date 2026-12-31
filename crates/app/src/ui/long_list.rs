@@ -175,6 +175,7 @@ mod tests {
         thumbs: crate::thumbs::Thumbs,
         folder: &'a FolderModel,
         tiles: Option<f32>,
+        width: f32,
         time: f64,
         out: TableOutput,
     }
@@ -188,6 +189,7 @@ mod tests {
                 ctx,
                 folder,
                 tiles,
+                width: SCREEN.x,
                 time: 0.0,
                 out: TableOutput::default(),
             }
@@ -196,7 +198,10 @@ mod tests {
         fn frame(&mut self, scroll: Scroll, events: Vec<Event>) {
             self.time += 0.016;
             let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, SCREEN)),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(self.width, SCREEN.y),
+                )),
                 time: Some(self.time),
                 events,
                 ..Default::default()
@@ -270,6 +275,29 @@ mod tests {
             source: egui::MouseWheelSource::Trackpad,
             modifiers: egui::Modifiers::NONE,
         }
+    }
+
+    /// A window opened to show a file: the preview pane comes with it, and
+    /// takes room and columns from the list in the next frame.
+    #[test]
+    fn a_row_asked_for_in_the_first_frame_is_reached() {
+        let folder = folder(61);
+        for tiles in VIEWS {
+            let mut list = Shown::new(&folder, tiles);
+            let scroll = Scroll::Row(60);
+            list.frame(scroll, vec![]);
+            let again = scroll.again(None, list.out.viewport);
+            let before = list.view().table;
+            list.width = 420.0;
+            list.frame(again, vec![]);
+            assert!(tiles.is_some() || list.view().table != before);
+            for _ in 0..5 {
+                list.then(None);
+            }
+            assert!(list.in_view(60), "{tiles:?}");
+        }
+        let there = Shown::new(&folder, None).out.viewport;
+        assert!(Scroll::Top.again(there, there) == Scroll::Keep);
     }
 
     #[test]

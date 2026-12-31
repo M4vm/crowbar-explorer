@@ -19,7 +19,7 @@
 //! still I/O: callers run them on a thread of their own.
 
 // The registry is Windows only; the logic builds everywhere so its tests
-// also run on Linux, where nothing calls it.
+// also run on Linux, which has files of its own for it (file_manager.rs).
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::ffi::{OsStr, OsString};
@@ -362,9 +362,12 @@ pub fn describe(status: &Status) -> String {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub use crate::file_manager::run_flag;
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn run_flag(_on: bool) -> anyhow::Result<()> {
-    anyhow::bail!("--set-explorer and --unset-explorer are Windows only")
+    anyhow::bail!("--set-explorer and --unset-explorer are for Windows and Linux")
 }
 
 #[cfg(windows)]
